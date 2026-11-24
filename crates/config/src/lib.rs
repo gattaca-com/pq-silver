@@ -41,6 +41,10 @@ const fn default_usize<const N: usize>() -> usize {
     N
 }
 
+const fn default_bool<const V: bool>() -> bool {
+    V
+}
+
 const fn default_u8<const V: u8>() -> u8 {
     V
 }
@@ -53,9 +57,6 @@ const fn default_u64<const V: u64>() -> u64 {
     V
 }
 
-const fn default_bool<const V: bool>() -> bool {
-    V
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,6 +249,9 @@ pub struct Config {
     /// milliseconds. At most the high mark.
     #[serde(default = "default_u64::<DEFAULT_GOSSIP_BACKLOG_LOW_MS>")]
     gossip_backlog_low_ms: u64,
+    /// Read by a build with the `seacast` feature only.
+    #[serde(default = "default_bool::<true>")]
+    seacast_payload_only: bool,
     #[serde(default)]
     sync_committee_subnets: SyncCommitteeSubnets,
     /// Full multiselect protocol strings.
@@ -746,6 +750,9 @@ impl Config {
 
     pub fn gossip_backlog_low(&self) -> Duration {
         Duration::from_millis(self.gossip_backlog_low_ms)
+    }
+    pub fn seacast_payload_only(&self) -> bool {
+        self.seacast_payload_only
     }
 
     pub fn sync_committee_subnets(&self) -> SyncCommitteeSubnets {

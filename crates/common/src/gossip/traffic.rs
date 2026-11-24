@@ -129,7 +129,7 @@ impl GossipCategory {
             GossipTopic::BeaconAttestation(_) => Self::Attestation,
             GossipTopic::BeaconAggregateAndProof => Self::Aggregate,
             GossipTopic::BeaconBlock => Self::BeaconBlock,
-            GossipTopic::ExecutionPayload => Self::ExecutionPayloadEnvelope,
+            GossipTopic::ExecutionPayload | GossipTopic::ExecutionPayloadSegment => Self::ExecutionPayloadEnvelope,
             GossipTopic::DataColumnSidecar(_) => Self::DataAvailability,
             GossipTopic::VoluntaryExit |
             GossipTopic::ProposerSlashing |

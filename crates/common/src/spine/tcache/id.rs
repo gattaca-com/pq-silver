@@ -16,13 +16,28 @@ pub enum TCacheId {
     BeaconStateHandoff,
     ProposedColumns,
     RpcColumns,
-    PqInput,
-    PqOutput,
+    PqInput, PqOutput,
+    /// The SEACAST store: group assemblies, written and read by Control alone.
+    #[cfg(feature = "seacast")]
+    ControlSeacast,
 }
 
 impl TCacheId {
-    pub const COUNT: usize = Self::PqOutput as usize + 1;
-    pub const ALL: [Self; Self::COUNT] = [
+    pub const COUNT: usize = 15 + cfg!(feature = "seacast") as usize;
+    pub const ALL: [Self; Self::COUNT] = {
+        let mut all = [Self::NetworkIngress; Self::COUNT];
+        let mut index = 0;
+        while index < Self::BASE.len() {
+            all[index] = Self::BASE[index];
+            index += 1;
+        }
+        #[cfg(feature = "seacast")]
+        {
+            all[index] = Self::ControlSeacast;
+        }
+        all
+    };
+    const BASE: [Self; 15] = [
         Self::NetworkIngress,
         Self::NetworkProcessing,
         Self::ClusterInbound,
@@ -36,8 +51,7 @@ impl TCacheId {
         Self::BeaconStateHandoff,
         Self::ProposedColumns,
         Self::RpcColumns,
-        Self::PqInput,
-        Self::PqOutput,
+        Self::PqInput, Self::PqOutput,
     ];
 
     pub fn from_index(index: u64) -> Option<Self> {
@@ -60,8 +74,11 @@ impl TCacheId {
             Self::BeaconStateHandoff => "beacon_state_handoff",
             Self::ProposedColumns => "proposed_columns",
             Self::RpcColumns => "rpc_columns",
-            Self::PqInput => "pq_input",
-            Self::PqOutput => "pq_output",
+            Self::PqInput => "pq_input", Self::PqOutput => "pq_output",
+            #[cfg(feature = "seacast")]
+            Self::ControlSeacast => "control_seacast",
         }
     }
 }
+
+const _: () = assert!(TCacheId::ALL[TCacheId::COUNT - 1] as usize + 1 == TCacheId::COUNT);

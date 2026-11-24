@@ -30,6 +30,8 @@ Linux only. The host process joins the enclave over the Docker bridge.
 | `gloas-proposals.yaml` | Assertoor test for `net-vc-gloas.yaml`. |
 | `prepare-package.sh` | Downloads the pinned ethereum-package and adds the Assertoor test. Prints its path. |
 | `build-image.sh` | Builds the Dockerfile's `kurtosis` target, `silver:proposing` by default. It adds the busybox shell that the launcher's `sh -c` needs. |
+| `net-pq-seacast.yaml` | PQ from genesis, one Prysm and two Silver nodes exchanging the payload as SEACAST segments. |
+| `run-seacast.sh` | Builds `silver:seacast` and `prysm-beacon-chain:seacast-devnet` from sibling checkouts and runs `net-pq-seacast.yaml`. `FRESH=1` replaces the enclave. |
 
 `setup.sh` generates `silver-devnet.toml`, `silver-devnet-network/` and `el/`.
 `prepare-package.sh` and `build-image.sh` write to `.cache/`.

@@ -17,9 +17,9 @@ use crate::{
 
 /// A body holds its ingress reservation until complete, and the ring cannot
 /// reuse space past it. After the grace, its bytes must keep up with the
-/// minimum rate: 20 Mbit/s.
+/// minimum rate: 128 KiB/s, a trial setting.
 pub(crate) const GOSSIP_BODY_GRACE: Duration = Duration::from_secs(1);
-pub(crate) const GOSSIP_BODY_MIN_BYTES_PER_SECOND: u64 = 20_000_000 / 8;
+pub(crate) const GOSSIP_BODY_MIN_BYTES_PER_SECOND: u64 = 128 * 1024;
 /// A body asked to give up its reservation keeps it this long if it is
 /// expected to complete by then.
 pub(crate) const GOSSIP_EVICTION_STAY: Duration = Duration::from_millis(100);

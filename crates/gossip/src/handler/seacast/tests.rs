@@ -30,6 +30,11 @@ struct Node {
 
 impl Node {
     fn new(now: Instant) -> Self {
+        Self::with(now, |_| {})
+    }
+
+    /// `set` runs before the node is made.
+    fn with(now: Instant, set: impl FnOnce(&mut GossipHandler)) -> Self {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
         let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 26);
         let mut handler = GossipHandler::new(
@@ -40,6 +45,7 @@ impl Node {
         )
         .unwrap();
         handler.open_tcaches().unwrap();
+        set(&mut handler);
         handler.seacast.peers.insert(PEER, [PEER as u8; 32]);
         handler.set_subscriptions(KINDS.map(|kind| (kind.segments, DOMAIN.digest())));
         let mut node = Self { handler, events: Vec::new(), _incoming: incoming };
@@ -297,6 +303,30 @@ fn a_covered_aggregate_is_taken_once_whole() {
         assert!(delivered[0].0 == ssz);
         assert_eq!((a.penalties(), b.penalties()), (0, 0));
     }
+}
+
+/// Not eager: the source sends no chunk until asked, and the envelope still
+/// crosses on offers and asks alone.
+#[test]
+fn a_node_not_eager_pushes_nothing() {
+    let start = Instant::now();
+    let pull_only =
+        |handler: &mut GossipHandler| handler.set_seacast_tuning(false, 2, 6, 50, 50, usize::MAX);
+    let (mut a, mut b) = (Node::with(start, pull_only), Node::with(start, pull_only));
+    let now = run(&mut a, &mut b, start, |_| true);
+    let ssz = envelope(300_000);
+    assert!(a.handler.seacast_publish(GossipTopic::ExecutionPayload, &ssz));
+    a.tick(now + Duration::from_millis(50));
+    let first = a.frames();
+    assert!(!first.is_empty());
+    assert!(!first.iter().any(|frame| is_chunk(frame)));
+    for frame in &first {
+        b.receive(frame, now + Duration::from_millis(50));
+    }
+    run(&mut a, &mut b, now + Duration::from_millis(50), |_| true);
+    let delivered = b.delivered(GossipTopic::ExecutionPayload);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == ssz);
 }
 
 /// A peer whose gossip fell behind is on a slow link for a while from then,

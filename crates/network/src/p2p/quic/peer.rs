@@ -521,6 +521,7 @@ impl Peer {
     pub(crate) fn stats(&self, now: Instant) -> Option<P2pConnectionStats> {
         (now - self.created_at > Duration::from_secs(10)).then(|| {
             let stats = self.connection.stats();
+            let cwnd = self.connection.congestion_state().window();
             P2pConnectionStats {
                 id: self.id.peer_id,
                 connection: self.id.connection,
@@ -532,6 +533,8 @@ impl Peer {
                 tx_blocking: stats.frame_tx.data_blocked,
                 rx_datagrams: stats.udp_rx.datagrams,
                 tx_datagrams: stats.udp_tx.datagrams,
+                cwnd,
+                send_window: send_window(cwnd),
                 streams: self.streams.len() as u64,
                 inbound: self.connection.side() == Side::Server,
             }

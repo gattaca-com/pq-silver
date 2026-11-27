@@ -31,6 +31,8 @@ pub(super) struct Host {
     groups_per_slot: usize,
     node_ids: Vec<NodeId>,
     pub(super) wall_slot: u64,
+    /// Every group may be asked for, admitted or not.
+    pub(super) any_group: bool,
     /// The start of `wall_slot` on the node's clock, and a slot's length.
     pub(super) slot_start: Timestamp,
     pub(super) slot_secs: f64,
@@ -46,6 +48,7 @@ impl Host {
             groups_per_slot,
             node_ids: vec![[0; 32]; max_peers],
             wall_slot: 0,
+            any_group: false,
             slot_start: 0.0,
             slot_secs: 0.0,
         }
@@ -101,8 +104,10 @@ impl PayloadHost for Host {
         ValidationResult::Accept
     }
 
+    /// Pull only, an offer is all a node gets of a group before it asks:
+    /// any group may then be asked for (departs from `seacast.md` §4.2).
     fn authenticable(&self, group: &GroupId) -> bool {
-        self.slot_of(group).is_some()
+        self.any_group || self.slot_of(group).is_some()
     }
 
     /// The end of the group's slot, when its assembly is freed.

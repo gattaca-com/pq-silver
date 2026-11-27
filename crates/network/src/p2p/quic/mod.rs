@@ -14,6 +14,7 @@ mod leased;
 mod peer;
 mod stream;
 
+pub use congestion::set_delay_rounds;
 pub(crate) use gossip_frame::{OutboundGossip, SegmentedGossipLimits, SegmentedWriter};
 pub(crate) use leased::Leased;
 #[cfg(test)]

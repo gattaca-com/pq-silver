@@ -79,6 +79,16 @@ pub enum NetEvent {
     PeerDisconnected {
         peer: RemotePeer,
     },
+    /// A peer's gossip fell behind (`high`): its oldest message has waited
+    /// `wait_ms` to be taken by the transport, with `bytes` queued. Or it
+    /// caught up, `drain_ms` later, `bytes` the most queued meanwhile.
+    GossipBacklog {
+        p2p_peer: usize,
+        high: bool,
+        bytes: u32,
+        wait_ms: u32,
+        drain_ms: u32,
+    },
     /// A stream has completed multistream-select negotiation and is ready
     /// for application traffic.
     StreamReady {

@@ -760,6 +760,18 @@ pub enum PeerEvent {
         first_chunk_ms: u64,
         elapsed_ms: u64,
     },
+    /// The gossip to a peer fell behind (`high`): its oldest message has
+    /// waited `wait_ms` to be taken by the transport, `bytes` queued. Or it
+    /// caught up `drain_ms` later, `bytes` the most queued meanwhile. The
+    /// transport takes no more than the path's congestion window, so what
+    /// waits here is what the path is behind by.
+    P2pGossipBacklog {
+        p2p_peer: usize,
+        high: bool,
+        bytes: u32,
+        wait_ms: u32,
+        drain_ms: u32,
+    },
     /// A send was rejected or an older queued message was evicted.
     /// This event owns send-failure accounting; stream errors are diagnostics.
     P2pOutboundMessageDropped {

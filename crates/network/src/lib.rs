@@ -45,6 +45,12 @@ silver_common::declare_counters! {
         RemoteResponseTimeout,
         // Stale gossip skipped
         GossipMsgSkipped,
+        // A peer's gossip fell behind, and caught up; the time behind, and
+        // the most bytes queued in each such time, summed.
+        GossipBacklogHigh,
+        GossipBacklogLow,
+        GossipBacklogMs,
+        GossipBacklogPeakBytes,
         // Gossip delivery or inbound read stalled — connection closed.
         GossipStallDisconnect,
         // Zero-length gossip frames, discarded without an event.

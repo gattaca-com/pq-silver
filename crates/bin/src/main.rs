@@ -287,6 +287,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
+    silver_network::set_delay_rounds(config.congestion_delay_rounds());
     let server_config = silver_network::create_server_config(&keypair)?;
     let p2p_endpoint = P2p::new(
         keypair,

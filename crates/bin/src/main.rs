@@ -331,6 +331,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     gossip_handler.set_seacast_segments_only(config.seacast_segments_only());
     #[cfg(feature = "seacast")]
     gossip_handler.set_seacast_aggregates(config.seacast_aggregates());
+    #[cfg(feature = "seacast")]
+    {
+        let s = config.seacast;
+        gossip_handler.set_seacast_tuning(
+            s.eager,
+            s.r,
+            s.r_fast,
+            s.slow_offer_pct,
+            s.slow_ask_pct,
+            s.offer_peers,
+        );
+    }
 
     let mut control_tile = Controller::new(
         PeerManager::new(

@@ -299,6 +299,30 @@ fn a_covered_aggregate_is_taken_once_whole() {
     }
 }
 
+/// A peer whose gossip fell behind is on a slow link for a while from then,
+/// and from each time it does again.
+#[test]
+fn a_backlog_marks_the_link_slow_for_a_while() {
+    let start = Instant::now();
+    let mut node = Node::new(start);
+    let slow = |node: &Node| node.handler.seacast.core.as_ref().unwrap().slow.len();
+    let backlog = PeerEvent::P2pGossipBacklog {
+        p2p_peer: PEER,
+        high: true,
+        bytes: 1,
+        wait_ms: 100,
+        drain_ms: 0,
+    };
+    assert_eq!(slow(&node), 0);
+    node.handler.seacast_peer_event(&backlog);
+    node.handler.seacast_peer_event(&backlog);
+    assert_eq!(slow(&node), 1);
+    node.tick(Instant::now() + LINK_SLOW_FOR - Duration::from_secs(1));
+    assert_eq!(slow(&node), 1);
+    node.tick(Instant::now() + LINK_SLOW_FOR + Duration::from_secs(1));
+    assert_eq!(slow(&node), 0);
+}
+
 /// With the aggregates' kind off the node has no topic for it: an aggregate
 /// goes whole, its segment topic is left unsubscribed and its whole topic is
 /// not.

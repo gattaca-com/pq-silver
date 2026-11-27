@@ -280,7 +280,14 @@ struct Core {
     out: Scratch,
     rebuilt: PreallocVec<ChunkMsg<Buf>>,
     unwanted: Vec<ChunkId>,
+    /// The peers whose links are slow, each until when: the network tile
+    /// told that the gossip to it was behind.
+    slow: Vec<(usize, Instant)>,
 }
+
+/// A link is slow from when its peer falls behind until this long passes
+/// with it neither behind nor catching up.
+const LINK_SLOW_FOR: Duration = Duration::from_secs(24);
 
 /// The group key in a message id, or in an offer, holding or ask string.
 fn entry_key(entry: &[u8]) -> Option<&[u8; 32]> {
@@ -304,6 +311,9 @@ impl Core {
         config.capacities.max_peers = MAX_PEERS;
         // No write is acknowledged to this tile.
         config.source_offers = SourceOffers::Publish;
+        // The node pushes wider to the links that keep up, and asks less of
+        // and offers less to those that do not (`Core::backlog`).
+        config.link_adaptive = true;
         let heartbeat = config.heartbeat;
         let mut env = Env::new();
         env.schedule_after(heartbeat, TimerEvent::Heartbeat);
@@ -350,6 +360,23 @@ impl Core {
             out: Scratch::default(),
             rebuilt: PreallocVec::with_capacity(MAX_N),
             unwanted: Vec::with_capacity(64),
+            slow: Vec::with_capacity(MAX_PEERS),
+        }
+    }
+
+    /// The gossip to `peer` fell behind, or caught up: its link is slow for a
+    /// while from now.
+    fn backlog(&mut self, peer: usize, now: Instant) {
+        if peer >= MAX_PEERS {
+            return;
+        }
+        let until = now + LINK_SLOW_FOR;
+        match self.slow.iter_mut().find(|(slow, _)| *slow == peer) {
+            Some(entry) => entry.1 = until,
+            None => {
+                self.slow.push((peer, until));
+                self.node.set_link_slow(peer as PeerId, true);
+            }
         }
     }
 
@@ -365,6 +392,7 @@ impl Core {
     fn disconnect(&mut self, peer: usize) {
         if peer < MAX_PEERS {
             self.node.disconnect_peer(peer as PeerId, &mut self.env, &mut self.deferred);
+            self.slow.retain(|&(slow, _)| slow != peer);
             for topic in &mut self.topics {
                 (topic.meshed[peer], topic.joined[peer]) = (false, false);
             }
@@ -638,6 +666,14 @@ impl Core {
 
     fn timers(&mut self, now: Instant) {
         self.env.now = now.duration_since(self.start).as_secs_f64();
+        let node = &mut self.node;
+        self.slow.retain(|&(peer, until)| {
+            let slow = now < until;
+            if !slow {
+                node.set_link_slow(peer as PeerId, false);
+            }
+            slow
+        });
         for of in &mut self.catalog.types {
             of.codec.store.loop_start();
         }
@@ -842,6 +878,11 @@ impl GossipHandler {
                 self.seacast.peers.insert(p2p_peer_id, id);
                 if let Some(core) = self.seacast.core.as_deref_mut() {
                     core.connect(p2p_peer_id, id);
+                }
+            }
+            PeerEvent::P2pGossipBacklog { p2p_peer, .. } => {
+                if let Some(core) = self.seacast.core.as_deref_mut() {
+                    core.backlog(p2p_peer, Instant::now());
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => {

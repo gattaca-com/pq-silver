@@ -15,10 +15,24 @@
 //! taken as CUBIC takes them.
 //!
 //! The data of a packet declared lost is sent again whatever is done here.
+//!
+//! Loss alone does not size the window to a path that queues: the share
+//! tolerated and the bursts leave it near the whole path's capacity on each
+//! of a node's connections. So the window also follows delay, once a round
+//! trip. The base is the least smoothed RTT seen: the least raw sample sits
+//! under it by the path's jitter, and would read as a queue that is not
+//! there. Smoothed RTT past `DELAY_THRESHOLD` of the base stops growth, and
+//! for `delay_rounds` round trips in a row takes `DELAY_STEP_DOWN` off the
+//! window on each after: jitter spikes a round trip, a queue persists. Under
+//! `DELAY_CLEAR` of that the window gains `DELAY_STEP_UP`, while it has data to
+//! send or not, and CUBIC grows it as before. Between the two it holds.
 
 use std::{
     any::Any,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,6 +50,24 @@ const LOSS_TOLERANCE: f64 = 0.02;
 const LOSS_FLOOR_PACKETS: u64 = 3;
 /// quinn-proto's initial window.
 const INITIAL_WINDOW: u64 = 12_000;
+/// Smoothed RTT past this multiple of the minimum is queueing, not jitter.
+const DELAY_THRESHOLD: f64 = 1.25;
+/// Under this share of the threshold the path is clear.
+const DELAY_CLEAR: f64 = 0.9;
+/// What a round trip over the threshold takes off the window, and what one
+/// clear of it adds.
+const DELAY_STEP_DOWN: u64 = 2 << 10;
+const DELAY_STEP_UP: u64 = 1 << 10;
+/// Delay takes the window no lower than this. Under it a sender on a slow
+/// path falls short of the rate a receiver demands of a gossip body.
+const DELAY_FLOOR: u64 = 64 << 10;
+/// Round trips in a row over the threshold before the window steps down. Set
+/// once at start, read by each controller as it is built.
+static DELAY_ROUNDS: AtomicU32 = AtomicU32::new(3);
+
+pub fn set_delay_rounds(rounds: u32) {
+    DELAY_ROUNDS.store(rounds.max(1), Ordering::Relaxed);
+}
 
 /// The flight a loss is counted against.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +94,15 @@ pub(super) struct TolerantCubic {
     cwnd_inc: u64,
     flight: Option<Flight>,
     mtu: u64,
+    /// When delay was last read.
+    delay_checked: Option<Instant>,
+    /// The least smoothed RTT seen.
+    base_rtt: Option<Duration>,
+    /// The path was not clear then: CUBIC does not grow the window.
+    held: bool,
+    /// Round trips in a row over the threshold, and how many step down.
+    over: u32,
+    delay_rounds: u32,
 }
 
 impl TolerantCubic {
@@ -75,6 +116,11 @@ impl TolerantCubic {
             cwnd_inc: 0,
             flight: None,
             mtu: mtu as u64,
+            delay_checked: None,
+            base_rtt: None,
+            held: false,
+            over: 0,
+            delay_rounds: DELAY_ROUNDS.load(Ordering::Relaxed),
         }
     }
 
@@ -125,6 +171,36 @@ impl TolerantCubic {
         }
     }
 
+    /// Once a round trip: a step down over the threshold, a step up under
+    /// the clear mark, nothing between.
+    fn follow_delay(&mut self, now: Instant, srtt: Duration) {
+        if self.delay_checked.is_some_and(|at| now < at + srtt) {
+            return;
+        }
+        self.delay_checked = Some(now);
+        let base = *self.base_rtt.insert(self.base_rtt.map_or(srtt, |base| base.min(srtt)));
+        let (srtt, trigger) = (srtt.as_secs_f64(), base.as_secs_f64() * DELAY_THRESHOLD);
+        self.held = srtt >= trigger * DELAY_CLEAR;
+        if srtt <= trigger {
+            self.over = 0;
+            if !self.held {
+                self.window += DELAY_STEP_UP;
+            }
+            return;
+        }
+        self.over = self.over.saturating_add(1);
+        if self.over < self.delay_rounds {
+            return;
+        }
+        // Loss alone takes it lower.
+        let floor = DELAY_FLOOR.min(self.window);
+        self.window = self.window.saturating_sub(DELAY_STEP_DOWN).max(floor);
+        // CUBIC resumes from this window, not from the one it had.
+        self.ssthresh = self.window;
+        self.w_max = self.window as f64;
+        (self.k, self.cwnd_inc, self.recovery_start_time) = (0.0, 0, Some(now));
+    }
+
     /// The window as `factor` of `from`, the start of a congestion avoidance
     /// epoch at `now`. K is RFC 9438's general form, for a cut that is not
     /// beta.
@@ -149,7 +225,10 @@ impl Controller for TolerantCubic {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.grow(now, sent, bytes, app_limited, rtt.get());
+        self.follow_delay(now, rtt.get());
+        if !self.held {
+            self.grow(now, sent, bytes, app_limited, rtt.get());
+        }
     }
 
     fn on_congestion_event(
@@ -327,5 +406,73 @@ mod tests {
         let window = cubic.window;
         cubic.grow(t + RTT, t + RTT / 2, MTU, true, RTT);
         assert_eq!(cubic.window, window);
+    }
+
+    #[test]
+    fn a_delayed_path_steps_down_once_a_round_trip() {
+        let (mut cubic, now) = at(200 * MTU);
+        cubic.delay_rounds = 1;
+        cubic.follow_delay(now, RTT);
+        assert!(!cubic.held);
+        assert_eq!(cubic.window, 200 * MTU + DELAY_STEP_UP);
+        let (window, srtt) = (cubic.window, RTT * 3 / 2);
+        let t = now + srtt;
+        cubic.follow_delay(t, srtt);
+        assert!(cubic.held);
+        assert_eq!(cubic.window, window - DELAY_STEP_DOWN);
+        assert_eq!(cubic.ssthresh, cubic.window);
+        // Within the same round trip nothing moves.
+        cubic.follow_delay(t + srtt / 2, srtt);
+        assert_eq!(cubic.window, window - DELAY_STEP_DOWN);
+        // Held down, not under the floor.
+        let mut t = t;
+        for _ in 0..1000 {
+            t += srtt;
+            cubic.follow_delay(t, srtt);
+        }
+        assert_eq!(cubic.window, DELAY_FLOOR);
+    }
+
+    #[test]
+    fn only_a_persistent_delay_steps_down() {
+        let (mut cubic, now) = at(200 * MTU);
+        cubic.delay_rounds = 3;
+        cubic.follow_delay(now, RTT);
+        let (window, srtt) = (cubic.window, RTT * 3 / 2);
+        let mut t = now;
+        // Two over, one clear, two over: no step, but no growth while over.
+        for over in [true, true, false, true, true] {
+            t += srtt;
+            cubic.follow_delay(t, if over { srtt } else { RTT });
+        }
+        assert!(cubic.held);
+        assert_eq!(cubic.window, window + DELAY_STEP_UP);
+        // A third in a row steps down, and each after it.
+        t += srtt;
+        cubic.follow_delay(t, srtt);
+        assert_eq!(cubic.window, window + DELAY_STEP_UP - DELAY_STEP_DOWN);
+        t += srtt;
+        cubic.follow_delay(t, srtt);
+        assert_eq!(cubic.window, window + DELAY_STEP_UP - 2 * DELAY_STEP_DOWN);
+    }
+
+    #[test]
+    fn between_the_marks_the_window_holds() {
+        let (mut cubic, now) = at(200 * MTU);
+        cubic.follow_delay(now, RTT);
+        let window = cubic.window;
+        // Over the clear mark, under the threshold.
+        cubic.follow_delay(now + RTT * 2, RTT * 6 / 5);
+        assert!(cubic.held);
+        assert_eq!(cubic.window, window);
+    }
+
+    #[test]
+    fn the_base_is_the_least_smoothed_rtt() {
+        let (mut cubic, now) = at(200 * MTU);
+        cubic.follow_delay(now, RTT * 2);
+        assert_eq!(cubic.base_rtt, Some(RTT * 2));
+        cubic.follow_delay(now + RTT * 2, RTT);
+        assert_eq!(cubic.base_rtt, Some(RTT));
     }
 }

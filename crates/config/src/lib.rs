@@ -207,6 +207,10 @@ pub struct Config {
     /// travel whole only.
     #[serde(default = "default_bool::<true>")]
     seacast_aggregates: bool,
+    /// Round trips in a row a path's delay must stay over the congestion
+    /// controller's threshold before its window steps down.
+    #[serde(default = "default_u32::<3>")]
+    congestion_delay_rounds: u32,
     #[serde(default)]
     sync_committee_subnets: SyncCommitteeSubnets,
     /// Full multiselect protocol strings.
@@ -577,6 +581,10 @@ impl Config {
 
     pub fn seacast_aggregates(&self) -> bool {
         self.seacast_aggregates
+    }
+
+    pub fn congestion_delay_rounds(&self) -> u32 {
+        self.congestion_delay_rounds
     }
 
     pub fn sync_committee_subnets(&self) -> SyncCommitteeSubnets {

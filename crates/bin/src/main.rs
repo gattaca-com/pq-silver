@@ -245,6 +245,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .filter_map(|enr| enr.ip4().map(IpAddr::from).or(enr.ip6().map(IpAddr::from)))
         .collect();
 
+    silver_network::set_delay_rounds(config.congestion_delay_rounds());
     let server_config = silver_network::create_server_config(&keypair)?;
     let p2p_endpoint = P2p::new(
         keypair,

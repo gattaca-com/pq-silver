@@ -36,6 +36,8 @@ const DISC_SOCKET_TOKEN: Token = Token(1);
 
 const PEER_STATS_INTERVAL: Duration = Duration::from_millis(100);
 const PEER_STATS_BATCH: usize = 8;
+/// One sampled batch in this interval is also logged, target `path_stats`.
+const PATH_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A dead cluster node fails every Raft message to it: one warning per outage,
 /// not per message.
@@ -61,6 +63,7 @@ impl ClusterSendFailures {
 pub struct NetworkTile {
     inner: NetworkTileInner<DiscV5>,
     last_peer_stats: Instant,
+    last_path_log: Instant,
     last_cluster_stats: Instant,
     last_fork_epoch: Option<u64>,
     cluster_send_failures: ClusterSendFailures,
@@ -79,6 +82,7 @@ impl NetworkTile {
         Ok(Self {
             inner,
             last_peer_stats: Instant::now(),
+            last_path_log: Instant::now(),
             last_cluster_stats: Instant::now(),
             last_fork_epoch: None,
             cluster_send_failures: ClusterSendFailures::default(),
@@ -193,7 +197,24 @@ impl NetworkTile {
 
         if now.duration_since(self.last_peer_stats) >= PEER_STATS_INTERVAL {
             self.last_peer_stats = now;
+            let log = now.duration_since(self.last_path_log) >= PATH_LOG_INTERVAL;
+            if log {
+                self.last_path_log = now;
+            }
             self.inner.p2p_endpoint.sample_stats(now, PEER_STATS_BATCH, &mut |stats| {
+                if log {
+                    silver_log::debug!(
+                        target: "path_stats",
+                        peer = ?stats.id,
+                        addr = %stats.addr,
+                        cwnd = stats.cwnd,
+                        send_window = stats.send_window,
+                        rtt_us = stats.rtt.as_micros() as u64,
+                        lost_packets = stats.lost_packets,
+                        tx_datagrams = stats.tx_datagrams,
+                        "path"
+                    );
+                }
                 adapter.produce(PeerStats::P2p(stats));
             });
         }

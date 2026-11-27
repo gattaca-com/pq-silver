@@ -49,7 +49,7 @@ const LOSS_TOLERANCE: f64 = 0.02;
 /// The packets a flight may lose with no cut, where that share is fewer.
 const LOSS_FLOOR_PACKETS: u64 = 3;
 /// quinn-proto's initial window.
-const INITIAL_WINDOW: u64 = 12_000;
+const INITIAL_WINDOW: u64 = 32_000;
 /// Smoothed RTT past this multiple of the minimum is queueing, not jitter.
 const DELAY_THRESHOLD: f64 = 1.25;
 /// Under this share of the threshold the path is clear.

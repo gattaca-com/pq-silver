@@ -233,6 +233,19 @@ pub(super) struct Seacast {
     segments_only: bool,
     /// Off: aggregates travel whole only, and their segment topic is unused.
     aggregates: bool,
+    tuning: Tuning,
+}
+
+/// The node's push degrees and its bounds on slow links, from the host's
+/// config.
+#[derive(Clone, Copy)]
+struct Tuning {
+    eager: bool,
+    r: usize,
+    r_fast: usize,
+    slow_offer_pct: u8,
+    slow_ask_pct: u8,
+    offer_peers: usize,
 }
 
 impl Seacast {
@@ -249,6 +262,14 @@ impl Default for Seacast {
             payload_only: true,
             segments_only: true,
             aggregates: true,
+            tuning: Tuning {
+                eager: true,
+                r: 2,
+                r_fast: 6,
+                slow_offer_pct: 50,
+                slow_ask_pct: 50,
+                offer_peers: usize::MAX,
+            },
         }
     }
 }
@@ -306,8 +327,15 @@ fn node_id(peer: &silver_common::PeerId) -> NodeId {
 }
 
 impl Core {
-    fn new(kinds: &'static [Kind], domain: GossipDomain, now: Instant) -> Self {
-        let mut config = NodeConfig::default();
+    fn new(kinds: &'static [Kind], domain: GossipDomain, tuning: Tuning, now: Instant) -> Self {
+        let mut config = NodeConfig {
+            r: tuning.r,
+            r_fast: tuning.r_fast,
+            slow_offer_pct: tuning.slow_offer_pct,
+            slow_ask_pct: tuning.slow_ask_pct,
+            offer_peers: tuning.offer_peers,
+            ..NodeConfig::default()
+        };
         config.capacities.max_peers = MAX_PEERS;
         // No write is acknowledged to this tile.
         config.source_offers = SourceOffers::Publish;
@@ -341,8 +369,13 @@ impl Core {
                 ),
                 object_type,
             };
-            let host = Host::new(MAX_PEERS, kind.groups_per_slot);
-            PayloadCatalog::of(object_type, host, codec, domain.digest())
+            let mut host = Host::new(MAX_PEERS, kind.groups_per_slot);
+            host.any_group = !tuning.eager;
+            let mut catalog = PayloadCatalog::of(object_type, host, codec, domain.digest());
+            // Off: no chunk is pushed, at publish, forward or rebuild; every
+            // one is offered.
+            catalog.params.eager = tuning.eager;
+            catalog
         };
         let catalog = TopicCatalogs::new(topics.iter().enumerate().map(of).collect());
         Self {
@@ -786,6 +819,20 @@ impl GossipHandler {
         self.seacast.aggregates = aggregates;
     }
 
+    /// Read when the node is made: a later call changes nothing.
+    pub fn set_seacast_tuning(
+        &mut self,
+        eager: bool,
+        r: usize,
+        r_fast: usize,
+        slow_offer_pct: u8,
+        slow_ask_pct: u8,
+        offer_peers: usize,
+    ) {
+        self.seacast.tuning =
+            Tuning { eager, r, r_fast, slow_offer_pct, slow_ask_pct, offer_peers };
+    }
+
     /// Whether `topic` is left unsubscribed: the segment topic of a kind that
     /// is off, or a whole topic whose bodies come as segments, on a domain
     /// that has the segment topic.
@@ -814,7 +861,7 @@ impl GossipHandler {
                 true => &KINDS[..],
                 false => &KINDS[..AGGREGATES],
             };
-            let mut core = Box::new(Core::new(kinds, domain, now));
+            let mut core = Box::new(Core::new(kinds, domain, self.seacast.tuning, now));
             for (&peer, &id) in &self.seacast.peers {
                 core.connect(peer, id);
             }

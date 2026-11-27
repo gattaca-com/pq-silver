@@ -156,6 +156,42 @@ mod optional_address {
 
 pub const MAX_SURROUND_EPOCHS: u8 = 16;
 
+/// SEACAST's push degrees and its bounds on slow links. Read by a build with
+/// the `seacast` feature only.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SeacastConfig {
+    /// Off: no chunk is pushed, at publish, forward or rebuild; every one is
+    /// offered and sent when asked for (`EAGER`).
+    pub eager: bool,
+    /// Peers a chunk is pushed to (`R`).
+    pub r: usize,
+    /// Peers on links not slow a chunk is pushed to, at most (`R_FAST`).
+    pub r_fast: usize,
+    /// A peer on a slow link is offered up to this share of a coded
+    /// group's chunks, in percent, counting what it is known to hold.
+    pub slow_offer_pct: u8,
+    /// A slow link is asked for chunks of a coded group until the node holds
+    /// or has asked for this share of them, in percent.
+    pub slow_ask_pct: u8,
+    /// The most peers a chunk is offered to as it is forwarded, and a group
+    /// as it is published.
+    pub offer_peers: usize,
+}
+
+impl Default for SeacastConfig {
+    fn default() -> Self {
+        Self {
+            eager: true,
+            r: 2,
+            r_fast: 6,
+            slow_offer_pct: 50,
+            slow_ask_pct: 50,
+            offer_peers: usize::MAX,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
@@ -214,6 +250,8 @@ pub struct Config {
     pub metrics: MetricsConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    #[serde(default)]
+    pub seacast: SeacastConfig,
     #[serde(default)]
     network: Network,
     #[serde(default)]

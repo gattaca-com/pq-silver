@@ -256,6 +256,9 @@ pub struct SeacastTuning {
     pub link_slow_for: Duration,
     /// The node's uplink, in bits per second (`NodeConfig::uplink_bps`).
     pub uplink_bps: f64,
+    /// Messages without pieces go on the type's control topic; off, on its
+    /// chunk topic.
+    pub waggle_control_stream: bool,
 }
 
 impl Default for SeacastTuning {
@@ -271,6 +274,7 @@ impl Default for SeacastTuning {
             pull_only: false,
             link_slow_for: Duration::from_secs(24),
             uplink_bps: 50e6,
+            waggle_control_stream: true,
         }
     }
 }
@@ -313,6 +317,8 @@ struct Core {
     /// The object types on the wire: the aggregates are 3 there
     /// (`seacast-bindings.md` §1.2 numbers 1 and 2 for cells).
     wire: WireTypes,
+    /// `SeacastTuning::waggle_control_stream`.
+    control_stream: bool,
     start: Instant,
     heartbeat: f64,
     /// A received chunk, decompressed.
@@ -426,6 +432,7 @@ impl Core {
             deferred: BoundedDeferredStore::with_capacity(MAX_PEERS, 256, 4096),
             domain,
             wire: WireTypes::identity().with(TypeId(AGGREGATES as u8), 3),
+            control_stream: tuning.waggle_control_stream,
             start: now,
             heartbeat,
             frame: vec![0; MAX_MESSAGE],
@@ -976,6 +983,7 @@ impl GossipHandler {
                         topics: &core.topics,
                         types: &mut core.catalog.types,
                         wire: core.wire,
+                        control_stream: core.control_stream,
                         producer: &mut self.mcache_publish,
                         reader: &mut self.reader,
                         scratch: &mut core.out,
@@ -1010,6 +1018,7 @@ impl GossipHandler {
                     topics: &core.topics,
                     types: &mut core.catalog.types,
                     wire: core.wire,
+                    control_stream: core.control_stream,
                     producer: &mut self.mcache_publish,
                     reader: &mut self.reader,
                     scratch: &mut core.out,

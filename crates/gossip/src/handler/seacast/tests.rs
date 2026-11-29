@@ -65,6 +65,7 @@ impl Node {
             self.events.push(event);
         }
         let mut frames = Vec::new();
+        let lanes = self.handler.seacast.core.as_ref().is_none_or(|core| core.control_stream);
         self.events.retain(|event| {
             let GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, .. } = *event else {
                 return true;
@@ -73,10 +74,11 @@ impl Node {
             let bytes = self.handler.mcache_publish.read_buffer(tcache).unwrap();
             let (msg, used) = seacast_waggle::split_frame(bytes, usize::MAX).unwrap().unwrap();
             assert_eq!(used, bytes.len());
-            // Chunks go on the type's chunk topic, the rest on its control topic.
+            // Chunks go on the type's chunk topic, the rest on its control topic,
+            // or on the chunk topic with one stream a type.
             let pieces = seacast_waggle::decode_object_pieces(msg).unwrap();
             let (_, control) = silver_common::waggle_type(topic).unwrap();
-            assert_eq!(pieces.pieces.is_empty(), control);
+            assert_eq!(control, lanes && pieces.pieces.is_empty());
             let mut frame = vec![topic];
             frame.extend_from_slice(msg);
             frames.push(frame);
@@ -337,6 +339,35 @@ fn a_covered_aggregate_is_taken_once_whole() {
         assert!(delivered[0].0 == ssz);
         assert_eq!((a.penalties(), b.penalties()), (0, 0));
     }
+}
+
+/// With one stream a type, every message goes on the chunk topic, and an
+/// envelope crosses as on two.
+#[test]
+fn an_envelope_crosses_on_one_stream_a_type() {
+    let start = Instant::now();
+    let one = |handler: &mut GossipHandler| {
+        handler.set_seacast_tuning(SeacastTuning {
+            waggle_control_stream: false,
+            ..SeacastTuning::default()
+        })
+    };
+    let (mut a, mut b) = (Node::with(start, one), Node::with(start, one));
+    let mut topics = [0usize; silver_common::WAGGLE_TOPICS.len()];
+    let mut count = |frame: &[u8]| {
+        topics[frame[0] as usize] += 1;
+        true
+    };
+    let now = run(&mut a, &mut b, start, &mut count);
+    let ssz = envelope(300_000);
+    assert!(a.handler.seacast_publish(GossipTopic::ExecutionPayload, &ssz));
+    run(&mut a, &mut b, now, &mut count);
+    let delivered = b.delivered(GossipTopic::ExecutionPayload);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == ssz);
+    assert_eq!((a.penalties(), b.penalties()), (0, 0));
+    assert!(topics[PAYLOADS] > 0);
+    assert!(topics[silver_common::WAGGLE_TYPES..].iter().all(|&n| n == 0), "{topics:?}");
 }
 
 /// Not eager: the source sends no chunk until asked, and the envelope still

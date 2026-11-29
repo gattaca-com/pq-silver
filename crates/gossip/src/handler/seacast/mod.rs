@@ -269,7 +269,7 @@ impl Default for SeacastTuning {
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
             pull_only: false,
-            link_slow_for: Duration::from_secs(12),
+            link_slow_for: Duration::from_secs(24),
             uplink_bps: 50e6,
         }
     }

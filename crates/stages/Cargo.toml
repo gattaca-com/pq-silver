@@ -13,6 +13,7 @@ silver_beacon_state.workspace = true
 silver_columns.workspace = true
 silver_common.workspace = true
 silver_control.workspace = true
+silver_gossip.workspace = true
 silver_network.workspace = true
 silver_peer.workspace = true
 silver_storage.workspace = true

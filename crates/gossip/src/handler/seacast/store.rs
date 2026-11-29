@@ -144,6 +144,33 @@ impl Assembly {
         self.have[index / 64] >> (index % 64) & 1 == 1
     }
 
+    fn held_count(&self) -> u32 {
+        self.have.iter().map(|w| w.count_ones()).sum()
+    }
+
+    /// For the logs: the first 8 bytes of the group key, as other clients print
+    /// them.
+    fn key8(&self) -> u64 {
+        u64::from_be_bytes(self.key[..8].try_into().unwrap_or_default())
+    }
+
+    /// Logs the assembly's chunk counts and first senders.
+    fn log(&self, what: &'static str) {
+        silver_log::info!(
+            group = %format_args!("{:016x}", self.key8()),
+            slot = self.slot,
+            layout = ?self.layout,
+            have = self.held_count(),
+            k = self.d.k(),
+            n = self.d.n(),
+            received = self.received,
+            from = ?&self.from[..self.senders as usize],
+            held = self.held,
+            settled = self.settled,
+            "{what}"
+        );
+    }
+
     fn data_len(&self, index: usize) -> usize {
         match index < self.d.k() as usize {
             true => self.d.segment_length(index as u32),
@@ -225,6 +252,11 @@ pub(super) struct Store {
     /// The bodies are aggregates whose contexts carry their votes: of those
     /// of one slot and committee, one is forwarded before its level 2.
     ranked: bool,
+    /// The keys of the assemblies freed last, oldest overwritten first. A
+    /// chunk of one is late: it opens no assembly, which would take a share
+    /// of the slot it came in.
+    freed: Box<[Bytes32]>,
+    freed_at: usize,
 }
 
 impl Store {
@@ -240,7 +272,14 @@ impl Store {
                 wire: (0..MAX_N).map(|_| None).collect(),
             })
             .collect();
-        Self { producer: TCache::producer(cache, bytes), slots, per_slot, ranked }
+        Self {
+            producer: TCache::producer(cache, bytes),
+            slots,
+            per_slot,
+            ranked,
+            freed: vec![[0; 32]; 4 * per_slot].into_boxed_slice(),
+            freed_at: 0,
+        }
     }
 
     pub(super) fn loop_start(&mut self) {
@@ -252,8 +291,8 @@ impl Store {
     }
 
     /// An assembly for the group `key` of `slot`, whose chunks carry
-    /// `context`. `None`: no slot is free, the slot has its share, or the
-    /// tcache has no room.
+    /// `context`. `None`: the group was freed lately, no slot is free, the
+    /// slot has its share, or the tcache has no room.
     pub(super) fn open(
         &mut self,
         key: &Bytes32,
@@ -263,15 +302,26 @@ impl Store {
         meta: Option<&Meta>,
         d: &SegmentDescriptor,
     ) -> Option<usize> {
-        let of_slot = |s: &&Slot| s.assembly.as_ref().is_some_and(|a| a.slot == slot);
-        if self.slots.iter().filter(of_slot).count() >= self.per_slot {
+        if self.freed.contains(key) {
             return None;
         }
-        let free = self.slots.iter().position(|s| s.assembly.is_none())?;
+        let key8 = u64::from_be_bytes(key[..8].try_into().unwrap_or_default());
+        let of_slot = |s: &&Slot| s.assembly.as_ref().is_some_and(|a| a.slot == slot);
+        if self.slots.iter().filter(of_slot).count() >= self.per_slot {
+            silver_log::warn!(group = %format_args!("{key8:016x}"), slot, per_slot = self.per_slot, "seacast assembly refused: slot has its share");
+            return None;
+        }
+        let Some(free) = self.slots.iter().position(|s| s.assembly.is_none()) else {
+            silver_log::warn!(group = %format_args!("{key8:016x}"), slot, "seacast assembly refused: no free assembly");
+            return None;
+        };
         let head_len = layout.fixed() + 32 * d.proof_len();
         let (n, k, size) = (d.n() as usize, d.k() as usize, d.segment_size as usize);
         let len = n * (size + head_len + 32);
-        let reservation = self.producer.reserve(len, false)?;
+        let Some(reservation) = self.producer.reserve(len, false) else {
+            silver_log::warn!(group = %format_args!("{key8:016x}"), slot, len, "seacast assembly refused: no tcache room");
+            return None;
+        };
         let base = NonNull::from(reservation.buffer().ok()?.get_mut(..len)?).cast();
         let mut assembly = Assembly {
             _reservation: reservation,
@@ -294,6 +344,7 @@ impl Store {
         };
         // The last data segment is coded padded with zeros.
         assembly.bytes_mut((k - 1) * size, size).fill(0);
+        assembly.log("seacast group opened");
         let slot = &mut self.slots[free];
         slot.generation = slot.generation.wrapping_add(1);
         slot.assembly = Some(assembly);
@@ -437,6 +488,7 @@ impl Store {
         let held = !passed || self.ranked(&of).any(|other| covering(&other));
         if let Some(a) = self.assembly_mut(at) {
             (a.settled, a.held) = (true, held);
+            a.log(if passed { "seacast group decoded" } else { "seacast group failed level 2" });
         }
         if held {
             self.slots[at].deferred.clear();
@@ -548,8 +600,15 @@ impl Store {
     /// Frees the assemblies of the slots before `wall_slot`: an assembly is
     /// held to the end of its slot.
     pub(super) fn expire(&mut self, wall_slot: u64) {
+        let (freed, freed_at) = (&mut self.freed, &mut self.freed_at);
         for slot in &mut self.slots {
-            if slot.assembly.as_ref().is_some_and(|a| a.slot < wall_slot) {
+            if let Some(a) = slot.assembly.as_ref().filter(|a| a.slot < wall_slot) {
+                freed[*freed_at] = a.key;
+                *freed_at = (*freed_at + 1) % freed.len();
+                // Level 2 never ran: too few chunks, or no decode asked for.
+                if !a.settled {
+                    a.log("seacast group freed undecoded");
+                }
                 slot.assembly = None;
                 slot.deferred.clear();
                 slot.wire.iter_mut().for_each(|read| *read = None);

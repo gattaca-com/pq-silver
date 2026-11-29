@@ -154,7 +154,6 @@ mod optional_address {
 pub const MAX_SURROUND_EPOCHS: u8 = 16;
 
 /// SEACAST's push degrees and its bounds on slow links. Read by a build with
-/// the `seacast` feature only.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SeacastConfig {
@@ -165,6 +164,9 @@ pub struct SeacastConfig {
     pub r: usize,
     /// Peers on links not slow a chunk is pushed to, at most (`R_FAST`).
     pub r_fast: usize,
+    /// A peer on a slow link is pushed up to this share of a coded group's
+    /// chunks, in percent, counting what it is known to hold; 100 is no bound.
+    pub slow_push_pct: u8,
     /// A peer on a slow link is offered up to this share of a coded
     /// group's chunks, in percent, counting what it is known to hold.
     pub slow_offer_pct: u8,
@@ -174,6 +176,16 @@ pub struct SeacastConfig {
     /// The most peers a chunk is offered to as it is forwarded, and a group
     /// as it is published.
     pub offer_peers: usize,
+    /// The node pushes nothing and asks for what it takes, and tells its
+    /// peers so that they push nothing to it.
+    pub pull_only: bool,
+    /// A link is slow from its gossip falling behind until it has caught up
+    /// and this long has passed since it last fell behind, in milliseconds.
+    pub link_slow_ms: u64,
+    /// The node's uplink, in Mbit/s (`UPLINK`): sizes the node-wide send
+    /// window, and from 500 the node pushes to `R_FAST` ([c17]) and from 1000
+    /// a source stripes over every link ([c13]).
+    pub uplink_mbps: u32,
 }
 
 impl Default for SeacastConfig {
@@ -182,9 +194,13 @@ impl Default for SeacastConfig {
             eager: true,
             r: 2,
             r_fast: 6,
+            slow_push_pct: 100,
             slow_offer_pct: 50,
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
+            pull_only: false,
+            link_slow_ms: 12_000,
+            uplink_mbps: 50,
         }
     }
 }
@@ -287,7 +303,9 @@ pub struct Config {
     /// milliseconds. At most the high mark.
     #[serde(default = "default_u64::<DEFAULT_GOSSIP_BACKLOG_LOW_MS>")]
     gossip_backlog_low_ms: u64,
-    /// Read by a build with the `seacast` feature only.
+    /// Read by a build with the `seacast` feature only. An envelope or an
+    /// aggregate sent as chunks is not sent whole, and one decoded from
+    /// chunks is not forwarded whole.
     #[serde(default = "default_bool::<true>")]
     seacast_payload_only: bool,
     /// Read by a build with the `seacast` feature only: the whole topic of a
@@ -935,6 +953,15 @@ mod tests {
         for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
             assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn mesh_degrees_alone_may_be_set() {
+        let text = "[peer_score_params]\nd = 5\nd_low = 4\nd_high = 7\n";
+        let cfg = Config::from_toml(text, Overrides::default()).unwrap();
+        let params = cfg.peer_score_params();
+        assert_eq!((params.d, params.d_low, params.d_high), (5, 4, 7));
+        assert_eq!(params.d_out, ScoreParams::default().d_out);
     }
 
     #[test]

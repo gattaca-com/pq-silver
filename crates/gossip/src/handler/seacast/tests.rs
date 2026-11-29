@@ -266,10 +266,11 @@ fn an_uncoded_envelope_crosses_a_link() {
     crosses(3_000_000, |_| true);
 }
 
-/// An aggregate travels as chunks on its own topic, and whole beside them.
+/// An aggregate travels as chunks on its own topic, and not whole, as an
+/// envelope does.
 #[test]
 fn an_aggregate_crosses_a_link() {
-    body_crosses(GossipTopic::BeaconAggregateAndProof, aggregate(200_000), true, |_| true);
+    body_crosses(GossipTopic::BeaconAggregateAndProof, aggregate(200_000), false, |_| true);
 }
 
 /// An aggregate whose votes one taken has is held, and taken once it is
@@ -310,8 +311,9 @@ fn a_covered_aggregate_is_taken_once_whole() {
 #[test]
 fn a_node_not_eager_pushes_nothing() {
     let start = Instant::now();
-    let pull_only =
-        |handler: &mut GossipHandler| handler.set_seacast_tuning(false, 2, 6, 50, 50, usize::MAX);
+    let pull_only = |handler: &mut GossipHandler| {
+        handler.set_seacast_tuning(SeacastTuning { eager: false, ..SeacastTuning::default() })
+    };
     let (mut a, mut b) = (Node::with(start, pull_only), Node::with(start, pull_only));
     let now = run(&mut a, &mut b, start, |_| true);
     let ssz = envelope(300_000);
@@ -329,27 +331,66 @@ fn a_node_not_eager_pushes_nothing() {
     assert!(delivered[0].0 == ssz);
 }
 
-/// A peer whose gossip fell behind is on a slow link for a while from then,
-/// and from each time it does again.
+/// A pull-only node tells its peer, which then pushes it nothing: an envelope
+/// crosses both ways on offers and asks alone.
+#[cfg(feature = "seacast-pull-only")]
+#[test]
+fn a_pull_only_node_is_pushed_nothing() {
+    for from_a in [false, true] {
+        let start = Instant::now();
+        let pull_only = SeacastTuning { pull_only: true, ..SeacastTuning::default() };
+        let mut a = Node::with(start, |handler| handler.set_seacast_tuning(pull_only));
+        let mut b = Node::new(start);
+        let mut now = run(&mut a, &mut b, start, |_| true);
+        let (source, sink) = if from_a { (&mut a, &mut b) } else { (&mut b, &mut a) };
+        let ssz = envelope(300_000);
+        assert!(source.handler.seacast_publish(GossipTopic::ExecutionPayload, &ssz));
+        now += Duration::from_millis(50);
+        source.tick(now);
+        let first = source.frames();
+        assert!(!first.is_empty(), "from a: {from_a}");
+        assert!(!first.iter().any(|frame| is_chunk(frame)), "from a: {from_a}");
+        for frame in &first {
+            sink.receive(frame, now);
+        }
+        run(&mut a, &mut b, now, |_| true);
+        let sink = if from_a { &mut b } else { &mut a };
+        let delivered = sink.delivered(GossipTopic::ExecutionPayload);
+        assert_eq!(delivered.len(), 1, "from a: {from_a}");
+        assert!(delivered[0].0 == ssz);
+    }
+}
+
+/// A peer whose gossip fell behind is on a slow link while it is behind, and
+/// once caught up until `link_slow_for` has passed since it last fell behind.
 #[test]
 fn a_backlog_marks_the_link_slow_for_a_while() {
     let start = Instant::now();
     let mut node = Node::new(start);
+    let slow_for = SeacastTuning::default().link_slow_for;
     let slow = |node: &Node| node.handler.seacast.core.as_ref().unwrap().slow.len();
-    let backlog = PeerEvent::P2pGossipBacklog {
+    let backlog = |high| PeerEvent::P2pGossipBacklog {
         p2p_peer: PEER,
-        high: true,
+        high,
         bytes: 1,
         wait_ms: 100,
         drain_ms: 0,
     };
     assert_eq!(slow(&node), 0);
-    node.handler.seacast_peer_event(&backlog);
-    node.handler.seacast_peer_event(&backlog);
+    // Caught up from a fall not seen: no mark.
+    node.handler.seacast_peer_event(&backlog(false));
+    assert_eq!(slow(&node), 0);
+    node.handler.seacast_peer_event(&backlog(true));
+    node.handler.seacast_peer_event(&backlog(true));
     assert_eq!(slow(&node), 1);
-    node.tick(Instant::now() + LINK_SLOW_FOR - Duration::from_secs(1));
+    // Behind: held past `slow_for`.
+    node.tick(Instant::now() + 2 * slow_for);
     assert_eq!(slow(&node), 1);
-    node.tick(Instant::now() + LINK_SLOW_FOR + Duration::from_secs(1));
+    // Caught up at once: held until `slow_for` past the last fall.
+    node.handler.seacast_peer_event(&backlog(false));
+    node.tick(Instant::now() + slow_for - Duration::from_secs(1));
+    assert_eq!(slow(&node), 1);
+    node.tick(Instant::now() + slow_for + Duration::from_secs(1));
     assert_eq!(slow(&node), 0);
 }
 
@@ -637,6 +678,25 @@ fn a_held_aggregate_is_taken_once_it_passes_level_2() {
         assert_eq!(delivered.len(), taken as usize);
         assert!(delivered.iter().all(|(body, _)| *body == covered));
     }
+}
+
+/// A chunk of a group freed at the end of its slot opens no assembly: a
+/// late copy takes no share of the slot it comes in.
+#[test]
+fn a_freed_group_is_not_opened_again() {
+    let start = Instant::now();
+    let mut node = Node::new(start);
+    let (frames, key) = aggregate_frames(&mut node, &aggregate_of(200_000, 0b111), false);
+    node.receive(&frames[0], start);
+    let core = node.handler.seacast.core.as_mut().unwrap();
+    let wall_slot = core.catalog.types[AGGREGATES].host.wall_slot;
+    let store = &mut core.catalog.types[AGGREGATES].codec.store;
+    assert!(store.find(&key).is_some());
+    store.expire(wall_slot + 1);
+    assert!(store.find(&key).is_none());
+    node.receive(&frames[1], start);
+    let core = node.handler.seacast.core.as_ref().unwrap();
+    assert!(core.catalog.types[AGGREGATES].codec.store.find(&key).is_none());
 }
 
 /// A chunk's write is put off while its group is held, and made once the

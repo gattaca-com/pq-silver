@@ -6,6 +6,7 @@ use silver_common::{
     PqAggregationCounters, PqMeasurementCounters, TCacheCounters, metrics::mmap_readonly,
 };
 use silver_control::{ClusterCounters, ControlCounters};
+use silver_gossip::SeacastCounters;
 use silver_network::NetworkCounters;
 use silver_peer::PeerCounters;
 use silver_storage::StorageCounters;
@@ -24,6 +25,7 @@ pub fn counter_schema(group: &str) -> Option<(&'static [&'static str], &'static 
         "columns" => Some((DataColumnCounters::NAMES, DataColumnCounters::GAUGES)),
         "network" => Some((NetworkCounters::NAMES, NetworkCounters::GAUGES)),
         "peer" => Some((PeerCounters::NAMES, PeerCounters::GAUGES)),
+        "seacast" => Some((SeacastCounters::NAMES, SeacastCounters::GAUGES)),
         "tcache" => Some((TCacheCounters::NAMES, TCacheCounters::GAUGES)),
         "pq_measurement" => Some((PqMeasurementCounters::NAMES, PqMeasurementCounters::GAUGES)),
         "pq_aggregation" => Some((PqAggregationCounters::NAMES, PqAggregationCounters::GAUGES)),

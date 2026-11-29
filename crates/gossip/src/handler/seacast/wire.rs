@@ -46,6 +46,9 @@ pub(super) struct Out<'a, F> {
     pub(super) topics: &'a [Topic],
     pub(super) types: &'a mut [PayloadCatalog<Host, StoreCodec>],
     pub(super) wire: WireTypes,
+    /// Messages without pieces on the type's control topic; off, on its chunk
+    /// topic.
+    pub(super) control_stream: bool,
     pub(super) producer: &'a mut TProducer,
     pub(super) reader: &'a mut TCacheReader,
     pub(super) scratch: &'a mut Scratch,
@@ -145,7 +148,8 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
             frame.len()
         });
         if let Ok(read) = written {
-            self.send(waggle_control_topic(t), read, traffic);
+            let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
+            self.send(topic, read, traffic);
         }
     }
 

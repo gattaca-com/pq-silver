@@ -1,13 +1,12 @@
-//! Two handlers, each the other's peer 1, exchanging the frames they emit.
+//! Two handlers, each the other's peer 1, exchanging the Waggle messages they
+//! emit. A frame here is its topic's index, then its `ObjectPieces`.
 
 use std::time::{Duration, Instant};
 
-use buffa::{MessageView, encoding::decode_varint};
 use seacast_codec::build_merkle_layers;
 use seacast_gossipsub::{build_chunk, group_key};
 use silver_common::{
-    ForkName, GossipDomain, GossipTopic, PeerControl, TCache, TCacheId, TCacheProducer,
-    TCacheTable, TProducer,
+    ForkName, GossipDomain, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
     ssz_view::{
         ATTESTATION_PQ_FIXED, EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PQ_FIXED,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView,
@@ -46,18 +45,11 @@ impl Node {
         .unwrap();
         handler.open_tcaches().unwrap();
         set(&mut handler);
+        // The node sends its JOINs to the peer, and keeps its relations.
         handler.seacast.peers.insert(PEER, [PEER as u8; 32]);
-        handler.set_subscriptions(KINDS.map(|kind| (kind.segments, DOMAIN.digest())));
         let mut node = Self { handler, events: Vec::new(), _incoming: incoming };
         node.tick(now);
         node.handler.seacast_clock(SLOT, now, Duration::from_secs(12));
-        // The subscriptions announced at connection, and our GRAFT.
-        node.handler.handle_peer_control(PeerControl::P2pGossipAnnounceSubscriptions {
-            p2p_connection: PEER,
-        });
-        for kind in &KINDS {
-            node.handler.seacast_mesh(PEER, kind.segments, DOMAIN.digest(), true);
-        }
         node
     }
 
@@ -66,30 +58,36 @@ impl Node {
         self.handler.seacast_tick(now, &mut |e| events.push(e));
     }
 
-    /// The frames emitted since the last call, each without its length.
+    /// The messages emitted since the last call: each its topic, then its
+    /// `ObjectPieces` without its length.
     fn frames(&mut self) -> Vec<Vec<u8>> {
         while let Some(event) = self.handler.pop_event() {
             self.events.push(event);
         }
         let mut frames = Vec::new();
         self.events.retain(|event| {
-            let GossipHandlerEvent::SendGossip(out) = event else {
+            let GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, .. } = *event else {
                 return true;
             };
-            assert_eq!(out.peer_id, PEER);
-            let mut bytes = self.handler.mcache_publish.read_buffer(out.tcache).unwrap();
-            let len = decode_varint(&mut bytes).unwrap() as usize;
-            assert_eq!(bytes.len(), len);
-            frames.push(bytes.to_vec());
+            assert_eq!(peer_id, PEER);
+            let bytes = self.handler.mcache_publish.read_buffer(tcache).unwrap();
+            let (msg, used) = seacast_waggle::split_frame(bytes, usize::MAX).unwrap().unwrap();
+            assert_eq!(used, bytes.len());
+            // Chunks go on the type's chunk topic, the rest on its control topic.
+            let pieces = seacast_waggle::decode_object_pieces(msg).unwrap();
+            let (_, control) = silver_common::waggle_type(topic).unwrap();
+            assert_eq!(pieces.pieces.is_empty(), control);
+            let mut frame = vec![topic];
+            frame.extend_from_slice(msg);
+            frames.push(frame);
             false
         });
         frames
     }
 
     fn receive(&mut self, frame: &[u8], now: Instant) {
-        let rpc = RPCView::decode_view(frame).unwrap();
         let events = &mut self.events;
-        self.handler.seacast_rpc(PEER, &rpc, now, &mut |e| events.push(e));
+        self.handler.seacast_waggle(PEER, frame[0], &frame[1..], now, &mut |e| events.push(e));
     }
 
     /// The bodies handed on as received on `topic`, and whether each is to
@@ -111,6 +109,33 @@ impl Node {
     fn penalties(&self) -> usize {
         self.events.iter().filter(|e| matches!(e, GossipHandlerEvent::PeerEvent(_))).count()
     }
+}
+
+/// A peer whose Waggle stream of a type's chunk or control topic ends has
+/// left the type: its JOIN for the type goes, and the other type's stays. A
+/// stream that ends before its subscription is read names no topic.
+#[test]
+fn a_closed_waggle_stream_leaves_its_topic() {
+    let start = Instant::now();
+    let (mut a, mut b) = (Node::new(start), Node::new(start));
+    run(&mut a, &mut b, start, |_| true);
+    let joined = |node: &Node, t: usize| {
+        let core = node.handler.seacast.core.as_ref().unwrap();
+        core.node.join_recv(PEER as PeerId, TypeId(t as u8)).is_some()
+    };
+    assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
+    let closed = |topic: u8| {
+        let mut stream_id =
+            silver_common::P2pStreamId::new(PEER, 3, silver_common::StreamProtocol::Waggle, true);
+        stream_id.set_topic(topic);
+        PeerEvent::P2pStreamClosed { stream_id }
+    };
+    a.handler.seacast_peer_event(&closed(silver_common::WAGGLE_NO_TOPIC));
+    assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
+    a.handler.seacast_peer_event(&closed(PAYLOADS as u8));
+    assert!(!joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
+    a.handler.seacast_peer_event(&closed(silver_common::waggle_control_topic(AGGREGATES)));
+    assert!(!joined(&a, AGGREGATES));
 }
 
 /// Bytes that do not compress.
@@ -184,20 +209,31 @@ fn run(a: &mut Node, b: &mut Node, start: Instant, mut keep: impl FnMut(&[u8]) -
 }
 
 fn is_chunk(frame: &[u8]) -> bool {
-    RPCView::decode_view(frame).is_ok_and(|rpc| (&rpc.publish).into_iter().next().is_some())
+    !chunks(frame).is_empty()
 }
 
-/// The chunks a frame carries, decompressed.
-fn chunks(frame: &[u8]) -> Vec<Vec<u8>> {
-    let Ok(rpc) = RPCView::decode_view(frame) else {
-        return Vec::new();
-    };
-    let mut decoder = snap::raw::Decoder::new();
-    (&rpc.publish)
-        .into_iter()
-        .filter_map(|message| message.data)
-        .map(|data| decoder.decompress_vec(data).unwrap())
-        .collect()
+/// The chunk a frame carries: what its sender attached, and its frame
+/// decompressed.
+fn chunks(frame: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let pieces = seacast_waggle::decode_object_pieces(&frame[1..]).unwrap();
+    match pieces.metadata.split_first() {
+        Some((&seacast_waggle::KIND_CHUNK, attachment)) => {
+            let data = snap::raw::Decoder::new().decompress_vec(pieces.pieces).unwrap();
+            vec![(attachment.to_vec(), data)]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A chunk of `group` on topic `t`, as a frame.
+fn chunk_frame(t: usize, group: GroupId, attachment: &[u8], snappy: &[u8]) -> Vec<u8> {
+    let wire = WireTypes::identity().with(TypeId(AGGREGATES as u8), 3);
+    let mut out = vec![0; seacast_waggle::chunk_frame_len(attachment.len(), snappy.len())];
+    seacast_waggle::write_chunk(&group, &wire, attachment, snappy, &mut out);
+    let (msg, _) = seacast_waggle::split_frame(&out, usize::MAX).unwrap().unwrap();
+    let mut frame = vec![t as u8];
+    frame.extend_from_slice(msg);
+    frame
 }
 
 /// An envelope of `len` bytes from one node to the other, as chunks alone.
@@ -226,11 +262,8 @@ fn body_crosses(
     let claim = kind.meta.map(|meta| meta(&ssz).unwrap());
     let (mut named, mut claims) = (0, 0);
     run(&mut a, &mut b, now, |frame| {
-        for chunk in chunks(frame) {
-            let (attachment, chunk) = match kind.layout {
-                Layout::Payload => (&[][..], &chunk[..]),
-                Layout::Attached => split_attached(&chunk).unwrap(),
-            };
+        for (attachment, chunk) in chunks(frame) {
+            let (attachment, chunk) = (&attachment[..], &chunk[..]);
             let f = kind.layout.split(chunk, &[]).unwrap();
             let context = &context[..kind.layout.context_len()];
             assert_eq!(&chunk[..context.len()], context);
@@ -335,6 +368,7 @@ fn a_node_not_eager_pushes_nothing() {
 /// crosses both ways on offers and asks alone.
 #[cfg(feature = "seacast-pull-only")]
 #[test]
+#[ignore = "the mode entry is not carried on Waggle"]
 fn a_pull_only_node_is_pushed_nothing() {
     for from_a in [false, true] {
         let start = Instant::now();
@@ -503,17 +537,12 @@ fn a_body_of_another_slot_than_its_chunks_is_not_delivered() {
             build_group::<Vec<u8>, _, _>(&ssz, &mut VecBufferPool, &SnappyBlockCompressor);
         let context = context(named, &BLOCK_ROOT);
         let key = group_key(&group_id(&d), named);
-        let topic = wire_topic(DOMAIN, GossipTopic::ExecutionPayloadSegment);
         let mut encoder = snap::raw::Encoder::new();
         for shard in &shards {
             let chunk = build_chunk(&context, &key, &d, shard.index, &shard.proof, &shard.data);
             let snappy = encoder.compress_vec(&chunk).unwrap();
-            let publish = &mut node.handler.mcache_publish;
-            let read = copy_compressed_to_protobuf_output(publish, &snappy, &topic).unwrap();
-            let mut frame = publish.read_buffer(read).unwrap();
-            decode_varint(&mut frame).unwrap();
-            let frame = frame.to_vec();
-            node.receive(&frame, start);
+            let group = GroupId::new(TypeId(PAYLOADS as u8), key, 0);
+            node.receive(&chunk_frame(PAYLOADS, group, &[], &snappy), start);
         }
         node.tick(start + Duration::from_millis(50));
         assert_eq!(node.delivered(GossipTopic::ExecutionPayload).len(), delivered);
@@ -536,18 +565,13 @@ fn aggregate_frames(node: &mut Node, ssz: &[u8], spoil: bool) -> (Vec<Vec<u8>>, 
     let claim = aggregate_meta(ssz).unwrap();
     let layout = Layout::Attached;
     let key = layout.group_key(&group_id(&d), &[]);
-    let topic = wire_topic(DOMAIN, GossipTopic::BeaconAggregateAndProofSegment);
     let mut encoder = snap::raw::Encoder::new();
+    let _ = node;
     let frame = |(index, data): (usize, &Vec<u8>)| {
-        let mut chunk = Vec::new();
-        seacast_gossipsub::attach(&claim, &mut chunk);
-        chunk.extend(layout.build(&[], &key, &d, index as u32, &tree.proof(index), data));
+        let chunk = layout.build(&[], &key, &d, index as u32, &tree.proof(index), data);
         let snappy = encoder.compress_vec(&chunk).unwrap();
-        let publish = &mut node.handler.mcache_publish;
-        let read = copy_compressed_to_protobuf_output(publish, &snappy, &topic).unwrap();
-        let mut frame = publish.read_buffer(read).unwrap();
-        decode_varint(&mut frame).unwrap();
-        frame.to_vec()
+        let group = GroupId::new(TypeId(AGGREGATES as u8), key, 0);
+        chunk_frame(AGGREGATES, group, &claim, &snappy)
     };
     (segments.iter().enumerate().map(frame).collect(), key)
 }

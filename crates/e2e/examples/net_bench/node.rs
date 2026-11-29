@@ -76,6 +76,7 @@ impl Node {
             evict_ingress: None,
             partial_columns: false,
             reader,
+            waggle: Default::default(),
         };
 
         let discovery_addr = SocketAddr::new(listen.ip(), listen.port() + 1);

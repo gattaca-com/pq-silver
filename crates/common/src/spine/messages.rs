@@ -1194,6 +1194,14 @@ pub enum P2pSend {
     },
     Identify(usize),
     Rpc(RpcOutbound),
+    /// A framed Waggle message to `peer_id` on the stream of topic `topic`
+    /// (`WAGGLE_TOPICS`).
+    Waggle {
+        peer_id: usize,
+        topic: u8,
+        tcache: TCacheRead,
+        traffic: GossipTraffic,
+    },
 }
 
 impl P2pSend {
@@ -1203,6 +1211,7 @@ impl P2pSend {
             P2pSend::SegmentedGossip { peer_id, .. } => *peer_id,
             P2pSend::Identify(peer) => *peer,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.peer_id(),
+            P2pSend::Waggle { peer_id, .. } => *peer_id,
         }
     }
 
@@ -1211,6 +1220,7 @@ impl P2pSend {
             P2pSend::Gossip(_) | P2pSend::SegmentedGossip { .. } => StreamProtocol::GossipSub,
             P2pSend::Identify(_) => StreamProtocol::Identity,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.protocol(),
+            P2pSend::Waggle { .. } => StreamProtocol::Waggle,
         }
     }
 }

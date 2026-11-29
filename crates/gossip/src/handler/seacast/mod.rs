@@ -25,17 +25,17 @@ use seacast_codec::{
     ChunkBytes, SnappyBlockCompressor, VecBufferPool, build_group, group_id, leaf_hash,
 };
 use seacast_core::{
-    Ask, BoundedDeferredStore, ChunkId, ChunkMsg, DispatchOutcome, GroupId, NodeConfig, NodeId,
-    PeerId, PenaltyReason, PreallocVec, QueueEntry, Rpc, RuntimeEnv, SeacastNode, Shape,
-    SourceOffers, SplitMix64, TimerEvent, TypeCodec, TypeId, ValidationResult, Want,
+    Ask, BoundedDeferredStore, ChunkMsg, DispatchOutcome, GroupId, NodeConfig, NodeId, PeerId,
+    PenaltyReason, PreallocVec, QueueEntry, Rpc, RuntimeEnv, SeacastNode, Shape, SourceOffers,
+    SplitMix64, TimerEvent, TypeCodec, TypeId, ValidationResult, Want,
 };
 use seacast_gossipsub::{
-    CONTEXT_BYTES, Inbound, Layout, MAX_CHUNK_BYTES, MESSAGE_ID_BYTES, PayloadCatalog,
-    PayloadCodec, TopicCatalogs, chunk_id_on, is_seacast, read_holding, read_offer, read_want,
-    split_attached, topic_group, topic_join, write_entry,
+    CONTEXT_BYTES, Layout, MAX_CHUNK_BYTES, PayloadCatalog, PayloadCodec, TopicCatalogs,
+    topic_group,
 };
-#[cfg(feature = "seacast-pull-only")]
-use seacast_gossipsub::{RpcOut, mode_string, read_mode};
+use seacast_waggle::{
+    ControlMessage, Inbound, Message, WireTypes, decode as decode_message, decode_object_pieces,
+};
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
     Nanos, NewGossipMsg, PeerEvent, SszCache, TCacheId, TCacheProducer, msg_id_valid_snappy,
@@ -44,6 +44,7 @@ use silver_common::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_VALIDATORS_PER_COMMITTEE,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView, XMSS_SIGNATURE_SIZE,
     },
+    waggle_type,
 };
 
 use self::{
@@ -52,10 +53,7 @@ use self::{
     wire::{Out, Scratch},
 };
 use super::GossipHandler;
-use crate::{
-    GossipHandlerEvent, SeacastCounters, generated::RPCView,
-    message::copy_compressed_to_protobuf_output,
-};
+use crate::{GossipHandlerEvent, SeacastCounters, message::copy_compressed_to_protobuf_output};
 
 /// A kind of body that travels as chunks.
 struct Kind {
@@ -300,11 +298,8 @@ impl Default for Seacast {
 /// which is its kind's in `KINDS`.
 struct Topic {
     kind: &'static Kind,
-    /// The topic's wire name.
+    /// The topic's wire name, which the chunk ids bind.
     name: String,
-    /// By connection: in the topic's mesh, subscribed to it.
-    meshed: Vec<bool>,
-    joined: Vec<bool>,
 }
 
 struct Core {
@@ -315,6 +310,9 @@ struct Core {
     rng: SplitMix64,
     deferred: BoundedDeferredStore,
     domain: GossipDomain,
+    /// The object types on the wire: the aggregates are 3 there
+    /// (`seacast-bindings.md` §1.2 numbers 1 and 2 for cells).
+    wire: WireTypes,
     start: Instant,
     heartbeat: f64,
     /// A received chunk, decompressed.
@@ -322,7 +320,6 @@ struct Core {
     decoder: snap::raw::Decoder,
     out: Scratch,
     rebuilt: PreallocVec<ChunkMsg<Buf>>,
-    unwanted: Vec<ChunkId>,
     /// The asks written, by peer, group key and index, with the slot they
     /// were written in: a chunk from that peer answers one, for the counters.
     asked: FxHashMap<(usize, [u8; 32], u32), u64>,
@@ -331,21 +328,6 @@ struct Core {
     /// while behind).
     slow: Vec<(usize, Instant, Option<Instant>)>,
     link_slow_for: Duration,
-    /// The node takes only what it asks for, and tells each peer that joins
-    /// one of its topics.
-    #[cfg(feature = "seacast-pull-only")]
-    pull_only: bool,
-    /// The peers owed our mode entry, each on the topics it joined.
-    #[cfg(feature = "seacast-pull-only")]
-    mode_owed: Vec<usize>,
-}
-
-/// The group key in a message id, or in an offer, holding or ask string.
-fn entry_key(entry: &[u8]) -> Option<&[u8; 32]> {
-    match entry.len() {
-        MESSAGE_ID_BYTES => entry.first_chunk(),
-        _ => entry.get(5..).and_then(|rest| rest.first_chunk()),
-    }
 }
 
 /// Counts what leaves in `entry`: its chunk, pushed or asked for, and the
@@ -403,12 +385,7 @@ impl Core {
         let heartbeat = config.heartbeat;
         let mut env = Env::new();
         env.schedule_after(heartbeat, TimerEvent::Heartbeat);
-        let topic = |kind: &'static Kind| Topic {
-            kind,
-            name: wire_topic(domain, kind.segments),
-            meshed: vec![false; MAX_PEERS],
-            joined: vec![false; MAX_PEERS],
-        };
+        let topic = |kind: &'static Kind| Topic { kind, name: wire_topic(domain, kind.segments) };
         let topics: Vec<Topic> = kinds.iter().map(topic).collect();
         let of = |(t, topic): (usize, &Topic)| {
             let (object_type, kind) = (TypeId(t as u8), topic.kind);
@@ -434,6 +411,9 @@ impl Core {
             // Off: no chunk is pushed, at publish, forward or rebuild; every
             // one is offered.
             catalog.params.eager = tuning.eager;
+            // On Waggle there is no mesh: the node keeps its relations, with
+            // its own GRAFT and PRUNE.
+            catalog.params.host_relations = false;
             catalog
         };
         let catalog = TopicCatalogs::new(topics.iter().enumerate().map(of).collect());
@@ -445,20 +425,16 @@ impl Core {
             rng: SplitMix64::new(Nanos::now().0),
             deferred: BoundedDeferredStore::with_capacity(MAX_PEERS, 256, 4096),
             domain,
+            wire: WireTypes::identity().with(TypeId(AGGREGATES as u8), 3),
             start: now,
             heartbeat,
             frame: vec![0; MAX_MESSAGE],
             decoder: snap::raw::Decoder::new(),
             out: Scratch::default(),
             rebuilt: PreallocVec::with_capacity(MAX_N),
-            unwanted: Vec::with_capacity(64),
             asked: FxHashMap::with_capacity_and_hasher(4096, Default::default()),
             slow: Vec::with_capacity(MAX_PEERS),
             link_slow_for: tuning.link_slow_for,
-            #[cfg(feature = "seacast-pull-only")]
-            pull_only: tuning.pull_only,
-            #[cfg(feature = "seacast-pull-only")]
-            mode_owed: Vec::with_capacity(MAX_PEERS),
         }
     }
 
@@ -496,9 +472,14 @@ impl Core {
             self.node.disconnect_peer(peer as PeerId, &mut self.env, &mut self.deferred);
             self.slow.retain(|&(slow, ..)| slow != peer);
             self.asked.retain(|&(asked, ..), _| asked != peer);
-            for topic in &mut self.topics {
-                (topic.meshed[peer], topic.joined[peer]) = (false, false);
-            }
+        }
+    }
+
+    /// `peer` has left a Waggle topic of type `t`: its JOIN and the type's
+    /// relations with it go.
+    fn leave(&mut self, peer: usize, t: usize) {
+        if peer < MAX_PEERS && t < self.topics.len() {
+            self.node.on_leave(peer as PeerId, TypeId(t as u8));
         }
     }
 
@@ -508,34 +489,16 @@ impl Core {
         move |rpc, offered| node.on_frame_part(peer, rpc, offered, env, catalog, rng, deferred)
     }
 
-    /// The topic named `name`, as its type's place.
-    fn topic(&self, name: Option<&str>) -> Option<usize> {
-        self.topics.iter().position(|topic| name == Some(topic.name.as_str()))
-    }
-
-    /// The relation with `peer` on topic `t` follows the mesh, for a peer
-    /// that is linked.
-    fn relate(&mut self, peer: usize, t: usize) {
-        let (related, object_type) =
-            (self.topics[t].meshed[peer] && self.topics[t].joined[peer], TypeId(t as u8));
-        if related {
-            let (env, catalog) = (&mut self.env, &self.catalog);
-            self.node.relation_added(peer as PeerId, object_type, 0, 0, env, catalog);
-        } else {
-            self.node.relation_removed(peer as PeerId, object_type, 0, 0);
-        }
-    }
-
-    fn mesh(&mut self, peer: usize, t: usize, meshed: bool) {
-        if peer < MAX_PEERS && self.topics[t].meshed[peer] != meshed {
-            self.topics[t].meshed[peer] = meshed;
-            self.relate(peer, t);
-        }
-    }
-
-    /// A message on chunk topic `t`: level 1 in full, then the chunk in its
-    /// place in its group's assembly. `None`: not to be given to the node.
-    fn read_chunk(&mut self, peer: usize, t: usize, snappy: &[u8]) -> Option<ChunkMsg<Buf>> {
+    /// A chunk of type `t`, its frame compressed, and what its sender attached
+    /// (an aggregate's claim, or nothing): level 1 in full, then the chunk in
+    /// its place in its group's assembly. `None`: not to be given to the node.
+    fn read_chunk(
+        &mut self,
+        peer: usize,
+        t: usize,
+        attachment: &[u8],
+        snappy: &[u8],
+    ) -> Option<ChunkMsg<Buf>> {
         let bad = |env: &mut Env| {
             env.penalties.push((peer as PeerId, PenaltyReason::InvalidChunkLevel1));
             None
@@ -545,18 +508,9 @@ impl Core {
         else {
             return bad(&mut self.env);
         };
-        let message = &self.frame[..len];
+        let frame = &self.frame[..len];
         let layout = self.topics[t].kind.layout;
         let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
-        // An aggregate's message is its claim, where the sender sends it, then
-        // the frame.
-        let (attachment, frame) = match layout {
-            Layout::Payload => (&[][..], message),
-            Layout::Attached => match split_attached(message) {
-                Some(parts) => parts,
-                None => return bad(&mut self.env),
-            },
-        };
         let read = codec.inner.read_frame(Buf::scratch(frame), snappy.len() as u32);
         let Some(chunk) = read.filter(|chunk| {
             codec.inner.check(chunk) && codec.inner.check_proof(chunk) == ValidationResult::Accept
@@ -615,136 +569,59 @@ impl Core {
         Some(ChunkMsg { frame: store.chunk(at, index)?, ..chunk })
     }
 
-    /// The parts of a received `RPC` that are SEACAST's, in the order the node
-    /// takes a frame: the JOIN, the chunks, the offers, the asks, the
-    /// holdings.
-    fn on_rpc(&mut self, peer: usize, rpc: &RPCView<'_>) {
-        if peer >= MAX_PEERS {
-            return;
+    /// One message read on `peer`'s stream of a Waggle topic of type `t`,
+    /// its chunk or its control topic, read alike. `false`: a violation
+    /// (`seacast-bindings.md` §1.1), for the stream's peer to be penalised.
+    fn on_waggle(&mut self, peer: usize, t: usize, msg: &[u8]) -> bool {
+        if peer >= MAX_PEERS || t >= self.topics.len() {
+            return true;
         }
         let id = peer as PeerId;
+        let message = decode_object_pieces(msg).and_then(|p| decode_message(p, &self.wire));
+        let Ok(message) = message else {
+            return false;
+        };
         let mut frame = Inbound::new();
-        for subscription in &rpc.subscriptions {
-            let Some(t) = self.topic(subscription.topic_id) else {
-                continue;
-            };
-            match subscription.subscribe {
-                Some(true) => {
-                    self.topics[t].joined[peer] = true;
-                    #[cfg(feature = "seacast-pull-only")]
-                    if self.pull_only && !self.mode_owed.contains(&peer) {
-                        self.mode_owed.push(peer);
+        match message {
+            // A type's messages are on its own stream.
+            Message::Chunk { group, .. } if group.type_id.0 as usize != t => return false,
+            Message::Control(c) if c.object_type().0 as usize != t => return false,
+            Message::Chunk { attachment, body, .. } => {
+                if let Some(chunk) = self.read_chunk(peer, t, attachment, body) {
+                    SeacastCounters::ChunksReceived.inc();
+                    if self.asked.remove(&(peer, chunk.group.key, chunk.index)).is_some() {
+                        SeacastCounters::ChunksReceivedAsked.inc();
                     }
-                    let join = topic_join(TypeId(t as u8), self.domain.digest());
-                    frame.join(join, &mut self.part(id));
-                }
-                Some(false) => {
-                    self.topics[t].joined[peer] = false;
-                    self.node.on_leave(id, TypeId(t as u8));
-                }
-                None => continue,
-            }
-            self.relate(peer, t);
-        }
-        let control = rpc.control.as_option();
-        if let Some(control) = control {
-            for graft in &control.graft {
-                if let Some(t) = self.topic(graft.topic_id) {
-                    self.mesh(peer, t, true);
+                    frame.chunk(chunk, &mut self.part(id));
                 }
             }
-            for prune in &control.prune {
-                if let Some(t) = self.topic(prune.topic_id) {
-                    self.mesh(peer, t, false);
-                }
-            }
-        }
-        for message in &rpc.publish {
-            if let Some(t) = self.topic(Some(message.topic)) &&
-                let Some(snappy) = message.data &&
-                let Some(chunk) = self.read_chunk(peer, t, snappy)
-            {
-                SeacastCounters::ChunksReceived.inc();
-                if self.asked.remove(&(peer, chunk.group.key, chunk.index)).is_some() {
-                    SeacastCounters::ChunksReceivedAsked.inc();
-                }
-                frame.chunk(chunk, &mut self.part(id));
-            }
-        }
-        if let Some(control) = control {
-            let route_hops = self.catalog.types[0].params.route_hops;
-            for ihave in &control.ihave {
-                let Some(t) = self.topic(ihave.topic_id) else {
-                    continue;
-                };
-                for entry in &ihave.message_ids {
-                    #[cfg(feature = "seacast-pull-only")]
-                    if let Some(pull_only) = read_mode(entry) {
-                        self.node.set_peer_pull_only(id, pull_only);
-                        // Its groups come as offers only: they may be asked
-                        // for before a chunk admits them.
-                        if pull_only {
-                            for of in &mut self.catalog.types {
-                                of.host.any_group = true;
-                            }
-                        }
-                        continue;
+            Message::Control(control) => {
+                match &control {
+                    ControlMessage::Have(have) if have.offer => {
+                        SeacastCounters::OfferIndicesReceived.add(have.bits.popcount() as u64);
                     }
-                    if let Some(mut offer) = read_offer(entry) {
-                        SeacastCounters::OfferIndicesReceived.add(offer.bits.popcount() as u64);
-                        offer.group.type_id = TypeId(t as u8);
-                        frame.offer(offer, &mut self.part(id));
-                    }
-                }
-            }
-            // An ask and a holding name no topic: their type is that of the
-            // group on record, and one of no such group is not the node's.
-            for iwant in &control.iwant {
-                for entry in &iwant.message_ids {
-                    if let Some(t) = self.holds(entry) &&
-                        let Some(mut want) = read_want(entry, route_hops)
-                    {
-                        SeacastCounters::AskIndicesReceived.add(want.bits.popcount() as u64);
-                        want.group.type_id = t;
-                        if !want.probe {
-                            let in_rpc = |g: &GroupId, i: u32| {
-                                control.idontwant.iter().any(|d| {
-                                    d.message_ids
-                                        .iter()
-                                        .filter_map(|e| read_holding(e))
-                                        .any(|h| h.group.key == g.key && h.bits.has(i))
-                                })
-                            };
-                            self.log_claimed_asks(peer, id, &want, in_rpc);
-                        }
-                        frame.want(want, &mut self.part(id));
-                    }
-                }
-            }
-            for idontwant in &control.idontwant {
-                for entry in &idontwant.message_ids {
-                    let Some(t) = self.holds(entry).filter(|_| is_seacast(entry)) else {
-                        continue;
-                    };
-                    if let Some(mut holding) = read_holding(entry) {
-                        holding.group.type_id = t;
-                        // A peer that holds a chunk of the group has its claim.
-                        let store = &mut self.catalog.types[t.0 as usize].codec.store;
-                        if let Some(at) = store.find(&holding.group.key) {
+                    // A peer that holds a chunk of the group has its claim.
+                    ControlMessage::Have(have) => {
+                        let store = &mut self.catalog.types[t].codec.store;
+                        if let Some(at) = store.find(&have.group.key) {
                             store.note_told(at, peer);
                         }
-                        frame.holding(holding, &mut self.part(id));
-                    } else if let Some(chunk) = chunk_id_on(t, entry) {
-                        self.unwanted.push(chunk);
                     }
+                    ControlMessage::Want(want) => {
+                        SeacastCounters::AskIndicesReceived.add(want.bits.popcount() as u64);
+                        if !want.probe {
+                            self.log_claimed_asks(peer, id, want, |_, _| false);
+                        }
+                    }
+                    _ => {}
                 }
+                frame.control(control, &mut self.part(id));
             }
+            Message::Skipped => {}
         }
         frame.finish(&mut self.part(id));
-        for chunk in self.unwanted.drain(..) {
-            self.node.note_unwanted(id, chunk);
-        }
         self.decode();
+        true
     }
 
     /// Logs each index of `want` that the asker's own holding names: on record
@@ -781,14 +658,6 @@ impl Core {
                 "seacast ask for claimed chunk"
             );
         }
-    }
-
-    /// The type of the group an IWANT or IDONTWANT entry names: the topic
-    /// whose store has an assembly of it.
-    fn holds(&self, entry: &[u8]) -> Option<TypeId> {
-        let key = entry_key(entry)?;
-        let t = self.catalog.types.iter().position(|of| of.codec.store.find(key).is_some())?;
-        Some(TypeId(t as u8))
     }
 
     /// Level 2 of the groups the node asked for, in place.
@@ -1001,31 +870,24 @@ impl GossipHandler {
         self.seacast.core.as_deref_mut()
     }
 
-    /// Our GRAFT or PRUNE of `peer` on `topic`.
-    pub(super) fn seacast_mesh(
+    /// A frame of `peer`'s Waggle stream of `topic`.
+    pub(super) fn seacast_waggle(
         &mut self,
         peer: usize,
-        topic: GossipTopic,
-        digest: [u8; 4],
-        meshed: bool,
-    ) {
-        if let Some(core) = self.seacast.core.as_deref_mut() &&
-            core.domain.digest() == digest &&
-            let Some(t) = core.topics.iter().position(|of| of.kind.segments == topic)
-        {
-            core.mesh(peer, t, meshed);
-        }
-    }
-
-    pub(super) fn seacast_rpc(
-        &mut self,
-        peer: usize,
-        rpc: &RPCView<'_>,
+        topic: u8,
+        msg: &[u8],
         now: Instant,
         emit: &mut impl FnMut(GossipHandlerEvent),
     ) {
-        if let Some(core) = self.seacast_core(now) {
-            core.on_rpc(peer, rpc);
+        let Some((t, _)) = waggle_type(topic) else {
+            return;
+        };
+        if let Some(core) = self.seacast_core(now) &&
+            !core.on_waggle(peer, t, msg)
+        {
+            emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
+                p2p_peer: peer,
+            }));
         }
         self.seacast_flush(emit);
     }
@@ -1063,6 +925,17 @@ impl GossipHandler {
                     core.backlog(p2p_peer, high, Instant::now());
                 }
             }
+            // A peer's Waggle stream ended, of either lane: it has left the
+            // stream's type.
+            PeerEvent::P2pStreamClosed { stream_id }
+                if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
+            {
+                if let Some(core) = self.seacast.core.as_deref_mut() &&
+                    let Some((t, _)) = waggle_type(stream_id.topic())
+                {
+                    core.leave(stream_id.peer(), t);
+                }
+            }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => {
                 self.seacast.peers.remove(&p2p_peer);
                 if let Some(core) = self.seacast.core.as_deref_mut() {
@@ -1093,26 +966,6 @@ impl GossipHandler {
         let Some(core) = self.seacast.core.as_deref_mut() else {
             return;
         };
-        // Our mode, on each topic the peer joined.
-        #[cfg(feature = "seacast-pull-only")]
-        for peer in std::mem::take(&mut core.mode_owed) {
-            let mut out = Out {
-                peer,
-                topics: &core.topics,
-                types: &mut core.catalog.types,
-                producer: &mut self.mcache_publish,
-                reader: &mut self.reader,
-                scratch: &mut core.out,
-                emit: &mut *emit,
-            };
-            let entry = mode_string(true);
-            for (t, topic) in core.topics.iter().enumerate() {
-                if topic.joined[peer] {
-                    out.ihave(TypeId(t as u8), &entry);
-                }
-            }
-            out.flush();
-        }
         let mut budget = WRITE_BUDGET;
         let mut peers = std::mem::take(&mut core.env.to_write);
         peers.retain(|&peer| {
@@ -1122,6 +975,7 @@ impl GossipHandler {
                         peer: peer as usize,
                         topics: &core.topics,
                         types: &mut core.catalog.types,
+                        wire: core.wire,
                         producer: &mut self.mcache_publish,
                         reader: &mut self.reader,
                         scratch: &mut core.out,
@@ -1141,12 +995,11 @@ impl GossipHandler {
                                 core.asked.insert((peer as usize, want.group.key, index), slot);
                             }
                         }
-                        write_entry(&entry, &mut out!());
+                        out!().write(&entry);
                     }
                     DispatchOutcome::Wait | DispatchOutcome::Empty => done = true,
                 }
             }
-            out!().flush();
             !done
         });
         // The chunks of the groups let go since they were held back.
@@ -1156,6 +1009,7 @@ impl GossipHandler {
                     peer,
                     topics: &core.topics,
                     types: &mut core.catalog.types,
+                    wire: core.wire,
                     producer: &mut self.mcache_publish,
                     reader: &mut self.reader,
                     scratch: &mut core.out,

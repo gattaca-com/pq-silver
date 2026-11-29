@@ -86,6 +86,7 @@ pub fn broadcast(c: &mut Criterion) {
                             evict_ingress: None,
                             partial_columns: false,
                             reader: TCacheReader::new(tcaches),
+                            waggle: Default::default(),
                         };
 
                         {
@@ -171,6 +172,7 @@ pub fn broadcast(c: &mut Criterion) {
                         evict_ingress: None,
                         partial_columns: false,
                         reader: TCacheReader::new(tcaches),
+                        waggle: Default::default(),
                     };
 
                     let addr = "127.0.0.1:20002";

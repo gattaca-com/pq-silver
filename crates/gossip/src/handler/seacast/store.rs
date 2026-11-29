@@ -583,6 +583,11 @@ impl Store {
     }
 
     /// The layout of the frames of `buf`'s group.
+    /// The group key of `buf`'s assembly.
+    pub(super) fn key(&self, buf: &Buf) -> Option<Bytes32> {
+        self.assembly(buf.assembly as usize).map(|a| a.key)
+    }
+
     pub(super) fn layout(&self, buf: &Buf) -> Option<Layout> {
         self.assembly(buf.assembly as usize).map(|a| a.layout)
     }

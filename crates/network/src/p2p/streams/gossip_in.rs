@@ -67,6 +67,61 @@ pub(crate) enum GossipReadState {
     /// It is possible for the incoming half of the stream to be closed and
     /// stream still valid for an outbound gossip stream.
     Closed,
+    /// An inbound Waggle stream before its first message, the
+    /// `TopicSubscription`: read exactly, so that no byte of the first frame
+    /// after it is taken.
+    ReadingTopic { buf: [u8; TOPIC_FRAME_LEN], read: u8 },
+}
+
+/// The longest framed `TopicSubscription`: a one-byte length, the field's tag
+/// and length, and the topic id.
+pub(crate) const TOPIC_FRAME_LEN: usize = 3 + silver_common::MAX_WAGGLE_TOPIC;
+
+impl GossipReadState {
+    pub(crate) fn reading_topic() -> Self {
+        Self::ReadingTopic { buf: [0; TOPIC_FRAME_LEN], read: 0 }
+    }
+
+    /// Reads an inbound Waggle stream's `TopicSubscription` and sets the
+    /// stream's topic. A topic not in `topics` closes the stream.
+    pub(crate) fn read_topic<S: StreamIo>(
+        self,
+        io: &mut S,
+        p2p_id: &mut P2pStreamId,
+        topics: &crate::p2p::context::WaggleTopics,
+    ) -> Result<Self, StreamError> {
+        let Self::ReadingTopic { mut buf, mut read } = self else {
+            return Ok(self);
+        };
+        loop {
+            // The length is one byte: a frame that needs two is longer than any topic.
+            let want = if read == 0 { 1 } else { 1 + buf[0] as usize };
+            if buf[0] >= 0x80 || want > TOPIC_FRAME_LEN {
+                return Err(StreamError::InvalidGossipFrame);
+            }
+            if (read as usize) == want && read > 0 {
+                break;
+            }
+            let n = match io.read_from_stream(p2p_id.stream_id(), &mut buf[read as usize..want]) {
+                Ok(0) => return Ok(Self::ReadingTopic { buf, read }),
+                Ok(n) => n,
+                Err(StreamError::StreamEOF) => return Ok(Self::Closed),
+                Err(e) => return Err(e),
+            };
+            read += n as u8;
+        }
+        // `TopicSubscription { topicID = 1 }`: tag, length, the id.
+        let msg = &buf[1..read as usize];
+        let id = match msg {
+            [0x0a, len, id @ ..] if *len as usize == id.len() => id,
+            _ => return Err(StreamError::InvalidGossipFrame),
+        };
+        let Some(topic) = topics.find(id) else {
+            return Err(StreamError::StreamRejected);
+        };
+        p2p_id.set_topic(topic);
+        Ok(Self::default())
+    }
 }
 
 impl Default for GossipReadState {
@@ -195,6 +250,8 @@ impl GossipReadState {
         F: FnMut(NetEvent),
     {
         match self {
+            // Read before the frames, by `read_topic`.
+            GossipReadState::ReadingTopic { .. } => Ok(Spin::Ok(self)),
             GossipReadState::ReadingLength { mut buf, mut read } => {
                 // Parse buffered excess from the previous frame before asking
                 // QUIC for more: a complete buffered frame must survive FIN.
@@ -401,6 +458,65 @@ mod tests {
         fn cluster_next(&mut self) -> Option<crate::p2p::quic::Leased<TRead>> {
             None
         }
+    }
+
+    fn topics() -> crate::p2p::context::WaggleTopics {
+        let mut topics = crate::p2p::context::WaggleTopics::default();
+        topics.set_digest([1, 2, 3, 4]);
+        topics
+    }
+
+    /// A Waggle stream's subscription, as our writer frames it, is read to
+    /// its last byte and no further: the first frame's bytes stay on the
+    /// stream, and the stream takes the topic.
+    #[test]
+    fn a_waggle_subscription_is_read_exactly() {
+        let topics = topics();
+        let id = topics.id(1).unwrap().to_vec();
+        let Some(super::super::gossip_out::GossipWriteState::Subscribing { frame, len, .. }) =
+            super::super::gossip_out::GossipWriteState::subscribing(&id)
+        else {
+            panic!("no subscription frame");
+        };
+        let mut data = frame[..len as usize].to_vec();
+        data.extend_from_slice(&[5, 1, 2, 3, 4, 5]);
+        let mut io = MockIo { data, pos: 0, eof: false };
+        let mut p2p_id = P2pStreamId::new(0, 8, StreamProtocol::Waggle, true);
+        let state = GossipReadState::reading_topic().read_topic(&mut io, &mut p2p_id, &topics);
+        assert!(matches!(state, Ok(GossipReadState::ReadingLength { read: 0, .. })));
+        assert_eq!(p2p_id.topic(), 1);
+        assert_eq!(io.pos, len as usize);
+    }
+
+    /// A Waggle stream waiting for its subscription is in setup, so the
+    /// setup timeout closes one whose peer never sends it.
+    #[test]
+    fn a_waggle_stream_before_its_subscription_is_in_setup() {
+        use super::super::{gossip_out::GossipWriteState, state::StreamState};
+        let waiting = StreamState::Gossip {
+            read: GossipReadState::reading_topic(),
+            write: GossipWriteState::Idle,
+        };
+        assert!(waiting.in_setup());
+        let reading =
+            StreamState::Gossip { read: GossipReadState::default(), write: GossipWriteState::Idle };
+        assert!(!reading.in_setup());
+    }
+
+    /// The subscription may arrive in parts; one naming a topic not known
+    /// closes the stream.
+    #[test]
+    fn a_waggle_subscription_in_parts_and_unknown() {
+        let topics = topics();
+        let mut p2p_id = P2pStreamId::new(0, 8, StreamProtocol::Waggle, true);
+        let mut state = GossipReadState::reading_topic();
+        let frame = [6, 0x0a, 4, 1, 2, 3, 9];
+        let mut io = MockIo { data: frame[..3].to_vec(), pos: 0, eof: false };
+        state = state.read_topic(&mut io, &mut p2p_id, &topics).unwrap();
+        assert!(matches!(state, GossipReadState::ReadingTopic { read: 3, .. }));
+        io.data.extend_from_slice(&frame[3..]);
+        let err = state.read_topic(&mut io, &mut p2p_id, &topics);
+        assert!(matches!(err, Err(StreamError::StreamRejected)));
     }
 
     /// A frame shorter than the 10-byte length read, pipelined hard against

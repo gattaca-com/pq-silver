@@ -352,6 +352,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         evict_ingress: None,
         partial_columns: partial_columns.supports_sending(),
         reader: TCacheReader::new(tcaches),
+        waggle: Default::default(),
     };
     p2p_context.assert_ingress_capacity();
     let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;

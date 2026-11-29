@@ -202,7 +202,8 @@ impl StreamState {
             StreamState::Negotiate(_) |
                 StreamState::OutgoingIdentify(_) |
                 StreamState::IncomingIdentify(_) |
-                StreamState::OutgoingRpc { rpc: RpcOut::WriteRequest(_), .. }
+                StreamState::OutgoingRpc { rpc: RpcOut::WriteRequest(_), .. } |
+                StreamState::Gossip { read: GossipReadState::ReadingTopic { .. }, .. }
         )
     }
 
@@ -290,6 +291,24 @@ impl StreamState {
                                         GossipWriteState::Idle
                                     },
                                 })
+                            }
+                            // Each side writes on the stream it opened: ours
+                            // starts with the subscription, a peer's is read
+                            // from its subscription on.
+                            StreamProtocol::Waggle => {
+                                if id.is_incoming() {
+                                    id.set_topic(silver_common::WAGGLE_NO_TOPIC);
+                                    Ok(Self::Gossip {
+                                        read: GossipReadState::reading_topic(),
+                                        write: GossipWriteState::Idle,
+                                    })
+                                } else {
+                                    let topic = context.waggle.id(id.topic());
+                                    let write = topic
+                                        .and_then(GossipWriteState::subscribing)
+                                        .ok_or(StreamError::StreamRejected)?;
+                                    Ok(Self::Gossip { read: GossipReadState::default(), write })
+                                }
                             }
                             StreamProtocol::Cluster => match context.raft_id(id.peer()) {
                                 Some(raft_id) => Ok(Self::Cluster {
@@ -384,12 +403,21 @@ impl StreamState {
                 }
             }
             StreamState::Gossip { mut read, mut write } => {
-                read =
-                    read.spin(io, &mut context.gossip_producer, id, now, inbound_limits, emit)?;
+                if matches!(read, GossipReadState::ReadingTopic { .. }) {
+                    read = read.read_topic(io, id, &context.waggle)?;
+                }
+                if !matches!(read, GossipReadState::ReadingTopic { .. }) {
+                    read =
+                        read.spin(io, &mut context.gossip_producer, id, now, inbound_limits, emit)?;
+                }
                 write = write.spin(io, id)?;
 
                 if matches!(read, GossipReadState::Closed) && id.is_incoming() {
-                    // read closed on incoming gossip stream - terminate.
+                    // read closed on incoming gossip stream - terminate. A
+                    // peer's Waggle stream ending is its leaving the topic.
+                    if id.protocol().is_waggle() {
+                        emit(NetEvent::StreamClosed { stream: *id });
+                    }
                     Ok(Self::Finished)
                 } else {
                     Ok(Self::Gossip { read, write })

@@ -85,6 +85,7 @@ pub fn broadcast(c: &mut Criterion) {
                             cluster_inbound_producer: cluster_in,
                             partial_columns: false,
                             reader: TCacheReader::new(tcaches),
+                            waggle: Default::default(),
                         };
 
                         {
@@ -169,6 +170,7 @@ pub fn broadcast(c: &mut Criterion) {
                         cluster_inbound_producer: cluster_in,
                         partial_columns: false,
                         reader: TCacheReader::new(tcaches),
+                        waggle: Default::default(),
                     };
 
                     let addr = "127.0.0.1:20002";

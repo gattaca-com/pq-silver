@@ -13,7 +13,9 @@ pub use leanvm::{LeanVmReq, LeanVmResp, RefusalCode};
 pub use messages::*;
 pub use stream_id::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
 pub use stream_protocol::{
-    ALL_PROTOCOLS, MULTISTREAM_V1, REJECT_RESPONSE, RPC_PROTOCOLS, StreamProtocol,
+    ALL_PROTOCOLS, MAX_WAGGLE_TOPIC, MULTISTREAM_V1, REJECT_RESPONSE, RPC_PROTOCOLS,
+    StreamProtocol, WAGGLE_NO_TOPIC, WAGGLE_TOPICS, WAGGLE_TYPES, waggle_control_topic,
+    waggle_type,
 };
 pub use tcache::*;
 

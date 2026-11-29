@@ -185,6 +185,7 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
         partial_columns: false,
         reader: TCacheReader::new(TCacheTable::from_iter([])),
+        waggle: Default::default(),
     };
     let now = Instant::now();
     let mut codec = RpcCodec::allocate();

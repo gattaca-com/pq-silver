@@ -160,6 +160,10 @@ impl NetworkTile {
     fn update_enr_fork_id(&mut self, epoch: u64, enr_fork_id: [u8; 16]) {
         if self.last_fork_epoch.is_none_or(|previous| epoch >= previous) {
             self.last_fork_epoch = Some(epoch);
+            // `ENRForkID` starts with the fork digest, which names the Waggle topics.
+            let mut digest = [0u8; 4];
+            digest.copy_from_slice(&enr_fork_id[..4]);
+            self.inner.context.waggle.set_digest(digest);
             self.inner.update_enr_fork_id(enr_fork_id);
         }
     }
@@ -339,6 +343,12 @@ impl NetworkTile {
                         rpcs += 1;
                         self.inner.enqueue_rpc_out(rpc_outbound)
                     },
+                    P2pSend::Waggle { peer_id, topic, tcache, traffic } => {
+                        gossips += 1;
+                        self.inner.p2p_endpoint.enqueue_waggle(
+                            peer_id, topic, tcache, traffic, &mut self.inner.context, now,
+                        )
+                    }
                 };
                 let dropped = match result {
                     SendResult::Ok => None,

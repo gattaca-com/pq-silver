@@ -33,6 +33,8 @@ use crate::{
 
 #[cfg(feature = "seacast")]
 mod seacast;
+#[cfg(feature = "seacast")]
+pub use seacast::SeacastTuning;
 
 /// Reads all incoming gossip protobuf messages (sequential consumer):
 /// - handles control messages and emits spine messages
@@ -268,7 +270,7 @@ impl GossipHandler {
         }
 
         let protobuf = Some(protobuf);
-        // Sent as chunks alone, the envelope is not forwarded whole.
+        // Sent as chunks alone, an envelope or an aggregate is not sent whole.
         #[cfg(feature = "seacast")]
         let protobuf = protobuf.filter(|_| !self.seacast_publish(topic, ssz));
         self.events.push_back(GossipHandlerEvent::NewGossip(NewGossipMsg {

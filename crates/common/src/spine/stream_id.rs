@@ -20,7 +20,10 @@ pub struct P2pStreamId {
     stream: u64,
     protocol: StreamProtocol,
     incoming: bool,
-    _padding: [u8; 6],
+    /// A Waggle stream's topic (`WAGGLE_TOPICS`): set when the stream is
+    /// opened, or once its `TopicSubscription` is read. 0 otherwise.
+    topic: u8,
+    _padding: [u8; 5],
 }
 
 impl P2pStreamId {
@@ -30,7 +33,7 @@ impl P2pStreamId {
         protocol: StreamProtocol,
         incoming: bool,
     ) -> Self {
-        Self { connection, stream, protocol, incoming, _padding: [0u8; 6] }
+        Self { connection, stream, protocol, incoming, topic: 0, _padding: [0u8; 5] }
     }
 
     pub fn protocol(&self) -> StreamProtocol {
@@ -55,6 +58,14 @@ impl P2pStreamId {
 
     pub fn set_protocol(&mut self, protocol: StreamProtocol) {
         self.protocol = protocol;
+    }
+
+    pub fn topic(&self) -> u8 {
+        self.topic
+    }
+
+    pub fn set_topic(&mut self, topic: u8) {
+        self.topic = topic;
     }
 }
 

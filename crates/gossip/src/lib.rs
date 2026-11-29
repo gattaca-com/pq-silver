@@ -1,4 +1,5 @@
 mod control;
+mod counters;
 mod dedup;
 mod field_budget;
 #[path = "generated/protobuf.gossipsub.rs"]
@@ -15,7 +16,10 @@ pub use control::{
     copy_grafts_to_protobuf_output, copy_prunes_to_protobuf_output,
     copy_subscribes_to_protobuf_output, copy_unsubscribes_to_protobuf_output,
 };
+pub use counters::SeacastCounters;
 pub use handler::GossipHandler;
+#[cfg(feature = "seacast")]
+pub use handler::SeacastTuning;
 pub use partial::{
     ColumnGroupKey, ColumnIngress, PartialFrame, PartialInbound, PartialMetadataReceived,
     PartsMetadata,

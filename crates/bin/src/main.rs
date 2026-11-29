@@ -6,7 +6,7 @@ use std::{
     path::Path,
     sync::Arc,
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use clap::Parser;
@@ -361,15 +361,24 @@ fn main() -> Result<(), Box<dyn Error>> {
     gossip_handler.set_seacast_aggregates(config.seacast_aggregates());
     #[cfg(feature = "seacast")]
     {
+        // The exporter looks for new counter files once an epoch: make this
+        // one before it first looks.
+        if let Err(error) = silver_gossip::SeacastCounters::init() {
+            silver_log::warn!(%error, "seacast counters");
+        }
         let s = config.seacast;
-        gossip_handler.set_seacast_tuning(
-            s.eager,
-            s.r,
-            s.r_fast,
-            s.slow_offer_pct,
-            s.slow_ask_pct,
-            s.offer_peers,
-        );
+        gossip_handler.set_seacast_tuning(silver_gossip::SeacastTuning {
+            eager: s.eager,
+            r: s.r,
+            r_fast: s.r_fast,
+            slow_push_pct: s.slow_push_pct,
+            slow_offer_pct: s.slow_offer_pct,
+            slow_ask_pct: s.slow_ask_pct,
+            offer_peers: s.offer_peers,
+            pull_only: s.pull_only,
+            link_slow_for: Duration::from_millis(s.link_slow_ms),
+            uplink_bps: f64::from(s.uplink_mbps) * 1e6,
+        });
     }
 
     let mut control_tile = Controller::new(

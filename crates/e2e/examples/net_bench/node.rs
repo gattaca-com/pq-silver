@@ -75,6 +75,7 @@ impl Node {
             cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 12),
             partial_columns: false,
             reader,
+            waggle: Default::default(),
         };
 
         let discovery_addr = SocketAddr::new(listen.ip(), listen.port() + 1);

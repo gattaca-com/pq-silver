@@ -1072,6 +1072,9 @@ impl Tile<SilverSpine> for Controller {
                 GossipHandlerEvent::SendGossip(gossip_msg_out) => {
                     adapter.produce(P2pSend::Gossip(gossip_msg_out))
                 }
+                GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, traffic } => {
+                    adapter.produce(P2pSend::Waggle { peer_id, topic, tcache, traffic })
+                }
             }
         }
         if let (Some(exchange), Some(ingress)) = (&mut self.partial_exchange, &self.cell_ingress) {

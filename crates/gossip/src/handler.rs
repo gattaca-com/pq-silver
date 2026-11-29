@@ -402,8 +402,6 @@ impl GossipHandler {
                 }
             }
             PeerControl::P2pGossipGraft { p2p: _, p2p_connection, topic, digest } => {
-                #[cfg(feature = "seacast")]
-                self.seacast_mesh(p2p_connection, topic, digest, true);
                 let wire = topic.to_wire(&hex::encode(digest));
                 if let Ok(tcache) =
                     control::copy_grafts_to_protobuf_output(&mut self.mcache_publish, &[&wire])
@@ -423,8 +421,6 @@ impl GossipHandler {
                 digest,
                 backoff_seconds,
             } => {
-                #[cfg(feature = "seacast")]
-                self.seacast_mesh(p2p_connection, topic, digest, false);
                 let wire = topic.to_wire(&hex::encode(digest));
                 if let Ok(tcache) = control::copy_prunes_to_protobuf_output(
                     &mut self.mcache_publish,
@@ -489,6 +485,12 @@ impl GossipHandler {
             silver_log::trace!(?stream_id, len = buffer.len(), "gossip protobuf recv");
 
             buffer = &buffer[size_of::<P2pStreamId>()..];
+            // A Waggle stream's frame is one `ObjectPieces`, SEACAST's.
+            if stream_id.protocol().is_waggle() {
+                #[cfg(feature = "seacast")]
+                self.seacast_waggle(stream_id.peer(), stream_id.topic(), buffer, now, emit);
+                return;
+            }
             // Published payloads count toward their topic, IHAVE and IWANT
             // entries toward their own; the rest of the frame is control.
             let mut counted = 0;
@@ -523,8 +525,6 @@ impl GossipHandler {
                         partial_messages,
                     }));
                 }
-                #[cfg(feature = "seacast")]
-                self.seacast_rpc(stream_id.peer(), &gossip_proto, now, emit);
                 handle_subscriptions(stream_id, gossip_proto.subscriptions, &self.domains, emit);
 
                 if let Some(partial) = gossip_proto.partial.as_option() &&
@@ -943,7 +943,8 @@ mod tests {
             GossipHandlerEvent::NewGossip(message) => message,
             GossipHandlerEvent::PartialMetadata(_) |
             GossipHandlerEvent::PeerEvent(_) |
-            GossipHandlerEvent::SendGossip(_) => {
+            GossipHandlerEvent::SendGossip(_) |
+            GossipHandlerEvent::SendWaggle { .. } => {
                 panic!("unexpected local injection event")
             }
         };
@@ -967,7 +968,8 @@ mod tests {
             GossipHandlerEvent::NewGossip(message) => message,
             GossipHandlerEvent::PartialMetadata(_) |
             GossipHandlerEvent::PeerEvent(_) |
-            GossipHandlerEvent::SendGossip(_) => {
+            GossipHandlerEvent::SendGossip(_) |
+            GossipHandlerEvent::SendWaggle { .. } => {
                 panic!("unexpected duplicate local injection event")
             }
         };

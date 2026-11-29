@@ -288,6 +288,7 @@ impl PublisherStack {
             cluster_inbound_producer: cluster_in_producer,
             partial_columns: false,
             reader: TCacheReader::new(network_tcaches),
+            waggle: Default::default(),
         };
 
         let discovery = DiscV5::new(
@@ -430,6 +431,7 @@ impl EchoStack {
             cluster_inbound_producer: cluster_in_producer,
             partial_columns: false,
             reader: TCacheReader::new(network_tcaches),
+            waggle: Default::default(),
         };
 
         let discovery = DiscV5::new(

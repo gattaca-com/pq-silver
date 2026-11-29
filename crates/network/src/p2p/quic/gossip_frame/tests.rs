@@ -77,6 +77,7 @@ impl Harness {
             reader: TCacheReader::new(TCacheTable::from_iter(
                 [&gossip, &columns, &rpc_out, &control_rpc, &cluster].map(|p| p.cache_ref()),
             )),
+            waggle: Default::default(),
         });
         context.open_tcaches().unwrap();
         Self {

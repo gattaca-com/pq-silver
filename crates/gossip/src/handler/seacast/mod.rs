@@ -25,15 +25,17 @@ use seacast_codec::{
     ChunkBytes, SnappyBlockCompressor, VecBufferPool, build_group, group_id, leaf_hash,
 };
 use seacast_core::{
-    BoundedDeferredStore, ChunkId, ChunkMsg, DispatchOutcome, GroupId, NodeConfig, NodeId, PeerId,
-    PenaltyReason, PreallocVec, Rpc, RuntimeEnv, SeacastNode, Shape, SourceOffers, SplitMix64,
-    TimerEvent, TypeCodec, TypeId, ValidationResult,
+    Ask, BoundedDeferredStore, ChunkId, ChunkMsg, DispatchOutcome, GroupId, NodeConfig, NodeId,
+    PeerId, PenaltyReason, PreallocVec, QueueEntry, Rpc, RuntimeEnv, SeacastNode, Shape,
+    SourceOffers, SplitMix64, TimerEvent, TypeCodec, TypeId, ValidationResult, Want,
 };
 use seacast_gossipsub::{
     CONTEXT_BYTES, Inbound, Layout, MAX_CHUNK_BYTES, MESSAGE_ID_BYTES, PayloadCatalog,
     PayloadCodec, TopicCatalogs, chunk_id_on, is_seacast, read_holding, read_offer, read_want,
     split_attached, topic_group, topic_join, write_entry,
 };
+#[cfg(feature = "seacast-pull-only")]
+use seacast_gossipsub::{RpcOut, mode_string, read_mode};
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
     Nanos, NewGossipMsg, PeerEvent, SszCache, TCacheId, TCacheProducer, msg_id_valid_snappy,
@@ -50,7 +52,10 @@ use self::{
     wire::{Out, Scratch},
 };
 use super::GossipHandler;
-use crate::{GossipHandlerEvent, generated::RPCView, message::copy_compressed_to_protobuf_output};
+use crate::{
+    GossipHandlerEvent, SeacastCounters, generated::RPCView,
+    message::copy_compressed_to_protobuf_output,
+};
 
 /// A kind of body that travels as chunks.
 struct Kind {
@@ -226,26 +231,50 @@ pub(super) struct Seacast {
     /// The connections, for the node made after them.
     peers: FxHashMap<usize, NodeId>,
     core: Option<Box<Core>>,
-    /// An envelope sent as chunks is not sent whole, and one decoded from
-    /// chunks is not forwarded whole. An aggregate goes both ways.
+    /// A body sent as chunks is not sent whole, and one decoded from chunks
+    /// is not forwarded whole: an envelope and an aggregate alike.
     payload_only: bool,
     /// The whole topic of each kind is not subscribed.
     segments_only: bool,
     /// Off: aggregates travel whole only, and their segment topic is unused.
     aggregates: bool,
-    tuning: Tuning,
+    tuning: SeacastTuning,
 }
 
 /// The node's push degrees and its bounds on slow links, from the host's
-/// config.
-#[derive(Clone, Copy)]
-struct Tuning {
-    eager: bool,
-    r: usize,
-    r_fast: usize,
-    slow_offer_pct: u8,
-    slow_ask_pct: u8,
-    offer_peers: usize,
+/// config. Read when the node is made.
+#[derive(Clone, Copy, Debug)]
+pub struct SeacastTuning {
+    pub eager: bool,
+    pub r: usize,
+    pub r_fast: usize,
+    pub slow_push_pct: u8,
+    pub slow_offer_pct: u8,
+    pub slow_ask_pct: u8,
+    pub offer_peers: usize,
+    pub pull_only: bool,
+    /// A link is slow from its gossip falling behind until it has caught up
+    /// and this long has passed since it last fell behind.
+    pub link_slow_for: Duration,
+    /// The node's uplink, in bits per second (`NodeConfig::uplink_bps`).
+    pub uplink_bps: f64,
+}
+
+impl Default for SeacastTuning {
+    fn default() -> Self {
+        Self {
+            eager: true,
+            r: 2,
+            r_fast: 6,
+            slow_push_pct: 100,
+            slow_offer_pct: 50,
+            slow_ask_pct: 50,
+            offer_peers: usize::MAX,
+            pull_only: false,
+            link_slow_for: Duration::from_secs(12),
+            uplink_bps: 50e6,
+        }
+    }
 }
 
 impl Seacast {
@@ -262,14 +291,7 @@ impl Default for Seacast {
             payload_only: true,
             segments_only: true,
             aggregates: true,
-            tuning: Tuning {
-                eager: true,
-                r: 2,
-                r_fast: 6,
-                slow_offer_pct: 50,
-                slow_ask_pct: 50,
-                offer_peers: usize::MAX,
-            },
+            tuning: SeacastTuning::default(),
         }
     }
 }
@@ -301,20 +323,47 @@ struct Core {
     out: Scratch,
     rebuilt: PreallocVec<ChunkMsg<Buf>>,
     unwanted: Vec<ChunkId>,
-    /// The peers whose links are slow, each until when: the network tile
-    /// told that the gossip to it was behind.
-    slow: Vec<(usize, Instant)>,
+    /// The asks written, by peer, group key and index, with the slot they
+    /// were written in: a chunk from that peer answers one, for the counters.
+    asked: FxHashMap<(usize, [u8; 32], u32), u64>,
+    /// The peers whose links are slow: when the network tile last told that
+    /// the gossip to it fell behind, and until when once it caught up (`None`
+    /// while behind).
+    slow: Vec<(usize, Instant, Option<Instant>)>,
+    link_slow_for: Duration,
+    /// The node takes only what it asks for, and tells each peer that joins
+    /// one of its topics.
+    #[cfg(feature = "seacast-pull-only")]
+    pull_only: bool,
+    /// The peers owed our mode entry, each on the topics it joined.
+    #[cfg(feature = "seacast-pull-only")]
+    mode_owed: Vec<usize>,
 }
-
-/// A link is slow from when its peer falls behind until this long passes
-/// with it neither behind nor catching up.
-const LINK_SLOW_FOR: Duration = Duration::from_secs(24);
 
 /// The group key in a message id, or in an offer, holding or ask string.
 fn entry_key(entry: &[u8]) -> Option<&[u8; 32]> {
     match entry.len() {
         MESSAGE_ID_BYTES => entry.first_chunk(),
         _ => entry.get(5..).and_then(|rest| rest.first_chunk()),
+    }
+}
+
+/// Counts what leaves in `entry`: its chunk, pushed or asked for, and the
+/// indices its offers and asks name.
+fn count_sent(entry: &QueueEntry<Buf>) {
+    if entry.chunk.is_some() {
+        match entry.solicited {
+            true => SeacastCounters::ChunksAnswered.inc(),
+            false => SeacastCounters::ChunksPushed.inc(),
+        }
+    }
+    let offered: u32 = entry.haves.iter().filter(|h| h.offer).map(|h| h.bits.popcount()).sum();
+    if offered > 0 {
+        SeacastCounters::OfferIndicesSent.add(offered as u64);
+    }
+    let asked: u32 = entry.wants.iter().map(|w| w.bits.popcount()).sum();
+    if asked > 0 {
+        SeacastCounters::AskIndicesSent.add(asked as u64);
     }
 }
 
@@ -327,13 +376,22 @@ fn node_id(peer: &silver_common::PeerId) -> NodeId {
 }
 
 impl Core {
-    fn new(kinds: &'static [Kind], domain: GossipDomain, tuning: Tuning, now: Instant) -> Self {
+    fn new(
+        kinds: &'static [Kind],
+        domain: GossipDomain,
+        tuning: SeacastTuning,
+        now: Instant,
+    ) -> Self {
         let mut config = NodeConfig {
             r: tuning.r,
             r_fast: tuning.r_fast,
+            slow_push_pct: tuning.slow_push_pct,
             slow_offer_pct: tuning.slow_offer_pct,
             slow_ask_pct: tuning.slow_ask_pct,
             offer_peers: tuning.offer_peers,
+            uplink_bps: tuning.uplink_bps,
+            #[cfg(feature = "seacast-pull-only")]
+            pull_only: tuning.pull_only,
             ..NodeConfig::default()
         };
         config.capacities.max_peers = MAX_PEERS;
@@ -370,7 +428,8 @@ impl Core {
                 object_type,
             };
             let mut host = Host::new(MAX_PEERS, kind.groups_per_slot);
-            host.any_group = !tuning.eager;
+            host.any_group =
+                !tuning.eager || cfg!(feature = "seacast-pull-only") && tuning.pull_only;
             let mut catalog = PayloadCatalog::of(object_type, host, codec, domain.digest());
             // Off: no chunk is pushed, at publish, forward or rebuild; every
             // one is offered.
@@ -393,23 +452,33 @@ impl Core {
             out: Scratch::default(),
             rebuilt: PreallocVec::with_capacity(MAX_N),
             unwanted: Vec::with_capacity(64),
+            asked: FxHashMap::with_capacity_and_hasher(4096, Default::default()),
             slow: Vec::with_capacity(MAX_PEERS),
+            link_slow_for: tuning.link_slow_for,
+            #[cfg(feature = "seacast-pull-only")]
+            pull_only: tuning.pull_only,
+            #[cfg(feature = "seacast-pull-only")]
+            mode_owed: Vec::with_capacity(MAX_PEERS),
         }
     }
 
-    /// The gossip to `peer` fell behind, or caught up: its link is slow for a
-    /// while from now.
-    fn backlog(&mut self, peer: usize, now: Instant) {
+    /// The gossip to `peer` fell behind (`high`) or caught up. Slow from
+    /// falling behind until caught up and `link_slow_for` past the last fall:
+    /// a slot's bursts that keep falling behind keep the link slow.
+    fn backlog(&mut self, peer: usize, high: bool, now: Instant) {
         if peer >= MAX_PEERS {
             return;
         }
-        let until = now + LINK_SLOW_FOR;
-        match self.slow.iter_mut().find(|(slow, _)| *slow == peer) {
-            Some(entry) => entry.1 = until,
-            None => {
-                self.slow.push((peer, until));
+        let entry = self.slow.iter_mut().find(|(slow, ..)| *slow == peer);
+        match (entry, high) {
+            (Some(entry), true) => (entry.1, entry.2) = (now, None),
+            (Some(entry), false) => entry.2 = Some(now.max(entry.1 + self.link_slow_for)),
+            (None, true) => {
+                self.slow.push((peer, now, None));
                 self.node.set_link_slow(peer as PeerId, true);
             }
+            // Caught up from a fall before the peer's link was known.
+            (None, false) => {}
         }
     }
 
@@ -425,7 +494,8 @@ impl Core {
     fn disconnect(&mut self, peer: usize) {
         if peer < MAX_PEERS {
             self.node.disconnect_peer(peer as PeerId, &mut self.env, &mut self.deferred);
-            self.slow.retain(|&(slow, _)| slow != peer);
+            self.slow.retain(|&(slow, ..)| slow != peer);
+            self.asked.retain(|&(asked, ..), _| asked != peer);
             for topic in &mut self.topics {
                 (topic.meshed[peer], topic.joined[peer]) = (false, false);
             }
@@ -561,6 +631,10 @@ impl Core {
             match subscription.subscribe {
                 Some(true) => {
                     self.topics[t].joined[peer] = true;
+                    #[cfg(feature = "seacast-pull-only")]
+                    if self.pull_only && !self.mode_owed.contains(&peer) {
+                        self.mode_owed.push(peer);
+                    }
                     let join = topic_join(TypeId(t as u8), self.domain.digest());
                     frame.join(join, &mut self.part(id));
                 }
@@ -590,6 +664,10 @@ impl Core {
                 let Some(snappy) = message.data &&
                 let Some(chunk) = self.read_chunk(peer, t, snappy)
             {
+                SeacastCounters::ChunksReceived.inc();
+                if self.asked.remove(&(peer, chunk.group.key, chunk.index)).is_some() {
+                    SeacastCounters::ChunksReceivedAsked.inc();
+                }
                 frame.chunk(chunk, &mut self.part(id));
             }
         }
@@ -600,7 +678,20 @@ impl Core {
                     continue;
                 };
                 for entry in &ihave.message_ids {
+                    #[cfg(feature = "seacast-pull-only")]
+                    if let Some(pull_only) = read_mode(entry) {
+                        self.node.set_peer_pull_only(id, pull_only);
+                        // Its groups come as offers only: they may be asked
+                        // for before a chunk admits them.
+                        if pull_only {
+                            for of in &mut self.catalog.types {
+                                of.host.any_group = true;
+                            }
+                        }
+                        continue;
+                    }
                     if let Some(mut offer) = read_offer(entry) {
+                        SeacastCounters::OfferIndicesReceived.add(offer.bits.popcount() as u64);
                         offer.group.type_id = TypeId(t as u8);
                         frame.offer(offer, &mut self.part(id));
                     }
@@ -613,7 +704,19 @@ impl Core {
                     if let Some(t) = self.holds(entry) &&
                         let Some(mut want) = read_want(entry, route_hops)
                     {
+                        SeacastCounters::AskIndicesReceived.add(want.bits.popcount() as u64);
                         want.group.type_id = t;
+                        if !want.probe {
+                            let in_rpc = |g: &GroupId, i: u32| {
+                                control.idontwant.iter().any(|d| {
+                                    d.message_ids
+                                        .iter()
+                                        .filter_map(|e| read_holding(e))
+                                        .any(|h| h.group.key == g.key && h.bits.has(i))
+                                })
+                            };
+                            self.log_claimed_asks(peer, id, &want, in_rpc);
+                        }
                         frame.want(want, &mut self.part(id));
                     }
                 }
@@ -642,6 +745,42 @@ impl Core {
             self.node.note_unwanted(id, chunk);
         }
         self.decode();
+    }
+
+    /// Logs each index of `want` that the asker's own holding names: on record
+    /// from an earlier RPC (`before`), or in this RPC (`same`), whose holdings
+    /// the core applies before its asks. Either is penalised by the core.
+    fn log_claimed_asks(
+        &self,
+        peer: usize,
+        id: PeerId,
+        want: &Want,
+        in_rpc: impl Fn(&GroupId, u32) -> bool,
+    ) {
+        let record = self.node.pairs.peer_has(&(id, want.group));
+        for i in want.bits.iter() {
+            let before = record.is_some_and(|e| e.has(i));
+            let same = in_rpc(&want.group, i);
+            if !before && !same {
+                continue;
+            }
+            let key = u64::from_be_bytes(want.group.key[..8].try_into().unwrap_or_default());
+            silver_log::info!(
+                peer,
+                t = want.group.type_id.0,
+                group = %format_args!("{key:016x}"),
+                index = i,
+                before,
+                same,
+                held = self.node.held(Ask::new(want.group, i)),
+                claim_all = record.is_some_and(|e| e.claim_all),
+                complete = record.is_some_and(|e| e.complete),
+                ttl = record.map_or(0, |e| e.ttl),
+                standing = want.standing,
+                hops = want.hops,
+                "seacast ask for claimed chunk"
+            );
+        }
     }
 
     /// The type of the group an IWANT or IDONTWANT entry names: the topic
@@ -700,8 +839,8 @@ impl Core {
     fn timers(&mut self, now: Instant) {
         self.env.now = now.duration_since(self.start).as_secs_f64();
         let node = &mut self.node;
-        self.slow.retain(|&(peer, until)| {
-            let slow = now < until;
+        self.slow.retain(|&(peer, _, until)| {
+            let slow = until.is_none_or(|until| now < until);
             if !slow {
                 node.set_link_slow(peer as PeerId, false);
             }
@@ -726,6 +865,7 @@ impl Core {
     }
 
     fn clock(&mut self, wall_slot: u64, slot_start: Instant, slot: Duration) {
+        self.asked.retain(|_, at| *at + 2 >= wall_slot);
         let slot_start = match slot_start.checked_duration_since(self.start) {
             Some(since) => since.as_secs_f64(),
             None => -self.start.duration_since(slot_start).as_secs_f64(),
@@ -820,17 +960,8 @@ impl GossipHandler {
     }
 
     /// Read when the node is made: a later call changes nothing.
-    pub fn set_seacast_tuning(
-        &mut self,
-        eager: bool,
-        r: usize,
-        r_fast: usize,
-        slow_offer_pct: u8,
-        slow_ask_pct: u8,
-        offer_peers: usize,
-    ) {
-        self.seacast.tuning =
-            Tuning { eager, r, r_fast, slow_offer_pct, slow_ask_pct, offer_peers };
+    pub fn set_seacast_tuning(&mut self, tuning: SeacastTuning) {
+        self.seacast.tuning = tuning;
     }
 
     /// Whether `topic` is left unsubscribed: the segment topic of a kind that
@@ -909,7 +1040,7 @@ impl GossipHandler {
     /// Publishes a local body as chunks. `true`: they go out and the body
     /// is not to be sent whole.
     pub(super) fn seacast_publish(&mut self, topic: GossipTopic, ssz: &[u8]) -> bool {
-        let only = self.seacast.payload_only && topic == KINDS[PAYLOADS].whole;
+        let only = self.seacast.payload_only && KINDS.iter().any(|kind| kind.whole == topic);
         let published = self.seacast_core(Instant::now()).is_some_and(|core| {
             let t = core.topics.iter().position(|of| of.kind.whole == topic);
             t.is_some_and(|t| core.publish(t, ssz))
@@ -927,9 +1058,9 @@ impl GossipHandler {
                     core.connect(p2p_peer_id, id);
                 }
             }
-            PeerEvent::P2pGossipBacklog { p2p_peer, .. } => {
+            PeerEvent::P2pGossipBacklog { p2p_peer, high, .. } => {
                 if let Some(core) = self.seacast.core.as_deref_mut() {
-                    core.backlog(p2p_peer, Instant::now());
+                    core.backlog(p2p_peer, high, Instant::now());
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => {
@@ -962,6 +1093,26 @@ impl GossipHandler {
         let Some(core) = self.seacast.core.as_deref_mut() else {
             return;
         };
+        // Our mode, on each topic the peer joined.
+        #[cfg(feature = "seacast-pull-only")]
+        for peer in std::mem::take(&mut core.mode_owed) {
+            let mut out = Out {
+                peer,
+                topics: &core.topics,
+                types: &mut core.catalog.types,
+                producer: &mut self.mcache_publish,
+                reader: &mut self.reader,
+                scratch: &mut core.out,
+                emit: &mut *emit,
+            };
+            let entry = mode_string(true);
+            for (t, topic) in core.topics.iter().enumerate() {
+                if topic.joined[peer] {
+                    out.ihave(TypeId(t as u8), &entry);
+                }
+            }
+            out.flush();
+        }
         let mut budget = WRITE_BUDGET;
         let mut peers = std::mem::take(&mut core.env.to_write);
         peers.retain(|&peer| {
@@ -983,6 +1134,13 @@ impl GossipHandler {
                 match core.node.next_to_send(peer, &mut core.env, &core.catalog) {
                     DispatchOutcome::Send(entry) => {
                         budget -= 1;
+                        count_sent(&entry);
+                        let slot = core.catalog.types[0].host.wall_slot;
+                        for want in entry.wants.iter() {
+                            for index in want.bits.iter() {
+                                core.asked.insert((peer as usize, want.group.key, index), slot);
+                            }
+                        }
                         write_entry(&entry, &mut out!());
                     }
                     DispatchOutcome::Wait | DispatchOutcome::Empty => done = true,
@@ -1004,6 +1162,7 @@ impl GossipHandler {
                     emit: &mut *emit,
                 };
                 out.chunk(t, &chunk);
+                SeacastCounters::ChunksDeferredSent.inc();
             }
         }
         // Peers woken by the writes above come after those left over.
@@ -1011,7 +1170,12 @@ impl GossipHandler {
         core.env.to_write = peers;
 
         for (peer, reason) in core.env.penalties.drain(..) {
-            silver_log::debug!(peer, ?reason, "seacast penalty");
+            silver_log::info!(peer, ?reason, "seacast penalty");
+            // An ask overtaken by the asker's own holding: logged at receipt,
+            // not scored, as Prysm's binding does.
+            if reason == PenaltyReason::AskedForClaimedChunk {
+                continue;
+            }
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidControl {
                 p2p_peer: peer as usize,
             }));
@@ -1118,7 +1282,7 @@ impl GossipHandler {
         if !self.dedup_cache.insert(fast, msg_hash) {
             return Ok(false);
         }
-        let protobuf = match self.seacast.payload_only && kind == PAYLOADS {
+        let protobuf = match self.seacast.payload_only {
             true => None,
             false => {
                 copy_compressed_to_protobuf_output(&mut self.mcache_publish, compressed, &wire).ok()

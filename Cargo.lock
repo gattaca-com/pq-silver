@@ -6377,7 +6377,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "seacast-codec"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=ed7aad737640905121d19da8af911bca67356ea9#ed7aad737640905121d19da8af911bca67356ea9"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58#8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58"
 dependencies = [
  "seacast-core",
 ]
@@ -6385,7 +6385,7 @@ dependencies = [
 [[package]]
 name = "seacast-core"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=ed7aad737640905121d19da8af911bca67356ea9#ed7aad737640905121d19da8af911bca67356ea9"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58#8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58"
 dependencies = [
  "fxhash",
 ]
@@ -6393,7 +6393,7 @@ dependencies = [
 [[package]]
 name = "seacast-gossipsub"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=ed7aad737640905121d19da8af911bca67356ea9#ed7aad737640905121d19da8af911bca67356ea9"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58#8bfb7ce6454b3a793d6ddaf672e4017d6dca0e58"
 dependencies = [
  "seacast-codec",
  "seacast-core",
@@ -7284,6 +7284,7 @@ dependencies = [
  "silver_columns",
  "silver_common",
  "silver_control",
+ "silver_gossip",
  "silver_network",
  "silver_peer",
  "silver_storage",

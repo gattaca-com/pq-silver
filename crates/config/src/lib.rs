@@ -171,7 +171,8 @@ impl Default for SeacastConfig {
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
             pull_only: false,
-            link_slow_ms: 12_000,
+            // Two slots: a mark set in one slot's burst holds at the next.
+            link_slow_ms: 24_000,
             uplink_mbps: 50,
         }
     }

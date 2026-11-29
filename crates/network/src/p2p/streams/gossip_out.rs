@@ -26,6 +26,13 @@ pub(crate) enum GossipWriteState {
         written: usize,
         partial_columns: bool,
     },
+    /// Initial state on an outbound Waggle stream: its framed
+    /// `TopicSubscription`, written once, first.
+    Subscribing {
+        frame: [u8; super::gossip_in::TOPIC_FRAME_LEN],
+        len: u8,
+        written: u8,
+    },
     Idle,
     /// Writing length-prefixed frame.
     Writing {
@@ -33,6 +40,23 @@ pub(crate) enum GossipWriteState {
         traffic: GossipTraffic,
     },
     WritingSegments(SegmentedWriter, GossipTraffic),
+}
+
+impl GossipWriteState {
+    /// The state of an outbound Waggle stream to `topic`'s id: the framed
+    /// `TopicSubscription` first.
+    pub(crate) fn subscribing(topic: &[u8]) -> Option<Self> {
+        let mut frame = [0u8; super::gossip_in::TOPIC_FRAME_LEN];
+        let field = 2 + topic.len();
+        if 1 + field > frame.len() {
+            return None;
+        }
+        frame[0] = field as u8;
+        frame[1] = 0x0a;
+        frame[2] = topic.len() as u8;
+        frame[3..3 + topic.len()].copy_from_slice(topic);
+        Some(Self::Subscribing { frame, len: (1 + field) as u8, written: 0 })
+    }
 }
 
 enum Spin {
@@ -74,6 +98,17 @@ impl GossipWriteState {
                     Ok(Spin::Next(Self::Idle))
                 } else {
                     Ok(Spin::Ok(Self::Announcing { written, partial_columns }))
+                }
+            }
+            Self::Subscribing { frame, len, mut written } => {
+                let n =
+                    io.write_to_stream(p2p_id.stream_id(), &frame[written as usize..len as usize])?;
+                GossipTrafficBytes::Sent.add(GossipTraffic::CONTROL, n);
+                written += n as u8;
+                if written == len {
+                    Ok(Spin::Next(Self::Idle))
+                } else {
+                    Ok(Spin::Ok(Self::Subscribing { frame, len, written }))
                 }
             }
             Self::Idle => match io.gossip_next() {

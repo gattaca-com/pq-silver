@@ -591,6 +591,34 @@ impl P2p {
         })
     }
 
+    /// A framed Waggle message to `peer_id`, on its stream for `topic`.
+    pub fn enqueue_waggle(
+        &mut self,
+        peer_id: PeerConnectionId,
+        topic: u8,
+        tcache: TCacheRead,
+        traffic: GossipTraffic,
+        context: &mut Context,
+        now: Instant,
+    ) -> SendResult {
+        self.peer_pass.touched = true; let result = match context.reader.acquire_strict_in::<routes::ControlGossip>(tcache).map(typed::Pin::into_inner) {
+            Some(acquired) => match peer_by_connection_mut(&mut self.peers, peer_id) {
+                Some(peer) => {
+                    peer.send_waggle(topic, acquired, traffic, &mut self.rpc_codec_pool, now)
+                }
+                None => SendResult::UnknownPeer,
+            },
+            None => SendResult::Dropped(None),
+        };
+        result.map_dropped(|dropped| {
+            let (tcache, traffic) = match dropped {
+                Some(quic::OutboundGossip::Contiguous(read, traffic)) => (read.to_read(), traffic),
+                _ => (tcache, traffic),
+            };
+            P2pSend::Waggle { peer_id, topic, tcache, traffic }
+        })
+    }
+
     pub fn enqueue_segmented_gossip(
         &mut self,
         peer_id: PeerConnectionId,

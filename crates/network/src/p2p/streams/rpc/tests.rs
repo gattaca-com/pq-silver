@@ -220,6 +220,7 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         evict_ingress: None,
         partial_columns: false,
         reader: typed::Reader::new(TCacheTable::from_iter([])),
+        waggle: Default::default(),
     };
     let now = Instant::now();
     let mut codec = RpcCodec::allocate();
@@ -265,6 +266,7 @@ fn column_response_chunks_land_in_their_own_ring() {
         chunk.extend_from_slice(&body);
 
         let mut context = Context {
+            waggle: Default::default(),
             gossip_producer: TCache::producer(TCacheId::NetworkIngress, 1 << 16),
             rpc_producer: TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
             rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, 1 << 16),

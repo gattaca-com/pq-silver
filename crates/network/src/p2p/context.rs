@@ -3,10 +3,45 @@ use silver_common::{
     PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheProducer,
     TProducer, routes,
     ssz_view::{DATA_COLUMN_SIDECAR_MAX, MAX_PAYLOAD_SIZE},
-    typed,
+    typed, MAX_WAGGLE_TOPIC, WAGGLE_TOPICS,
 };
 
 use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};
+
+/// The Waggle topic ids, by `WAGGLE_TOPICS` index: the fork digest, then the
+/// name. None is known until the fork digest is.
+#[derive(Debug, Clone, Copy)]
+pub struct WaggleTopics {
+    ids: [[u8; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()],
+    lens: [u8; WAGGLE_TOPICS.len()],
+}
+
+impl Default for WaggleTopics {
+    fn default() -> Self {
+        Self { ids: [[0; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()], lens: [0; WAGGLE_TOPICS.len()] }
+    }
+}
+
+impl WaggleTopics {
+    pub fn set_digest(&mut self, digest: [u8; 4]) {
+        for (t, name) in WAGGLE_TOPICS.iter().enumerate() {
+            let len = digest.len() + name.len();
+            self.ids[t][..4].copy_from_slice(&digest);
+            self.ids[t][4..len].copy_from_slice(name);
+            self.lens[t] = len as u8;
+        }
+    }
+
+    pub fn id(&self, topic: u8) -> Option<&[u8]> {
+        let t = topic as usize;
+        let len = *self.lens.get(t)? as usize;
+        (len > 0).then(|| &self.ids[t][..len])
+    }
+
+    pub fn find(&self, id: &[u8]) -> Option<u8> {
+        (0..WAGGLE_TOPICS.len() as u8).find(|&t| self.id(t) == Some(id))
+    }
+}
 
 pub struct Context {
     pub gossip_producer: TProducer,
@@ -23,6 +58,7 @@ pub struct Context {
     /// Opens the retained data-columns consumer for partial column sends.
     pub partial_columns: bool,
     pub reader: typed::Reader<routes::Network>,
+    pub waggle: WaggleTopics,
 }
 
 impl Context {
@@ -268,5 +304,25 @@ mod tests {
         nodes.disconnected(PeerConnectionId::new(10, 0));
         assert_eq!(nodes.connection_id(7), Some(PeerConnectionId::new(11, 0)));
         assert_eq!(nodes.connection_id(8), None);
+    }
+}
+
+#[cfg(test)]
+mod waggle_tests {
+    use super::*;
+
+    /// A topic id is the fork digest, then the name; none is known before
+    /// the digest.
+    #[test]
+    fn waggle_topic_ids() {
+        let mut topics = WaggleTopics::default();
+        assert_eq!(topics.id(0), None);
+        topics.set_digest([0xaa, 0xbb, 0xcc, 0xdd]);
+        let id = topics.id(1).unwrap();
+        assert_eq!(&id[..4], &[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert_eq!(&id[4..], WAGGLE_TOPICS[1]);
+        assert_eq!(topics.find(id), Some(1));
+        assert_eq!(topics.find(b"other"), None);
+        assert_eq!(topics.id(WAGGLE_TOPICS.len() as u8), None);
     }
 }

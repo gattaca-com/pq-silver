@@ -28,7 +28,42 @@ pub enum StreamProtocol {
     ExecutionPayloadEnvelopesByRange,
     ExecutionPayloadEnvelopesByRoot,
     Cluster,
+    /// Waggle (`/waggle/1.0`): a stream per topic and peer, opened with a
+    /// `TopicSubscription`. Carries SEACAST's chunk topics.
+    Waggle,
     Unset,
+}
+
+/// The object types on Waggle, each with a chunk topic and a control topic.
+pub const WAGGLE_TYPES: usize = 2;
+/// The Waggle topics, by index: each type's chunk topic, then each type's
+/// control topic, which carries its messages without pieces (the urgent lane,
+/// `seacast-bindings.md` §3). A topic id is the fork digest, then the name.
+/// The index travels on the stream id (`P2pStreamId::topic`).
+pub const WAGGLE_TOPICS: [&[u8]; 2 * WAGGLE_TYPES] = [
+    b"execution_payload_segment",
+    b"beacon_aggregate_and_proof_segment",
+    b"execution_payload_segment_control",
+    b"beacon_aggregate_and_proof_segment_control",
+];
+/// The topic of an inbound Waggle stream whose subscription is not read yet.
+pub const WAGGLE_NO_TOPIC: u8 = u8::MAX;
+/// The longest topic id: the fork digest and the longest name.
+pub const MAX_WAGGLE_TOPIC: usize = 4 + 42;
+
+/// The type of Waggle topic `topic`, and whether it is the type's control
+/// topic. `None`: not a topic.
+pub const fn waggle_type(topic: u8) -> Option<(usize, bool)> {
+    let t = topic as usize;
+    if t >= WAGGLE_TOPICS.len() {
+        return None;
+    }
+    Some((t % WAGGLE_TYPES, t >= WAGGLE_TYPES))
+}
+
+/// The control topic of type `t`.
+pub const fn waggle_control_topic(t: usize) -> u8 {
+    (WAGGLE_TYPES + t) as u8
 }
 
 pub const ALL_PROTOCOLS: &[StreamProtocol] = &[
@@ -47,6 +82,7 @@ pub const ALL_PROTOCOLS: &[StreamProtocol] = &[
     StreamProtocol::ExecutionPayloadEnvelopesByRange,
     StreamProtocol::ExecutionPayloadEnvelopesByRoot,
     StreamProtocol::Cluster,
+    StreamProtocol::Waggle,
 ];
 
 pub const RPC_PROTOCOLS: &[StreamProtocol] = &[
@@ -71,7 +107,14 @@ impl StreamProtocol {
     }
 
     pub const fn is_request_response(&self) -> bool {
-        !matches!(self, Self::GossipSub | Self::GossipSubV13 | Self::Identity | Self::Cluster)
+        !matches!(
+            self,
+            Self::GossipSub | Self::GossipSubV13 | Self::Identity | Self::Cluster | Self::Waggle
+        )
+    }
+
+    pub const fn is_waggle(&self) -> bool {
+        matches!(self, Self::Waggle)
     }
 
     pub const fn has_multipart_response(&self) -> bool {
@@ -90,9 +133,12 @@ impl StreamProtocol {
     /// mirror Lighthouse's default RPC limiter quotas.
     pub const fn inbound_rpc_quota(self) -> Option<RpcQuota> {
         match self {
-            Self::GossipSub | Self::GossipSubV13 | Self::Identity | Self::Cluster | Self::Unset => {
-                None
-            }
+            Self::GossipSub |
+            Self::GossipSubV13 |
+            Self::Identity |
+            Self::Cluster |
+            Self::Waggle |
+            Self::Unset => None,
             Self::StatusV1 | Self::StatusV2 => Some(RpcQuota::n_every(5, 15)),
             Self::Ping => Some(RpcQuota::n_every(2, 10)),
             Self::Goodbye => Some(RpcQuota::one_every(10)),
@@ -115,9 +161,12 @@ impl StreamProtocol {
     /// burst.
     pub const fn outbound_rpc_quota(self) -> Option<RpcQuota> {
         match self {
-            Self::GossipSub | Self::GossipSubV13 | Self::Identity | Self::Cluster | Self::Unset => {
-                None
-            }
+            Self::GossipSub |
+            Self::GossipSubV13 |
+            Self::Identity |
+            Self::Cluster |
+            Self::Waggle |
+            Self::Unset => None,
             Self::StatusV1 | Self::StatusV2 => Some(RpcQuota::n_every(5, 15)),
             Self::Ping => Some(RpcQuota::n_every(2, 10)),
             Self::Goodbye => Some(RpcQuota::one_every(10)),
@@ -174,6 +223,7 @@ impl StreamProtocol {
                 b"\x48/eth2/beacon_chain/req/execution_payload_envelopes_by_root/1/ssz_snappy\n"
             }
             StreamProtocol::Cluster => b"\x0f/cluster/2.0.0\n",
+            StreamProtocol::Waggle => b"\x0c/waggle/1.0\n",
         }
     }
 

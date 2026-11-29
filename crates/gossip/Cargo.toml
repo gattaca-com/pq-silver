@@ -17,6 +17,7 @@ snap.workspace = true
 seacast-core = { workspace = true, optional = true }
 seacast-codec = { workspace = true, optional = true }
 seacast-gossipsub = { workspace = true, optional = true }
+seacast-waggle = { workspace = true, optional = true }
 
 [features]
 # SEACAST chunked diffusion of the execution payload envelope (`src/seacast`).
@@ -24,6 +25,7 @@ seacast = [
   "dep:seacast-core",
   "dep:seacast-codec",
   "dep:seacast-gossipsub",
+  "dep:seacast-waggle",
   "silver_common/seacast",
 ]
 # Pull-only nodes and the mode entry that tells peers (seacast-rs `pull-only`).

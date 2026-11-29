@@ -1221,6 +1221,14 @@ pub enum P2pSend {
         protocol: StreamProtocol,
         application_id: u64,
     },
+    /// A framed Waggle message to `peer_id` on the stream of topic `topic`
+    /// (`WAGGLE_TOPICS`).
+    Waggle {
+        peer_id: PeerConnectionId,
+        topic: u8,
+        tcache: TCacheRead,
+        traffic: GossipTraffic,
+    },
 }
 
 impl P2pSend {
@@ -1231,6 +1239,7 @@ impl P2pSend {
             P2pSend::Identify(peer) => *peer,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.peer_id(),
             P2pSend::CancelRpc { peer, .. } => *peer,
+            P2pSend::Waggle { peer_id, .. } => *peer_id,
         }
     }
 
@@ -1240,6 +1249,7 @@ impl P2pSend {
             P2pSend::Identify(_) => StreamProtocol::Identity,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.protocol(),
             P2pSend::CancelRpc { protocol, .. } => *protocol,
+            P2pSend::Waggle { .. } => StreamProtocol::Waggle,
         }
     }
 }

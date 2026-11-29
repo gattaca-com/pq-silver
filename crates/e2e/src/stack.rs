@@ -301,6 +301,7 @@ impl PublisherStack {
             evict_ingress: None,
             partial_columns: false,
             reader: typed::Reader::new(network_tcaches),
+            waggle: Default::default(),
         };
 
         let discovery = DiscV5::new(
@@ -461,6 +462,7 @@ impl EchoStack {
             evict_ingress: None,
             partial_columns: false,
             reader: typed::Reader::new(network_tcaches),
+            waggle: Default::default(),
         };
 
         let discovery = DiscV5::new(

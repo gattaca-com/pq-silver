@@ -15,7 +15,7 @@ use quinn_proto::{
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, DEFAULT_GOSSIP_BACKLOG_HIGH_MS, DEFAULT_GOSSIP_BACKLOG_LOW_MS,
     GossipPayloadCopies, GossipTraffic, P2pConnectionStats, P2pStreamId, PeerConnectionId, PeerId,
-    RpcOffence, RpcSeverity, StreamProtocol, TRead,
+    RpcOffence, RpcSeverity, StreamProtocol, TRead, WAGGLE_TOPICS, WAGGLE_TYPES, waggle_type,
 };
 
 use crate::{
@@ -153,6 +153,9 @@ pub(crate) struct Peer {
     streams: FxHashMap<StreamId, Stream>,
     inbound_gossip: Option<StreamId>,
     outbound_gossip: Option<StreamId>,
+    /// Our Waggle stream per topic (`WAGGLE_TOPICS`). A peer's are not kept:
+    /// the connection's stream limit bounds them.
+    outbound_waggle: [Option<StreamId>; WAGGLE_TOPICS.len()],
     cluster_stream: Option<StreamId>,
     cluster_overwrites: u64,
     /// When the connection object was created (dial initiated / inbound
@@ -211,6 +214,7 @@ impl Peer {
             streams: FxHashMap::with_capacity_and_hasher(16, BuildHasherDefault::default()),
             inbound_gossip: None,
             outbound_gossip: None,
+            outbound_waggle: [None; WAGGLE_TOPICS.len()],
             cluster_stream: None,
             cluster_overwrites: 0,
             gossip_backlog: Backlog::new(backlog_marks),
@@ -280,12 +284,11 @@ impl Peer {
         }
     }
 
-    fn gossip_queue(&self) -> Option<&TrackedOutBuffer<OutboundGossip>> {
-        let stream = self.outbound_gossip.and_then(|id| self.streams.get(&id))?;
-        match &stream.out_buffer {
+    fn gossip_queues(&self) -> impl Iterator<Item = &TrackedOutBuffer<OutboundGossip>> {
+        self.outbound_gossip.iter().chain(self.outbound_waggle[..WAGGLE_TYPES].iter().flatten()).filter_map(|id| match &self.streams.get(id)?.out_buffer {
             OutboundBuffer::Gossip(queue) => Some(queue),
             _ => None,
-        }
+        })
     }
 
     /// Earliest instant the oldest queued gossip message reaches the backlog
@@ -294,7 +297,7 @@ impl Peer {
         if self.gossip_backlog.above.is_some() {
             return None;
         }
-        self.gossip_queue()?.oldest().map(|at| at + self.gossip_backlog.marks.high)
+        self.gossip_queues().filter_map(TrackedOutBuffer::oldest).min().map(|at| at + self.gossip_backlog.marks.high)
     }
 
     /// Quiesce after a full transmit+spin+transmit cycle: stay dirty while
@@ -332,6 +335,47 @@ impl Peer {
         self.queue_gossip(msg, now)
     }
 
+    /// A framed Waggle message on the stream for `topic`, opened with its
+    /// subscription if there is none.
+    pub(crate) fn send_waggle(
+        &mut self,
+        topic: u8,
+        msg: TRead,
+        traffic: GossipTraffic,
+        rpc_codec_pool: &mut RpcCodecPool,
+        now: Instant,
+    ) -> SendResult<OutboundGossip> {
+        if self.connection.is_closed() {
+            return SendResult::ConnectionClosing;
+        }
+        if self.check_outbound_delivery_timeout(now, rpc_codec_pool) {
+            return SendResult::ConnectionClosing;
+        }
+        let Some(slot) = self.outbound_waggle.get(topic as usize).copied() else {
+            return SendResult::StreamCreationError;
+        };
+        let stream_id = match slot {
+            Some(id) => id,
+            None => {
+                let Some(id) = self.open_stream(StreamProtocol::Waggle) else {
+                    return SendResult::StreamCreationError;
+                };
+                if let Some(stream) = self.streams.get_mut(&id) {
+                    stream.p2p_id.set_topic(topic);
+                }
+                // A control topic's frames go ahead of chunks queued on the
+                // connection.
+                if waggle_type(topic).is_some_and(|(_, control)| control) {
+                    let _ = self.connection.send_stream(id).set_priority(1);
+                }
+                self.outbound_waggle[topic as usize] = Some(id);
+                id
+            }
+        };
+        let msg = OutboundGossip::Contiguous(self.outbound_lease_wheel.leased(msg, now), traffic);
+        self.queue_on(stream_id, msg, now)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_segmented_gossip(
         &mut self,
@@ -360,14 +404,15 @@ impl Peer {
         self.queue_gossip(OutboundGossip::Segmented(acquired, traffic), now)
     }
 
-    /// Reports the gossip queue's crossings of its marks.
+    /// Reports the crossings of its marks by the gossip and Waggle chunk
+    /// queues: their bytes together, and the longest wait of any.
     fn watch_gossip_backlog<E: FnMut(crate::NetEvent)>(&mut self, now: Instant, on_event: &mut E) {
-        let (bytes, wait) = match self.gossip_queue() {
-            Some(queue) => {
-                (queue.bytes, queue.oldest().map(|at| now.saturating_duration_since(at)))
-            }
-            None => (0, None),
-        };
+        let mut bytes = 0;
+        let mut wait = None;
+        for queue in self.gossip_queues() {
+            bytes += queue.bytes;
+            wait = wait.max(queue.oldest().map(|at| now.saturating_duration_since(at)));
+        }
         let Some(crossing) = self.gossip_backlog.step(now, wait, bytes) else {
             return;
         };
@@ -399,6 +444,11 @@ impl Peer {
                 None => return SendResult::StreamCreationError,
             },
         };
+        self.queue_on(stream_id, msg, now)
+    }
+
+    fn queue_on(&mut self, stream_id: StreamId, msg: OutboundGossip, now: Instant) -> SendResult<OutboundGossip> {
+        self.dirty = true;
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let OutboundBuffer::Gossip(buffer) = &mut stream.out_buffer {
                 if GossipPayloadCopies::enabled() {
@@ -580,6 +630,7 @@ impl Peer {
         }
         self.inbound_gossip = None;
         self.outbound_gossip = None;
+        self.outbound_waggle = [None; WAGGLE_TOPICS.len()];
         self.cluster_stream = None;
     }
 
@@ -1015,12 +1066,17 @@ impl Peer {
                         return;
                     }
 
+                    let waggle = self.outbound_waggle.contains(&Some(id));
                     if let Some(out_id) = self.outbound_gossip &&
                         out_id == id
                     {
                         // peer has asked to stop receiving gossip
                         self.remove_stream(id, rpc_codec_pool);
                         self.outbound_gossip.take();
+                        on_event(NetEvent::StreamClosed { stream: p2p_id, application_id: None })
+                    } else if waggle {
+                        // the peer has unsubscribed from the topic
+                        self.remove_stream(id, rpc_codec_pool);
                         on_event(NetEvent::StreamClosed { stream: p2p_id, application_id: None })
                     } else if ended {
                         self.end_stream(id, now, rpc_codec_pool);
@@ -1065,6 +1121,11 @@ impl Peer {
         }
         if self.cluster_stream == Some(id) {
             self.cluster_stream = None;
+        }
+        for slot in &mut self.outbound_waggle {
+            if *slot == Some(id) {
+                *slot = None;
+            }
         }
         if let Some(mut stream) = self.streams.remove(&id) &&
             let Some(codec) = stream.rpc_codec.take()
@@ -1174,10 +1235,10 @@ fn id_from_connection(conn: &Connection) -> Option<PeerId> {
 
 fn out_buffer(id: &P2pStreamId, incoming: bool) -> OutboundBuffer {
     match id.protocol() {
-        StreamProtocol::GossipSub | StreamProtocol::GossipSubV13 if incoming => {
+        StreamProtocol::GossipSub | StreamProtocol::GossipSubV13 | StreamProtocol::Waggle if incoming => {
             OutboundBuffer::Gossip(TrackedOutBuffer::new(8))
         }
-        StreamProtocol::GossipSub | StreamProtocol::GossipSubV13 => {
+        StreamProtocol::GossipSub | StreamProtocol::GossipSubV13 | StreamProtocol::Waggle => {
             OutboundBuffer::Gossip(TrackedOutBuffer::new(8 * 1024))
         }
         StreamProtocol::Cluster => OutboundBuffer::Cluster(OutBuffer::new(128)),
@@ -1926,6 +1987,7 @@ mod tests {
                     evict_ingress: None,
                     partial_columns: false,
                     reader,
+                    waggle: Default::default(),
                 },
                 rpc_codec_pool: RpcCodecPool::default(),
                 gossip_in_consumer: gossip_in_c,
@@ -3954,7 +4016,7 @@ mod tests {
         // The low crossing fires on that same pass.
         let drain_at = expected_high + Duration::from_millis(20);
         let mut saw_low = false;
-        let queue_empty = |peer: &Peer| peer.gossip_queue().is_none_or(|q| q.oldest().is_none());
+        let queue_empty = |peer: &Peer| peer.gossip_queues().all(|q| q.oldest().is_none());
         for _ in 0..200 {
             let mut ccb = |e: NetEvent| {
                 if matches!(e, NetEvent::GossipBacklog { high: false, .. }) {

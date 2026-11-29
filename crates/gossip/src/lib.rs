@@ -25,7 +25,7 @@ pub use partial::{
     ColumnGroupKey, ColumnIngress, PartialFrame, PartialInbound, PartialMetadataReceived,
     PartsMetadata,
 };
-use silver_common::{GossipMsgOut, NewGossipMsg, PeerEvent};
+use silver_common::{GossipMsgOut, GossipTraffic, NewGossipMsg, PeerEvent, TCacheRead};
 
 /// Events emitted by the GossipHandler.
 #[allow(clippy::large_enum_variant)]
@@ -34,4 +34,12 @@ pub enum GossipHandlerEvent {
     PeerEvent(PeerEvent),
     NewGossip(NewGossipMsg),
     SendGossip(GossipMsgOut),
+    /// A framed Waggle message to a peer, on its stream for `topic`
+    /// (`WAGGLE_TOPICS`).
+    SendWaggle {
+        peer_id: silver_common::PeerConnectionId,
+        topic: u8,
+        tcache: TCacheRead,
+        traffic: GossipTraffic,
+    },
 }

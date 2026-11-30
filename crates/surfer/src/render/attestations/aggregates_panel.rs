@@ -9,7 +9,7 @@ use ratatui::{
 
 use super::{
     AttestationsPane, Focus, Item,
-    chart::{committee_color, dim, exact, fg},
+    chart::{committee_color, dim, exact, fg, sender_columns},
     panel::{Panel, Row, rule},
 };
 use crate::sources::pq::Aggregate;
@@ -30,7 +30,7 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
     let aggregates: Vec<&Aggregate> =
         shown.iter().map(|&index| &pane.data().aggregates[index]).collect();
     let committees: BTreeSet<u8> = aggregates.iter().map(|aggregate| aggregate.committee).collect();
-    let ours = aggregates.iter().filter(|aggregate| aggregate.local).count();
+    let ours = aggregates.iter().filter(|aggregate| aggregate.ours()).count();
     let filter = pane
         .committee_filter
         .map_or_else(|| "all committees".into(), |committee| format!("committee {committee}"));
@@ -75,14 +75,14 @@ fn row(pane: &AttestationsPane, index: usize) -> Row {
         }
         _ => Span::styled("—", dim()),
     };
-    let from = if aggregate.local { "ours".to_string() } else { aggregate.aggregator.to_string() };
+    let (position, from) = sender_columns(aggregate.sender);
     let line = Line::from(vec![
         Span::raw(format!("  {:<9}", exact(pane.rel(aggregate.received)))),
         Span::styled(
             format!("c{:<3}", aggregate.committee),
             fg(committee_color(aggregate.committee)),
         ),
-        Span::raw(format!("p{:<6}", aggregate.position)),
+        Span::raw(format!("{position:<7}")),
         Span::raw(format!("{from:<10}")),
         Span::raw(format!(
             "{:>10}",

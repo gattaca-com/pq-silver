@@ -174,6 +174,7 @@ impl PqAggregator {
             producers.produce(PqEvent::AggregateDuty {
                 slot: key.slot,
                 committee: key.committee_index as u16,
+                data: key.data_id(),
                 position: last_position as u8,
                 due: due.saturating_sub(ticker.slot_start(key.slot)),
             });
@@ -222,6 +223,7 @@ impl PqAggregator {
         producers.produce(PqEvent::Vote {
             slot: key.slot,
             committee: key.committee_index as u16,
+            data: key.data_id(),
             position: vote.committee_position as u16,
             committee_len: vote.committee_len as u16,
             validator: vote.validator,
@@ -408,15 +410,15 @@ impl PqAggregator {
     }
 
     /// Returns the next gate of a target that still has no proof.
-    fn take_best_aggregates(&mut self, now: Nanos) -> Option<Nanos> {
+    fn take_best_aggregates(&mut self, now: Nanos, producers: &mut Producers) -> Option<Nanos> {
         let mut after = None;
         while let Some(slot) = self.targets.next_bare_block_proof(after) {
             after = Some(slot);
             let planner = self.planner(now);
             let Some(best) = planner.best_aggregate(slot) else { continue };
-            let id = best.proof;
-            let group = best.group;
+            let (id, group, arrival) = (best.proof, best.group, best.arrival);
             self.targets.take_best_aggregate(slot, id, group, &mut self.proofs);
+            producers.produce(PqEvent::AggregateTaken { block_slot: slot, arrival });
         }
         self.planner(now).best_aggregate_gate()
     }
@@ -436,7 +438,7 @@ impl PqAggregator {
             self.notify(Trigger::Event);
         }
         let Some(trigger) = self.pending.take() else { return };
-        let gate = self.take_best_aggregates(now);
+        let gate = self.take_best_aggregates(now, producers);
         if !self.leanvm.is_idle() {
             self.arm(gate);
             return;
@@ -497,8 +499,7 @@ impl PqAggregator {
         let target = self.targets.aggregate_proofs().get(&key)?;
         self.stats.aggregate_proof_read(key.slot, target.due, target.last_position, ticker);
         let claims = target.proof.id.map_or(0, |id| self.proofs.claims(id).len()) as u32;
-        let pq_target = PqTarget::Aggregate { slot, committee: committee_index as u16 };
-        producers.produce(PqEvent::ProofRead { target: pq_target, claims });
+        producers.produce(PqEvent::ProofRead { target: key.pq_target(), claims });
         target.proof.aggregate(&self.proofs)
     }
 

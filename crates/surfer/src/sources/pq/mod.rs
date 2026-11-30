@@ -8,7 +8,7 @@ use flux::{
 use silver_common::{PqEvent, PqMergeVotes, SilverSpine};
 use silver_stages::SlotClock;
 
-pub use self::data::{Aggregate, JobOutcome, Member, PqData, TargetKey, TimeBase};
+pub use self::data::{Aggregate, JobOutcome, Member, PqData, Sender, TargetKey, TimeBase};
 
 mod data;
 

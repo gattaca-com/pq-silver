@@ -7,7 +7,7 @@ use super::{
     AttestationsPane,
     strip::{Axis, Guide, Strip},
 };
-use crate::sources::pq::{TargetKey, TimeBase};
+use crate::sources::pq::{Sender, TargetKey, TimeBase};
 
 /// Cycles past eight committees; the PQ mainnet preset allows sixteen.
 pub const COMMITTEE_COLOURS: u8 = 8;
@@ -53,10 +53,16 @@ pub fn committee_color(committee: u8) -> Color {
 
 pub fn target_name(key: TargetKey) -> String {
     match key {
-        TargetKey::Aggregate { committee, position } => {
-            format!("committee {committee}·p{position}")
-        }
-        TargetKey::Block { block_slot } => format!("block {block_slot}"),
+        TargetKey::Aggregate { committee, .. } => format!("committee {committee}"),
+        TargetKey::Block { block_slot } => format!("proposal {block_slot}"),
+    }
+}
+
+/// The position and aggregator columns of an aggregate row.
+pub fn sender_columns(sender: Sender) -> (String, String) {
+    match sender {
+        Sender::Ours => (String::new(), "ours".to_string()),
+        Sender::Peer { aggregator, position } => (format!("p{position}"), aggregator.to_string()),
     }
 }
 
@@ -198,7 +204,7 @@ pub fn aggregate_dots(pane: &AttestationsPane, axis: &Axis) -> Strip {
             continue;
         }
         let Some(col) = axis.col(pane.rel(aggregate.received)) else { continue };
-        let ch = match aggregate.local {
+        let ch = match aggregate.ours() {
             true => '◇',
             false if matches!(strip.get(col), Some('◆' | '◈')) => '◈',
             false => '◆',

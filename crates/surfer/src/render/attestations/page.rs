@@ -9,14 +9,14 @@ use super::{
     AttestationsPane, Item,
     chart::{
         self, BLOCK_JOB_COLOR, FAILED_COLOR, JOB_COLOR, PROVING_COLOR, REJECTED_COLOR,
-        committee_color, dim, exact, fg, swatch, target_name,
+        committee_color, dim, exact, fg, sender_columns, swatch, target_name,
     },
     strip::{Axis, Guide, Strip, aligned},
 };
-use crate::sources::pq::{JobOutcome, Member, TargetKey};
+use crate::sources::pq::{Aggregate, JobOutcome, Member, TargetKey};
 
-pub const LEFT: usize = 32;
-pub const RIGHT: usize = 20;
+pub const LEFT: usize = 37;
+pub const RIGHT: usize = 24;
 /// The labels plus a readable time axis, borders included.
 pub const MIN_WIDTH: u16 = (LEFT + RIGHT) as u16 + 62;
 
@@ -28,6 +28,84 @@ fn bold() -> Style {
     Style::default().add_modifier(Modifier::BOLD)
 }
 
+/// The marks the page drew, so its legends name only those.
+#[derive(Default)]
+struct Legend {
+    committees: Vec<Span<'static>>,
+    aggregate_received: bool,
+    ours: bool,
+    now: bool,
+    aggregate_proof: bool,
+    block_proof: bool,
+    proving: bool,
+    late: bool,
+    failed: bool,
+    requested: bool,
+    not_taken: bool,
+}
+
+impl Legend {
+    fn job(&mut self, color: Color) {
+        match color {
+            JOB_COLOR => self.aggregate_proof = true,
+            BLOCK_JOB_COLOR => self.block_proof = true,
+            PROVING_COLOR => self.proving = true,
+            FAILED_COLOR => self.late = true,
+            REJECTED_COLOR => self.failed = true,
+            _ => {}
+        }
+    }
+
+    fn aggregates(&mut self, strip: &Strip, width: usize) {
+        for col in 0..width {
+            match strip.get(col) {
+                Some('◆' | '◈') => self.aggregate_received = true,
+                Some('◇') => self.ours = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn votes_line(&self) -> Line<'static> {
+        let mut spans = self.committees.clone();
+        if self.aggregate_received {
+            spans.push(Span::raw("◆ aggregate received  "));
+        }
+        if self.ours {
+            spans.push(Span::raw("◇ ours  "));
+        }
+        if self.now {
+            spans.push(Span::styled(" │ ", fg(Color::Green)));
+            spans.push(Span::raw("now"));
+        }
+        Line::from(spans)
+    }
+
+    fn jobs_line(&self) -> Line<'static> {
+        let mut spans = vec![Span::raw("leanVM jobs: ")];
+        let swatches = [
+            (self.aggregate_proof, JOB_COLOR, "aggregate proof"),
+            (self.block_proof, BLOCK_JOB_COLOR, "proposal proof"),
+            (self.proving, PROVING_COLOR, "proving"),
+            (self.late, FAILED_COLOR, "late"),
+            (self.failed, REJECTED_COLOR, "failed"),
+        ];
+        for (_, color, label) in swatches.into_iter().filter(|&(drawn, ..)| drawn) {
+            spans.extend(swatch(color, label));
+        }
+        if self.requested {
+            spans.push(Span::styled("▼ ", READ_STYLE));
+            spans.push(Span::raw("requested   "));
+        }
+        // The summary bar reuses the job colours for the votes those jobs held.
+        if self.not_taken {
+            spans.push(Span::styled("░ ", dim()));
+            spans.push(Span::raw("votes not taken"));
+        }
+        Line::from(spans)
+    }
+}
+
 /// The whole tab as one scrolling document, every time row on one axis.
 pub struct Page<'a> {
     pane: &'a AttestationsPane,
@@ -35,6 +113,7 @@ pub struct Page<'a> {
     guides: Vec<Guide>,
     cursor: Option<f64>,
     lines: Vec<PageLine>,
+    legend: Legend,
 }
 
 impl<'a> Page<'a> {
@@ -50,10 +129,15 @@ impl<'a> Page<'a> {
             guides: chart::guides(pane),
             cursor: pane.cursor(),
             lines: Vec::new(),
+            legend: Legend::default(),
         };
-        page.votes();
+        page.legend.now = page.guides.iter().any(|guide| {
+            guide.label.as_deref() == Some("now") && page.axis.col(guide.ms).is_some()
+        });
+        let votes_legend_at = page.votes();
         page.blank();
         page.leanvm();
+        page.lines[votes_legend_at].0 = page.legend.votes_line();
         page.lines
     }
 
@@ -81,29 +165,29 @@ impl<'a> Page<'a> {
         if self.pane.expanded.contains(&item) { "▾ " } else { "▸ " }
     }
 
-    fn votes(&mut self) {
+    /// Returns the line its legend goes on, filled once every row has drawn.
+    fn votes(&mut self) -> usize {
         let pane = self.pane;
         let times = chart::vote_times(pane, pane.committee_filter);
         let per = format!("votes arriving per {:.0} ms", chart::bin_ms(&self.axis));
-        let mut legend = vec![Span::raw(format!("{per} by committee: "))];
+        let mut swatches = vec![Span::raw(format!("{per} by committee: "))];
         if let Some(only) = pane.committee_filter {
-            legend.extend(swatch(committee_color(only), &format!("c{only} only")));
+            swatches.extend(swatch(committee_color(only), &format!("c{only} only")));
         } else {
             let committees = pane.data().slot(pane.slot).committees.len() as u8;
             for committee in 0..committees.min(chart::COMMITTEE_COLOURS) {
-                legend.extend(swatch(committee_color(committee), &format!("c{committee}")));
+                swatches.extend(swatch(committee_color(committee), &format!("c{committee}")));
             }
             if committees > chart::COMMITTEE_COLOURS {
-                legend.push(Span::styled(
+                swatches.push(Span::styled(
                     format!("colours repeat from c{}   ", chart::COMMITTEE_COLOURS),
                     dim(),
                 ));
             }
         }
-        legend.push(Span::raw("◆ aggregate received  ◇ ours   "));
-        legend.push(Span::styled("│ ", fg(Color::Green)));
-        legend.push(Span::raw("now"));
-        self.push(Line::from(legend), None);
+        self.legend.committees = swatches;
+        let legend_at = self.lines.len();
+        self.blank();
         self.push(
             aligned(
                 vec![],
@@ -151,13 +235,11 @@ impl<'a> Page<'a> {
         } else {
             vec![Span::styled(format!("{} aggregates", aggregates.len()), bold())]
         };
-        self.timed(
-            vec![Span::styled("aggregates received", bold())],
-            chart::aggregate_dots(pane, &self.axis),
-            right,
-            None,
-        );
+        let dots = chart::aggregate_dots(pane, &self.axis);
+        self.legend.aggregates(&dots, self.axis.width);
+        self.timed(vec![Span::styled("aggregates received", bold())], dots, right, None);
         self.push(aligned(vec![], chart::ticks(&self.axis), vec![], LEFT, RIGHT), None);
+        legend_at
     }
 
     fn leanvm(&mut self) {
@@ -170,42 +252,40 @@ impl<'a> Page<'a> {
         let targets: Vec<usize> = (pane.data().targets.ids())
             .filter(|&target| {
                 let held = &pane.data().targets[target];
-                let own = held.slot == pane.slot && matches!(held.key, TargetKey::Aggregate { .. });
+                // A proposal is listed in its own slot too, though its proof
+                // was built in the slots before.
+                let own = match held.key {
+                    TargetKey::Aggregate { .. } => held.slot == pane.slot,
+                    TargetKey::Block { block_slot } => block_slot == pane.slot,
+                };
                 let worked = (held.jobs.iter()).map(|&job| &pane.data().jobs[job]).any(|job| {
                     pane.seen(job.sent) && job.sent < to && job.answered.min(pane.now) > from
                 });
                 own || worked || (pane.seen(held.read) && (from..to).contains(&held.read))
             })
             .collect();
-        let mut legend = vec![Span::raw("leanVM jobs: ")];
-        legend.extend(swatch(JOB_COLOR, "aggregate proof"));
-        legend.extend(swatch(BLOCK_JOB_COLOR, "block proof"));
-        legend.extend(swatch(PROVING_COLOR, "proving"));
-        legend.extend(swatch(FAILED_COLOR, "late"));
-        legend.extend(swatch(REJECTED_COLOR, "failed"));
-        legend.push(Span::styled("▼ ", READ_STYLE));
-        legend.push(Span::raw("requested   "));
-        legend.push(Span::styled("→ s+N ", dim()));
-        legend.push(Span::raw("requested in a later slot   "));
-        // The summary bar reuses the job colours for the votes those jobs held.
-        legend.push(Span::styled("░ ", dim()));
-        legend.push(Span::raw("votes not taken"));
-        self.push(Line::from(legend), None);
+        // Filled in once the rows below have drawn their marks.
+        let legend_at = self.lines.len();
+        self.blank();
 
+        // A block proof spans committees and slots, so it has no one total.
         let groups = [
-            ("votes → aggregate proof", "no aggregation duty in this slot"),
-            ("aggregates + votes → block proof", "no block proof worked on in this slot"),
+            (
+                "votes → aggregate proof",
+                "committee",
+                "in proof / committee",
+                "no aggregation duty in this slot",
+            ),
+            (
+                "aggregates + votes → proposal proof",
+                "proposal",
+                "in proof / slot +older",
+                "no proposal proof in this slot",
+            ),
         ];
-        for (block, (title, none)) in groups.into_iter().enumerate() {
+        for (block, (title, column, count, none)) in groups.into_iter().enumerate() {
             self.blank();
-            let header = Line::from(vec![
-                Span::styled(
-                    format!("{title:<width$}", width = LEFT + self.axis.width + 1),
-                    bold(),
-                ),
-                Span::styled("in proof / had", dim()),
-            ]);
-            self.push(header, None);
+            self.push(Line::styled(title, bold()), None);
             let group: Vec<usize> = (targets.iter().copied())
                 .filter(|&target| {
                     matches!(pane.data().targets[target].key, TargetKey::Block { .. }) ==
@@ -214,6 +294,11 @@ impl<'a> Page<'a> {
                 .collect();
             if group.is_empty() {
                 self.push(Line::styled(format!("  {none}"), dim()), None);
+            } else {
+                let name = vec![Span::styled(format!("  {column}"), dim())];
+                let left = columns(name, Span::styled("requested", dim()), None);
+                let right = vec![Span::styled(count, dim())];
+                self.push(aligned(left, Strip::new(self.axis.width), right, LEFT, RIGHT), None);
             }
             // Requested in this slot: what we gave. Then proofs this slot only
             // worked on, requested later.
@@ -228,6 +313,7 @@ impl<'a> Page<'a> {
         }
         self.work_lane(from, to);
         self.push(aligned(vec![], chart::ticks(&self.axis), vec![], LEFT, RIGHT), None);
+        self.lines[legend_at].0 = self.legend.jobs_line();
     }
 
     /// Every job the prover ran in the window, one bar each, coloured by
@@ -245,7 +331,7 @@ impl<'a> Page<'a> {
             busy += end.min(to).min(pane.now) - held.sent.max(from);
             let label = match pane.data().targets[held.target].key {
                 TargetKey::Aggregate { committee, .. } => format!("c{committee}"),
-                TargetKey::Block { block_slot } => format!("block {block_slot}"),
+                TargetKey::Block { block_slot } => format!("proposal {block_slot}"),
             };
             self.job_bar(&mut strip, job, label);
         }
@@ -289,37 +375,48 @@ impl<'a> Page<'a> {
         if !later {
             self.read_marker(&mut strip, held.read);
         }
-        let right = if later {
-            vec![Span::styled(format!("→ {}", slot_offset(pane, request_slot)), dim())]
+        let (requested, right) = if later {
+            (Span::styled(slot_offset(pane, request_slot), dim()), vec![])
+        } else if read {
+            (Span::styled(exact(pane.rel(held.read)), READ_STYLE), self.coverage(target, end, read))
         } else {
-            self.coverage(target, end, read)
+            (Span::raw(""), self.coverage(target, end, read))
         };
-        let left = vec![
+        let name = vec![
             Span::raw(self.arrow(item)),
-            Span::styled(format!("{:<16}", target_label(pane, target)), match held.key {
+            Span::styled(target_label(pane, target), match held.key {
                 _ if later => dim(),
                 TargetKey::Aggregate { committee, .. } => fg(committee_color(committee)),
                 TargetKey::Block { .. } => Style::default(),
             }),
-            if read && !later {
-                Span::styled(format!("▼ {}", exact(pane.rel(held.read))), READ_STYLE)
-            } else {
-                Span::raw("")
-            },
         ];
+        let left = columns(name, requested, None);
         self.timed(left, strip, right, Some(item));
 
-        if pane.expanded.contains(&item) {
+        if pane.expanded.contains(&item) && !jobs.is_empty() {
+            let header = columns(
+                vec![Span::styled("    proof", dim())],
+                Span::styled("start", dim()),
+                Some(Span::styled("time", dim())),
+            );
+            self.timed(header, Strip::new(self.axis.width), vec![], None);
             for job in jobs {
                 self.job_row(job);
             }
         }
     }
 
+    /// Proving time so far: a job runs alone on the prover from when it is
+    /// sent, so this is its cost, not a wait.
+    fn took(&self, job: usize) -> f64 {
+        let held = &self.pane.data().jobs[job];
+        held.answered.min(self.pane.now) - held.sent
+    }
+
     /// What became of the votes the target had by `end`: a bar split into in
     /// the proof, in a job that finished too late, and never taken, then the
     /// proof's count over what it had, over all the slots it takes from.
-    fn coverage(&self, target: usize, end: f64, read: bool) -> Vec<Span<'static>> {
+    fn coverage(&mut self, target: usize, end: f64, read: bool) -> Vec<Span<'static>> {
         let pane = self.pane;
         let had = pane.data().available(target, end);
         let proven = pane.data().proven(target, end).min(had);
@@ -329,40 +426,95 @@ impl<'a> Page<'a> {
             .map(|job| job.new_claims)
             .sum::<usize>()
             .min(had - proven);
+        let label = self.proof_count(target, end, proven, had);
         let count = if read { fg(Color::White) } else { fg(Color::Cyan) };
-        votes_bar(proven, late, had, count.add_modifier(Modifier::BOLD))
+        self.votes_bar(proven, late, had, label, count.add_modifier(Modifier::BOLD))
     }
 
     /// The proof as this job left it, over the votes it could take when sent.
-    fn job_coverage(&self, job: usize) -> Vec<Span<'static>> {
+    fn job_coverage(&mut self, job: usize) -> Vec<Span<'static>> {
         let pane = self.pane;
         let held = &pane.data().jobs[job];
-        let proven = pane.data().proven(held.target, held.answered.min(pane.now));
+        let proven = match held.outcome {
+            JobOutcome::Ok if pane.seen(held.answered) => held.claims_out,
+            _ => held.claims_in,
+        };
         let had = pane.data().available(held.target, held.sent).max(proven);
         let late = if held.outcome == JobOutcome::Late { held.new_claims } else { 0 };
-        votes_bar(proven, late.min(had - proven), had, Style::default())
+        let label = self.proof_count(held.target, held.answered.min(pane.now), proven, had);
+        self.votes_bar(proven, late.min(had - proven), had, label, Style::default())
+    }
+
+    /// The proof's votes against a whole: its committee's members, or for a
+    /// block its own slot's members, then the older votes it carries.
+    fn proof_count(&self, target: usize, end: f64, proven: usize, had: usize) -> String {
+        let data = self.pane.data();
+        let held = &data.targets[target];
+        match held.key {
+            TargetKey::Aggregate { .. } => {
+                format!("{proven}/{}", data.committee_size(target).unwrap_or(had))
+            }
+            TargetKey::Block { .. } => {
+                let older = data.proven_older(target, end).min(proven);
+                let members = match data.slot(held.slot).members() {
+                    0 => had,
+                    members => members,
+                };
+                let slot = proven - older;
+                if older == 0 {
+                    format!("{slot}/{members}")
+                } else {
+                    format!("{slot}/{members} +{older}")
+                }
+            }
+        }
+    }
+
+    /// Seven cells of the votes it had: in the proof, in a job that finished
+    /// too late, never taken; then `label`.
+    fn votes_bar(
+        &mut self,
+        proven: usize,
+        late: usize,
+        had: usize,
+        label: String,
+        count: Style,
+    ) -> Vec<Span<'static>> {
+        const CELLS: usize = 7;
+        let cells = |votes: usize| (votes * CELLS).div_ceil(had.max(1)).min(CELLS);
+        let (in_cells, late_cells) =
+            (cells(proven), cells(proven + late).saturating_sub(cells(proven)));
+        let not_taken = CELLS - in_cells - late_cells;
+        self.legend.late |= late_cells > 0;
+        self.legend.not_taken |= not_taken > 0;
+        vec![
+            Span::styled("█".repeat(in_cells), fg(JOB_COLOR)),
+            Span::styled("█".repeat(late_cells), fg(FAILED_COLOR)),
+            Span::styled("░".repeat(not_taken), dim()),
+            Span::styled(format!(" {label}"), count),
+        ]
     }
 
     fn job_row(&mut self, job: usize) {
         let pane = self.pane;
         let held = &pane.data().jobs[job];
         let mut strip = Strip::new(self.axis.width);
-        let round_trip = pane.now.min(held.answered) - held.sent;
-        self.job_bar(&mut strip, job, format!("{round_trip:.0}ms"));
+        let cost = self.took(job);
+        self.job_bar(&mut strip, job, format!("{cost:.0}ms"));
         self.write_failure(&mut strip, job);
         self.read_marker(&mut strip, pane.data().targets[held.target].read);
-        let end =
-            if pane.seen(held.answered) { exact(pane.rel(held.answered)) } else { "…".into() };
-        let span = format!("{}–{end}", exact(pane.rel(held.sent)).trim_end_matches('s'));
-        let late = pane.seen(held.answered) && held.outcome != JobOutcome::Ok;
+        let style = match (pane.seen(held.answered), held.outcome) {
+            (false, _) => fg(PROVING_COLOR),
+            (true, JobOutcome::Ok) => Style::default(),
+            (true, _) => fg(Color::Red),
+        };
         let item = Item::Job(job);
-        // The span sits under the target's request time, so the two compare at a
-        // glance.
-        let left = vec![
+        let name = vec![
             Span::raw(format!("  {}", self.arrow(item))),
-            Span::styled(format!("{:<14}", format!("#{}", held.id)), dim()),
-            Span::styled(span, if late { fg(Color::Red) } else { Style::default() }),
+            Span::styled(format!("#{}", held.id), dim()),
         ];
+        let start = Span::styled(exact(pane.rel(held.sent)), dim());
+        let left = columns(name, start, Some(Span::styled(duration(cost), style)));
         let right = self.job_coverage(job);
         self.timed(left, strip, right, Some(item));
         if pane.expanded.contains(&item) {
@@ -388,6 +540,7 @@ impl<'a> Page<'a> {
                     let left = input_label(
                         vec![Span::raw(format!("proof #{}", pane.data().jobs[previous].id))],
                         exact(pane.rel(answered)),
+                        None,
                     );
                     self.timed(
                         left,
@@ -395,6 +548,19 @@ impl<'a> Page<'a> {
                         vec![Span::styled(format!("{claims} held"), dim())],
                         None,
                     );
+                }
+                Member::Taken(index) => {
+                    let aggregate = &pane.data().aggregates[index];
+                    let mut strip = Strip::new(self.axis.width);
+                    let (at, time) = own_slot_time(pane, aggregate.slot, aggregate.received);
+                    if let Some(col) = self.axis.col(at) {
+                        strip.set(col, '●', fg(JOB_COLOR));
+                    }
+                    let held = format!("{} held", aggregate.attesters);
+                    let right = vec![Span::styled(held, dim())];
+                    let name = aggregate_name(aggregate);
+                    let left = input_label(name, time, None);
+                    self.timed(left, strip, right, Some(Item::Aggregate(index)));
                 }
                 Member::Aggregate { index, gain } => aggregates.push((index, gain)),
                 Member::Vote(index) => votes.push(index),
@@ -417,6 +583,7 @@ impl<'a> Page<'a> {
                     strip.set(col, '◆', dim());
                 }
             }
+            self.legend.aggregates(&strip, self.axis.width);
             let name = vec![
                 Span::raw(format!("{} aggregates", group.len())),
                 Span::raw(format!(" {}", slot_offset(pane, slot))),
@@ -428,9 +595,9 @@ impl<'a> Page<'a> {
                 .collect();
             let first = times.iter().copied().fold(f64::INFINITY, f64::min);
             let last = times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let span = format!("{}–{}", exact(first).trim_end_matches('s'), exact(last));
             let gain: usize = group.iter().map(|&(_, gain)| gain).sum();
-            self.timed(input_label(name, span), strip, vec![Span::raw(format!("+{gain}"))], None);
+            let left = input_label(name, exact(first), Some(last - first));
+            self.timed(left, strip, vec![Span::raw(format!("+{gain}"))], None);
         }
         for (index, gain) in own {
             let aggregate = &pane.data().aggregates[index];
@@ -439,21 +606,16 @@ impl<'a> Page<'a> {
             let (at, time) = own_slot_time(pane, aggregate.slot, aggregate.received);
             let mark = if aggregate.slot == pane.slot { fg(color) } else { dim() };
             if let Some(col) = self.axis.col(at) {
-                strip.set(col, if aggregate.local { '◇' } else { '◆' }, mark);
+                strip.set(col, if aggregate.ours() { '◇' } else { '◆' }, mark);
             }
-            let from =
-                if aggregate.local { "ours".to_string() } else { aggregate.aggregator.to_string() };
-            let name = vec![
-                Span::styled(format!("c{:<3}", aggregate.committee), fg(color)),
-                Span::raw(format!("p{} ", aggregate.position)),
-                Span::styled(format!("{from:<7}"), dim()),
-            ];
+            self.legend.aggregates(&strip, self.axis.width);
+            let name = aggregate_name(aggregate);
             let shared = usize::from(aggregate.attesters).saturating_sub(gain);
             let mut right = vec![Span::raw(format!("+{gain}"))];
             if shared > 0 {
                 right.push(Span::styled(format!(" · {shared} shared"), dim()));
             }
-            self.timed(input_label(name, time), strip, right, Some(Item::Aggregate(index)));
+            self.timed(input_label(name, time, None), strip, right, Some(Item::Aggregate(index)));
         }
         let mut by_slot: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for &index in &votes {
@@ -476,8 +638,22 @@ impl<'a> Page<'a> {
             if slot != pane.slot {
                 name.push(Span::raw(format!(" {}", slot_offset(pane, slot))));
             }
-            let left = input_label(name, vote_span(pane, slot, &group));
+            let (first, spread) = vote_span(pane, slot, &group);
+            let left = input_label(name, exact(first), Some(spread));
             self.timed(left, strip, vec![Span::raw(format!("+{}", group.len()))], None);
+        }
+        for &(slot, unseen) in &held.unseen_votes {
+            let mut name = vec![Span::raw(format!("{unseen} unseen votes"))];
+            if slot != pane.slot {
+                name.push(Span::raw(format!(" {}", slot_offset(pane, slot))));
+            }
+            let left = input_label(name, String::new(), None);
+            self.timed(
+                left,
+                Strip::new(self.axis.width),
+                vec![Span::raw(format!("+{unseen}"))],
+                None,
+            );
         }
         self.left_waiting(job, &votes);
     }
@@ -514,11 +690,12 @@ impl<'a> Page<'a> {
         let pane = self.pane;
         let held = &pane.data().jobs[job];
         let target = &pane.data().targets[held.target];
-        let TargetKey::Aggregate { committee, .. } = target.key else { return };
+        let TargetKey::Aggregate { committee, data } = target.key else { return };
         let left: Vec<usize> = (pane.data().slot(target.slot).votes.iter().copied())
             .filter(|&index| {
                 let vote = &pane.data().votes[index];
                 vote.committee == committee &&
+                    vote.data == data &&
                     vote.received <= held.sent &&
                     !taken.contains(&index) &&
                     vote.proved_by
@@ -534,16 +711,18 @@ impl<'a> Page<'a> {
                 strip.set(col, '◦', fg(committee_color(committee)));
             }
         }
+        let (first, spread) = vote_span(pane, pane.slot, &left);
         let left_label = input_label(
             vec![Span::raw(format!("{} left", left.len()))],
-            vote_span(pane, pane.slot, &left),
+            exact(first),
+            Some(spread),
         );
         self.timed(left_label, strip, vec![Span::styled("not taken", dim())], None);
     }
 
     /// A bar like the reference charts: a filled block, a thin divider where
     /// it touches the previous job, and its label inside when it fits.
-    fn job_bar(&self, strip: &mut Strip, job: usize, label: String) {
+    fn job_bar(&mut self, strip: &mut Strip, job: usize, label: String) {
         let pane = self.pane;
         let held = &pane.data().jobs[job];
         let color = match (pane.seen(held.answered), held.outcome) {
@@ -566,6 +745,7 @@ impl<'a> Page<'a> {
                 [JOB_COLOR, BLOCK_JOB_COLOR, PROVING_COLOR, FAILED_COLOR, REJECTED_COLOR]
                     .contains(&bg)
             });
+        self.legend.job(color);
         let fill = Style::default().bg(color);
         strip.fill(cols.clone(), ' ', fill);
         if joined {
@@ -594,31 +774,71 @@ impl<'a> Page<'a> {
     }
 
     /// `→` when the request falls after the window.
-    fn read_marker(&self, strip: &mut Strip, read: f64) {
+    fn read_marker(&mut self, strip: &mut Strip, read: f64) {
         if !self.pane.seen(read) {
             return;
         }
         let rel = self.pane.rel(read);
         if let Some(col) = self.axis.col(rel) {
             strip.set(col, '▼', READ_STYLE);
+            self.legend.requested = true;
         } else if rel >= self.axis.to &&
             let Some(last) = self.axis.width.checked_sub(1)
         {
             strip.set(last, '→', READ_STYLE);
+            self.legend.requested = true;
         }
     }
 }
 
-/// An input row's label: its name indented under the job, then its time in
-/// the column where job rows show their span.
-fn input_label(name: Vec<Span<'static>>, time: String) -> Vec<Span<'static>> {
-    const TIME_COLUMN: usize = 18;
-    let mut spans = vec![Span::raw("   ")];
-    let used: usize = 3 + name.iter().map(|span| span.content.chars().count()).sum::<usize>();
-    spans.extend(name);
-    spans.push(Span::raw(" ".repeat(TIME_COLUMN.saturating_sub(used).max(1))));
-    spans.push(Span::styled(time, dim()));
+/// An input row's label: its name indented under the job, then when it
+/// arrived and, for a group, over how long.
+fn input_label(name: Vec<Span<'static>>, start: String, spread: Option<f64>) -> Vec<Span<'static>> {
+    let mut indented = vec![Span::raw("   ")];
+    indented.extend(name);
+    let spread = spread
+        .filter(|&ms| ms > 0.0)
+        .map(|ms| Span::styled(format!("over {}", duration(ms)), dim()));
+    columns(indented, Span::styled(start, dim()), spread)
+}
+
+/// Target, job and input labels share their columns: a time into the slot,
+/// then a duration, so both read down one column without subtracting.
+fn columns(
+    name: Vec<Span<'static>>,
+    time: Span<'static>,
+    took: Option<Span<'static>>,
+) -> Vec<Span<'static>> {
+    const TIME_END: usize = 18 + "-0.000s".len();
+    const TOOK_WIDTH: usize = "over 999ms".len();
+    let used: usize = name.iter().map(|span| span.content.chars().count()).sum();
+    let len = time.content.chars().count();
+    let mut spans = name;
+    spans.push(Span::raw(" ".repeat(TIME_END.saturating_sub(used + len).max(1))));
+    spans.push(time);
+    if let Some(took) = took {
+        let pad = TOOK_WIDTH.saturating_sub(took.content.chars().count()) + 1;
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(took);
+    }
     spans
+}
+
+/// `131ms`, or `2.33s` from ten seconds on.
+fn duration(ms: f64) -> String {
+    if ms < 10_000.0 { format!("{ms:.0}ms") } else { format!("{:.2}s", ms / 1_000.0) }
+}
+
+fn aggregate_name(aggregate: &Aggregate) -> Vec<Span<'static>> {
+    let (position, from) = sender_columns(aggregate.sender);
+    vec![
+        Span::styled(
+            format!("c{:<3}", aggregate.committee),
+            fg(committee_color(aggregate.committee)),
+        ),
+        Span::raw(format!("{position:<3}")),
+        Span::styled(format!("{from:<7}"), dim()),
+    ]
 }
 
 /// `s−2`: how many slots before the selected one `slot` is.
@@ -640,40 +860,30 @@ fn own_slot_time(pane: &AttestationsPane, slot: u64, ms: f64) -> (f64, String) {
     (pane.rel(ms), label)
 }
 
-/// A block is named by its slot; another slot's aggregate proof is tagged.
+/// A block is named by its slot; another slot's aggregate proof is tagged,
+/// and so is a committee's proof of a later attestation data.
 fn target_label(pane: &AttestationsPane, target: usize) -> String {
     let held = &pane.data().targets[target];
-    match held.key {
+    let mut label = match held.key {
         TargetKey::Aggregate { .. } if held.slot != pane.slot => {
             format!("{} {}", target_name(held.key), slot_offset(pane, held.slot))
         }
         key => target_name(key),
+    };
+    if let Some(rank @ 1..) = pane.data().data_rank(target) {
+        label.push_str(&format!(" · data {}", rank + 1));
     }
+    label
 }
 
-/// First and last arrival among `votes`, into `slot`; they need not be in
-/// arrival order.
-fn vote_span(pane: &AttestationsPane, slot: u64, votes: &[usize]) -> String {
+/// First arrival among `votes` into `slot`, and how long until the last;
+/// they need not be in arrival order.
+fn vote_span(pane: &AttestationsPane, slot: u64, votes: &[usize]) -> (f64, f64) {
     let slot_start = pane.data().time.slot_start(slot);
     let times = votes.iter().map(|&index| pane.data().votes[index].received - slot_start);
     let first = times.clone().fold(f64::INFINITY, f64::min);
     let last = times.fold(f64::NEG_INFINITY, f64::max);
-    format!("{}–{}", exact(first).trim_end_matches('s'), exact(last))
-}
-
-/// Seven cells: in the proof, in a job that finished too late, never taken;
-/// then the proof's votes over the votes it had.
-fn votes_bar(proven: usize, late: usize, had: usize, count: Style) -> Vec<Span<'static>> {
-    const CELLS: usize = 7;
-    let cells = |votes: usize| (votes * CELLS).div_ceil(had.max(1)).min(CELLS);
-    let (in_cells, late_cells) =
-        (cells(proven), cells(proven + late).saturating_sub(cells(proven)));
-    vec![
-        Span::styled("█".repeat(in_cells), fg(JOB_COLOR)),
-        Span::styled("█".repeat(late_cells), fg(FAILED_COLOR)),
-        Span::styled("░".repeat(CELLS - in_cells - late_cells), dim()),
-        Span::styled(format!(" {proven}/{had}"), count),
-    ]
+    (first, last - first)
 }
 
 /// Requested in a slot after the selected one: counted on that slot's page.

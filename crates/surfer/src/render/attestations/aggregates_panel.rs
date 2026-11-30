@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::sources::pq::Aggregate;
 
-pub const WIDTH: u16 = 65;
+pub const WIDTH: u16 = 55;
 
 pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
     let mut shown: Vec<usize> = (pane.data().aggregates_of(pane.slot).iter().copied())
@@ -39,8 +39,8 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
         (
             Line::styled(
                 format!(
-                    "  {:<9}{:<11}{:<10}{:>10}{:>10}  {}",
-                    "received", "aggregator", "validator", "after due", "attesters", "in proof"
+                    "  {:<9}{:<11}{:<10}{:>10}  {}",
+                    "received", "aggregator", "validator", "attesters", "in proof"
                 ),
                 Style::default().add_modifier(Modifier::BOLD),
             ),
@@ -69,8 +69,6 @@ pub fn best(pane: &AttestationsPane, committee: u8) -> usize {
 
 fn row(pane: &AttestationsPane, index: usize) -> Row {
     let aggregate = &pane.data().aggregates[index];
-    let after_due =
-        aggregate.received - pane.data().time.aggregate_due(aggregate.slot, aggregate.position);
     let used = match aggregate.used_in {
         Some((job, _)) if pane.seen(pane.data().jobs[job].answered) => {
             Span::raw(format!("#{}", pane.data().jobs[job].id))
@@ -86,10 +84,6 @@ fn row(pane: &AttestationsPane, index: usize) -> Row {
         ),
         Span::raw(format!("p{:<6}", aggregate.position)),
         Span::raw(format!("{from:<10}")),
-        Span::styled(
-            format!("{:>10}", format!("{after_due:+.0}ms")),
-            if after_due > 1_000.0 { fg(Color::Red) } else { dim() },
-        ),
         Span::raw(format!(
             "{:>10}",
             format!("{}/{}", aggregate.attesters, aggregate.committee_len)

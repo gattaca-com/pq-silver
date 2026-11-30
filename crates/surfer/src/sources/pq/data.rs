@@ -52,12 +52,6 @@ impl TimeBase {
         (ms / self.slot_ms).max(0.0) as u64
     }
 
-    pub fn aggregate_due(&self, slot: u64, position: u8) -> f64 {
-        self.slot_start(slot) +
-            self.aggregate_due_ms +
-            f64::from(position) * self.aggregator_delay_ms
-    }
-
     pub fn aggregators(&self) -> u8 {
         AGGREGATORS_PER_COMMITTEE as u8
     }
@@ -92,11 +86,14 @@ impl<T> Arena<T> {
         self.base..self.base + self.items.len()
     }
 
-    fn prune_front(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        while self.items.front().is_some_and(|item| !keep(item)) {
-            self.items.pop_front();
-            self.base += 1;
-        }
+    fn first_kept(&self, keep: impl Fn(&T) -> bool) -> usize {
+        self.base + self.items.iter().position(keep).unwrap_or(self.items.len())
+    }
+
+    fn drop_before(&mut self, id: usize) {
+        let dropped = id.saturating_sub(self.base).min(self.items.len());
+        self.items.drain(..dropped);
+        self.base += dropped;
     }
 }
 
@@ -218,6 +215,7 @@ pub struct PqData {
     job_ids: HashMap<u64, usize>,
     vote_ids: HashMap<(u64, u8, u16), usize>,
     arrivals: HashMap<u64, usize>,
+    floor: u64,
 }
 
 impl PqData {
@@ -233,6 +231,7 @@ impl PqData {
             job_ids: HashMap::new(),
             vote_ids: HashMap::new(),
             arrivals: HashMap::new(),
+            floor: 0,
         }
     }
 
@@ -550,19 +549,76 @@ impl PqData {
     /// Drops slots older than the kept window, and what only they used.
     pub fn prune(&mut self, current_slot: u64) {
         let floor = current_slot.saturating_sub(KEPT_SLOTS);
+        if floor <= self.floor {
+            return;
+        }
+        self.floor = floor;
         let input_floor = floor.saturating_sub(INPUT_MARGIN_SLOTS);
+        let cut = self.cut(floor, input_floor);
         self.slots.retain(|&slot, _| slot >= input_floor);
-        let targets = &self.targets;
-        self.jobs
-            .prune_front(|job| targets.get(job.target).is_some_and(|target| target.slot >= floor));
-        self.targets.prune_front(|target| target.slot >= floor);
-        self.votes.prune_front(|vote| vote.slot >= input_floor);
-        self.aggregates.prune_front(|aggregate| aggregate.slot >= input_floor);
+        self.targets.drop_before(cut.targets);
+        self.jobs.drop_before(cut.jobs);
+        self.votes.drop_before(cut.votes);
+        self.aggregates.drop_before(cut.aggregates);
         self.target_ids.retain(|_, id| *id >= self.targets.base);
         self.job_ids.retain(|_, id| *id >= self.jobs.base);
-        self.vote_ids.retain(|&(slot, ..), _| slot >= input_floor);
+        self.vote_ids.retain(|_, id| *id >= self.votes.base);
         self.arrivals.retain(|_, id| *id >= self.aggregates.base);
     }
+
+    /// The first id kept in each arena. Slots do not follow arrival order,
+    /// so the cuts lower until nothing kept names a dropped item.
+    fn cut(&self, floor: u64, input_floor: u64) -> Cut {
+        let mut cut = Cut {
+            targets: self.targets.first_kept(|target| target.slot >= floor),
+            jobs: self.jobs.ids().end,
+            votes: self.votes.first_kept(|vote| vote.slot >= input_floor),
+            aggregates: self.aggregates.first_kept(|aggregate| aggregate.slot >= input_floor),
+        };
+        loop {
+            let before = cut;
+            for target in cut.targets..self.targets.ids().end {
+                if let Some(&first) = self.targets[target].jobs.first() {
+                    cut.jobs = cut.jobs.min(first);
+                }
+            }
+            for job in cut.jobs..self.jobs.ids().end {
+                let held = &self.jobs[job];
+                cut.targets = cut.targets.min(held.target);
+                for member in &held.members {
+                    match *member {
+                        Member::Running { job, .. } => cut.jobs = cut.jobs.min(job),
+                        Member::Vote(index) => cut.votes = cut.votes.min(index),
+                        Member::Aggregate { index, .. } => {
+                            cut.aggregates = cut.aggregates.min(index)
+                        }
+                    }
+                }
+            }
+            for vote in cut.votes..self.votes.ids().end {
+                let held = &self.votes[vote];
+                for job in [held.proved_by, held.block_job].into_iter().flatten() {
+                    cut.jobs = cut.jobs.min(job);
+                }
+            }
+            for aggregate in cut.aggregates..self.aggregates.ids().end {
+                if let Some((job, _)) = self.aggregates[aggregate].used_in {
+                    cut.jobs = cut.jobs.min(job);
+                }
+            }
+            if cut == before {
+                return cut;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Cut {
+    targets: usize,
+    jobs: usize,
+    votes: usize,
+    aggregates: usize,
 }
 
 #[cfg(test)]
@@ -740,5 +796,27 @@ mod tests {
         let id = data.slot(late_slot).votes[0];
         assert_eq!(data.votes[id].validator, 1);
         assert!(data.votes.get(id - 1).is_none());
+    }
+
+    #[test]
+    fn pruning_keeps_the_jobs_of_a_target_behind_a_newer_one() {
+        let mut data = data();
+        data.apply(at(SLOT, 0), PqEvent::AggregateDuty {
+            slot: SLOT + KEPT_SLOTS,
+            committee: 0,
+            position: 0,
+            due: Nanos(0),
+        });
+        data.apply(at(SLOT, 1_000), vote(0));
+        data.apply(at(SLOT, 1_200), sent(7, AGGREGATE_PROOF, 0));
+        data.apply_votes(&votes(7, &[0]));
+        data.apply(at(SLOT, 1_900), settled(7, 1, None));
+        data.prune(SLOT + KEPT_SLOTS + INPUT_MARGIN_SLOTS + 1);
+
+        let target = data.target_ids[&AGGREGATE_PROOF];
+        let job = data.targets[target].jobs[0];
+        assert_eq!(data.jobs[job].target, target);
+        let Member::Vote(vote) = data.jobs[job].members[0] else { panic!("a vote member") };
+        assert_eq!(data.votes[vote].proved_by, Some(job));
     }
 }

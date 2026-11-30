@@ -17,6 +17,8 @@ use crate::sources::pq::{JobOutcome, Member, TargetKey};
 
 pub const LEFT: usize = 32;
 pub const RIGHT: usize = 20;
+/// The labels plus a readable time axis, borders included.
+pub const MIN_WIDTH: u16 = (LEFT + RIGHT) as u16 + 62;
 
 const READ_STYLE: Style = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
 
@@ -331,13 +333,12 @@ impl<'a> Page<'a> {
         votes_bar(proven, late, had, count.add_modifier(Modifier::BOLD))
     }
 
-    /// The proof as this job left it.
+    /// The proof as this job left it, over the votes it could take when sent.
     fn job_coverage(&self, job: usize) -> Vec<Span<'static>> {
         let pane = self.pane;
         let held = &pane.data().jobs[job];
-        let end = held.answered.min(pane.now).min(pane.data().targets[held.target].read);
         let proven = pane.data().proven(held.target, held.answered.min(pane.now));
-        let had = pane.data().available(held.target, end).max(proven);
+        let had = pane.data().available(held.target, held.sent).max(proven);
         let late = if held.outcome == JobOutcome::Late { held.new_claims } else { 0 };
         votes_bar(proven, late.min(had - proven), had, Style::default())
     }
@@ -600,8 +601,10 @@ impl<'a> Page<'a> {
         let rel = self.pane.rel(read);
         if let Some(col) = self.axis.col(rel) {
             strip.set(col, '▼', READ_STYLE);
-        } else if rel >= self.axis.to {
-            strip.set(self.axis.width - 1, '→', READ_STYLE);
+        } else if rel >= self.axis.to &&
+            let Some(last) = self.axis.width.checked_sub(1)
+        {
+            strip.set(last, '→', READ_STYLE);
         }
     }
 }

@@ -109,8 +109,6 @@ impl<T> Index<usize> for Arena<T> {
 pub struct SlotInfo {
     /// Size by committee index; 0 until a vote or aggregate names it.
     pub committees: Vec<u16>,
-    /// Committee and aggregator position of each local aggregation duty.
-    pub duties: Vec<(u8, u8)>,
     pub votes: Vec<usize>,
     pub aggregates: Vec<usize>,
 }
@@ -132,6 +130,7 @@ impl SlotInfo {
 pub struct Vote {
     pub slot: u64,
     pub committee: u8,
+    pub data: u32,
     pub validator: u32,
     pub received: f64,
     pub proved_by: Option<usize>,
@@ -141,18 +140,30 @@ pub struct Vote {
 pub struct Aggregate {
     pub slot: u64,
     pub committee: u8,
-    pub position: u8,
-    pub aggregator: u32,
-    pub local: bool,
+    pub sender: Sender,
     pub received: f64,
     pub attesters: u16,
     pub committee_len: u16,
     pub used_in: Option<(usize, usize)>,
 }
 
+/// Ours has no position: the node serves one aggregate to every local
+/// aggregator of the committee, whatever position each holds.
+impl Aggregate {
+    pub fn ours(&self) -> bool {
+        self.sender == Sender::Ours
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sender {
+    Ours,
+    Peer { aggregator: u32, position: u8 },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetKey {
-    Aggregate { committee: u8, position: u8 },
+    Aggregate { committee: u8, data: u32 },
     Block { block_slot: u64 },
 }
 
@@ -165,12 +176,28 @@ pub struct Target {
     pub read: f64,
     pub read_claims: Option<u32>,
     pub jobs: Vec<usize>,
+    pub taken: Option<TakenAggregate>,
+}
+
+/// A stored aggregate a block proof took as its proof, with no merge.
+#[derive(Clone, Copy)]
+pub struct TakenAggregate {
+    pub aggregate: usize,
+    pub at: f64,
 }
 
 pub enum Member {
-    Running { job: usize, claims: usize },
+    Running {
+        job: usize,
+        claims: usize,
+    },
+    /// The proof a block merge builds on is an aggregate it took.
+    Taken(usize),
     Vote(usize),
-    Aggregate { index: usize, gain: usize },
+    Aggregate {
+        index: usize,
+        gain: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,6 +218,9 @@ pub struct Job {
     pub claims_out: usize,
     pub outcome: JobOutcome,
     pub members: Vec<Member>,
+    /// By slot, votes it took that arrived before surfer attached, so name
+    /// no vote.
+    pub unseen_votes: Vec<(u64, usize)>,
 }
 
 impl Job {
@@ -214,6 +244,9 @@ pub struct PqData {
     target_ids: HashMap<PqTarget, usize>,
     job_ids: HashMap<u64, usize>,
     vote_ids: HashMap<(u64, u8, u16), usize>,
+    /// A merge's votes come on their own queue, so they can be read before
+    /// the `MergeSent` that names their job.
+    early_votes: Vec<PqMergeVotes>,
     arrivals: HashMap<u64, usize>,
     floor: u64,
 }
@@ -230,18 +263,15 @@ impl PqData {
             target_ids: HashMap::new(),
             job_ids: HashMap::new(),
             vote_ids: HashMap::new(),
+            early_votes: Vec::new(),
             arrivals: HashMap::new(),
             floor: 0,
         }
     }
 
     pub fn slot(&self, slot: u64) -> &SlotInfo {
-        static EMPTY: SlotInfo = SlotInfo {
-            committees: Vec::new(),
-            duties: Vec::new(),
-            votes: Vec::new(),
-            aggregates: Vec::new(),
-        };
+        static EMPTY: SlotInfo =
+            SlotInfo { committees: Vec::new(), votes: Vec::new(), aggregates: Vec::new() };
         self.slots.get(&slot).unwrap_or(&EMPTY)
     }
 
@@ -256,11 +286,12 @@ impl PqData {
     pub fn apply(&mut self, at: Nanos, event: PqEvent) {
         let now = self.time.ms(at);
         match event {
-            PqEvent::Vote { slot, committee, position, committee_len, validator } => {
+            PqEvent::Vote { slot, committee, data, position, committee_len, validator } => {
                 let committee = committee as u8;
                 let id = self.votes.push(Vote {
                     slot,
                     committee,
+                    data,
                     validator,
                     received: now,
                     proved_by: None,
@@ -284,9 +315,7 @@ impl PqData {
                 let id = self.aggregates.push(Aggregate {
                     slot,
                     committee,
-                    position,
-                    aggregator,
-                    local: false,
+                    sender: Sender::Peer { aggregator, position },
                     received: now,
                     attesters,
                     committee_len,
@@ -299,24 +328,34 @@ impl PqData {
                     self.arrivals.insert(arrival, id);
                 }
             }
-            PqEvent::AggregateDuty { slot, committee, position, .. } => {
-                let committee_u8 = committee as u8;
-                self.slots.entry(slot).or_default().duties.push((committee_u8, position));
-                let key = TargetKey::Aggregate { committee: committee_u8, position };
-                self.target(PqTarget::Aggregate { slot, committee }, Some(key));
+            PqEvent::AggregateDuty { slot, committee, data, .. } => {
+                self.target(PqTarget::Aggregate { slot, committee, data }, None);
             }
             PqEvent::BlockDuty { block_slot } => {
                 self.target(PqTarget::Block { slot: block_slot }, None);
             }
-            PqEvent::MergeSent { request_id, target, claims_in, .. } => {
+            PqEvent::AggregateTaken { block_slot, arrival } => {
+                let target = self.target(PqTarget::Block { slot: block_slot }, None);
+                let Some(&aggregate) = self.arrivals.get(&arrival) else { return };
+                if let Some(held) = self.targets.get_mut(target) {
+                    held.taken = Some(TakenAggregate { aggregate, at: now });
+                }
+            }
+            PqEvent::MergeSent { request_id, target, proofs, claims_in, .. } => {
                 let target = self.target(target, None);
-                // The proof a merge builds on is the target's last good one.
-                let running = (self.targets[target].jobs.iter().rev().copied()).find(|&job| {
-                    self.jobs[job].outcome == JobOutcome::Ok && self.jobs[job].answered <= now
-                });
-                let members = running
-                    .map(|job| vec![Member::Running { job, claims: claims_in as usize }])
-                    .unwrap_or_default();
+                // A merge builds on the target's last good proof, or the
+                // aggregate it took. With no proofs it starts a branch.
+                let running = (self.targets[target].jobs.iter().rev().copied())
+                    .find(|&job| {
+                        self.jobs[job].outcome == JobOutcome::Ok && self.jobs[job].answered <= now
+                    })
+                    .filter(|_| proofs > 0);
+                let taken = self.targets[target].taken.filter(|taken| taken.at <= now);
+                let members = match (running, taken) {
+                    (Some(job), _) => vec![Member::Running { job, claims: claims_in as usize }],
+                    (None, Some(taken)) => vec![Member::Taken(taken.aggregate)],
+                    (None, None) => Vec::new(),
+                };
                 let job = self.jobs.push(Job {
                     id: request_id,
                     target,
@@ -324,12 +363,20 @@ impl PqData {
                     answered: f64::INFINITY,
                     claims_in: claims_in as usize,
                     new_claims: 0,
+                    unseen_votes: Vec::new(),
                     claims_out: claims_in as usize,
                     outcome: JobOutcome::Ok,
                     members,
                 });
                 self.targets.get_mut(target).expect("just made").jobs.push(job);
                 self.job_ids.insert(request_id, job);
+                let early: Vec<_> = self
+                    .early_votes
+                    .extract_if(.., |votes| votes.request_id == request_id)
+                    .collect();
+                for votes in early {
+                    self.apply_votes(&votes);
+                }
             }
             PqEvent::MergeProof { request_id, arrival, new_votes } => {
                 let Some(&job) = self.job_ids.get(&request_id) else { return };
@@ -348,20 +395,43 @@ impl PqData {
     }
 
     pub fn apply_votes(&mut self, votes: &PqMergeVotes) {
-        let Some(&job) = self.job_ids.get(&votes.request_id) else { return };
+        const EARLY_KEPT: usize = 64;
+        let Some(&job) = self.job_ids.get(&votes.request_id) else {
+            if self.early_votes.len() == EARLY_KEPT {
+                self.early_votes.remove(0);
+            }
+            self.early_votes.push(*votes);
+            return;
+        };
         let committee = votes.committee as u8;
-        let members: Vec<Member> = (votes.positions.iter().enumerate())
+        let positions: Vec<usize> = (votes.positions.iter().enumerate())
             .flat_map(|(word, &bits)| {
                 (0..64).filter(move |bit| bits >> bit & 1 == 1).map(move |bit| word * 64 + bit)
             })
-            .filter_map(|position| {
+            .collect();
+        let members: Vec<Member> = (positions.iter())
+            .filter_map(|&position| {
                 self.vote_ids.get(&(votes.slot, committee, position as u16)).copied()
             })
             .map(Member::Vote)
             .collect();
+        let settled = self
+            .jobs
+            .get(job)
+            .is_some_and(|held| held.outcome == JobOutcome::Ok && held.answered.is_finite());
         if let Some(job) = self.jobs.get_mut(job) {
-            job.new_claims += members.len();
+            job.new_claims += positions.len();
+            let unseen = positions.len() - members.len();
+            match job.unseen_votes.iter_mut().find(|(slot, _)| *slot == votes.slot) {
+                Some((_, count)) => *count += unseen,
+                None if unseen > 0 => job.unseen_votes.push((votes.slot, unseen)),
+                None => {}
+            }
             job.members.extend(members);
+        }
+        // A fast job can settle before its votes are read.
+        if settled {
+            self.mark_inputs(job, Some(job));
         }
     }
 
@@ -373,10 +443,9 @@ impl PqData {
             return id;
         }
         let (slot, key) = match target {
-            PqTarget::Aggregate { slot, committee } => (
-                slot,
-                key.unwrap_or(TargetKey::Aggregate { committee: committee as u8, position: 0 }),
-            ),
+            PqTarget::Aggregate { slot, committee, data } => {
+                (slot, key.unwrap_or(TargetKey::Aggregate { committee: committee as u8, data }))
+            }
             PqTarget::Block { slot } => {
                 (slot.saturating_sub(INCLUSION_DELAY), TargetKey::Block { block_slot: slot })
             }
@@ -387,6 +456,7 @@ impl PqData {
             read: f64::INFINITY,
             read_claims: None,
             jobs: Vec::new(),
+            taken: None,
         });
         self.target_ids.insert(target, id);
         id
@@ -423,6 +493,9 @@ impl PqData {
             .filter_map(|member| match *member {
                 Member::Vote(index) => Some((true, index, 0)),
                 Member::Aggregate { index, gain } => Some((false, index, gain)),
+                Member::Taken(index) => {
+                    Some((false, index, usize::from(self.aggregates[index].attesters)))
+                }
                 Member::Running { .. } => None,
             })
             .collect();
@@ -461,15 +534,13 @@ impl PqData {
                 job.claims_out = job.claims_in;
             }
         }
-        if let TargetKey::Aggregate { committee, position } = key {
+        if let TargetKey::Aggregate { committee, .. } = key {
             let committee_len =
                 self.slot(slot).committees.get(usize::from(committee)).copied().unwrap_or(0);
             let index = self.aggregates.push(Aggregate {
                 slot,
                 committee,
-                position,
-                aggregator: 0,
-                local: true,
+                sender: Sender::Ours,
                 received: now,
                 attesters: claims as u16,
                 committee_len,
@@ -488,38 +559,103 @@ impl PqData {
         {
             return claims as usize;
         }
-        (held.jobs.iter().rev())
+        let taken = (held.taken.filter(|taken| taken.at <= end))
+            .map_or(0, |taken| usize::from(self.aggregates[taken.aggregate].attesters));
+        // Branches run beside the main proof, so the best one is the proof.
+        (held.jobs.iter())
             .map(|&job| &self.jobs[job])
-            .find(|job| job.outcome == JobOutcome::Ok && job.answered <= end)
-            .map_or(0, |job| job.claims_out)
+            .filter(|job| job.outcome == JobOutcome::Ok && job.answered <= end)
+            .map(|job| job.claims_out)
+            .max()
+            .unwrap_or(taken)
+    }
+
+    /// Which of its committee's attestation data an aggregate proof proves,
+    /// counted in the order surfer first saw them.
+    pub fn data_rank(&self, target: usize) -> Option<usize> {
+        let held = &self.targets[target];
+        let TargetKey::Aggregate { committee, .. } = held.key else { return None };
+        let same_committee = |other: usize| {
+            let other = &self.targets[other];
+            other.slot == held.slot &&
+                matches!(other.key, TargetKey::Aggregate { committee: c, .. } if c == committee)
+        };
+        Some((self.targets.ids()).filter(|&other| other < target && same_committee(other)).count())
+    }
+
+    /// Members of the committee an aggregate proof covers, once a vote or
+    /// aggregate has named its size.
+    pub fn committee_size(&self, target: usize) -> Option<usize> {
+        let held = &self.targets[target];
+        let TargetKey::Aggregate { committee, .. } = held.key else { return None };
+        let size = *self.slot(held.slot).committees.get(usize::from(committee))?;
+        (size > 0).then_some(usize::from(size))
+    }
+
+    /// Claims in a block proof by `end` from slots before its own: votes,
+    /// aggregates' gains, and votes taken before surfer attached.
+    pub fn proven_older(&self, target: usize, end: f64) -> usize {
+        let held = &self.targets[target];
+        let older = |slot| slot != held.slot;
+        (held.jobs.iter())
+            .map(|&job| &self.jobs[job])
+            .filter(|job| job.outcome == JobOutcome::Ok && job.answered <= end)
+            .map(|job| {
+                let unseen: usize = (job.unseen_votes.iter())
+                    .filter(|&&(slot, _)| older(slot))
+                    .map(|&(_, count)| count)
+                    .sum();
+                let seen: usize = (job.members.iter())
+                    .map(|member| match *member {
+                        Member::Vote(index) if older(self.votes[index].slot) => 1,
+                        Member::Aggregate { index, gain } if older(self.aggregates[index].slot) => {
+                            gain
+                        }
+                        Member::Taken(index) if older(self.aggregates[index].slot) => {
+                            usize::from(self.aggregates[index].attesters)
+                        }
+                        _ => 0,
+                    })
+                    .sum();
+                unseen + seen
+            })
+            .sum()
     }
 
     /// Votes the target could hold by `cutoff`. For a block proof, by
-    /// committee of each slot it took from, the larger of the votes received
-    /// and its best aggregate: a lower bound on their union.
+    /// committee of its newest slot, the larger of the votes received and its
+    /// best aggregate: a lower bound on their union. Older slots count only
+    /// what it took by then, since earlier blocks mostly carry the rest.
     pub fn available(&self, target: usize, cutoff: f64) -> usize {
         let held = &self.targets[target];
         match held.key {
-            TargetKey::Aggregate { committee, .. } => (self.slot(held.slot).votes.iter())
-                .filter(|&&id| {
-                    self.votes[id].committee == committee && self.votes[id].received <= cutoff
+            TargetKey::Aggregate { committee, data } => (self.slot(held.slot).votes.iter())
+                .map(|&id| &self.votes[id])
+                .filter(|vote| {
+                    vote.committee == committee && vote.data == data && vote.received <= cutoff
                 })
                 .count(),
             TargetKey::Block { .. } => {
-                let mut slots: Vec<u64> = vec![held.slot];
-                for &job in &held.jobs {
-                    for member in &self.jobs[job].members {
-                        let slot = match *member {
-                            Member::Vote(index) => self.votes[index].slot,
-                            Member::Aggregate { index, .. } => self.aggregates[index].slot,
-                            Member::Running { .. } => continue,
-                        };
-                        if !slots.contains(&slot) {
-                            slots.push(slot);
+                let older = |slot| slot != held.slot;
+                let taken = (held.taken.filter(|taken| taken.at <= cutoff))
+                    .map(|taken| &self.aggregates[taken.aggregate])
+                    .filter(|aggregate| older(aggregate.slot))
+                    .map_or(0, |aggregate| usize::from(aggregate.attesters));
+                let merged: usize = (held.jobs.iter())
+                    .map(|&job| &self.jobs[job])
+                    .filter(|job| {
+                        job.sent <= cutoff && !matches!(job.outcome, JobOutcome::Refused(_))
+                    })
+                    .flat_map(|job| &job.members)
+                    .map(|member| match *member {
+                        Member::Vote(index) if older(self.votes[index].slot) => 1,
+                        Member::Aggregate { index, gain } if older(self.aggregates[index].slot) => {
+                            gain
                         }
-                    }
-                }
-                slots.into_iter().map(|slot| self.slot_votes(slot, cutoff)).sum()
+                        _ => 0,
+                    })
+                    .sum();
+                self.slot_votes(held.slot, cutoff) + taken + merged
             }
         }
     }
@@ -581,6 +717,9 @@ impl PqData {
                 if let Some(&first) = self.targets[target].jobs.first() {
                     cut.jobs = cut.jobs.min(first);
                 }
+                if let Some(taken) = self.targets[target].taken {
+                    cut.aggregates = cut.aggregates.min(taken.aggregate);
+                }
             }
             for job in cut.jobs..self.jobs.ids().end {
                 let held = &self.jobs[job];
@@ -589,7 +728,7 @@ impl PqData {
                     match *member {
                         Member::Running { job, .. } => cut.jobs = cut.jobs.min(job),
                         Member::Vote(index) => cut.votes = cut.votes.min(index),
-                        Member::Aggregate { index, .. } => {
+                        Member::Aggregate { index, .. } | Member::Taken(index) => {
                             cut.aggregates = cut.aggregates.min(index)
                         }
                     }
@@ -643,6 +782,7 @@ mod tests {
         PqEvent::Vote {
             slot: SLOT,
             committee: 0,
+            data: 0,
             position,
             committee_len: 8,
             validator: 100 + u32::from(position),
@@ -671,7 +811,7 @@ mod tests {
         PqEvent::MergeSettled { request_id, claims, failure }
     }
 
-    const AGGREGATE_PROOF: PqTarget = PqTarget::Aggregate { slot: SLOT, committee: 0 };
+    const AGGREGATE_PROOF: PqTarget = PqTarget::Aggregate { slot: SLOT, committee: 0, data: 0 };
 
     #[test]
     fn a_merge_answered_before_the_request_proves_its_votes() {
@@ -681,6 +821,7 @@ mod tests {
         data.apply(at(SLOT, 1_100), PqEvent::AggregateDuty {
             slot: SLOT,
             committee: 0,
+            data: 0,
             position: 1,
             due: Nanos(0),
         });
@@ -696,7 +837,7 @@ mod tests {
             data.slot(SLOT).votes.iter().map(|&id| data.votes[id].proved_by).collect();
         assert_eq!(proved, [Some(job), None, Some(job)]);
         let target = data.jobs[job].target;
-        assert_eq!(data.targets[target].key, TargetKey::Aggregate { committee: 0, position: 1 });
+        assert_eq!(data.targets[target].key, TargetKey::Aggregate { committee: 0, data: 0 });
         assert_eq!(
             (data.proven(target, f64::INFINITY), data.available(target, f64::INFINITY)),
             (2, 3)
@@ -777,6 +918,128 @@ mod tests {
         assert_eq!(data.available(target, f64::INFINITY), 6);
     }
 
+    fn aggregate_at(slot: u64, attesters: u16, arrival: u64) -> PqEvent {
+        PqEvent::Aggregate {
+            slot,
+            committee: 0,
+            aggregator: 9,
+            position: 0,
+            attesters,
+            committee_len: 8,
+            arrival: Some(arrival),
+        }
+    }
+
+    #[test]
+    fn a_block_merge_builds_on_the_aggregate_it_took() {
+        let mut data = data();
+        data.apply(at(SLOT, 8_500), aggregate_at(SLOT, 6, 42));
+        let block = PqTarget::Block { slot: SLOT + 2 };
+        data.apply(at(SLOT, 8_600), PqEvent::BlockDuty { block_slot: SLOT + 2 });
+        data.apply(at(SLOT, 8_700), PqEvent::AggregateTaken { block_slot: SLOT + 2, arrival: 42 });
+        let target = data.target_ids[&block];
+        assert_eq!(data.proven(target, data.time.ms(at(SLOT, 8_650))), 0);
+        assert_eq!(data.proven(target, data.time.ms(at(SLOT, 8_700))), 6);
+
+        data.apply(at(SLOT, 9_000), sent(8, block, 6));
+        data.apply(at(SLOT, 10_000), settled(8, 6, None));
+
+        let job = data.job_ids[&8];
+        let index = data.slot(SLOT).aggregates[0];
+        assert!(matches!(data.jobs[job].members[..], [Member::Taken(taken)] if taken == index));
+        assert_eq!(data.jobs[job].new_aggregates(), 0);
+        assert_eq!(data.aggregates[index].used_in, Some((job, 6)));
+    }
+
+    #[test]
+    fn a_block_counts_older_slots_by_what_it_took() {
+        let mut data = data();
+        data.apply(at(SLOT, 8_000), aggregate_at(SLOT - 1, 8, 41));
+        data.apply(at(SLOT, 8_500), aggregate_at(SLOT, 6, 42));
+        let block = PqTarget::Block { slot: SLOT + 2 };
+        data.apply(at(SLOT, 8_600), PqEvent::BlockDuty { block_slot: SLOT + 2 });
+        data.apply(at(SLOT, 9_000), sent(8, block, 0));
+        data.apply(at(SLOT, 9_000), PqEvent::MergeProof {
+            request_id: 8,
+            arrival: 42,
+            new_votes: 6,
+        });
+        data.apply(at(SLOT, 10_000), settled(8, 6, None));
+        data.apply(at(SLOT, 10_500), sent(9, block, 6));
+        data.apply(at(SLOT, 10_500), PqEvent::MergeProof {
+            request_id: 9,
+            arrival: 41,
+            new_votes: 3,
+        });
+
+        let target = data.target_ids[&block];
+        assert_eq!(data.available(target, data.time.ms(at(SLOT, 9_000))), 6);
+        assert_eq!(data.available(target, data.time.ms(at(SLOT, 10_500))), 6 + 3);
+    }
+
+    #[test]
+    fn merge_votes_read_before_their_merge_still_land() {
+        let mut data = data();
+        data.apply(at(SLOT, 1_000), vote(0));
+        data.apply_votes(&votes(7, &[0]));
+        data.apply(at(SLOT, 1_200), sent(7, AGGREGATE_PROOF, 0));
+
+        let job = data.job_ids[&7];
+        assert_eq!(data.jobs[job].new_votes(), 1);
+        assert!(data.early_votes.is_empty());
+    }
+
+    #[test]
+    fn merge_votes_from_before_attaching_are_counted_unseen() {
+        let mut data = data();
+        data.apply(at(SLOT, 1_000), vote(0));
+        data.apply(at(SLOT, 1_200), sent(7, AGGREGATE_PROOF, 0));
+        data.apply_votes(&votes(7, &[0, 1, 2]));
+
+        let job = &data.jobs[data.job_ids[&7]];
+        assert_eq!((job.new_votes(), job.new_claims), (1, 3));
+        assert_eq!(job.unseen_votes, [(SLOT, 2)]);
+    }
+
+    #[test]
+    fn a_block_proof_counts_votes_before_its_slot_as_older() {
+        let mut data = data();
+        data.apply(at(SLOT, 1_000), vote(0));
+        let block = PqTarget::Block { slot: SLOT + 3 };
+        data.apply(at(SLOT + 1, 0), sent(7, block, 0));
+        data.apply_votes(&votes(7, &[0, 1]));
+        data.apply(at(SLOT + 1, 100), settled(7, 2, None));
+
+        let target = data.target_ids[&block];
+        assert_eq!(data.proven_older(target, f64::INFINITY), 2);
+    }
+
+    #[test]
+    fn votes_read_after_their_job_settled_are_proved_by_it() {
+        let mut data = data();
+        data.apply(at(SLOT, 1_000), vote(0));
+        data.apply(at(SLOT, 1_200), sent(7, AGGREGATE_PROOF, 0));
+        data.apply(at(SLOT, 1_230), settled(7, 1, None));
+        data.apply_votes(&votes(7, &[0]));
+
+        let job = data.job_ids[&7];
+        let vote = data.slot(SLOT).votes[0];
+        assert_eq!(data.votes[vote].proved_by, Some(job));
+    }
+
+    #[test]
+    fn a_branch_does_not_lower_the_proof() {
+        let mut data = data();
+        data.apply(at(SLOT, 1_000), sent(7, AGGREGATE_PROOF, 0));
+        data.apply(at(SLOT, 1_100), settled(7, 155, None));
+        data.apply(at(SLOT, 3_000), sent(8, AGGREGATE_PROOF, 0));
+        data.apply(at(SLOT, 3_100), settled(8, 1, None));
+
+        let target = data.target_ids[&AGGREGATE_PROOF];
+        assert_eq!(data.proven(target, data.time.ms(at(SLOT, 4_000))), 155);
+        assert!(data.jobs[data.job_ids[&8]].members.is_empty());
+    }
+
     #[test]
     fn pruning_old_slots_keeps_newer_ids_valid() {
         let mut data = data();
@@ -785,6 +1048,7 @@ mod tests {
         let newer = PqEvent::Vote {
             slot: late_slot,
             committee: 0,
+            data: 0,
             position: 0,
             committee_len: 8,
             validator: 1,
@@ -804,6 +1068,7 @@ mod tests {
         data.apply(at(SLOT, 0), PqEvent::AggregateDuty {
             slot: SLOT + KEPT_SLOTS,
             committee: 0,
+            data: 0,
             position: 0,
             due: Nanos(0),
         });

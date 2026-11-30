@@ -3,7 +3,8 @@ use flux::{timing::Nanos, type_hash_derive::TypeHash};
 use crate::{RefusalCode, ssz_view::MAX_VALIDATORS_PER_COMMITTEE};
 
 /// What the PQ aggregator saw and did, for surfer's Attestations tab. Each
-/// event's time is its publish time.
+/// event's time is its publish time. `data` is the first four bytes of an
+/// attestation data root: an aggregate proves votes of one data.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub enum PqEvent {
@@ -11,6 +12,7 @@ pub enum PqEvent {
     Vote {
         slot: u64,
         committee: u16,
+        data: u32,
         position: u16,
         committee_len: u16,
         validator: u32,
@@ -31,6 +33,7 @@ pub enum PqEvent {
     AggregateDuty {
         slot: u64,
         committee: u16,
+        data: u32,
         position: u8,
         due: Nanos,
     },
@@ -46,6 +49,12 @@ pub enum PqEvent {
         claims_in: u32,
         predicted: Nanos,
         idle: bool,
+    },
+    /// A local block proof took the stored aggregate at `arrival` as its
+    /// proof, with no merge.
+    AggregateTaken {
+        block_slot: u64,
+        arrival: u64,
     },
     /// A received aggregate merged by `request_id`. `new_votes` are the
     /// positions it adds to the merge.
@@ -70,7 +79,7 @@ pub enum PqEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, TypeHash)]
 #[repr(C)]
 pub enum PqTarget {
-    Aggregate { slot: u64, committee: u16 },
+    Aggregate { slot: u64, committee: u16, data: u32 },
     Block { slot: u64 },
 }
 

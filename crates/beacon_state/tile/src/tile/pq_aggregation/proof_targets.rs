@@ -39,6 +39,18 @@ impl LeafKey {
             data_root: vote.data_root,
         }
     }
+
+    pub(super) fn pq_target(&self) -> PqTarget {
+        PqTarget::Aggregate {
+            slot: self.slot,
+            committee: self.committee_index as u16,
+            data: self.data_id(),
+        }
+    }
+
+    pub(super) fn data_id(&self) -> u32 {
+        u32::from_le_bytes(*self.data_root.first_chunk().expect("a root has 32 bytes"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -60,9 +72,7 @@ impl TargetKey {
 
     pub(super) fn pq_target(&self) -> PqTarget {
         match self {
-            Self::AggregateProof(target) => {
-                PqTarget::Aggregate { slot: target.slot, committee: target.committee_index as u16 }
-            }
+            Self::AggregateProof(target) => target.pq_target(),
             Self::BlockProof(slot) => PqTarget::Block { slot: *slot },
         }
     }

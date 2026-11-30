@@ -49,6 +49,14 @@ pub struct BlobParameters {
     pub max_blobs_per_block: u64,
 }
 
+/// `GAS_LIMIT_SCHEDULE` entry (EIP-8261).
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct ScheduledGasLimit {
+    pub epoch: u64,
+    pub gas_limit: u64,
+}
+
 /// Every fork silver's config can name, in activation order. The set is
 /// closed and minted upstream, so it is an enum rather than a table
 /// (ADR-0003); forks past PQ are added here as the spec schedules them.
@@ -205,6 +213,8 @@ pub struct SpecConfig {
     /// defaults (`electra_fork_epoch`, `max_blobs_per_block_electra`).
     #[serde(default = "default_blob_schedule")]
     pub blob_schedule: Vec<BlobParameters>,
+    #[serde(default)]
+    pub gas_limit_schedule: Vec<ScheduledGasLimit>,
     /// Blob count active between Electra
     /// activation and the first BPO upgrade. 9 mainnet.
     #[serde(default = "default_u64::<9>")]
@@ -429,6 +439,20 @@ impl SpecConfig {
             }
         }
         self.default_blob_params()
+    }
+
+    /// Spec `get_scheduled_gas_limit` (EIP-8261).
+    pub fn scheduled_gas_limit(&self, epoch: u64) -> Option<u64> {
+        if epoch < self.gloas_fork_epoch {
+            return None;
+        }
+        // EIP-8261 takes the first entry on a tie. `max_by_key` takes the last.
+        self.gas_limit_schedule
+            .iter()
+            .rev()
+            .filter(|entry| entry.epoch <= epoch)
+            .max_by_key(|entry| entry.epoch)
+            .map(|entry| entry.gas_limit)
     }
 
     /// Epochs at which the wire format or its blob-parameter digest may change.
@@ -696,6 +720,7 @@ impl SpecConfig {
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 54016, max_blobs_per_block: 21 },
             ],
+            gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
             blob_sidecar_subnet_count: 6,
             blob_sidecar_subnet_count_electra: 9,
@@ -772,6 +797,7 @@ impl SpecConfig {
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 275712, max_blobs_per_block: 21 },
             ],
+            gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
             blob_sidecar_subnet_count: 6,
             blob_sidecar_subnet_count_electra: 9,
@@ -843,6 +869,7 @@ impl SpecConfig {
             x_max_committee_count_per_slot: 16,
             attestation_subnet_count_pq: 16,
             blob_schedule: default_blob_schedule(),
+            gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
             blob_sidecar_subnet_count: 6,
             blob_sidecar_subnet_count_electra: 9,
@@ -1052,6 +1079,36 @@ mod tests {
         .unwrap();
         assert_eq!(spec.deposit_contract_address, SpecConfig::mainnet().deposit_contract_address);
         assert_eq!(spec.deposit_contract_address[4], 0x21);
+    }
+
+    #[test]
+    fn scheduled_gas_limit_is_the_latest_entry_active_since_gloas() {
+        let spec = SpecConfig {
+            gloas_fork_epoch: 100,
+            gas_limit_schedule: vec![
+                ScheduledGasLimit { epoch: 200, gas_limit: 90_000_000 },
+                ScheduledGasLimit { epoch: 50, gas_limit: 45_000_000 },
+                ScheduledGasLimit { epoch: 150, gas_limit: 60_000_000 },
+                ScheduledGasLimit { epoch: 200, gas_limit: 120_000_000 },
+            ],
+            ..SpecConfig::mainnet()
+        };
+        for (epoch, gas_limit) in [
+            (99, None),
+            (100, Some(45_000_000)),
+            (149, Some(45_000_000)),
+            (150, Some(60_000_000)),
+            (175, Some(60_000_000)),
+            (199, Some(60_000_000)),
+            (u64::MAX, Some(90_000_000)),
+        ] {
+            assert_eq!(spec.scheduled_gas_limit(epoch), gas_limit, "epoch {epoch}");
+        }
+        assert_eq!(spec.scheduled_gas_limit(200), Some(90_000_000), "first entry at epoch 200");
+
+        let spec = SpecConfig { gloas_fork_epoch: 0, ..spec };
+        assert_eq!(spec.scheduled_gas_limit(49), None, "no entry is active yet");
+        assert_eq!(spec.scheduled_gas_limit(50), Some(45_000_000));
     }
 
     #[test]

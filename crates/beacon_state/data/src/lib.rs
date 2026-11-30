@@ -34,7 +34,7 @@ pub use preregistrations::{
     PreregistrationsGroup, PreregistrationsId, PreregistrationsView, PreregistrationsWriteView,
     ValidatorPreregistration,
 };
-pub use silver_chain_spec::{BlobParameters, ForkName, SpecConfig};
+pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
 pub use slot_state::{

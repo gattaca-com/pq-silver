@@ -1,6 +1,6 @@
 use silver_common::{
-    BroadcastValidation, LocalGossipFailure, ProposedPayload,
-    ssz_view::SignedExecutionPayloadEnvelopeView,
+    BroadcastValidation, GossipDomain, LocalGossipFailure, ProposedPayload, SszCache,
+    VerdictStanding, ssz_view::SignedExecutionPayloadEnvelopeView,
 };
 
 use super::*;
@@ -627,7 +627,7 @@ fn keyless_forgery_cannot_displace_the_parked_envelope() {
     let forged = u.signed_by_another_key();
 
     assert!(matches!(u.rig.gossip_envelope(&forged), Feedback::Reject { .. }));
-    assert_eq!(u.rig.gossip_envelope(&signed), Feedback::Ignore);
+    assert_eq!(u.rig.gossip_envelope(&signed), Feedback::AwaitBlock(root));
     assert!(u.holds(&root));
     assert_eq!(u.rig.gossip_envelope(&forged), Feedback::Ignore, "held root costs no BLS");
 
@@ -645,7 +645,7 @@ fn signer_forgery_parked_first_is_refetched_at_import() {
     let (signed, root) = (u.signed.clone(), u.root);
     let forged = u.signer_forgery();
 
-    assert_eq!(u.rig.gossip_envelope(&forged), Feedback::Ignore);
+    assert_eq!(u.rig.gossip_envelope(&forged), Feedback::AwaitBlock(root));
     assert_eq!(u.rig.gossip_envelope(&signed), Feedback::Ignore);
     u.rig.sync_needs();
 
@@ -657,6 +657,54 @@ fn signer_forgery_parked_first_is_refetched_at_import() {
     assert_eq!(u.rig.gossip_envelope(&signed), Feedback::Accept, "the refetched copy applies");
 }
 
+/// A local envelope parked for its block is told so, and has its verdict once
+/// the block imports.
+#[test]
+fn local_envelope_parked_for_its_block_has_its_verdict_at_import() {
+    let mut u = UnseenBlockRig::new();
+    let (signed, root) = (u.signed.clone(), u.root);
+    let hash = MessageId { id: [0x55; 20] };
+    let (_, read) = publish_block_bytes(&mut u.rig.gossip, &signed);
+    let message = NewGossipMsg {
+        stream_id: LOCAL_GOSSIP_STREAM_ID,
+        topic: GossipTopic::ExecutionPayload,
+        domain: GossipDomain::new([0; 4], ForkName::Gloas),
+        ssz_cache: SszCache::Gossip,
+        msg_hash: hash,
+        recv_ts: Nanos(0),
+        ssz: read,
+        protobuf: None,
+        validation: BroadcastValidation::Gossip,
+    };
+    let verdicts = |rig: &mut ProductionRig| {
+        let mut verdicts = Vec::new();
+        rig.sink.consume(|event: BeaconStateEvent, _| {
+            if let BeaconStateEvent::LocalGossipVerdict { hash, result, standing, .. } = event {
+                verdicts.push((hash, result, standing));
+            }
+        });
+        verdicts
+    };
+
+    assert!(u.rig.tile.handle_gossip(read, message, true, false, &mut u.rig.adapter.producers));
+    assert!(u.holds(&root));
+    let parked = (hash, Err(LocalGossipFailure::Unverifiable), VerdictStanding::Parked);
+    assert_eq!(verdicts(&mut u.rig), [parked]);
+
+    let (_, read) = publish_block_bytes(&mut u.rig.gossip, &u.signed_block);
+    let acquired = u.rig.tile.reader.acquire(read);
+    let producers = &mut u.rig.adapter.producers;
+    u.rig.tile.apply_block(
+        &u.signed_block,
+        &acquired,
+        BlockSource::Gossip,
+        false,
+        producers,
+        |_, _| {},
+    );
+    assert_eq!(verdicts(&mut u.rig), [(hash, Ok(()), VerdictStanding::Final)]);
+}
+
 #[test]
 fn signer_parks_one_envelope_per_slot() {
     let mut u = UnseenBlockRig::new();
@@ -664,7 +712,7 @@ fn signer_parks_one_envelope_per_slot() {
     let other_root = [0x77; 32];
     let spam = u.resigned(|envelope| envelope[BLOCK_ROOT].copy_from_slice(&other_root));
 
-    assert_eq!(u.rig.gossip_envelope(&spam), Feedback::Ignore);
+    assert_eq!(u.rig.gossip_envelope(&spam), Feedback::AwaitBlock(other_root));
     assert_eq!(u.rig.gossip_envelope(&signed), Feedback::Ignore);
     assert!(u.holds(&other_root));
     assert!(!u.holds(&root));
@@ -685,7 +733,7 @@ fn envelope_outside_the_block_wait_is_not_parked() {
     assert!(!u.holds(&root), "too early");
 
     u.rig.tile.ticker.set_current_slot(slot + BLOCK_WAIT_SLOTS - 1);
-    assert_eq!(u.rig.gossip_envelope(&signed), Feedback::Ignore);
+    assert_eq!(u.rig.gossip_envelope(&signed), Feedback::AwaitBlock(root));
     assert!(u.holds(&root), "last slot of the wait");
 }
 

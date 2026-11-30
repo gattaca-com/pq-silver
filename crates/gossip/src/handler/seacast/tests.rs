@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use seacast_codec::build_merkle_layers;
+use seacast_core::GroupState;
 use seacast_gossipsub::{build_chunk, group_key};
 use silver_common::{
     ForkName, GossipDomain, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
@@ -24,6 +25,8 @@ struct Node {
     handler: GossipHandler,
     /// What the handler emitted and has not been taken.
     events: Vec<GossipHandlerEvent>,
+    /// The ids of the bodies taken by `delivered`, for `verdict`.
+    handed: Vec<MessageId>,
     _incoming: TProducer,
 }
 
@@ -47,7 +50,8 @@ impl Node {
         set(&mut handler);
         // The node sends its JOINs to the peer, and keeps its relations.
         handler.seacast.peers.insert(PEER, [PEER as u8; 32]);
-        let mut node = Self { handler, events: Vec::new(), _incoming: incoming };
+        let mut node =
+            Self { handler, events: Vec::new(), handed: Vec::new(), _incoming: incoming };
         node.tick(now);
         node.handler.seacast_clock(SLOT, now, Duration::from_secs(12));
         node
@@ -103,9 +107,17 @@ impl Node {
             assert_eq!(msg.topic, topic);
             let ssz = self.handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap().to_vec();
             bodies.push((ssz, msg.protobuf.is_some()));
+            self.handed.push(msg.msg_hash);
             false
         });
         bodies
+    }
+
+    /// Beacon State's verdict on every body taken by `delivered`.
+    fn verdict(&mut self, passed: bool) {
+        for hash in std::mem::take(&mut self.handed) {
+            self.handler.seacast_verdict(hash, passed);
+        }
     }
 
     fn penalties(&self) -> usize {
@@ -581,6 +593,39 @@ fn a_body_of_another_slot_than_its_chunks_is_not_delivered() {
     }
 }
 
+/// A decoded envelope is handed on and its group left in its decode until
+/// Beacon State's verdict: complete once accepted, dropped once rejected.
+#[test]
+fn an_envelope_waits_for_its_verdict() {
+    for passed in [true, false] {
+        let start = Instant::now();
+        let mut node = Node::new(start);
+        let ssz = envelope(300_000);
+        let (d, shards) =
+            build_group::<Vec<u8>, _, _>(&ssz, &mut VecBufferPool, &SnappyBlockCompressor);
+        let context = context(SLOT, &BLOCK_ROOT);
+        let key = group_key(&group_id(&d), SLOT);
+        let group = GroupId::new(TypeId(PAYLOADS as u8), key, 0);
+        let mut encoder = snap::raw::Encoder::new();
+        for shard in &shards {
+            let chunk = build_chunk(&context, &key, &d, shard.index, &shard.proof, &shard.data);
+            let snappy = encoder.compress_vec(&chunk).unwrap();
+            node.receive(&chunk_frame(PAYLOADS, group, &[], &snappy), start);
+        }
+        node.tick(start + Duration::from_millis(50));
+        assert_eq!(node.delivered(GossipTopic::ExecutionPayload).len(), 1);
+        let state =
+            |node: &Node| node.handler.seacast.core.as_ref().unwrap().node.group_state(&group);
+        assert_eq!(state(&node), Some(GroupState::Decoding));
+
+        node.verdict(passed);
+        let concluded = if passed { GroupState::Complete } else { GroupState::Invalid };
+        assert_eq!(state(&node), Some(concluded));
+        node.tick(start + Duration::from_millis(100));
+        assert!(node.delivered(GossipTopic::ExecutionPayload).is_empty());
+    }
+}
+
 /// The chunks of `ssz` as frames on the aggregates' topic, and the group's
 /// key. `spoil`: one parity segment is not the code's, under a root that
 /// commits to it.
@@ -682,7 +727,35 @@ fn no_aggregate_takes_the_place_of_one_that_passed() {
     }
     node.tick(start + Duration::from_millis(50));
     assert_eq!(node.delivered(GossipTopic::BeaconAggregateAndProof).len(), 1);
+    node.verdict(true);
     assert_eq!([first_key, other_key].map(|key| held(&node, &key)), [false, true].map(Some));
+}
+
+/// A decoded aggregate is handed on and its group left as it was until
+/// Beacon State's verdict. Rejected, the held one with the most votes is
+/// forwarded in its place.
+#[test]
+fn the_next_best_aggregate_is_forwarded_when_the_best_is_rejected() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let mut node = Node::new(start);
+    let bodies = [0b111, 0b011].map(|bits| aggregate_of(200_000 + bits, bits as u8));
+    let (best, best_key) = aggregate_frames(&mut node, &bodies[0], false);
+    let (next, next_key) = aggregate_frames(&mut node, &bodies[1], false);
+    node.receive(&best[0], start);
+    node.receive(&next[0], start);
+    for frame in &best[1..] {
+        node.receive(frame, start);
+    }
+    node.tick(start + Duration::from_millis(50));
+    let delivered = node.delivered(topic);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == bodies[0]);
+    let held_of = |node: &Node| [best_key, next_key].map(|key| held(node, &key));
+    assert_eq!(held_of(&node), [false, true].map(Some));
+
+    node.verdict(false);
+    assert_eq!(held_of(&node), [true, false].map(Some));
 }
 
 /// An aggregate of ours is not sent as chunks where one held whole has its
@@ -698,6 +771,7 @@ fn our_aggregate_is_not_sent_under_one_that_has_its_votes() {
     }
     now = run(&mut a, &mut b, now, |_| true);
     assert_eq!(a.delivered(topic).len(), 1);
+    a.verdict(true);
     for (len, bits, ours) in
         [(200_001, 0b0011, false), (200_002, 0b0111, false), (200_003, 0b1111, true)]
     {
@@ -711,12 +785,13 @@ fn our_aggregate_is_not_sent_under_one_that_has_its_votes() {
     }
 }
 
-/// A held aggregate that is whole is decoded where it lies, and handed on
-/// once it passes level 2. One that fails stays held.
+/// A held aggregate that is whole is decoded where it lies, handed on, and
+/// let go once Beacon State accepts it. One that fails to decode, or that
+/// Beacon State rejects, stays held.
 #[test]
 fn a_held_aggregate_is_taken_once_it_passes_level_2() {
     let topic = GossipTopic::BeaconAggregateAndProof;
-    for (spoil, taken) in [(false, true), (true, false)] {
+    for (spoil, passed) in [(false, true), (false, false), (true, false)] {
         let start = Instant::now();
         let mut node = Node::new(start);
         let (best, covered) = (aggregate_of(200_000, 0b111), aggregate_of(200_001, 0b011));
@@ -728,10 +803,12 @@ fn a_held_aggregate_is_taken_once_it_passes_level_2() {
             node.receive(frame, start);
         }
         node.tick(start + Duration::from_millis(50));
-        assert_eq!(held(&node, &key), Some(!taken));
         let delivered = node.delivered(topic);
-        assert_eq!(delivered.len(), taken as usize);
+        assert_eq!(delivered.len(), !spoil as usize);
         assert!(delivered.iter().all(|(body, _)| *body == covered));
+        assert_eq!(held(&node, &key), Some(true));
+        node.verdict(passed);
+        assert_eq!(held(&node, &key), Some(!passed));
     }
 }
 
@@ -802,6 +879,7 @@ fn an_aggregate_a_valid_one_covers_is_never_forwarded() {
         let delivered = node.delivered(topic);
         assert_eq!(delivered.len(), 1);
         assert!(delivered[0].0 == *ssz);
+        node.verdict(true);
         forwarded.push(held(&node, &key) == Some(false));
     }
     assert_eq!(forwarded, [true, false, false, true]);

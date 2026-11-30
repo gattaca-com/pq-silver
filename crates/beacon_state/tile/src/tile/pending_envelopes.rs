@@ -1,7 +1,7 @@
 use flux::spine::SpineProducers;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{BlockSource, SyncNeed, TRead, hex32};
+use silver_common::{BlockSource, MessageId, SyncNeed, TRead, hex32};
 
 use super::{Producers, root_map};
 
@@ -12,6 +12,8 @@ pub(super) const BLOCK_WAIT_SLOTS: Slot = 2;
 pub(super) struct ParkedEnvelope {
     pub(super) read: TRead,
     pub(super) kind: ParkedKind,
+    /// The local message it came as, owed a verdict once it is judged.
+    pub(super) verdict_owed: Option<MessageId>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,12 @@ impl PendingEnvelopes {
             return;
         }
         self.parked.insert(block_root, parked);
+    }
+
+    /// `false`: no envelope is parked for `block_root`.
+    pub(super) fn owe_verdict(&mut self, block_root: &B256, local: MessageId) -> bool {
+        let parked = self.parked.get_mut(block_root);
+        parked.map(|parked| parked.verdict_owed = Some(local)).is_some()
     }
 
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {

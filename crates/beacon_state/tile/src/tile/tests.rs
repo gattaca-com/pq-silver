@@ -7611,8 +7611,11 @@ fn gloas_columns_available_releases_the_parked_envelope() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, mut adapter) = tile_with_producers(2);
     let read = rpc_envelope(&mut rp, D_ROOT);
-    let parked =
-        ParkedEnvelope { read: forks.tile.reader.acquire(read), kind: ParkedKind::Verified };
+    let parked = ParkedEnvelope {
+        read: forks.tile.reader.acquire(read),
+        kind: ParkedKind::Verified,
+        verdict_owed: None,
+    };
     forks.tile.pending_envelopes.park(D_ROOT, parked);
 
     forks.tile.handle_data_columns_available(D_ROOT, 2, &mut adapter.producers);
@@ -7629,7 +7632,7 @@ fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
     let (_, _gp, mut rp, _spine, _adapter) = tile_with_producers(2);
     let mut park = |root, kind| {
         let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, root));
-        forks.tile.pending_envelopes.park(root, ParkedEnvelope { read, kind });
+        forks.tile.pending_envelopes.park(root, ParkedEnvelope { read, kind, verdict_owed: None });
     };
     park(F2_ROOT, ParkedKind::Signed { slot: 2, builder_index: 7 });
     park(D_ROOT, ParkedKind::Verified);

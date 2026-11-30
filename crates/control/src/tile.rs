@@ -9,6 +9,8 @@ use flux::{
     tile::Tile,
 };
 use silver_chain_spec::SpecConfig;
+#[cfg(feature = "seacast")]
+use silver_common::VerdictStanding;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, GossipDomain,
     GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, P2pSend, PeerControl,
@@ -732,6 +734,19 @@ impl Tile<SilverSpine> for Controller {
         adapter.consume(|beacon_event: BeaconStateEvent, producers| {
             self.sync_engine.on_beacon_state_event(&beacon_event);
 
+            #[cfg(feature = "seacast")]
+            if let BeaconStateEvent::LocalGossipVerdict { hash, result, standing, .. } =
+                beacon_event
+            {
+                match standing {
+                    VerdictStanding::Final => {
+                        self.gossip_handler.seacast_verdict(hash, result.is_ok())
+                    }
+                    VerdictStanding::Seen => self.gossip_handler.seacast_verdict(hash, false),
+                    VerdictStanding::Parked => {}
+                }
+            }
+
             match beacon_event {
                 BeaconStateEvent::Status { ssz, latest_block_slot, wall_slot, .. } => {
                     let synced =
@@ -739,7 +754,7 @@ impl Tile<SilverSpine> for Controller {
                     self.slashing_protection.on_status(wall_slot, synced);
                     latest_status_event = Some((ssz, latest_block_slot, wall_slot));
                 }
-                BeaconStateEvent::LocalGossipVerdict { hash, result, block_root } => {
+                BeaconStateEvent::LocalGossipVerdict { hash, result, block_root, .. } => {
                     self.local_gossip.complete(hash, result, block_root, producers)
                 }
                 // PM keeps the reject for peer eviction (Status backing a

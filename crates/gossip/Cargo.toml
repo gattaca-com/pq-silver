@@ -29,7 +29,7 @@ seacast = [
   "silver_common/seacast",
 ]
 # Pull-only nodes and the mode entry that tells peers (seacast-rs `pull-only`).
-seacast-pull-only = ["seacast", "seacast-gossipsub/pull-only"]
+seacast-pull-only = ["seacast", "seacast-gossipsub/pull-only", "seacast-waggle/pull-only"]
 
 [dev-dependencies]
 criterion.workspace = true

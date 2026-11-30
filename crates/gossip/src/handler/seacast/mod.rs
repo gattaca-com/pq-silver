@@ -327,6 +327,13 @@ struct Core {
     wire: WireTypes,
     /// `SeacastTuning::waggle_control_stream`.
     control_stream: bool,
+    /// The node takes only what it asks for, and tells each peer that joins
+    /// one of its types.
+    #[cfg(feature = "seacast-pull-only")]
+    pull_only: bool,
+    /// The peers owed our mode, each with the type it joined.
+    #[cfg(feature = "seacast-pull-only")]
+    mode_owed: Vec<(usize, usize)>,
     start: Instant,
     heartbeat: f64,
     /// A received chunk, decompressed.
@@ -442,6 +449,10 @@ impl Core {
             domain,
             wire: WireTypes::identity().with(TypeId(AGGREGATES as u8), 3),
             control_stream: tuning.waggle_control_stream,
+            #[cfg(feature = "seacast-pull-only")]
+            pull_only: tuning.pull_only,
+            #[cfg(feature = "seacast-pull-only")]
+            mode_owed: Vec::with_capacity(MAX_PEERS * kinds.len()),
             start: now,
             heartbeat,
             frame: vec![0; MAX_MESSAGE],
@@ -491,6 +502,8 @@ impl Core {
             self.node.disconnect_peer(peer as PeerId, &mut self.env, &mut self.deferred);
             self.slow.retain(|&(slow, ..)| slow != peer);
             self.asked.retain(|&(asked, ..), _| asked != peer);
+            #[cfg(feature = "seacast-pull-only")]
+            self.mode_owed.retain(|&(owed, _)| owed != peer);
         }
     }
 
@@ -632,9 +645,29 @@ impl Core {
                             self.log_claimed_asks(peer, id, want, |_, _| false);
                         }
                     }
+                    // A peer that joins a type is told our mode on it.
+                    #[cfg(feature = "seacast-pull-only")]
+                    ControlMessage::Join(_)
+                        if self.pull_only && !self.mode_owed.contains(&(peer, t)) =>
+                    {
+                        self.mode_owed.push((peer, t));
+                    }
                     _ => {}
                 }
                 frame.control(control, &mut self.part(id));
+            }
+            #[cfg(feature = "seacast-pull-only")]
+            Message::Mode { object_type, .. } if object_type.0 as usize != t => return false,
+            #[cfg(feature = "seacast-pull-only")]
+            Message::Mode { pull_only, .. } => {
+                self.node.set_peer_pull_only(id, pull_only);
+                // Its groups come as offers only: they may be asked for
+                // before a chunk admits them.
+                if pull_only {
+                    for of in &mut self.catalog.types {
+                        of.host.any_group = true;
+                    }
+                }
             }
             Message::Skipped => {}
         }
@@ -1049,6 +1082,22 @@ impl GossipHandler {
         let Some(core) = self.seacast.core.as_deref_mut() else {
             return;
         };
+        // Our mode, to each peer that joined a type, on the type's stream.
+        #[cfg(feature = "seacast-pull-only")]
+        while let Some((peer, t)) = core.mode_owed.pop() {
+            Out {
+                peer,
+                topics: &core.topics,
+                types: &mut core.catalog.types,
+                wire: core.wire,
+                control_stream: core.control_stream,
+                producer: &mut self.mcache_publish,
+                reader: &mut self.reader,
+                scratch: &mut core.out,
+                emit: &mut *emit,
+            }
+            .mode(t);
+        }
         let mut budget = WRITE_BUDGET;
         let mut peers = std::mem::take(&mut core.env.to_write);
         peers.retain(|&peer| {

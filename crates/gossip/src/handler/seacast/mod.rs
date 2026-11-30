@@ -860,6 +860,32 @@ impl Core {
             &self.catalog,
             &mut self.rng,
         );
+        // What the publish chose: the links it had, those marked slow, the
+        // peers pushed to and the copies, in all and to slow links.
+        let (mut links, mut targets, mut copies, mut to_slow) = (0, 0, 0, 0);
+        for peer in self.node.peers_of(self.node.links(group.type_id)) {
+            links += 1;
+            let pushed = self.node.pairs.pushed(&(peer, group)).map_or(0, |e| e.bits.popcount());
+            targets += (pushed > 0) as u32;
+            copies += pushed;
+            if self.slow.iter().any(|&(slow, ..)| slow == peer as usize) {
+                to_slow += pushed;
+            }
+        }
+        let key8 = u64::from_be_bytes(key[..8].try_into().unwrap_or_default());
+        silver_log::info!(
+            group = %format_args!("{key8:016x}"),
+            slot,
+            topic = %kind.whole,
+            n = d.n(),
+            k = d.k(),
+            links,
+            slow = self.slow.len(),
+            targets,
+            copies,
+            to_slow,
+            "seacast published"
+        );
         true
     }
 }

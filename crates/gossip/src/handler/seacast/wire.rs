@@ -115,6 +115,22 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         Some(read)
     }
 
+    /// Our mode for type `t`, to the peer: this node takes no chunk it has
+    /// not asked for.
+    #[cfg(feature = "seacast-pull-only")]
+    pub(super) fn mode(&mut self, t: usize) {
+        let mut frame = [0u8; seacast_waggle::MAX_CONTROL_FRAME];
+        let len = seacast_waggle::write_mode(TypeId(t as u8), &self.wire, true, &mut frame);
+        let written = to_tcache(self.producer, len, |out| {
+            out.copy_from_slice(&frame[..len]);
+            len
+        });
+        if let Ok(read) = written {
+            let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
+            self.send(topic, read, GossipTraffic::CONTROL);
+        }
+    }
+
     /// The chunk `frame` of type `t`, to the peer.
     pub(super) fn chunk(&mut self, t: usize, frame: &Buf) {
         let traffic = GossipTraffic::of(self.topics[t].kind.segments);

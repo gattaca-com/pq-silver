@@ -62,6 +62,8 @@ perf = ["silver_common/perf"]
 minimal = ["silver_preset/minimal"]
 # SEACAST chunked diffusion of the execution payload envelope.
 seacast = ["silver_control/seacast"]
+# Pull-only nodes (`[seacast] pull_only`) and the mode message that tells peers.
+seacast-pull-only = ["seacast", "silver_control/seacast-pull-only"]
 thread_park = [
   "flux/park",
   "silver_application_boundary/thread_park",

@@ -21,6 +21,7 @@ fxhash.workspace = true
 
 [features]
 seacast = ["silver_gossip/seacast", "silver_peer/seacast"]
+seacast-pull-only = ["seacast", "silver_gossip/seacast-pull-only"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crc32c.workspace = true

@@ -832,6 +832,7 @@ impl Tile<SilverSpine> for Controller {
             self.gossip_schedule.as_ref().map(|schedule| schedule.ticker.current_slot());
         if let Some(wall_slot) = wall_slot {
             self.sync_engine.set_clock_slot(wall_slot);
+            self.peer_manager.set_wall_slot(wall_slot);
         }
         #[cfg(feature = "seacast")]
         if let Some(schedule) = &self.gossip_schedule {

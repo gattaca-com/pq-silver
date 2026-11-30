@@ -66,9 +66,9 @@ const GOODBYE_TOO_MANY_PEERS: u64 = 129;
 /// Outgoing request streams a peer may close early on one connection before
 /// it is penalised for one.
 const FORGIVEN_RESETS: u8 = 3;
-/// A Metadata request closed early is sent again after this, doubled at
-/// each one forgiven.
-const RESET_RETRY_BACKOFF: Duration = Duration::from_secs(1);
+/// Before this wall slot, the time before genesis included, a rejected
+/// Metadata request costs nothing: a client may not serve it yet.
+const METADATA_GRACE_SLOTS: u64 = 10;
 /// Deadweight shed: at most this many idle peers per tick, collected during
 /// the rescore pass so no extra walk of the population is needed.
 const MAX_IDLE_GOODBYES: usize = 32;
@@ -226,6 +226,9 @@ pub struct PeerManager {
     /// `latest_block_slot` on the Status event. Used by the data-column peer
     /// picker (`collect_column_candidates`) for earliest-available gating.
     pub(crate) local_head_imported_slot: u64,
+    /// The wall slot, 0 before genesis, from the control loop. `u64::MAX`
+    /// until it is told one: a manager with no clock is past the start.
+    wall_slot: u64,
 
     pub(crate) outbound_attempts: Vec<attempts::OutboundAttempt>,
     /// `(request_id, peer, delivered)` per *logical* request that has ended —
@@ -313,6 +316,7 @@ impl PeerManager {
             earliest_available_slot: u64::MAX,
             custody_columns,
             local_head_imported_slot: 0,
+            wall_slot: u64::MAX,
             outbound_attempts: Vec::with_capacity(PEERS_CAP),
             finished_requests: Vec::with_capacity(PEERS_CAP),
             column_candidates: Vec::with_capacity(PEERS_CAP),
@@ -406,22 +410,18 @@ impl PeerManager {
                 //
                 // The first `FORGIVEN_RESETS` of a connection are let pass:
                 // a client may close a request it is not ready to serve yet,
-                // as Prysm does one sent as the connection comes up.
+                // as Prysm does one sent as the connection comes up. So is
+                // every Metadata request at the chain's start
+                // (`metadata_grace`), which takes none of them.
                 let protocol = stream_id.protocol();
                 if protocol.is_request_response() && protocol != StreamProtocol::Unset {
                     let forgiven = !stream_id.is_incoming() &&
-                        self.peers.get_mut(&stream_id.peer()).is_some_and(|peer| {
-                            let forgiven = peer.forgiven_resets < FORGIVEN_RESETS;
-                            if forgiven {
-                                if protocol == StreamProtocol::Metadata {
-                                    peer.metadata_retry_at = Some(
-                                        now + RESET_RETRY_BACKOFF * (1 << peer.forgiven_resets),
-                                    );
-                                }
-                                peer.forgiven_resets += 1;
-                            }
-                            forgiven
-                        });
+                        (self.metadata_grace(protocol) ||
+                            self.peers.get_mut(&stream_id.peer()).is_some_and(|peer| {
+                                let forgiven = peer.forgiven_resets < FORGIVEN_RESETS;
+                                peer.forgiven_resets += u8::from(forgiven);
+                                forgiven
+                            }));
                     silver_log::warn!(
                         ?protocol,
                         incoming = stream_id.is_incoming(),

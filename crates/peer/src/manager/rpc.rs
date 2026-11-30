@@ -442,11 +442,14 @@ impl PeerManager {
                             "rpc error response"
                         );
 
-                        if let Some(severity) = severity_for_error_response(
+                        let severity = severity_for_error_response(
                             error,
                             stream_id.protocol(),
                             self.owed_the_request(stream_id.peer(), application_id),
-                        ) {
+                        );
+                        if let Some(severity) =
+                            severity.filter(|_| !self.metadata_grace(stream_id.protocol()))
+                        {
                             self.handle_event(
                                 PeerEvent::RpcMisbehaviour {
                                     p2p_peer: stream_id.peer(),
@@ -1279,14 +1282,9 @@ mod tests {
         );
     }
 
-    /// The first closes of a connection cost nothing and the Metadata
-    /// request is sent again after its backoff; the next close is penalised.
-    #[test]
-    fn early_stream_closes_are_forgiven_and_metadata_is_retried() {
-        let mut now = Instant::now();
-        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
-        connect(&mut mgr, &mut cap, 1, 1, now);
-        let close = |mgr: &mut PeerManager, cap: &mut Captured, now| {
+    /// A Metadata request closed early, `n` times.
+    fn close_metadata(mgr: &mut PeerManager, cap: &mut Captured, n: usize, now: Instant) {
+        for _ in 0..n {
             mgr.handle_event(
                 PeerEvent::P2pStreamClosed {
                     stream_id: P2pStreamId::new(1, 9, StreamProtocol::Metadata, false),
@@ -1294,38 +1292,82 @@ mod tests {
                 now,
                 &mut |c| cap.0.push(c),
             );
-        };
-        let retried = |cap: &Captured| {
-            cap.0
-                .iter()
-                .filter(|c| {
-                    matches!(
-                        c,
-                        PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(
-                            RpcRequestOutbound { peer: 1, request: RpcRequest::MetaData, .. }
-                        )))
-                    )
-                })
-                .count()
-        };
-
-        use crate::manager::{FORGIVEN_RESETS, RESET_RETRY_BACKOFF};
-        for forgiven in 0..FORGIVEN_RESETS {
-            let sent = retried(&cap);
-            close(&mut mgr, &mut cap, now);
-            assert_eq!(mgr.peers.get(&1).unwrap().application_score, 0.0);
-            let due = now + RESET_RETRY_BACKOFF * (1 << forgiven);
-            assert_eq!(mgr.peers.get(&1).unwrap().metadata_retry_at, Some(due));
-            mgr.run_tick(due - Duration::from_millis(1), &mut |c| cap.0.push(c));
-            assert_eq!(retried(&cap), sent, "not before the backoff");
-            now = due + mgr.params.heartbeat_interval;
-            mgr.run_tick(now, &mut |c| cap.0.push(c));
-            assert_eq!(retried(&cap), sent + 1);
-            assert_eq!(mgr.peers.get(&1).unwrap().metadata_retry_at, None);
         }
-        close(&mut mgr, &mut cap, now);
+    }
+
+    /// The Metadata requests sent to peer 1.
+    fn metadata_requests(cap: &Captured) -> usize {
+        let request = |c: &&PeerControl| {
+            matches!(
+                c,
+                PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+                    peer: 1,
+                    request: RpcRequest::MetaData,
+                    ..
+                })))
+            )
+        };
+        cap.0.iter().filter(request).count()
+    }
+
+    /// The first closes of a connection cost nothing, and the next one is
+    /// penalised. No request closed early is sent again.
+    #[test]
+    fn early_stream_closes_are_forgiven() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect(&mut mgr, &mut cap, 1, 1, now);
+        let sent = metadata_requests(&cap);
+
+        let forgiven = crate::manager::FORGIVEN_RESETS as usize;
+        close_metadata(&mut mgr, &mut cap, forgiven, now);
+        assert_eq!(mgr.peers.get(&1).unwrap().application_score, 0.0);
+        close_metadata(&mut mgr, &mut cap, 1, now);
         assert!(mgr.peers.get(&1).unwrap().application_score < 0.0);
-        assert_eq!(mgr.peers.get(&1).unwrap().metadata_retry_at, None);
+
+        mgr.run_tick(now + Duration::from_secs(60), &mut |c| cap.0.push(c));
+        assert_eq!(metadata_requests(&cap), sent);
+    }
+
+    /// Before `METADATA_GRACE_SLOTS`, genesis and the time before it
+    /// included, a Metadata request that is closed early or answered with an
+    /// error costs nothing and takes none of the forgiven closes. From that
+    /// slot on both are penalised as before.
+    #[test]
+    fn a_rejected_metadata_request_costs_nothing_at_the_start() {
+        use crate::manager::{FORGIVEN_RESETS, METADATA_GRACE_SLOTS};
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect(&mut mgr, &mut cap, 1, 1, now);
+        let error = |mgr: &mut PeerManager, cap: &mut Captured| {
+            mgr.on_rpc_inbound(
+                RpcInbound::Response(RpcResponseInbound {
+                    application_id: 0,
+                    stream_id: P2pStreamId::new(1, 9, StreamProtocol::Metadata, false),
+                    response: RpcResponse::Error { error: 2, msg: [0; 256], len: 0 },
+                }),
+                now,
+                &mut |c| cap.0.push(c),
+            );
+        };
+        let score = |mgr: &PeerManager| mgr.peers.get(&1).unwrap().application_score;
+
+        for slot in [0, METADATA_GRACE_SLOTS - 1] {
+            mgr.set_wall_slot(slot);
+            close_metadata(&mut mgr, &mut cap, FORGIVEN_RESETS as usize + 2, now);
+            error(&mut mgr, &mut cap);
+            assert_eq!(score(&mgr), 0.0, "slot {slot}");
+            assert_eq!(mgr.peers.get(&1).unwrap().forgiven_resets, 0, "slot {slot}");
+        }
+
+        mgr.set_wall_slot(METADATA_GRACE_SLOTS);
+        error(&mut mgr, &mut cap);
+        let after_error = score(&mgr);
+        assert!(after_error < 0.0);
+        close_metadata(&mut mgr, &mut cap, FORGIVEN_RESETS as usize, now);
+        assert_eq!(score(&mgr), after_error);
+        close_metadata(&mut mgr, &mut cap, 1, now);
+        assert!(score(&mgr) < after_error);
     }
 
     /// Same for a peer that takes the request and simply never answers.

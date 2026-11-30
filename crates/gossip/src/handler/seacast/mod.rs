@@ -256,8 +256,8 @@ pub struct SeacastTuning {
     pub link_slow_for: Duration,
     /// The node's uplink, in bits per second (`NodeConfig::uplink_bps`).
     pub uplink_bps: f64,
-    /// Messages without pieces go on the type's control topic; off, on its
-    /// chunk topic.
+    /// Messages without pieces go on the type's control topic; off, the
+    /// default, on its chunk topic.
     pub waggle_control_stream: bool,
 }
 
@@ -274,7 +274,7 @@ impl Default for SeacastTuning {
             pull_only: false,
             link_slow_for: Duration::from_secs(24),
             uplink_bps: 50e6,
-            waggle_control_stream: true,
+            waggle_control_stream: false,
         }
     }
 }

@@ -65,7 +65,7 @@ impl Node {
             self.events.push(event);
         }
         let mut frames = Vec::new();
-        let lanes = self.handler.seacast.core.as_ref().is_none_or(|core| core.control_stream);
+        let lanes = self.handler.seacast.core.as_ref().is_some_and(|core| core.control_stream);
         self.events.retain(|event| {
             let GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, .. } = *event else {
                 return true;
@@ -341,18 +341,18 @@ fn a_covered_aggregate_is_taken_once_whole() {
     }
 }
 
-/// With one stream a type, every message goes on the chunk topic, and an
-/// envelope crosses as on two.
+/// With a control stream a type, the messages without pieces go on the
+/// control topic, and an envelope crosses as on one stream.
 #[test]
-fn an_envelope_crosses_on_one_stream_a_type() {
+fn an_envelope_crosses_with_a_control_stream_a_type() {
     let start = Instant::now();
-    let one = |handler: &mut GossipHandler| {
+    let two = |handler: &mut GossipHandler| {
         handler.set_seacast_tuning(SeacastTuning {
-            waggle_control_stream: false,
+            waggle_control_stream: true,
             ..SeacastTuning::default()
         })
     };
-    let (mut a, mut b) = (Node::with(start, one), Node::with(start, one));
+    let (mut a, mut b) = (Node::with(start, two), Node::with(start, two));
     let mut topics = [0usize; silver_common::WAGGLE_TOPICS.len()];
     let mut count = |frame: &[u8]| {
         topics[frame[0] as usize] += 1;
@@ -367,7 +367,7 @@ fn an_envelope_crosses_on_one_stream_a_type() {
     assert!(delivered[0].0 == ssz);
     assert_eq!((a.penalties(), b.penalties()), (0, 0));
     assert!(topics[PAYLOADS] > 0);
-    assert!(topics[silver_common::WAGGLE_TYPES..].iter().all(|&n| n == 0), "{topics:?}");
+    assert!(topics[silver_common::waggle_control_topic(PAYLOADS) as usize] > 0, "{topics:?}");
 }
 
 /// Not eager: the source sends no chunk until asked, and the envelope still

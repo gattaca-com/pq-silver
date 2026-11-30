@@ -185,8 +185,8 @@ pub struct SeacastConfig {
     /// a source stripes over every link ([c13]).
     pub uplink_mbps: u32,
     /// On Waggle, a type's messages without pieces go on a control topic of
-    /// their own, the urgent lane (`seacast-bindings.md` §3). Off: on the
-    /// chunk topic. Every node of a network runs the same.
+    /// their own, the urgent lane (`seacast-bindings.md` §3). Off, the
+    /// default: on the chunk topic. Every node of a network runs the same.
     pub waggle_control_stream: bool,
 }
 
@@ -204,7 +204,7 @@ impl Default for SeacastConfig {
             // Two slots: a mark set in one slot's burst holds at the next.
             link_slow_ms: 24_000,
             uplink_mbps: 50,
-            waggle_control_stream: true,
+            waggle_control_stream: false,
         }
     }
 }

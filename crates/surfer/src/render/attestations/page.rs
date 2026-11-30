@@ -331,13 +331,12 @@ impl<'a> Page<'a> {
         votes_bar(proven, late, had, count.add_modifier(Modifier::BOLD))
     }
 
-    /// The proof as this job left it.
+    /// The proof as this job left it, over the votes it could take when sent.
     fn job_coverage(&self, job: usize) -> Vec<Span<'static>> {
         let pane = self.pane;
         let held = &pane.data().jobs[job];
-        let end = held.answered.min(pane.now).min(pane.data().targets[held.target].read);
         let proven = pane.data().proven(held.target, held.answered.min(pane.now));
-        let had = pane.data().available(held.target, end).max(proven);
+        let had = pane.data().available(held.target, held.sent).max(proven);
         let late = if held.outcome == JobOutcome::Late { held.new_claims } else { 0 };
         votes_bar(proven, late.min(had - proven), had, Style::default())
     }

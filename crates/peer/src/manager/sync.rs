@@ -54,6 +54,17 @@ impl PeerManager {
         self.local_head_imported_slot = slot;
     }
 
+    /// The wall slot, 0 before genesis.
+    pub fn set_wall_slot(&mut self, slot: u64) {
+        self.wall_slot = slot;
+    }
+
+    /// Whether a rejected request of `protocol` costs its peer nothing: a
+    /// Metadata request before `METADATA_GRACE_SLOTS`.
+    pub(crate) fn metadata_grace(&self, protocol: StreamProtocol) -> bool {
+        protocol == StreamProtocol::Metadata && self.wall_slot < super::METADATA_GRACE_SLOTS
+    }
+
     /// Consume `BeaconStateEvent::BlockRejected`: blacklist `block_root` so a
     /// peer whose Status backs the rejected chain gets evicted. The sync-target
     /// + watermark invalidation is the `SyncEngine`'s.

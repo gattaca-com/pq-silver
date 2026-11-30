@@ -411,7 +411,6 @@ fn a_node_not_eager_pushes_nothing() {
 /// crosses both ways on offers and asks alone.
 #[cfg(feature = "seacast-pull-only")]
 #[test]
-#[ignore = "the mode entry is not carried on Waggle"]
 fn a_pull_only_node_is_pushed_nothing() {
     for from_a in [false, true] {
         let start = Instant::now();

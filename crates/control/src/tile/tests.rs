@@ -6,7 +6,7 @@ use silver_common::{
     GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair, LOCAL_GOSSIP_STREAM_ID,
     LocalGossipResult, MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerId,
     RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, VerdictStanding,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PAYLOAD_ATTESTATION_MESSAGE_SIZE,
         PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,

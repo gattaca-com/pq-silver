@@ -824,6 +824,7 @@ impl Tile<SilverSpine> for Controller {
             self.gossip_schedule.as_ref().map(|schedule| schedule.ticker.current_slot());
         if let Some(wall_slot) = wall_slot {
             self.sync_engine.set_clock_slot(wall_slot);
+            self.peer_manager.set_wall_slot(wall_slot);
         }
         if let Some(slot) =
             wall_slot.or_else(|| latest_status_event.as_ref().map(|status| status.2))

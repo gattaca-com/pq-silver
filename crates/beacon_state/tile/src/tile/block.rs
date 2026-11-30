@@ -442,7 +442,11 @@ impl BeaconStateTile {
                     block = hex32(&block_root),
                     "replayed envelope parked until its block imports"
                 );
-                let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::FromDisk };
+                let parked = ParkedEnvelope {
+                    read: acquired,
+                    kind: ParkedKind::FromDisk,
+                    verdict_owed: None,
+                };
                 self.pending_envelopes.park(block_root, parked);
             }
             EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {

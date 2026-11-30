@@ -57,7 +57,11 @@ impl Panel {
 pub fn rule(text: &str, width: u16) -> Row {
     (
         Line::styled(
-            format!("{:─<width$}", format!("─ {text} "), width = usize::from(width) - 2),
+            format!(
+                "{:─<width$}",
+                format!("─ {text} "),
+                width = usize::from(width).saturating_sub(2)
+            ),
             dim(),
         ),
         None,

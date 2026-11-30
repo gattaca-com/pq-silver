@@ -599,8 +599,10 @@ impl<'a> Page<'a> {
         let rel = self.pane.rel(read);
         if let Some(col) = self.axis.col(rel) {
             strip.set(col, '▼', READ_STYLE);
-        } else if rel >= self.axis.to {
-            strip.set(self.axis.width - 1, '→', READ_STYLE);
+        } else if rel >= self.axis.to &&
+            let Some(last) = self.axis.width.checked_sub(1)
+        {
+            strip.set(last, '→', READ_STYLE);
         }
     }
 }

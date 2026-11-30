@@ -156,8 +156,7 @@ pub(super) struct Env {
     /// Peers the node has something to send to.
     pub(super) to_write: Vec<PeerId>,
     pub(super) to_decode: Vec<(GroupId, Shape)>,
-    /// A decoded body, with its type.
-    pub(super) delivered: Vec<(u8, Buf)>,
+    pub(super) delivered: Vec<(GroupId, Buf)>,
     pub(super) penalties: Vec<(PeerId, PenaltyReason)>,
 }
 
@@ -202,7 +201,7 @@ impl RuntimeEnv<Buf> for Env {
     }
 
     fn deliver(&mut self, group: GroupId, object: Buf) {
-        self.delivered.push((group.type_id.0, object));
+        self.delivered.push((group, object));
     }
 
     fn penalise(&mut self, peer: PeerId, reason: PenaltyReason) {

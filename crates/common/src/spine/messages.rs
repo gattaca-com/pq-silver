@@ -433,6 +433,18 @@ pub struct ServedBlock {
 
 pub type LocalGossipResult = Result<(), LocalGossipFailure>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(u8)]
+pub enum VerdictStanding {
+    /// The message was judged now.
+    Final,
+    /// `Ok` for a message seen or known before, not verified now.
+    Seen,
+    /// The message waits for its block. A second verdict follows once it is
+    /// judged.
+    Parked,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum LocalGossipFailure {
@@ -1432,6 +1444,7 @@ pub enum BeaconStateEvent {
         hash: MessageId,
         #[type_hash(literal = "Result<(), LocalGossipFailure>")]
         result: LocalGossipResult,
+        standing: VerdictStanding,
         /// A block's root, when it was relayed or already known.
         block_root: Option<[u8; 32]>,
     },

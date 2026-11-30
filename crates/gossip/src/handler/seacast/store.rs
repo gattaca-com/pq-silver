@@ -605,7 +605,8 @@ impl Store {
             if let Some(a) = slot.assembly.as_ref().filter(|a| a.slot < wall_slot) {
                 freed[*freed_at] = a.key;
                 *freed_at = (*freed_at + 1) % freed.len();
-                // Level 2 never ran: too few chunks, or no decode asked for.
+                // Level 2 never ended: too few chunks, no decode asked for,
+                // or no verdict on the body.
                 if !a.settled {
                     a.log("seacast group freed undecoded");
                 }
@@ -614,6 +615,11 @@ impl Store {
                 slot.wire.iter_mut().for_each(|read| *read = None);
             }
         }
+    }
+
+    fn leaf(&self, at: usize, index: usize) -> Option<Bytes32> {
+        let a = self.assembly(at).filter(|a| index < a.n() && a.has(index))?;
+        a.bytes(a.leaves_at() + index * 32, 32).try_into().ok()
     }
 
     /// Level 2 in place: every chunk not there is computed, and the tree over
@@ -694,6 +700,15 @@ impl StoreCodec {
             memo: leaf,
             wire_len: 0,
         })
+    }
+
+    /// Every chunk of the complete assembly of `key`, as level 2 left them.
+    pub(super) fn chunks(&self, key: &Bytes32, out: &mut PreallocVec<ChunkMsg<Buf>>) -> Option<()> {
+        let at = self.store.find(key)?;
+        for index in 0..self.store.descriptor(at)?.n() as usize {
+            out.push(self.chunk_msg(at, index, self.store.leaf(at, index)?)?);
+        }
+        Some(())
     }
 }
 

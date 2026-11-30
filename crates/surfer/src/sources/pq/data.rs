@@ -52,12 +52,6 @@ impl TimeBase {
         (ms / self.slot_ms).max(0.0) as u64
     }
 
-    pub fn aggregate_due(&self, slot: u64, position: u8) -> f64 {
-        self.slot_start(slot) +
-            self.aggregate_due_ms +
-            f64::from(position) * self.aggregator_delay_ms
-    }
-
     pub fn aggregators(&self) -> u8 {
         AGGREGATORS_PER_COMMITTEE as u8
     }

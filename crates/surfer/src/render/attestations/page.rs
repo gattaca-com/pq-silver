@@ -17,6 +17,8 @@ use crate::sources::pq::{JobOutcome, Member, TargetKey};
 
 pub const LEFT: usize = 32;
 pub const RIGHT: usize = 20;
+/// The labels plus a readable time axis, borders included.
+pub const MIN_WIDTH: u16 = (LEFT + RIGHT) as u16 + 62;
 
 const READ_STYLE: Style = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
 

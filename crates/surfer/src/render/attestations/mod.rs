@@ -351,11 +351,13 @@ impl AttestationsPane {
     }
 
     pub fn draw(&mut self, f: &mut Frame, area: Rect) {
-        let [page, side] = Layout::horizontal([
-            Constraint::Min(0),
-            Constraint::Length(votes_panel::WIDTH + aggregates_panel::WIDTH),
-        ])
-        .areas(area);
+        let side_width = votes_panel::WIDTH + aggregates_panel::WIDTH;
+        // Too narrow for both side by side: the tables go under the timeline.
+        let [page, side] = if area.width >= side_width + page::MIN_WIDTH {
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(side_width)]).areas(area)
+        } else {
+            Layout::vertical([Constraint::Min(0), Constraint::Percentage(50)]).areas(area)
+        };
         let [committees, tables] = Layout::vertical([
             Constraint::Length(committees_panel::height(self)),
             Constraint::Min(0),

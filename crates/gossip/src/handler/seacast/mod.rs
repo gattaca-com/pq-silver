@@ -7,12 +7,13 @@
 //! aggregates' topic has the same frame.
 //!
 //! One `seacast_core::SeacastNode` runs every chunk topic, each a type of its
-//! own, on the control tile's thread with level 1 and level 2 inline. A chunk,
-//! an IHAVE and a subscription name their topic, which gives the type; an
-//! IWANT and an IDONTWANT entry name none and are of the type whose store has
-//! the group. The mesh is the peer manager's: a peer is pushed to while it is
-//! in the mesh of the chunk topic and subscribed to it. A decoded body is
-//! handed on as a message received on the topic it is whole on.
+//! own, on the control tile's thread with level 1 and the decode inline. A
+//! chunk, an IHAVE and a subscription name their topic, which gives the type;
+//! an IWANT and an IDONTWANT entry name none and are of the type whose store
+//! has the group. The mesh is the peer manager's: a peer is pushed to while it
+//! is in the mesh of the chunk topic and subscribed to it. A decoded body is
+//! handed on as a message received on the topic it is whole on. A group's
+//! level 2 ends with Beacon State's verdict on that message.
 
 mod host;
 mod store;
@@ -306,6 +307,13 @@ struct Topic {
     name: String,
 }
 
+/// A body decoded and handed on as `hash`, awaiting Beacon State's verdict.
+struct Awaiting {
+    hash: MessageId,
+    group: GroupId,
+    body: Buf,
+}
+
 struct Core {
     topics: Vec<Topic>,
     node: SeacastNode<Buf>,
@@ -326,6 +334,7 @@ struct Core {
     decoder: snap::raw::Decoder,
     out: Scratch,
     rebuilt: PreallocVec<ChunkMsg<Buf>>,
+    awaiting: Vec<Awaiting>,
     /// The asks written, by peer, group key and index, with the slot they
     /// were written in: a chunk from that peer answers one, for the counters.
     asked: FxHashMap<(usize, [u8; 32], u32), u64>,
@@ -439,6 +448,9 @@ impl Core {
             decoder: snap::raw::Decoder::new(),
             out: Scratch::default(),
             rebuilt: PreallocVec::with_capacity(MAX_N),
+            awaiting: Vec::with_capacity(
+                kinds.iter().map(|kind| 2 * (kind.groups_per_slot + 1)).sum(),
+            ),
             asked: FxHashMap::with_capacity_and_hasher(4096, Default::default()),
             slow: Vec::with_capacity(MAX_PEERS),
             link_slow_for: tuning.link_slow_for,
@@ -667,7 +679,8 @@ impl Core {
         }
     }
 
-    /// Level 2 of the groups the node asked for, in place.
+    /// Decodes the groups the node asked for, in place. A decoded body is
+    /// handed on: its group's level 2 ends at the verdict on it.
     fn decode(&mut self) {
         while let Some((group, shape)) = self.env.to_decode.pop() {
             let Some(of) = self.catalog.types.get(group.type_id.0 as usize) else {
@@ -684,16 +697,10 @@ impl Core {
             };
             self.rebuilt.clear();
             let object = self.catalog.decode(&group, &[first], &shape, &mut self.rebuilt);
-            let failed = object.is_none();
-            self.node.on_decoded(
-                group,
-                object,
-                self.rebuilt.as_slice(),
-                &mut self.env,
-                &mut self.catalog,
-                &mut self.rng,
-            );
-            self.settle(&group, !failed);
+            match object {
+                Some(body) => self.env.delivered.push((group, body)),
+                None => self.conclude(group, None),
+            }
         }
     }
 
@@ -710,6 +717,39 @@ impl Core {
         if !passed {
             store.promote(at);
         }
+    }
+
+    fn verdict(&mut self, hash: MessageId, passed: bool) {
+        let Some(at) = self.awaiting.iter().position(|a| a.hash == hash) else {
+            return;
+        };
+        let Awaiting { group, body, .. } = self.awaiting.swap_remove(at);
+        if self.catalog.types[group.type_id.0 as usize].codec.store.live(&body) {
+            self.conclude(group, passed.then_some(body));
+        }
+    }
+
+    /// Ends level 2 of `group`. `verified`: its body, handed on at its decode
+    /// and accepted by Beacon State. `None`: it failed.
+    fn conclude(&mut self, group: GroupId, verified: Option<Buf>) {
+        let codec = &self.catalog.types[group.type_id.0 as usize].codec;
+        self.rebuilt.clear();
+        let object = verified.filter(|_| codec.chunks(&group.key, &mut self.rebuilt).is_some());
+        self.node.on_decoded(
+            group,
+            object,
+            self.rebuilt.as_slice(),
+            &mut self.env,
+            &mut self.catalog,
+            &mut self.rng,
+        );
+        // `on_decoded` delivers the body a second time.
+        if let Some(body) = object &&
+            self.env.delivered.last() == Some(&(group, body))
+        {
+            self.env.delivered.pop();
+        }
+        self.settle(&group, object.is_some());
     }
 
     fn timers(&mut self, now: Instant) {
@@ -754,6 +794,8 @@ impl Core {
             host.slot_secs = slot.as_secs_f64();
             host.slot_start = slot_start;
         }
+        let types = &self.catalog.types;
+        self.awaiting.retain(|a| types[a.group.type_id.0 as usize].codec.store.live(&a.body));
     }
 
     /// Publishes a local body as its source. `false`: its chunks do not go
@@ -960,6 +1002,14 @@ impl GossipHandler {
         }
     }
 
+    /// Beacon State's verdict on the message `hash`: `passed` where it
+    /// verified and accepted it.
+    pub fn seacast_verdict(&mut self, hash: MessageId, passed: bool) {
+        if let Some(core) = self.seacast.core.as_deref_mut() {
+            core.verdict(hash, passed);
+        }
+    }
+
     /// The slot clock: the wall slot, its start and a slot's length.
     pub fn seacast_clock(&mut self, wall_slot: u64, slot_start: Instant, slot: Duration) {
         if let Some(core) = self.seacast.core.as_deref_mut() {
@@ -1045,11 +1095,24 @@ impl GossipHandler {
         }
         let domain = core.domain;
         let mut delivered = std::mem::take(&mut core.env.delivered);
-        delivered.retain(|(t, body)| core.catalog.types[*t as usize].codec.store.live(body));
-        for (t, body) in delivered.drain(..) {
-            let kind = t as usize;
-            match self.seacast_deliver(kind, domain, &body, emit) {
-                Ok(new) => {
+        delivered.retain(|(group, body)| {
+            core.catalog.types[group.type_id.0 as usize].codec.store.live(body)
+        });
+        for (group, body) in delivered.drain(..) {
+            let kind = group.type_id.0 as usize;
+            let handed = self.seacast_deliver(kind, domain, &body, emit);
+            if let Some(core) = self.seacast.core.as_deref_mut() {
+                match handed {
+                    Ok(Some(hash)) => core.awaiting.push(Awaiting { hash, group, body }),
+                    // A copy that came whole has its verdict elsewhere: the
+                    // group is left undecided to the end of its slot.
+                    Ok(None) => {}
+                    Err(_) => core.conclude(group, None),
+                }
+            }
+            match handed {
+                Ok(hash) => {
+                    let new = hash.is_some();
                     let core = self.seacast.core.as_ref();
                     let store = core.map(|core| &core.catalog.types[kind].codec.store);
                     let Some((slot, block, d, received, peers)) =
@@ -1095,15 +1158,15 @@ impl GossipHandler {
     /// A decoded body, as a message received on the topic it is whole on: the
     /// SSZ to the incoming tcache, the message for forwarding to the outgoing
     /// one. `body` is the segmented body; where it was compressed before it
-    /// was segmented it is the message's data as it stands. `false`: a copy
-    /// that came whole was handed on before.
+    /// was segmented it is the message's data as it stands. The message's id,
+    /// or `None`: a copy that came whole was handed on before.
     fn seacast_deliver(
         &mut self,
         kind: usize,
         domain: GossipDomain,
         body: &Buf,
         emit: &mut impl FnMut(GossipHandlerEvent),
-    ) -> Result<bool, silver_common::Error> {
+    ) -> Result<Option<MessageId>, silver_common::Error> {
         use silver_common::Error;
         let topic = KINDS[kind].whole;
         let wire = wire_topic(domain, topic);
@@ -1140,10 +1203,10 @@ impl GossipHandler {
         reservation.increment_offset(len);
         // A copy that came as a full message has been handed on already.
         let Ok(fast) = self.dedup_cache.contains_fast(&wire, compressed) else {
-            return Ok(false);
+            return Ok(None);
         };
         if !self.dedup_cache.insert(fast, msg_hash) {
-            return Ok(false);
+            return Ok(None);
         }
         let protobuf = match self.seacast.payload_only {
             true => None,
@@ -1164,7 +1227,7 @@ impl GossipHandler {
             protobuf,
             validation: BroadcastValidation::Gossip,
         }));
-        Ok(true)
+        Ok(Some(msg_hash))
     }
 }
 

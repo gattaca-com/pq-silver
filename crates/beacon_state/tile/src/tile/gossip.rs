@@ -20,7 +20,7 @@ use silver_common::{
     IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos,
     NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, Pending, PqAggregateSample,
     PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqVote, leanvm::claim, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed,
-    TCacheRead, compute_subnet_for_attestation, hex32,
+    TCacheRead, MessageId, VerdictStanding, compute_subnet_for_attestation, hex32,
     metrics::timed,
     routes::{GossipPin, GossipCaches, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
     ssz_view::{
@@ -2371,7 +2371,7 @@ impl BeaconStateTile {
             acquired.try_to_read::<PayloadCaches>().expect("disk envelopes bypass the engine");
         let verdict = EnvelopeBlocker::Verdict(block_root);
         debug_assert!(!self.envelope_met(verdict));
-        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
+        let meta = EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
         if !self.pending_envelopes.park(verdict, Pending { read: acquired, meta }) {
             self.pending_envelopes.request(block_root, slot, producers);
             return Feedback::Ignore;
@@ -2450,10 +2450,10 @@ impl BeaconStateTile {
             }
         }
 
-        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(source) };
+        let meta = EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
         let pending = Pending { read: acquired, meta };
         self.pending_envelopes.park(EnvelopeBlocker::BlockImported(block_root), pending);
-        Feedback::Ignore
+        Feedback::AwaitBlock(block_root)
     }
 
     /// Every check runs when its block imports, and a copy that fails it is
@@ -2494,7 +2494,7 @@ impl BeaconStateTile {
         }
         let envelope = stf::envelope_layout(ssz)?.envelope_message(ssz)?;
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
-        let pending = Pending { read: acquired, meta: EnvelopeMeta { slot, arrival } };
+        let pending = Pending { read: acquired, meta: EnvelopeMeta { verdict_owed: None, slot, arrival } };
         self.pending_envelopes
             .park(EnvelopeBlocker::BlockImported(block_root), pending)
             .then_some(slot)
@@ -2520,6 +2520,9 @@ impl BeaconStateTile {
                 self.handle_execution_payload_envelope(read.clone(), ssz, source, producers)
             }
         };
+        if let Some(local) = meta.verdict_owed {
+            Self::produce_local_verdict(local, feedback, producers);
+        }
         // Its signer can still have signed a body the bid does not commit to,
         // and the honest copy was not parked beside it.
         if matches!(feedback, Feedback::Reject { .. }) {
@@ -3487,6 +3490,13 @@ impl BeaconStateTile {
             Feedback::AlreadySeen |
             Feedback::TooOld |
             Feedback::Future => Self::local_verdict(&m, feedback, producers),
+            Feedback::AwaitBlock(block_root) => {
+                // A full buffer parked nothing: no second verdict follows.
+                let owed = m.stream_id == LOCAL_GOSSIP_STREAM_ID &&
+                    self.pending_envelopes.owe_verdict(&block_root, m.msg_hash);
+                let feedback = if owed { feedback } else { Feedback::Ignore };
+                Self::local_verdict(&m, feedback, producers)
+            }
             Feedback::BlockKnown(_) => Self::local_verdict(&m, feedback, producers),
             Feedback::BlockImported(_) | Feedback::AwaitData(_) => {}
         }
@@ -3510,7 +3520,9 @@ impl BeaconStateTile {
             Feedback::Reject { .. } => ClOutcome::Rejected,
             Feedback::AlreadySeen | Feedback::BlockKnown(_) => ClOutcome::Duplicate,
             Feedback::RequestParent { .. } => ClOutcome::UnknownParent,
-            Feedback::AwaitParentPayload { .. } | Feedback::Request(_) => ClOutcome::Deferred,
+            Feedback::AwaitParentPayload { .. } |
+            Feedback::Request(_) |
+            Feedback::AwaitBlock(_) => ClOutcome::Deferred,
             Feedback::Ignore | Feedback::Slashable(_) | Feedback::TooOld | Feedback::Future => {
                 ClOutcome::Ignored
             }
@@ -3519,6 +3531,7 @@ impl BeaconStateTile {
             Feedback::BlockImported(block_root) |
             Feedback::AwaitData(block_root) |
             Feedback::BlockKnown(block_root) |
+            Feedback::AwaitBlock(block_root) |
             Feedback::RequestParent { block_root, .. } |
             Feedback::AwaitParentPayload { block_root, .. } => Some(block_root),
             Feedback::Reject { block_root, .. } => block_root,
@@ -3572,6 +3585,7 @@ impl BeaconStateTile {
             producers.produce(BeaconStateEvent::LocalGossipVerdict {
                 hash,
                 result,
+                standing: VerdictStanding::Final,
                 block_root: None,
             });
             return;
@@ -3615,6 +3629,7 @@ impl BeaconStateTile {
             producers.produce(BeaconStateEvent::LocalGossipVerdict {
                 hash,
                 result: Ok(()),
+                standing: VerdictStanding::Final,
                 block_root,
             });
         }
@@ -3677,6 +3692,10 @@ impl BeaconStateTile {
             }
             return;
         }
+        Self::produce_local_verdict(m.msg_hash, feedback, producers);
+    }
+
+    fn produce_local_verdict(hash: MessageId, feedback: Feedback, producers: &mut Producers) {
         let result = match feedback {
             Feedback::Accept => Ok(()),
             Feedback::Reject { .. } => Err(LocalGossipFailure::Invalid),
@@ -3696,9 +3715,15 @@ impl BeaconStateTile {
             Feedback::BlockKnown(block_root) => Some(block_root),
             _ => None,
         };
+        let standing = match feedback {
+            Feedback::AlreadySeen | Feedback::BlockKnown(_) => VerdictStanding::Seen,
+            Feedback::AwaitBlock(_) => VerdictStanding::Parked,
+            _ => VerdictStanding::Final,
+        };
         producers.produce(BeaconStateEvent::LocalGossipVerdict {
-            hash: m.msg_hash,
+            hash,
             result,
+            standing,
             block_root,
         });
     }

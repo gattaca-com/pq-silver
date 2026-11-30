@@ -1,7 +1,7 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, Pending, SyncNeed, Unblocked, Waiting, hex32, routes::EnvelopePin,
+    BlockSource, MessageId, Pending, SyncNeed, Unblocked, Waiting, hex32, routes::EnvelopePin,
     ssz_view::ExecutionPayloadEnvelopeView as Envelope,
 };
 
@@ -30,6 +30,7 @@ impl EnvelopeBlocker {
 }
 
 pub(super) struct EnvelopeMeta {
+    pub(super) verdict_owed: Option<MessageId>,
     pub(super) slot: Slot,
     pub(super) arrival: EnvelopeArrival,
 }
@@ -189,6 +190,12 @@ impl PendingEnvelopes {
         };
         !self.holds(block_root) &&
             !self.awaiting_block.iter().any(|(_, parked)| parked.iter().any(same_signer))
+    }
+
+    /// `false`: no envelope is parked for `block_root`.
+    pub(super) fn owe_verdict(&mut self, block_root: &B256, local: MessageId) -> bool {
+        let parked = self.awaiting_block.waiting_on_mut(block_root).first_mut();
+        parked.map(|parked| parked.meta.verdict_owed = Some(local)).is_some()
     }
 
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {

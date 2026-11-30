@@ -1132,7 +1132,7 @@ impl HeadRig {
         reservation.increment_offset(len);
         let read = self.tile.reader.acquire_in::<routes::EnvelopeCaches>(reservation.read());
         self.gossip.loop_start();
-        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+        let meta = EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
         let verdict = EnvelopeBlocker::Verdict(block_root);
         self.tile.pending_envelopes.park(verdict, silver_common::Pending { read, meta });
     }
@@ -4391,7 +4391,7 @@ fn column_release_promotes_votes_on_the_payload() {
     };
 
     let read = tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, unseen));
-    let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+    let meta = EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
     let columns = EnvelopeBlocker::ColumnsAvailable(unseen);
     assert!(tile.pending_envelopes.park(columns, silver_common::Pending { read, meta }));
     tile.on_payload_verdict(&unseen, None, PayloadValidationStatus::Valid, |_| {});
@@ -8716,7 +8716,7 @@ fn gloas_columns_available_releases_the_parked_envelope() {
     let (_, _gp, mut rp, _spine, mut adapter) = tile_with_producers(2);
     let read =
         forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(rpc_envelope(&mut rp, D_ROOT));
-    let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+    let meta = EnvelopeMeta { verdict_owed: None, slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
     let columns = EnvelopeBlocker::ColumnsAvailable(D_ROOT);
     forks.tile.pending_envelopes.park(columns, silver_common::Pending { read, meta });
 
@@ -8741,7 +8741,7 @@ fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
         let mut ssz = empty_signed_envelope(2, root);
         ssz[108..116].copy_from_slice(&7u64.to_le_bytes());
         let read = forks.tile.reader.acquire_in::<routes::EnvelopeCaches>(write_ssz(&mut rp, &ssz));
-        let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
+        let meta = EnvelopeMeta { verdict_owed: None, slot: 2, arrival: EnvelopeArrival::Network(BlockSource::Gossip) };
         forks.tile.pending_envelopes.park(blocker, silver_common::Pending { read, meta });
     };
     park(EnvelopeBlocker::BlockImported(F2_ROOT), F2_ROOT);

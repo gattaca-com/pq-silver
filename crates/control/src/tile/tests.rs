@@ -1,3 +1,4 @@
+use silver_common::VerdictStanding;
 use std::{io::Write, sync::Arc, time::Duration};
 
 use silver_chain_spec::SpecConfig;
@@ -256,6 +257,7 @@ fn local_submission(
         capture.observer.produce(BeaconStateEvent::LocalGossipVerdict {
             hash: msg.msg_hash,
             result,
+            standing: VerdictStanding::Final,
             block_root: None,
         });
         capture.crank();
@@ -846,6 +848,7 @@ fn local_execution_envelope_is_copied_into_gossip_and_waits_for_validation() {
     capture.observer.produce(BeaconStateEvent::LocalGossipVerdict {
         hash: message.msg_hash,
         result: Ok(()),
+        standing: VerdictStanding::Final,
         block_root: None,
     });
     capture.crank();

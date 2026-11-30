@@ -142,6 +142,8 @@ pub enum Feedback {
         scheduled: bool,
     },
     Request(SyncNeed),
+    /// An envelope parked until its block arrives.
+    AwaitBlock(B256),
     Ignore,
     /// Ignored: a local message slashable against one seen on public gossip.
     Slashable(Offence),
@@ -173,6 +175,7 @@ impl Debug for Feedback {
                 hex32(block_root)
             ),
             Self::AwaitData(r) => write!(f, "AwaitData(0x{})", hex32(r)),
+            Self::AwaitBlock(r) => write!(f, "AwaitBlock(0x{})", hex32(r)),
             Self::AwaitParentPayload { parent_root, block_root, .. } => write!(
                 f,
                 "AwaitPayload(parent=0x{}, block=0x{})",

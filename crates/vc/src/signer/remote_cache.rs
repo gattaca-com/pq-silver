@@ -1,7 +1,9 @@
-use std::{collections::HashMap, io::Read, ops::Range, thread, time::Duration};
+use std::{collections::HashMap, thread, time::Duration};
 
 use lean_xmss::internals::{CACHED_BOTTOM_SIZE, CACHED_TREE_SIZE};
 use silver_common::ssz_view::XMSSPubkey;
+
+use super::source::Source;
 
 /// A top tree and the first attestation and slot-duty bottom trees.
 pub const RECORD_LEN: usize = CACHED_TREE_SIZE + 2 * CACHED_BOTTOM_SIZE;
@@ -11,7 +13,6 @@ const MAX_METADATA_LEN: usize = 1 << 24;
 /// About 0.9 MiB a request. The devnet's server takes ~0.85 s a request
 /// whatever its size (Teku's measurement), so records come in runs.
 const MAX_RUN: usize = 64;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTEMPTS: usize = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
@@ -22,8 +23,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// so pubkeys come from the network's own `genesis.ssz`: `.bin` only says
 /// where each key's record is.
 pub struct RemoteCache {
-    agent: ureq::Agent,
-    url: String,
+    source: Source,
     /// Each genesis key's record index, by its public parameter, which a seed
     /// derives without building a tree.
     by_parameter: HashMap<[u8; 16], (usize, XMSSPubkey)>,
@@ -48,8 +48,7 @@ impl RemoteCache {
             .strip_suffix(".xmss")
             .map(|stem| format!("{stem}.bin"))
             .ok_or("the cache URL does not end in .xmss")?;
-        let agent = ureq::AgentBuilder::new().timeout(REQUEST_TIMEOUT).build();
-        let metadata = get(&agent, &metadata_url, None, MAX_METADATA_LEN)?;
+        let metadata = Source::parse(&metadata_url).read(None, MAX_METADATA_LEN)?;
         let (records, []) = metadata.as_chunks::<METADATA_RECORD_LEN>() else {
             return Err(format!("{metadata_url} is not whole {METADATA_RECORD_LEN}-byte records"));
         };
@@ -62,7 +61,7 @@ impl RemoteCache {
         let unregistered = before - by_parameter.len();
         let usable = by_parameter.len();
         silver_log::info!(usable, unregistered, url = metadata_url, "remote expanded keys listed");
-        Ok(Self { agent, url: url.to_owned(), by_parameter })
+        Ok(Self { source: Source::parse(url), by_parameter })
     }
 
     /// The runs holding the records of `parameters`. A key without a genesis
@@ -97,7 +96,7 @@ impl RemoteCache {
         let len = run.keys.len() * RECORD_LEN;
         let mut attempt = 1;
         loop {
-            match get(&self.agent, &self.url, Some(start..start + len), len) {
+            match self.source.read(Some(start..start + len), len) {
                 Ok(bytes) if bytes.len() == len => return Ok(bytes),
                 Ok(bytes) => return Err(format!("{} bytes, expected {len}", bytes.len())),
                 Err(error) if attempt == ATTEMPTS => return Err(error),
@@ -142,43 +141,15 @@ fn by_parameter(
     found
 }
 
-/// At most `max` bytes. A ranged request must be answered with only that
-/// range, so a server that ignores `Range` cannot make us read the whole file.
-fn get(
-    agent: &ureq::Agent,
-    url: &str,
-    range: Option<Range<usize>>,
-    max: usize,
-) -> Result<Vec<u8>, String> {
-    let mut request = agent.get(url).set("Accept-Encoding", "identity");
-    if let Some(range) = &range {
-        request = request.set("Range", &format!("bytes={}-{}", range.start, range.end - 1));
-    }
-    let response = request.call().map_err(|e| e.to_string())?;
-    let expected = if range.is_some() { 206 } else { 200 };
-    if response.status() != expected {
-        return Err(format!("HTTP {} from {url}, expected {expected}", response.status()));
-    }
-    let mut bytes = Vec::with_capacity(if range.is_some() { max } else { 0 });
-    response
-        .into_reader()
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > max {
-        return Err(format!("{url} sent more than {max} bytes"));
-    }
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn cache(listed: &[XMSSPubkey]) -> RemoteCache {
         RemoteCache {
-            agent: ureq::agent(),
-            url: String::new(),
+            source: Source::File(PathBuf::new()),
             by_parameter: by_parameter(listed.iter().copied().enumerate()),
         }
     }

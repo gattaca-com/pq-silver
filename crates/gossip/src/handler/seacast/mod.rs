@@ -257,6 +257,10 @@ pub struct SeacastTuning {
     pub link_slow_for: Duration,
     /// The node's uplink, in bits per second (`NodeConfig::uplink_bps`).
     pub uplink_bps: f64,
+    /// `NodeConfig::fast_uplink_bps`.
+    pub fast_uplink_bps: f64,
+    /// `NodeConfig::stripe_uplink_bps`.
+    pub stripe_uplink_bps: f64,
     /// Messages without pieces go on the type's control topic; off, the
     /// default, on its chunk topic.
     pub waggle_control_stream: bool,
@@ -275,6 +279,8 @@ impl Default for SeacastTuning {
             pull_only: false,
             link_slow_for: Duration::from_secs(24),
             uplink_bps: 50e6,
+            fast_uplink_bps: 500e6,
+            stripe_uplink_bps: 1000e6,
             waggle_control_stream: false,
         }
     }
@@ -394,6 +400,8 @@ impl Core {
             slow_ask_pct: tuning.slow_ask_pct,
             offer_peers: tuning.offer_peers,
             uplink_bps: tuning.uplink_bps,
+            fast_uplink_bps: tuning.fast_uplink_bps,
+            stripe_uplink_bps: tuning.stripe_uplink_bps,
             #[cfg(feature = "seacast-pull-only")]
             pull_only: tuning.pull_only,
             ..NodeConfig::default()
@@ -580,6 +588,7 @@ impl Core {
         };
         // A peer that has a chunk of the group has its claim.
         store.note_told(at, peer);
+        store.note_copy(at, snappy.len());
         // The key binds the descriptor, and the payload's the chunk's slot,
         // which level 1 checked.
         debug_assert_eq!(store.descriptor(at), Some(&f.descriptor));

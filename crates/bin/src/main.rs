@@ -274,6 +274,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
 
     silver_network::set_delay_rounds(config.congestion_delay_rounds());
+    silver_network::set_delay_scale(config.congestion_delay_scale());
+    let (backlog_high_ms, backlog_low_ms) = config.gossip_backlog_waits_ms();
+    silver_network::set_backlog_waits(backlog_high_ms, backlog_low_ms);
     let server_config = silver_network::create_server_config(&keypair)?;
     let p2p_endpoint = P2p::new(
         keypair,
@@ -379,6 +382,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             pull_only: s.pull_only,
             link_slow_for: Duration::from_millis(s.link_slow_ms),
             uplink_bps: f64::from(s.uplink_mbps) * 1e6,
+            fast_uplink_bps: f64::from(s.fast_uplink_mbps) * 1e6,
+            stripe_uplink_bps: f64::from(s.stripe_uplink_mbps) * 1e6,
             waggle_control_stream: s.waggle_control_stream,
         });
     }

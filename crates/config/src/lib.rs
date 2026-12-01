@@ -311,6 +311,9 @@ pub struct Config {
     /// `tile_cores`. Unset: all of them. 0: no prover.
     #[serde(default)]
     leanvm_cores: Option<usize>,
+    /// The prover defines which settings `[prover]` accepts.
+    #[serde(default)]
+    prover: toml::Table,
 }
 
 impl Config {
@@ -441,6 +444,12 @@ impl Config {
     /// `None` when unset, for all of them.
     pub fn leanvm_cores(&self) -> Option<usize> {
         self.leanvm_cores
+    }
+
+    /// Take the table before logging the config to keep prover settings
+    /// out of the startup log.
+    pub fn take_prover(&mut self) -> toml::Table {
+        std::mem::take(&mut self.prover)
     }
 
     pub fn enr(&self, keypair: &Keypair, enr_fork_id: [u8; 16]) -> Result<Enr, Error> {
@@ -732,6 +741,16 @@ mod tests {
         );
         assert!(selected("pq,cl").is_err_and(|error: String| error.contains("cl")));
         assert!(selected("").is_err());
+    }
+
+    #[test]
+    fn prover_table_passes_through_unread() {
+        assert!(Config::from_toml("", Overrides::default()).unwrap().take_prover().is_empty());
+        let toml = "[prover]\nallowed_rates = [1, 1]\nunknown = \"kept\"";
+        let mut cfg = Config::from_toml(toml, Overrides::default()).unwrap();
+        let fixture: toml::Table = toml.parse().unwrap();
+        assert_eq!(&cfg.take_prover(), fixture["prover"].as_table().unwrap());
+        assert!(cfg.take_prover().is_empty());
     }
 
     #[test]

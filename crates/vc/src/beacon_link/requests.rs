@@ -12,6 +12,7 @@ use silver_common::{
         PROPOSER_PREFERENCES_SIZE, ProposerPreferencesView, VRFProof, XMSS_SIGNATURE_SIZE,
         XMSSPubkey, XMSSSignature,
     },
+    vc_spine::BeaconCall,
 };
 
 use crate::{
@@ -109,6 +110,37 @@ impl BeaconRequest {
             Self::PrepareProposers |
             Self::PtcDuties |
             Self::PayloadAttestationData => None,
+        }
+    }
+
+    pub fn call(self) -> BeaconCall {
+        match self {
+            Self::ValidatorIndices => BeaconCall::ValidatorIndices,
+            Self::AttesterDuties => BeaconCall::AttesterDuties,
+            Self::AttestationData => BeaconCall::AttestationData,
+            Self::CommitteeSubscriptions => BeaconCall::Subscriptions,
+            Self::AggregateAttestation => BeaconCall::AggregateAttestation,
+            Self::ProposerDuties => BeaconCall::ProposerDuties,
+            Self::PrepareProposers => BeaconCall::PrepareProposers,
+            Self::ProduceBlock => BeaconCall::ProduceBlock,
+            Self::PublishBlock => BeaconCall::PublishBlock,
+            Self::PtcDuties => BeaconCall::PtcDuties,
+            Self::PayloadAttestationData => BeaconCall::PayloadAttestationData,
+            Self::PublishEnvelope { .. } => BeaconCall::PublishEnvelope,
+            Self::Publish(Batch { kind, .. }) => match kind {
+                Published::Attestations => BeaconCall::PublishAttestations,
+                Published::Aggregates => BeaconCall::PublishAggregates,
+                Published::PayloadAttestations => BeaconCall::PublishPayloadAttestations,
+                Published::ProposerPreferences => BeaconCall::PublishPreferences,
+            },
+        }
+    }
+
+    /// The signed objects it publishes; one for any other call.
+    pub fn items(self) -> u32 {
+        match self {
+            Self::Publish(Batch { count, .. }) => count,
+            _ => 1,
         }
     }
 

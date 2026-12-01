@@ -9,6 +9,7 @@ pub mod peers_pane;
 pub mod tcaches_pane;
 pub mod tiles_pane;
 pub mod timings_pane;
+pub mod vc_pane;
 
 use ratatui::{
     Frame,
@@ -36,6 +37,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Pane::Cluster => cluster_pane::draw(f, chunks[1], app),
         Pane::Gossip => gossip_pane::draw(f, chunks[1], app),
         Pane::Attestations => app.attestations.draw(f, chunks[1]),
+        Pane::Vc => vc_pane::draw(f, chunks[1], app),
         Pane::Events => app.events.draw(f, chunks[1]),
         Pane::Flamegraph => flamegraph_pane::draw(f, chunks[1], app),
     }

@@ -1,10 +1,15 @@
+use std::mem;
+
 use flux::timing::{Duration, Instant};
 use flux_dns::Resolver;
 use flux_network::{
     NetworkCore, NetworkEvent,
     http::{Failure, HttpEvent, HttpNetwork, HttpResponse, RequestId as HttpRequestId},
 };
-use silver_common::Error;
+use silver_common::{
+    Error,
+    vc_spine::{BeaconCall, CallStats},
+};
 
 use crate::beacon_link::{
     chain::ExpectedGenesis,
@@ -36,6 +41,18 @@ struct InFlight {
     http_id: HttpRequestId,
     id: RequestId,
     request: BeaconRequest,
+    sent: Instant,
+}
+
+/// Every call's outcome and round trip since they were last taken.
+#[derive(Default)]
+struct Calls([CallStats; BeaconCall::COUNT]);
+
+impl Calls {
+    fn record(&mut self, request: BeaconRequest, ok: bool, took: Duration) {
+        let rtt_us = took.as_micros_u64().min(u64::from(u32::MAX)) as u32;
+        self.0[request.call() as usize].record(ok, request.items(), rtt_us);
+    }
 }
 
 pub struct BeaconNode {
@@ -47,6 +64,7 @@ pub struct BeaconNode {
     health: HealthCheck,
     event_stream: Option<EventStream>,
     in_flight: Vec<InFlight>,
+    calls: Calls,
 }
 
 impl BeaconNode {
@@ -63,7 +81,13 @@ impl BeaconNode {
             health: HealthCheck::new(Duration::from_millis(slot_duration_ms), now),
             event_stream: None,
             in_flight: Vec::new(),
+            calls: Calls::default(),
         })
+    }
+
+    /// Every call's outcome and round trip since the last take.
+    pub fn take_calls(&mut self) -> [CallStats; BeaconCall::COUNT] {
+        mem::take(&mut self.calls).0
     }
 
     pub fn genesis_time(&self) -> Option<u64> {
@@ -96,6 +120,7 @@ impl BeaconNode {
     ) {
         if !self.health.is_healthy() {
             silver_log::warn!(path, "beacon node unhealthy; request not sent");
+            self.calls.record(request, false, Duration::ZERO);
             return on_event(BeaconEvent::Failed { id, request });
         }
         let media = request.media_type();
@@ -112,9 +137,12 @@ impl BeaconNode {
         let sent =
             self.endpoint.send(&mut self.http, net, request.method(), path, &headers[..used], body);
         match sent {
-            Some(http_id) => self.in_flight.push(InFlight { http_id, id, request }),
+            Some(http_id) => {
+                self.in_flight.push(InFlight { http_id, id, request, sent: Instant::now() })
+            }
             None => {
                 silver_log::warn!(path, "beacon node request not sent");
+                self.calls.record(request, false, Duration::ZERO);
                 on_event(BeaconEvent::Failed { id, request });
             }
         }
@@ -122,7 +150,8 @@ impl BeaconNode {
 
     pub fn drive(&mut self, net: &mut NetworkCore, mut on_event: impl FnMut(BeaconEvent<'_>)) {
         let now = Instant::now();
-        let Self { http, dns, endpoint, expected, genesis, health, event_stream, in_flight } = self;
+        let Self { http, dns, endpoint, expected, genesis, health, event_stream, in_flight, calls } =
+            self;
 
         if endpoint.wants_resolving(now) {
             if let Err(e) = dns.query(0, &endpoint.host) {
@@ -165,7 +194,9 @@ impl BeaconNode {
             let Some(at) = in_flight.iter().position(|sent| sent.http_id == http_id) else {
                 return;
             };
-            let InFlight { id, request, .. } = in_flight.swap_remove(at);
+            let InFlight { id, request, sent, .. } = in_flight.swap_remove(at);
+            let ok = matches!(answer, Ok(HttpResponse { status: 200 | 204, .. }));
+            calls.record(request, ok, now.elapsed_since(sent));
             match answer {
                 Ok(response) if response.status == 200 => on_event(request.answered(id, &response)),
                 Ok(HttpResponse { status: 204, .. }) => {

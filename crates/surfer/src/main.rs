@@ -140,15 +140,13 @@ fn main() -> io::Result<()> {
     let attestations = AttestationsPane::open(&base_dir, &clock, gloas);
     let events = EventsPane::open(&base_dir, clock, gloas_fork_epoch, Theme::default());
 
-    let peers = sources::peers::Peers::open(&base_dir);
-
     let flamegraph = Flamegraph::attach(&app_name);
     let mut app = App::new(
         counter_sets,
         tcache_sets,
         timing_sets,
         tile_sets,
-        peers,
+        &base_dir,
         events,
         attestations,
         flamegraph,

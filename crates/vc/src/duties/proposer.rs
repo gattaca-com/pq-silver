@@ -10,7 +10,7 @@ use silver_common::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, PROPOSER_PREFERENCES_SIZE,
         ProposerPreferencesView, XMSSSignature,
     },
-    vc_spine::SignPurpose,
+    vc_spine::{ProposalOutcome, ProposalStage, SignPurpose},
     xmss::SlotDuty,
 };
 
@@ -86,6 +86,11 @@ impl Produced {
     }
 }
 
+struct BlockSigning {
+    key: usize,
+    block_root: [u8; 32],
+}
+
 /// The slot's proposal. The envelope is signed once its block is accepted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Proposal {
@@ -104,10 +109,26 @@ enum Proposal {
     PublishingEnvelope(RequestId),
 }
 
+impl Proposal {
+    fn stage(self) -> ProposalStage {
+        match self {
+            Self::Idle => ProposalStage::None,
+            Self::Due => ProposalStage::Due,
+            Self::Producing(_) => ProposalStage::Producing,
+            Self::SigningBlock { .. } => ProposalStage::SigningBlock,
+            Self::PublishingBlock { .. } => ProposalStage::PublishingBlock,
+            Self::SigningEnvelope => ProposalStage::SigningEnvelope,
+            Self::PublishingEnvelope(_) => ProposalStage::PublishingEnvelope,
+        }
+    }
+}
+
 pub struct Proposer {
     config: ProposalConfig,
     slot: u64,
     proposal: Proposal,
+    /// How far the slot's proposal got, if the slot is ours.
+    outcome: ProposalOutcome,
     produced: Produced,
     preparation: Fetch,
     /// Preferences are signed once per proposal slot, in slot order: the slot
@@ -121,6 +142,7 @@ impl Proposer {
             config,
             slot: 0,
             proposal: Proposal::Idle,
+            outcome: ProposalOutcome::default(),
             produced: Produced::default(),
             preparation: Fetch::Due { from_slot: 0 },
             preferences_through: 0,
@@ -134,6 +156,22 @@ impl Proposer {
     pub fn slot_started(&mut self, slot: u64) {
         self.slot = slot;
         self.proposal = Proposal::Due;
+        self.outcome = ProposalOutcome::default();
+    }
+
+    pub fn outcome(&self, slot: u64) -> ProposalOutcome {
+        if self.slot == slot { self.outcome } else { ProposalOutcome::default() }
+    }
+
+    fn enter(&mut self, next: Proposal) {
+        self.proposal = next;
+        self.outcome.stage = next.stage();
+    }
+
+    /// The block, and its envelope if it came with one, are published.
+    fn published(&mut self) {
+        self.proposal = Proposal::Idle;
+        self.outcome.stage = ProposalStage::Published;
     }
 
     pub fn on_prepared(&mut self, id: RequestId) {
@@ -217,10 +255,12 @@ impl Proposer {
             return;
         }
         let Some(duty) = schedule.proposer_at(slot) else { return };
+        self.outcome.validator_index = duty.validator_index;
+        self.outcome.stage = ProposalStage::Due;
         match &duty.randao {
             Reveal::Proved(randao) => {
                 let id = requests.produce_block(slot, randao, &self.config.graffiti);
-                self.proposal = Proposal::Producing(id);
+                self.enter(Proposal::Producing(id));
             }
             Reveal::Refused => self.missed("RANDAO reveal refused"),
             Reveal::Unasked | Reveal::Asked => {}
@@ -241,19 +281,21 @@ impl Proposer {
         }
         self.produced.replace(block);
         match self.sign_block(schedule, validators, domains, signs) {
-            Ok(key) => self.proposal = Proposal::SigningBlock { key },
+            Ok(BlockSigning { key, block_root }) => {
+                self.outcome.block_root = block_root;
+                self.enter(Proposal::SigningBlock { key });
+            }
             Err(reason) => self.missed(reason),
         }
     }
 
-    /// Returns the proposer's key.
     fn sign_block(
         &self,
         schedule: &DutySchedule,
         validators: &Validators,
         domains: &SigningDomains,
         signs: &mut SignRequests,
-    ) -> Result<usize, &'static str> {
+    ) -> Result<BlockSigning, &'static str> {
         let slot = self.slot;
         let duty = schedule.proposer_at(slot).ok_or("duty gone before signing")?;
         let header = self.produced.header()?;
@@ -274,7 +316,7 @@ impl Proposer {
         let leaf = SlotDuty::BeaconProposer.leaf(slot).ok_or("no XMSS leaf for the slot")?;
         let signing_root = domains.signing_root(DOMAIN_BEACON_PROPOSER, slot, &block_root);
         signs.sign(slot, SignPurpose::Block, validators.pubkey(duty.key), leaf, signing_root);
-        Ok(duty.key)
+        Ok(BlockSigning { key: duty.key, block_root })
     }
 
     pub fn on_produce_failed(&mut self, id: RequestId) {
@@ -296,7 +338,7 @@ impl Proposer {
         match signature {
             Some(signature) => {
                 let id = requests.publish_block(self.produced.block(), signature);
-                self.proposal = Proposal::PublishingBlock { id, key };
+                self.enter(Proposal::PublishingBlock { id, key });
             }
             None => self.missed("block not signed"),
         }
@@ -318,8 +360,10 @@ impl Proposer {
             return self.missed("block not published");
         }
         silver_log::info!(slot = self.slot, "block published");
-        let signing = self.sign_envelope(key, validators, domains, signs);
-        self.proposal = if signing { Proposal::SigningEnvelope } else { Proposal::Idle };
+        match self.sign_envelope(key, validators, domains, signs) {
+            true => self.enter(Proposal::SigningEnvelope),
+            false => self.published(),
+        }
     }
 
     /// False when the block came without its envelope, or it cannot be signed.
@@ -353,12 +397,11 @@ impl Proposer {
         }
         let Some(signature) = signature else {
             silver_log::warn!(slot, "envelope not signed");
-            self.proposal = Proposal::Idle;
-            return;
+            return self.envelope_missed();
         };
         let contents = self.produced.contents().expect("signed with its envelope");
         let id = requests.publish_envelope(&contents.expect("checked when produced"), signature);
-        self.proposal = Proposal::PublishingEnvelope(id);
+        self.enter(Proposal::PublishingEnvelope(id));
     }
 
     pub fn on_envelope_answered(&mut self, id: RequestId, accepted: bool) {
@@ -366,14 +409,27 @@ impl Proposer {
             return;
         }
         match accepted {
-            true => silver_log::info!(slot = self.slot, "envelope published"),
-            false => silver_log::warn!(slot = self.slot, "envelope not published"),
+            true => {
+                silver_log::info!(slot = self.slot, "envelope published");
+                self.published();
+            }
+            false => {
+                silver_log::warn!(slot = self.slot, "envelope not published");
+                self.envelope_missed();
+            }
         }
-        self.proposal = Proposal::Idle;
     }
 
+    /// Its block stays published.
+    fn envelope_missed(&mut self) {
+        self.proposal = Proposal::Idle;
+        self.outcome.missed = true;
+    }
+
+    /// The outcome keeps the stage it stopped at.
     fn missed(&mut self, reason: &'static str) {
         silver_log::warn!(slot = self.slot, reason, "proposal missed");
         self.proposal = Proposal::Idle;
+        self.outcome.missed = true;
     }
 }

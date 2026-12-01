@@ -11,14 +11,14 @@ use std::{
     os::unix::fs::DirBuilderExt,
     panic::{self, AssertUnwindSafe},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use lean_xmss::{PUB_KEY_SIZE, SIG_SIZE};
 use silver_common::{
     Error, SLOTS_PER_EPOCH,
     ssz_view::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey},
-    vc_spine::{KeyWork, SignAnswer, SignRequest},
+    vc_spine::{KeyWork, SignAnswer, SignRequest, SigningReport},
     xmss::{SlotDuty, attestation_leaf},
 };
 
@@ -133,10 +133,12 @@ impl Signer {
         if let KeyWork::Sign { leaf_index, signing_root } = request.work {
             let leaf_record = &self.keys[key].leaf_record;
             if !self.guard.admit(key, leaf_index, &signing_root, leaf_record) {
+                self.times.answered(request, false, Duration::ZERO, Duration::ZERO);
                 return Submitted::Refused;
             }
         }
         self.signs.push_back((key, *request, Instant::now()));
+        self.times.queued(self.signs.len());
         Submitted::Queued
     }
 
@@ -144,7 +146,6 @@ impl Signer {
     /// signs in, then the tree after each. A slot-duty tree lasts 8192 slots,
     /// so a boundary finds its tree long built.
     pub fn prepare_for(&mut self, slot: u64) {
-        self.times.slot_started(slot);
         let leaves =
             [attestation_leaf(slot / SLOTS_PER_EPOCH), SlotDuty::BeaconProposer.leaf(slot)];
         for ahead in [0, 1] {
@@ -162,21 +163,31 @@ impl Signer {
         }
     }
 
+    /// What it did in the slot that ended, once the wall clock reaches `slot`.
+    pub fn slot_started(&mut self, slot: u64) -> Option<SigningReport> {
+        let report = self.times.slot_started(slot)?;
+        Some(SigningReport { keys: self.keys.len() as u32, ..report })
+    }
+
     /// Does the next job, a signature or proof before a bottom tree, and
     /// hands over its answer. False with nothing to do.
     pub fn work(&mut self, answered: impl FnOnce(&SignRequest, SignAnswer)) -> bool {
         if let Some((key, request, queued)) = self.signs.pop_front() {
             let started = Instant::now();
             let answer = self.sign(key, &request);
-            self.times.answered(&request, started - queued, started.elapsed());
+            let ok = !matches!(answer, SignAnswer::Refused);
+            self.times.answered(&request, ok, started - queued, started.elapsed());
             answered(&request, answer);
             return true;
         }
         let Some(&leaf) = self.trees.front() else { return false };
         let SigningKey { loaded, cache, .. } = &mut self.keys[self.next_key];
-        if survive_panic(leaf, || loaded.xmss.prepare(leaf)).is_some() {
+        let started = Instant::now();
+        let prepared = survive_panic(leaf, || loaded.xmss.prepare(leaf)).is_some();
+        if prepared {
             cache.persist(loaded);
         }
+        self.times.prepared(prepared, started.elapsed());
         self.next_key += 1;
         if self.next_key == self.keys.len() {
             self.next_key = 0;

@@ -11,12 +11,17 @@ use silver_common::{
     SLOTS_PER_EPOCH,
     ssz_hash::hash_attestation_data,
     ssz_view::{AttestationDataView, PayloadAttestationDataView, XMSSPubkey},
-    vc_spine::{SignAnswer, SignPurpose, SignRequest},
+    vc_spine::{
+        NextProposals, ProposalDuty, SignAnswer, SignPurpose, SignRequest, SlotDuties, SlotReport,
+    },
     xmss::{SlotDuty, attestation_leaf},
 };
 
 use self::{
-    aggregations::Aggregations, proposer::Proposer, round::DataRound, schedule::DutySchedule,
+    aggregations::Aggregations,
+    proposer::Proposer,
+    round::{DataRound, RoundSigned},
+    schedule::DutySchedule,
     validators::Validators,
 };
 use crate::{
@@ -187,6 +192,48 @@ impl Duties {
         }
     }
 
+    /// What is known of `slot` as it starts: our keys and their duties.
+    pub fn slot_report(&self, slot: u64) -> SlotReport {
+        let attesters = self.schedule.attesters_at(slot);
+        let aggregators = attesters.iter().filter(|duty| duty.aggregator_position.is_some());
+        let mut proposers = 0;
+        let mut next_proposals = NextProposals::default();
+        for (duty, _) in self.schedule.proposals() {
+            proposers += u32::from(duty.slot == slot);
+            let next = ProposalDuty { slot: duty.slot, validator_index: duty.validator_index };
+            if duty.slot > slot && !next_proposals.push(next) {
+                break;
+            }
+        }
+        SlotReport {
+            slot,
+            keys: self.validators.len() as u32,
+            indices_known: self.validators.known() as u32,
+            duties: SlotDuties {
+                attesters: attesters.len() as u32,
+                aggregators: aggregators.count() as u32,
+                ptc: self.schedule.ptc_at(slot).len() as u32,
+                proposers,
+            },
+            next_proposals,
+            ..SlotReport::default()
+        }
+    }
+
+    /// How the duties of `report`'s slot ended, before the next slot starts.
+    pub fn record_outcomes(&self, report: &mut SlotReport) {
+        let slot = report.slot;
+        if report.duties.attesters > 0 {
+            report.attestation = self.attestations.vote(slot);
+        }
+        if report.duties.ptc > 0 {
+            report.payload_attestation = self.payload_attestations.vote(slot);
+        }
+        if let Some(proposer) = &self.proposer {
+            report.proposal = proposer.outcome(slot);
+        }
+    }
+
     pub fn current_slot(&self) -> Option<u64> {
         self.clock.as_ref().map(DutyClock::current_slot)
     }
@@ -353,7 +400,8 @@ impl Duties {
                 };
                 signs.sign(slot, purpose, validators.pubkey(duty.key), leaf, signing_root);
             }
-            Ok(data_root)
+            let block_root = *view.beacon_block_root();
+            Ok(RoundSigned { data_root, block_root, payload_present: false })
         });
     }
 
@@ -376,7 +424,11 @@ impl Duties {
                     SignPurpose::PayloadAttestation { validator_index: duty.validator_index };
                 signs.sign(slot, purpose, validators.pubkey(duty.key), leaf, signing_root);
             }
-            Ok(data_root)
+            Ok(RoundSigned {
+                data_root,
+                block_root: *PayloadAttestationDataView::beacon_block_root(data),
+                payload_present: PayloadAttestationDataView::payload_present(data),
+            })
         });
     }
 
@@ -427,7 +479,7 @@ mod tests {
             PAYLOAD_ATTESTATION_DATA_SIZE, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
         },
         test_util::{SynthBid, SynthBlock, empty_signed_envelope_pq},
-        vc_spine::KeyWork,
+        vc_spine::{KeyWork, ProposalOutcome, ProposalStage, VoteOutcome},
     };
 
     use super::*;
@@ -697,6 +749,21 @@ mod tests {
         let entries = publish[0].2.as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["attester_index"], "9");
+    }
+
+    #[test]
+    fn a_slot_report_names_its_duties_and_the_head_voted_for() {
+        let mut harness = Harness::attesters();
+        let mut report = harness.duties.slot_report(SLOT);
+        assert_eq!((report.keys, report.duties.attesters, report.duties.aggregators), (2, 2, 1));
+        harness.duties.record_outcomes(&mut report);
+        assert_eq!(report.attestation.outcome, VoteOutcome::NotFetched);
+
+        harness.attest(data_json(SLOT, EPOCH));
+        harness.duties.record_outcomes(&mut report);
+        assert_eq!(report.attestation.outcome, VoteOutcome::Voted);
+        assert_eq!(report.attestation.block_root, [0x11; 32]);
+        assert_eq!(report.payload_attestation.outcome, VoteOutcome::NoDuty, "no PTC duty");
     }
 
     #[test]
@@ -971,6 +1038,9 @@ mod tests {
         assert!(harness.signing().is_empty());
         harness.propose();
         assert!(harness.sent().is_empty(), "the slot's proposal ended");
+        let outcome = harness.proposer().outcome(SLOT);
+        assert_eq!((outcome.stage, outcome.missed), (ProposalStage::Producing, true));
+        assert_eq!((outcome.validator_index, outcome.block_root), (7, [0; 32]));
     }
 
     #[test]
@@ -1015,5 +1085,13 @@ mod tests {
         assert_eq!(&signed_envelope[..4], &signed_at.to_le_bytes());
         assert_eq!(&signed_envelope[4..4 + XMSS_SIGNATURE_SIZE], &[0xe1; XMSS_SIGNATURE_SIZE]);
         assert_eq!(&signed_envelope[4 + XMSS_SIGNATURE_SIZE..], &envelope[..]);
+        let outcome = harness.proposer().outcome(SLOT);
+        assert_eq!(outcome.stage, ProposalStage::PublishingEnvelope);
+        assert_eq!(outcome.block_root, block_root);
+
+        harness.accept(envelope_publish[0].0, BeaconRequest::PublishEnvelope { blobs: false });
+        let outcome = harness.proposer().outcome(SLOT);
+        assert_eq!((outcome.stage, outcome.missed), (ProposalStage::Published, false));
+        assert_eq!(harness.proposer().outcome(SLOT + 1), ProposalOutcome::default());
     }
 }

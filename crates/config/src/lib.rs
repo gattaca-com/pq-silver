@@ -183,9 +183,14 @@ pub struct SeacastConfig {
     /// and this long has passed since it last fell behind, in milliseconds.
     pub link_slow_ms: u64,
     /// The node's uplink, in Mbit/s (`UPLINK`): sizes the node-wide send
-    /// window, and from 500 the node pushes to `R_FAST` ([c17]) and from 1000
-    /// a source stripes over every link ([c13]).
+    /// window, and from `fast_uplink_mbps` the node pushes to `R_FAST`
+    /// ([c17]) and from `stripe_uplink_mbps` a source stripes over every link
+    /// ([c13]).
     pub uplink_mbps: u32,
+    /// The uplink from which a node is of the fast class ([c17]), in Mbit/s.
+    pub fast_uplink_mbps: u32,
+    /// The uplink from which a source stripes ([c13]), in Mbit/s.
+    pub stripe_uplink_mbps: u32,
     /// On Waggle, a type's messages without pieces go on a control topic of
     /// their own, the urgent lane (`seacast-bindings.md` §3). Off, the
     /// default: on the chunk topic. Every node of a network runs the same.
@@ -206,6 +211,8 @@ impl Default for SeacastConfig {
             // Two slots: a mark set in one slot's burst holds at the next.
             link_slow_ms: 24_000,
             uplink_mbps: 50,
+            fast_uplink_mbps: 500,
+            stripe_uplink_mbps: 1000,
             waggle_control_stream: false,
         }
     }

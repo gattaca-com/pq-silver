@@ -1,5 +1,5 @@
 use flux_profiler::timed;
-use lean_vm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
+use shimvm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
 use silver_beacon_state_data::{ValidatorsView, pq::xmss_pubkey};
 
 use crate::{

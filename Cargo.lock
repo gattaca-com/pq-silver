@@ -6654,6 +6654,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "shimvm"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/shimvm?rev=002ce163803363301108e12f3d10da2ebb4afe61#002ce163803363301108e12f3d10da2ebb4afe61"
+dependencies = [
+ "experimental_dispatch",
+ "lean_vm",
+ "serde",
+ "shimvm_api",
+ "tracing",
+]
+
+[[package]]
+name = "shimvm_api"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/shimvm?rev=002ce163803363301108e12f3d10da2ebb4afe61#002ce163803363301108e12f3d10da2ebb4afe61"
+dependencies = [
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6730,6 +6751,7 @@ dependencies = [
  "silver_preset",
  "silver_storage",
  "tempfile",
+ "toml",
  "ureq",
 ]
 
@@ -7099,7 +7121,7 @@ version = "0.1.0-alpha.17"
 dependencies = [
  "flux",
  "flux-profiler",
- "lean_vm",
+ "shimvm",
  "silver_common",
  "silver_log",
 ]

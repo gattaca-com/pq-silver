@@ -126,6 +126,10 @@ struct Assembly {
     received: u16,
     from: [u16; SENDERS],
     senders: u8,
+    /// Chunk messages of the group read off the wire, copies of a chunk held
+    /// among them, and their bytes as sent (compressed).
+    copies: u32,
+    wire_bytes: u32,
 }
 
 // SAFETY: `base` is the reservation's buffer, which moves with it.
@@ -163,7 +167,11 @@ impl Assembly {
             have = self.held_count(),
             k = self.d.k(),
             n = self.d.n(),
+            body = self.d.total_length,
+            segment = self.d.segment_size,
             received = self.received,
+            copies = self.copies,
+            wire_bytes = self.wire_bytes,
             from = ?&self.from[..self.senders as usize],
             held = self.held,
             settled = self.settled,
@@ -341,6 +349,8 @@ impl Store {
             received: 0,
             from: [0; SENDERS],
             senders: 0,
+            copies: 0,
+            wire_bytes: 0,
         };
         // The last data segment is coded padded with zeros.
         assembly.bytes_mut((k - 1) * size, size).fill(0);
@@ -417,6 +427,15 @@ impl Store {
         self.chunk(at, index)
     }
 
+    /// A chunk message of the assembly `at` was read, `wire_len` bytes as
+    /// sent: counted whether its chunk is new or a copy of one held.
+    pub(super) fn note_copy(&mut self, at: usize, wire_len: usize) {
+        if let Some(a) = self.assembly_mut(at) {
+            a.copies += 1;
+            a.wire_bytes += wire_len as u32;
+        }
+    }
+
     /// A chunk of the assembly `at` came from `peer`.
     pub(super) fn note_sender(&mut self, at: usize, peer: usize) {
         let Some(a) = self.slots.get_mut(at).and_then(|s| s.assembly.as_mut()) else {
@@ -469,6 +488,14 @@ impl Store {
     /// Whether a group that passed level 2 has every vote of `claim`.
     pub(super) fn covered(&self, claim: &Claim) -> bool {
         self.ranked(claim).any(|(_, a)| a.passed() && covers(&a.claim, claim))
+    }
+
+    /// Of the group `key`: the chunks taken from peers, the chunk messages
+    /// read, and their bytes as sent.
+    #[cfg(test)]
+    pub(super) fn counts(&self, key: &Bytes32) -> Option<(u16, u32, u32)> {
+        let a = self.find(key).and_then(|at| self.assembly(at))?;
+        Some((a.received, a.copies, a.wire_bytes))
     }
 
     /// Whether the group `key` is held. `None`: no assembly of it.
@@ -610,11 +637,14 @@ impl Store {
             if let Some(a) = slot.assembly.as_ref().filter(|a| a.slot < wall_slot) {
                 freed[*freed_at] = a.key;
                 *freed_at = (*freed_at + 1) % freed.len();
-                // Level 2 never ended: too few chunks, no decode asked for,
-                // or no verdict on the body.
-                if !a.settled {
-                    a.log("seacast group freed undecoded");
-                }
+                // Not settled, level 2 never ended: too few chunks, no decode
+                // asked for, or no verdict on the body. Either way the line
+                // has the group's last counts, of the copies read after its
+                // decode too.
+                a.log(match a.settled {
+                    true => "seacast group freed",
+                    false => "seacast group freed undecoded",
+                });
                 slot.assembly = None;
                 slot.deferred.clear();
                 slot.wire.iter_mut().for_each(|read| *read = None);

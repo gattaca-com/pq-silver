@@ -655,6 +655,29 @@ fn held(node: &Node, key: &[u8; 32]) -> Option<bool> {
     node.handler.seacast.core.as_ref().unwrap().catalog.types[AGGREGATES].codec.store.held(key)
 }
 
+/// Every chunk message of a group is counted with its bytes as sent, a copy
+/// of a chunk held too; the chunks taken count each once.
+#[test]
+fn copies_of_a_chunk_are_counted() {
+    let start = Instant::now();
+    let mut node = Node::new(start);
+    let (frames, key) = aggregate_frames(&mut node, &aggregate_of(200_000, 0b011), false);
+    let counts = |node: &Node| {
+        let core = node.handler.seacast.core.as_ref().unwrap();
+        core.catalog.types[AGGREGATES].codec.store.counts(&key)
+    };
+    // A frame here is its topic's index, then its `ObjectPieces`: the pieces
+    // are the chunk as sent.
+    let sent =
+        |frame: &[u8]| seacast_waggle::decode_object_pieces(&frame[1..]).unwrap().pieces.len();
+    node.receive(&frames[0], start);
+    assert_eq!(counts(&node), Some((1, 1, sent(&frames[0]) as u32)));
+    node.receive(&frames[0], start);
+    node.receive(&frames[1], start);
+    let bytes = 2 * sent(&frames[0]) + sent(&frames[1]);
+    assert_eq!(counts(&node), Some((2, 3, bytes as u32)));
+}
+
 /// Of the aggregates of a slot and committee one is forwarded: the first,
 /// until one with strictly more of the votes comes.
 #[test]

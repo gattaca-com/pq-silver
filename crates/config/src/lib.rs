@@ -187,9 +187,14 @@ pub struct SeacastConfig {
     /// and this long has passed since it last fell behind, in milliseconds.
     pub link_slow_ms: u64,
     /// The node's uplink, in Mbit/s (`UPLINK`): sizes the node-wide send
-    /// window, and from 500 the node pushes to `R_FAST` ([c17]) and from 1000
-    /// a source stripes over every link ([c13]).
+    /// window, and from `fast_uplink_mbps` the node pushes to `R_FAST`
+    /// ([c17]) and from `stripe_uplink_mbps` a source stripes over every link
+    /// ([c13]).
     pub uplink_mbps: u32,
+    /// The uplink from which a node is of the fast class ([c17]), in Mbit/s.
+    pub fast_uplink_mbps: u32,
+    /// The uplink from which a source stripes ([c13]), in Mbit/s.
+    pub stripe_uplink_mbps: u32,
     /// On Waggle, a type's messages without pieces go on a control topic of
     /// their own, the urgent lane (`seacast-bindings.md` §3). Off, the
     /// default: on the chunk topic. Every node of a network runs the same.
@@ -210,6 +215,8 @@ impl Default for SeacastConfig {
             // Two slots: a mark set in one slot's burst holds at the next.
             link_slow_ms: 24_000,
             uplink_mbps: 50,
+            fast_uplink_mbps: 500,
+            stripe_uplink_mbps: 1000,
             waggle_control_stream: false,
         }
     }
@@ -311,6 +318,19 @@ pub struct Config {
     /// controller's threshold before its window steps down.
     #[serde(default = "default_u32::<3>")]
     congestion_delay_rounds: u32,
+    /// Each such round trip after scales the window by the path's base delay
+    /// over its smoothed delay. Off: it takes a fixed step off the window.
+    #[serde(default = "default_bool::<true>")]
+    congestion_delay_scale: bool,
+    /// A peer's send queue is behind once its oldest message has waited this
+    /// long to be taken by the transport, in milliseconds. A SEACAST build
+    /// then holds the link slow (`[seacast] link_slow_ms`).
+    #[serde(default = "default_u64::<100>")]
+    gossip_backlog_high_ms: u64,
+    /// The queue has caught up once no message has waited this long, in
+    /// milliseconds. At most the high mark.
+    #[serde(default = "default_u64::<25>")]
+    gossip_backlog_low_ms: u64,
     #[serde(default)]
     sync_committee_subnets: SyncCommitteeSubnets,
     /// Full multiselect protocol strings.
@@ -471,6 +491,13 @@ impl Config {
         let mut config: Self = toml::from_str(text)?;
         if config.gossip_max_bytes_per_second == 0 {
             return Err(Error::ConfigError("gossip_max_bytes_per_second must be positive".into()));
+        }
+        if config.gossip_backlog_high_ms == 0 ||
+            config.gossip_backlog_low_ms > config.gossip_backlog_high_ms
+        {
+            return Err(Error::ConfigError(
+                "gossip_backlog_high_ms must be positive and at least gossip_backlog_low_ms".into(),
+            ));
         }
         if config.max_inbound_streams_per_second == 0 {
             return Err(Error::ConfigError(
@@ -784,6 +811,15 @@ impl Config {
         self.congestion_delay_rounds
     }
 
+    pub fn congestion_delay_scale(&self) -> bool {
+        self.congestion_delay_scale
+    }
+
+    /// The high and low marks of a peer's send queue, in milliseconds.
+    pub fn gossip_backlog_waits_ms(&self) -> (u64, u64) {
+        (self.gossip_backlog_high_ms, self.gossip_backlog_low_ms)
+    }
+
     pub fn sync_committee_subnets(&self) -> SyncCommitteeSubnets {
         self.sync_committee_subnets
     }
@@ -900,6 +936,17 @@ mod tests {
         let params = cfg.peer_score_params();
         assert_eq!((params.d, params.d_low, params.d_high), (5, 4, 7));
         assert_eq!(params.d_out, ScoreParams::default().d_out);
+    }
+
+    #[test]
+    fn backlog_marks_are_configurable_and_ordered() {
+        assert_eq!(Config::mainnet().unwrap().gossip_backlog_waits_ms(), (100, 25));
+        let text = "gossip_backlog_high_ms = 250\ngossip_backlog_low_ms = 50";
+        let cfg = Config::from_toml(text, Overrides::default()).unwrap();
+        assert_eq!(cfg.gossip_backlog_waits_ms(), (250, 50));
+        for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
+            assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
+        }
     }
 
     #[test]

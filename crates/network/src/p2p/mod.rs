@@ -19,7 +19,10 @@ pub use inbound_rate_limits::InboundLimits;
 use mio::{Poll, net::UdpSocket};
 use quic::SegmentedGossipLimits;
 pub(crate) use quic::{Peer, create_client_config};
-pub use quic::{SendResult, create_endpoint, create_server_config, set_delay_rounds};
+pub use quic::{
+    SendResult, create_endpoint, create_server_config, set_backlog_waits, set_delay_rounds,
+    set_delay_scale,
+};
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
     CacheFrameRef, ClusterLinkStats, ClusterMsgOut, GossipMsgOut, GossipTraffic, Identify, Keypair,

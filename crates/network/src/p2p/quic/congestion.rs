@@ -22,8 +22,11 @@
 //! trip. The base is the least smoothed RTT seen: the least raw sample sits
 //! under it by the path's jitter, and would read as a queue that is not
 //! there. Smoothed RTT past `DELAY_THRESHOLD` of the base stops growth, and
-//! for `delay_rounds` round trips in a row takes `DELAY_STEP_DOWN` off the
-//! window on each after: jitter spikes a round trip, a queue persists. Under
+//! for `delay_rounds` round trips in a row scales the window on each after by
+//! the base over the smoothed RTT, the window that would hold the path at its
+//! base delay: jitter spikes a round trip, a queue persists. A fixed step
+//! cannot follow a burst of a few round trips. With the scale off
+//! (`set_delay_scale`) each takes `DELAY_STEP_DOWN` off the window. Under
 //! `DELAY_CLEAR` of that the window gains `DELAY_STEP_UP`, while it has data to
 //! send or not, and CUBIC grows it as before. Between the two it holds.
 
@@ -31,7 +34,7 @@ use std::{
     any::Any,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -69,6 +72,15 @@ pub fn set_delay_rounds(rounds: u32) {
     DELAY_ROUNDS.store(rounds.max(1), Ordering::Relaxed);
 }
 
+/// A round trip over the threshold scales the window by the base over the
+/// smoothed RTT; off, it takes `DELAY_STEP_DOWN` off it. Set once at start,
+/// read by each controller as it is built.
+static DELAY_SCALE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_delay_scale(scale: bool) {
+    DELAY_SCALE.store(scale, Ordering::Relaxed);
+}
+
 /// The flight a loss is counted against.
 #[derive(Debug, Clone, Copy)]
 struct Flight {
@@ -103,6 +115,8 @@ pub(super) struct TolerantCubic {
     /// Round trips in a row over the threshold, and how many step down.
     over: u32,
     delay_rounds: u32,
+    /// `DELAY_SCALE`.
+    delay_scale: bool,
 }
 
 impl TolerantCubic {
@@ -121,6 +135,7 @@ impl TolerantCubic {
             held: false,
             over: 0,
             delay_rounds: DELAY_ROUNDS.load(Ordering::Relaxed),
+            delay_scale: DELAY_SCALE.load(Ordering::Relaxed),
         }
     }
 
@@ -171,15 +186,16 @@ impl TolerantCubic {
         }
     }
 
-    /// Once a round trip: a step down over the threshold, a step up under
-    /// the clear mark, nothing between.
+    /// Once a round trip: down over the threshold, by the delay's share or a
+    /// step, a step up under the clear mark, nothing between.
     fn follow_delay(&mut self, now: Instant, srtt: Duration) {
         if self.delay_checked.is_some_and(|at| now < at + srtt) {
             return;
         }
         self.delay_checked = Some(now);
         let base = *self.base_rtt.insert(self.base_rtt.map_or(srtt, |base| base.min(srtt)));
-        let (srtt, trigger) = (srtt.as_secs_f64(), base.as_secs_f64() * DELAY_THRESHOLD);
+        let (srtt, base) = (srtt.as_secs_f64(), base.as_secs_f64());
+        let trigger = base * DELAY_THRESHOLD;
         self.held = srtt >= trigger * DELAY_CLEAR;
         if srtt <= trigger {
             self.over = 0;
@@ -194,7 +210,11 @@ impl TolerantCubic {
         }
         // Loss alone takes it lower.
         let floor = DELAY_FLOOR.min(self.window);
-        self.window = self.window.saturating_sub(DELAY_STEP_DOWN).max(floor);
+        let down = match self.delay_scale {
+            true => (self.window as f64 * base / srtt) as u64,
+            false => self.window.saturating_sub(DELAY_STEP_DOWN),
+        };
+        self.window = down.max(floor);
         // CUBIC resumes from this window, not from the one it had.
         self.ssthresh = self.window;
         self.w_max = self.window as f64;
@@ -411,7 +431,7 @@ mod tests {
     #[test]
     fn a_delayed_path_steps_down_once_a_round_trip() {
         let (mut cubic, now) = at(200 * MTU);
-        cubic.delay_rounds = 1;
+        (cubic.delay_rounds, cubic.delay_scale) = (1, false);
         cubic.follow_delay(now, RTT);
         assert!(!cubic.held);
         assert_eq!(cubic.window, 200 * MTU + DELAY_STEP_UP);
@@ -433,10 +453,38 @@ mod tests {
         assert_eq!(cubic.window, DELAY_FLOOR);
     }
 
+    /// Scaled, a round trip over the threshold takes the window to its share
+    /// at the base delay, each one in a row again, and not under the floor. A
+    /// clear round trip then steps it up as before.
+    #[test]
+    fn a_delayed_path_scales_down_by_its_delay() {
+        let (mut cubic, now) = at(200 * MTU);
+        (cubic.delay_rounds, cubic.delay_scale) = (1, true);
+        cubic.follow_delay(now, RTT);
+        let (window, srtt) = (cubic.window, RTT * 3 / 2);
+        let t = now + srtt;
+        cubic.follow_delay(t, srtt);
+        assert_eq!(cubic.window, window * 2 / 3);
+        assert_eq!(cubic.ssthresh, cubic.window);
+        // Within the same round trip nothing moves.
+        cubic.follow_delay(t + srtt / 2, srtt);
+        assert_eq!(cubic.window, window * 2 / 3);
+        cubic.follow_delay(t + srtt, srtt);
+        assert_eq!(cubic.window, window * 2 / 3 * 2 / 3);
+        let mut t = t + srtt;
+        for _ in 0..20 {
+            t += srtt;
+            cubic.follow_delay(t, srtt);
+        }
+        assert_eq!(cubic.window, DELAY_FLOOR);
+        cubic.follow_delay(t + RTT, RTT);
+        assert_eq!(cubic.window, DELAY_FLOOR + DELAY_STEP_UP);
+    }
+
     #[test]
     fn only_a_persistent_delay_steps_down() {
         let (mut cubic, now) = at(200 * MTU);
-        cubic.delay_rounds = 3;
+        (cubic.delay_rounds, cubic.delay_scale) = (3, false);
         cubic.follow_delay(now, RTT);
         let (window, srtt) = (cubic.window, RTT * 3 / 2);
         let mut t = now;

@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 pub use p2p::{
     ClusterNodes, Context, InboundLimits, NetEvent, P2p, SendResult, create_endpoint,
-    create_server_config, set_delay_rounds,
+    create_server_config, set_backlog_waits, set_delay_rounds, set_delay_scale,
 };
 use silver_common::PeerId;
 pub use tile::{Event as NetworkTileEvent, NetworkTile, NetworkTileInner};

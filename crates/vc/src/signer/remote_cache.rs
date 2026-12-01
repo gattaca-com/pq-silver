@@ -1,10 +1,9 @@
-use std::{
-    collections::HashMap, fs::File, io::Read, ops::Range, os::unix::fs::FileExt, path::PathBuf,
-    thread, time::Duration,
-};
+use std::{collections::HashMap, thread, time::Duration};
 
 use lean_xmss::internals::{CACHED_BOTTOM_SIZE, CACHED_TREE_SIZE};
 use silver_common::ssz_view::XMSSPubkey;
+
+use super::source::Source;
 
 /// A top tree and the first attestation and slot-duty bottom trees.
 pub const RECORD_LEN: usize = CACHED_TREE_SIZE + 2 * CACHED_BOTTOM_SIZE;
@@ -14,7 +13,6 @@ const MAX_METADATA_LEN: usize = 1 << 24;
 /// About 0.9 MiB a request. The devnet's server takes ~0.85 s a request
 /// whatever its size (Teku's measurement), so records come in runs.
 const MAX_RUN: usize = 64;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const ATTEMPTS: usize = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
@@ -29,33 +27,6 @@ pub struct RemoteCache {
     /// Each genesis key's record index, by its public parameter, which a seed
     /// derives without building a tree.
     by_parameter: HashMap<[u8; 16], (usize, XMSSPubkey)>,
-}
-
-enum Source {
-    Http { agent: ureq::Agent, url: String },
-    File(PathBuf),
-}
-
-impl Source {
-    fn parse(location: &str) -> Self {
-        match location.strip_prefix("file://") {
-            Some(path) => Self::File(path.into()),
-            None if !location.contains("://") => Self::File(location.into()),
-            None => Self::Http {
-                agent: ureq::AgentBuilder::new().timeout(REQUEST_TIMEOUT).build(),
-                url: location.to_owned(),
-            },
-        }
-    }
-
-    fn read(&self, range: Option<Range<usize>>, max: usize) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Http { agent, url } => get(agent, url, range, max),
-            Self::File(path) => {
-                read_file(path, range, max).map_err(|e| format!("{}: {e}", path.display()))
-            }
-        }
-    }
 }
 
 /// Records at consecutive indices, fetched in one request.
@@ -170,52 +141,10 @@ fn by_parameter(
     found
 }
 
-/// At most `max` bytes. A ranged request must be answered with only that
-/// range, so a server that ignores `Range` cannot make us read the whole file.
-fn get(
-    agent: &ureq::Agent,
-    url: &str,
-    range: Option<Range<usize>>,
-    max: usize,
-) -> Result<Vec<u8>, String> {
-    let mut request = agent.get(url).set("Accept-Encoding", "identity");
-    if let Some(range) = &range {
-        request = request.set("Range", &format!("bytes={}-{}", range.start, range.end - 1));
-    }
-    let response = request.call().map_err(|e| e.to_string())?;
-    let expected = if range.is_some() { 206 } else { 200 };
-    if response.status() != expected {
-        return Err(format!("HTTP {} from {url}, expected {expected}", response.status()));
-    }
-    let mut bytes = Vec::with_capacity(if range.is_some() { max } else { 0 });
-    response
-        .into_reader()
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > max {
-        return Err(format!("{url} sent more than {max} bytes"));
-    }
-    Ok(bytes)
-}
-
-fn read_file(path: &PathBuf, range: Option<Range<usize>>, max: usize) -> std::io::Result<Vec<u8>> {
-    let Some(range) = range else {
-        let file = File::open(path)?;
-        let mut bytes = Vec::new();
-        file.take(max as u64 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > max {
-            return Err(std::io::Error::other(format!("more than {max} bytes")));
-        }
-        return Ok(bytes);
-    };
-    let mut bytes = vec![0; range.len().min(max)];
-    File::open(path)?.read_exact_at(&mut bytes, range.start as u64)?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn cache(listed: &[XMSSPubkey]) -> RemoteCache {

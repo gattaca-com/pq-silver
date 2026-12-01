@@ -3,13 +3,15 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use silver_beacon_state_data::pq_validator_keys;
 use silver_common::ssz_view::{VRF_PROOF_SIZE, VRFProof, XMSSPubkey};
 use silver_crypto_simd::xmss::keccak::keccak256;
 use zeroize::Zeroize;
+
+use super::source::Source;
 
 type Node = [u8; 32];
 
@@ -28,7 +30,6 @@ const CACHE_LEN: usize = (SUBTREES + UPPER) * 32;
 /// from leaf to root.
 const RECORD_LEN: usize = 32 + 4 + DEPTH * 32;
 const MAX_RECORDS: usize = 20_000;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
 const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
 
@@ -298,27 +299,10 @@ pub fn genesis_registry(genesis_state: &Path) -> Result<Vec<(XMSSPubkey, Node)>,
 pub struct VrfStates(HashMap<Node, [Node; UPPER]>);
 
 impl VrfStates {
-    /// Reads the whole artifact once: an HTTP(S) URL, or a local path.
-    /// Keeps only the records of roots `wanted`.
+    /// Reads the whole artifact once. Keeps only the records of roots
+    /// `wanted`.
     pub fn fetch(source: &str, wanted: impl Fn(&Node) -> bool) -> Result<Self, String> {
-        let max = RECORD_LEN * MAX_RECORDS;
-        let bytes = match source.strip_prefix("file://") {
-            Some(path) => fs::read(path).map_err(|e| format!("{path}: {e}"))?,
-            None if !source.contains("://") => {
-                fs::read(source).map_err(|e| format!("{source}: {e}"))?
-            }
-            None => {
-                let agent = ureq::AgentBuilder::new().timeout(REQUEST_TIMEOUT).build();
-                let response = agent.get(source).call().map_err(|e| e.to_string())?;
-                let mut bytes = Vec::new();
-                let mut reader = response.into_reader().take(max as u64 + 1);
-                reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-                bytes
-            }
-        };
-        if bytes.len() > max {
-            return Err(format!("more than {MAX_RECORDS} records"));
-        }
+        let bytes = Source::parse(source).read(None, RECORD_LEN * MAX_RECORDS)?;
         let (records, []) = bytes.as_chunks::<RECORD_LEN>() else {
             return Err(format!("not whole {RECORD_LEN}-byte records"));
         };

@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
     hash::BuildHasherDefault,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -67,21 +68,35 @@ const SEND_WINDOW_CUSHION: u64 = 64 << 10;
 fn send_window(cwnd: u64) -> u64 {
     cwnd + SEND_WINDOW_CUSHION.min(cwnd / 2)
 }
-/// A peer's gossip is behind once its oldest message has waited this long to be
-/// taken by the transport, and is no longer once none has waited this long.
-/// The marks are in time, not bytes: a large message a fast path takes at once
-/// is no backlog, and a small one a slow path does not take is.
-const BACKLOG_HIGH_WAIT: Duration = Duration::from_millis(100);
-const BACKLOG_LOW_WAIT: Duration = Duration::from_millis(25);
+/// A peer's gossip is behind once its oldest message has waited the high mark
+/// to be taken by the transport, and is no longer once none has waited the
+/// low mark. The marks are in time, not bytes: a large message a fast path
+/// takes at once is no backlog, and a small one a slow path does not take is.
+/// In milliseconds, high then low. Set once at start, read by each peer as it
+/// is made.
+static BACKLOG_WAITS_MS: [AtomicU64; 2] = [AtomicU64::new(100), AtomicU64::new(25)];
+
+/// Sets the marks. The low one is at most the high.
+pub fn set_backlog_waits(high_ms: u64, low_ms: u64) {
+    BACKLOG_WAITS_MS[0].store(high_ms, Ordering::Relaxed);
+    BACKLOG_WAITS_MS[1].store(low_ms.min(high_ms), Ordering::Relaxed);
+}
 
 /// A peer's gossip queue against its marks.
 struct Backlog {
     /// Set from the high mark's crossing to the low mark's: when, and the
     /// most bytes queued since.
     above: Option<(Instant, usize)>,
+    high: Duration,
+    low: Duration,
 }
 
 impl Backlog {
+    fn new() -> Self {
+        let mark = |i: usize| Duration::from_millis(BACKLOG_WAITS_MS[i].load(Ordering::Relaxed));
+        Self { above: None, high: mark(0), low: mark(1) }
+    }
+
     /// The queue's oldest message has waited `wait`, `None` with nothing
     /// waiting, and `bytes` are queued. At a crossing: whether it is the high
     /// mark's, the bytes queued then or the most since, and the time since
@@ -93,11 +108,11 @@ impl Backlog {
         bytes: usize,
     ) -> Option<(bool, usize, Duration)> {
         match &mut self.above {
-            None if wait.is_some_and(|wait| wait >= BACKLOG_HIGH_WAIT) => {
+            None if wait.is_some_and(|wait| wait >= self.high) => {
                 self.above = Some((now, bytes));
                 Some((true, bytes, Duration::ZERO))
             }
-            Some((since, peak)) if wait.is_none_or(|wait| wait < BACKLOG_LOW_WAIT) => {
+            Some((since, peak)) if wait.is_none_or(|wait| wait < self.low) => {
                 let crossing = (false, *peak, now.saturating_duration_since(*since));
                 self.above = None;
                 Some(crossing)
@@ -177,7 +192,7 @@ impl Peer {
             outbound_waggle: [None; WAGGLE_TOPICS.len()],
             cluster_stream: None,
             cluster_overwrites: 0,
-            gossip_backlog: Backlog { above: None },
+            gossip_backlog: Backlog::new(),
             created_at: now,
             handshake_completed: false,
             awaiting_inbound_handshake: inbound,
@@ -1602,14 +1617,15 @@ mod backlog_tests {
     fn a_backlog_is_a_wait_not_a_size() {
         let start = Instant::now();
         let ms = Duration::from_millis;
-        let mut backlog = Backlog { above: None };
+        let (high, low) = (ms(100), ms(25));
+        let mut backlog = Backlog { above: None, high, low };
         // Much queued and taken at once: none.
         assert_eq!(backlog.step(start, Some(ms(5)), 10 << 20), None);
         assert_eq!(backlog.step(start, None, 0), None);
         // Little queued and not taken: one, reported once.
-        assert_eq!(backlog.step(start, Some(BACKLOG_HIGH_WAIT), 900), Some((true, 900, ms(0))));
+        assert_eq!(backlog.step(start, Some(high), 900), Some((true, 900, ms(0))));
         assert_eq!(backlog.step(start + ms(50), Some(ms(150)), 5000), None);
-        assert_eq!(backlog.step(start + ms(60), Some(BACKLOG_LOW_WAIT), 300), None);
+        assert_eq!(backlog.step(start + ms(60), Some(low), 300), None);
         // Over when nothing has waited long: with the most queued meanwhile.
         let low = backlog.step(start + ms(70), Some(ms(1)), 100);
         assert_eq!(low, Some((false, 5000, ms(70))));
@@ -1617,6 +1633,13 @@ mod backlog_tests {
         // An empty queue ends one too.
         assert!(backlog.step(start + ms(500), Some(ms(400)), 1).is_some());
         assert_eq!(backlog.step(start + ms(900), None, 0), Some((false, 1, ms(400))));
+
+        // The marks are the queue's own: a wait under a higher mark is none.
+        let mut backlog = Backlog { above: None, high: ms(300), low: ms(10) };
+        assert_eq!(backlog.step(start, Some(ms(299)), 900), None);
+        assert_eq!(backlog.step(start, Some(ms(300)), 900), Some((true, 900, ms(0))));
+        assert_eq!(backlog.step(start + ms(5), Some(ms(10)), 900), None);
+        assert_eq!(backlog.step(start + ms(9), Some(ms(9)), 0), Some((false, 900, ms(9))));
     }
 }
 

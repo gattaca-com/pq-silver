@@ -14,12 +14,13 @@ mod leased;
 mod peer;
 mod stream;
 
-pub use congestion::set_delay_rounds;
+pub use congestion::{set_delay_rounds, set_delay_scale};
 pub(crate) use gossip_frame::{OutboundGossip, SegmentedGossipLimits, SegmentedWriter};
 pub(crate) use leased::Leased;
 #[cfg(test)]
 pub(crate) use leased::OutboundLeaseWheel;
 pub(crate) use peer::Peer;
+pub use peer::set_backlog_waits;
 pub(crate) use stream::StreamWriter;
 
 /// Create an endpoint that uses a self-signed server certificate.

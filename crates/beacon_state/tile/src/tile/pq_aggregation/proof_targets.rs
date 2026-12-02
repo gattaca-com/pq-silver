@@ -16,7 +16,7 @@ use silver_common::{
 
 use super::{
     claims::{ClaimCheck, Committee, VerifiedVote},
-    cost_model::MergeShape,
+    cost_model::{ChildProof, MergeShape},
     proof_sources::SourceSlot,
     proof_store::{MAX_AGGREGATE_PROOFS, ProofId, ProofStore},
     proved::POOL_SLOTS,
@@ -80,18 +80,19 @@ impl TargetKey {
         }
     }
 
-    /// A merge of one more input straight after a response, into a proof of
-    /// `claims_in` claims or into none: a vote into an aggregate proof, a
-    /// stored aggregate into a block proof. The model does not price
-    /// request bytes.
+    /// A merge of one more input straight after a response, into `running`
+    /// or into no proof: a vote into an aggregate proof, a stored aggregate
+    /// into a block proof.
     ///
-    /// A block proof's input is priced as a proof of no claims. That is the
-    /// smallest such merge, which is what a reserve needs.
-    pub(super) fn one_input_merge(&self, claims_in: Option<usize>) -> MergeShape {
-        let block = matches!(self, Self::BlockProof(_));
-        let proofs = usize::from(claims_in.is_some()) + usize::from(block);
-        let (signatures, claims_in) = (usize::from(!block), claims_in.unwrap_or(0));
-        MergeShape { idle: false, proofs, signatures, claims_in, request_bytes: 0 }
+    /// A block proof's input is priced as a fresh proof of no claims. That is
+    /// the smallest such merge, which is what a reserve needs.
+    pub(super) fn one_input_merge(&self, running: Option<ChildProof>) -> MergeShape {
+        let shape = running
+            .map_or_else(MergeShape::default, |running| MergeShape::default().with_child(running));
+        match self {
+            Self::AggregateProof(_) => MergeShape { signatures: 1, ..shape },
+            Self::BlockProof(_) => shape.with_child(ChildProof::fresh(0)),
+        }
     }
 }
 

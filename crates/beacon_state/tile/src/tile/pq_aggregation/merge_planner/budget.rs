@@ -82,7 +82,8 @@ impl<'a> Budget<'a> {
 
     fn hold(&self, merge: &Merge) -> Option<Nanos> {
         let spare = self.spare(merge.shape());
-        let after = self.model.planned(&self.window.key.one_input_merge(Some(merge.claims())));
+        let output = merge.shape().output(merge.claims());
+        let after = self.model.planned(&self.window.key.one_input_merge(Some(output)));
         let wait = if self.window.has_proof {
             (after > spare).then_some(spare)?
         } else {

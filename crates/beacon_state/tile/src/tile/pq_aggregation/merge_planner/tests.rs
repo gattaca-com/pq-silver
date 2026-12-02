@@ -109,11 +109,11 @@ impl Lane {
         lane
     }
 
-    /// An aggregate proof of one vote that, 600 ms before its deadline,
+    /// An aggregate proof of one vote that, 500 ms before its deadline,
     /// holds back a last merge of ten votes in an idle pass.
     fn holding_a_last_merge() -> Self {
         let mut lane = Self::with_proved_vote();
-        lane.at(deadline() - Nanos::from_millis(600));
+        lane.at(deadline() - Nanos::from_millis(500));
         lane.votes(1..11);
         assert!(lane.send(IDLE).is_none(), "no further merge would fit after this one");
         lane
@@ -154,7 +154,7 @@ fn due() -> Nanos {
 fn without_a_proof_near_its_deadline_the_first_merge_takes_what_fits() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..100);
-    lane.at(deadline() - Nanos::from_millis(500));
+    lane.at(deadline() - Nanos::from_millis(200));
     let sent = lane.send(IDLE).unwrap();
     assert!((1..100).contains(&sent.shape.signatures));
     assert!(lane.answer(sent, Answer::Proof).is_ok());
@@ -365,7 +365,7 @@ fn a_lost_overdue_merge_shrinks_the_next_merge_until_it_is_answered() {
         assert!(lane.answer(lost, Answer::Lost).is_err());
 
         lane.at(deadline() - Nanos::from_secs(2));
-        (0..300).for_each(|position| lane.vote_of(1, 0, position));
+        (0..1_000).for_each(|position| lane.vote_of(1, 0, position));
         let next = lane.send(IDLE).unwrap();
         assert_eq!(next.aggregate_key().committee_index, 1);
         let signatures = next.shape.signatures;
@@ -721,7 +721,7 @@ fn a_gap_vote_an_aggregate_covers_before_the_gate_is_never_sent() {
 
 #[test]
 fn a_second_aggregate_of_a_heard_committee_competes_with_its_gap_votes() {
-    for (new_votes, proofs, signatures) in [(10, 1, 10), (60, 2, 0)] {
+    for (new_votes, proofs, signatures) in [(10, 1, 10), (150, 2, 0)] {
         let mut lane = Lane::new(NORMAL);
         lane.propose(&[BLOCK]);
         lane.aggregate(SLOT, 0, 0..10);
@@ -942,7 +942,8 @@ mod picking {
     use silver_common::{
         Nanos,
         leanvm::{
-            MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, SIGNED_CLAIM_SIZE,
+            MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, ProofLen,
+            SIGNED_CLAIM_SIZE,
         },
         ssz_view::{
             ATTESTATION_DATA_SIZE, MAX_ATTESTATIONS_PQ, MAX_STARK_PROOF_SIZE,
@@ -967,10 +968,15 @@ mod picking {
     const NOW: Nanos = Nanos::from_secs(100);
     const FAR: Nanos = Nanos::from_secs(10_000);
 
-    /// The guard never binds.
+    /// The guard never binds: the window holds the largest merge there is.
     fn roomy() -> Stats {
         let mut stats = Stats::default();
-        let sample = MergeShape { proofs: 1, claims_in: MAX_PROOF_CLAIMS, ..signature_batch(0) };
+        let child = ProofLen {
+            claims: (MAX_PROOF_CLAIMS / MAX_PROOFS) as u32,
+            proof: MAX_STARK_PROOF_SIZE as u32,
+        };
+        let sample = (0..MAX_PROOFS)
+            .fold(signature_batch(MAX_SIGNATURES), |shape, _| shape.with_proof(child));
         let predicted = stats.cost().predict(&sample);
         stats.record_answer(&sample, predicted, predicted, true);
         stats
@@ -1117,7 +1123,7 @@ mod picking {
             (false, false, false, vote_horizon),
             (true, false, false, vote_horizon),
             (true, true, false, vote_horizon),
-            (true, false, true, NOW + Nanos::from_secs(1)),
+            (true, false, true, NOW + Nanos::from_secs(2)),
         ];
         let mut running_signatures = 0;
         for (with_running, idle, with_aggregates, horizon) in rows {
@@ -1135,8 +1141,16 @@ mod picking {
                 setup.votes(SLOT, 0, 1, 0..200);
             }
 
-            let merge = setup.pick().unwrap();
-            let ends = NOW + setup.lane.stats.cost().planned(&merge.shape);
+            let mut merge = setup.pick();
+            let picked_at = setup.lane.now();
+            if merge.is_none() && idle {
+                // A table step leaves time spare, so an idle merge into a proof holds.
+                setup.lane.at(setup.lane.wake.expect("the merge is held"));
+                merge = setup.lane.send(idle);
+            }
+            let merge = merge.unwrap();
+            let start = NOW + (setup.lane.now() - picked_at);
+            let ends = start + setup.lane.stats.cost().planned(&merge.shape);
             assert!(
                 ends <= setup.horizon,
                 "running={with_running}, idle={idle}, aggregates={with_aggregates}: {ends:?} > {:?}",
@@ -1148,7 +1162,7 @@ mod picking {
                 let signatures = signatures(&merge);
                 assert!(signatures > 0);
                 let more = MergeShape { signatures: signatures + 1, ..*&merge.shape };
-                assert!(NOW + setup.lane.stats.cost().planned(&more) > setup.horizon);
+                assert!(start + setup.lane.stats.cost().planned(&more) > setup.horizon);
                 if with_running && !idle {
                     running_signatures = signatures;
                     let positions: Vec<_> =
@@ -1156,10 +1170,7 @@ mod picking {
                     assert_eq!(positions, (0..signatures).collect::<Vec<_>>(), "in arrival order");
                 }
                 if idle {
-                    assert!(
-                        signatures < running_signatures,
-                        "{signatures} >= {running_signatures}"
-                    );
+                    assert_eq!(signatures, running_signatures, "an idle start costs nothing more");
                 }
             }
         }
@@ -1247,13 +1258,13 @@ mod picking {
     #[test]
     fn a_picked_aggregate_shrinks_the_votes_of_its_group() {
         let mut setup = Setup::new(roomy());
-        setup.aggregate(aggregate_of(SLOT, 0, 1, 0..80));
-        setup.votes(SLOT, 0, 1, 30..100);
+        setup.aggregate(aggregate_of(SLOT, 0, 1, 0..400));
+        setup.votes(SLOT, 0, 1, 350..420);
         let merge = setup.pick().unwrap();
-        assert_eq!(counts(&setup, &merge), (1, 20, 100));
+        assert_eq!(counts(&setup, &merge), (1, 20, 420));
         let positions: Vec<_> =
             picked(&merge).into_iter().map(|(_, _, position)| position).collect();
-        assert_eq!(positions, (80..100).collect::<Vec<_>>());
+        assert_eq!(positions, (400..420).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1356,7 +1367,7 @@ mod picking {
     fn a_vote_group_of_a_fifth_data_is_left_out() {
         let mut setup = Setup::new(roomy());
         setup.running = data_groups(SLOT, 0, 3);
-        setup.aggregate(aggregate_of(SLOT, 0, 4, 0..80));
+        setup.aggregate(aggregate_of(SLOT, 0, 4, 0..400));
         setup.votes(SLOT, 1, 5, 0..3);
         let sent = setup.pick().unwrap();
         assert_eq!(picked_aggregates(&setup, &sent), 1);

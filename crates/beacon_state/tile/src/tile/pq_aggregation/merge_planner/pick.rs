@@ -162,13 +162,8 @@ impl Merge {
         self.running = running.id;
         self.proofs.clear();
         self.votes.clear();
-        self.shape = MergeShape {
-            idle,
-            proofs: usize::from(self.running.is_some()),
-            signatures: 0,
-            claims_in: claims,
-            request_bytes: running_len.bytes(),
-        };
+        let empty = MergeShape { idle, ..MergeShape::default() };
+        self.shape = if self.running.is_some() { empty.with_proof(running_len) } else { empty };
         self.groups = running.groups().len();
         self.claims = claims;
         self.data = NamedData::of(running);
@@ -295,17 +290,11 @@ impl Merge {
         budget: &Budget<'_>,
     ) {
         let len = proofs.len(stored.proof);
-        let claims_in = len.claims as usize;
         let covered = &touched.covered;
         let (claims, gain) =
             (stored.group.positions.count_outside(covered), stored.useful.count_outside(covered));
         let opens = usize::from(touched.covered == Bits::default());
-        let shape = MergeShape {
-            proofs: self.shape.proofs + 1,
-            claims_in: self.shape.claims_in + claims_in,
-            request_bytes: self.shape.request_bytes + len.bytes(),
-            ..self.shape
-        };
+        let shape = self.shape.with_proof(len);
         if shape.proofs > MAX_PROOFS ||
             self.groups + opens > MAX_GROUPS ||
             !self.data.admits(&stored.group.committee.data)

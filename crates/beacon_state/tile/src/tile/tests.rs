@@ -7999,7 +7999,7 @@ mod pq_aggregator {
             self.ready();
             self.vote_in(SLOT - 1, DATA_ROOT, 1);
             let request = self.request();
-            self.advance_ms(300);
+            self.advance_ms(49);
             self.receive_response(request.request_id, answer);
             self.at_slot_ms(SLOT, 1_000);
         }
@@ -8239,7 +8239,7 @@ mod pq_aggregator {
         rig.vote(1);
         let first = rig.request();
         // The round trip makes the later block merge hold across the read.
-        rig.tile.ticker.set_since_genesis_ms(start + 3_310);
+        rig.tile.ticker.set_since_genesis_ms(start + 1_472);
         rig.respond(first.request_id, &[[1; 64]]);
 
         let earlier = SLOT + 1;
@@ -8262,7 +8262,7 @@ mod pq_aggregator {
         rig.send_next();
         assert!(rig.requests().is_empty(), "the shorter hold is still ahead");
 
-        rig.tile.ticker.set_since_genesis_ms(start + 7_146);
+        rig.tile.ticker.set_since_genesis_ms(start + 7_161);
         rig.send_next();
         let merge = rig.request();
         assert_eq!(rig.tags(&merge), [2, 3]);
@@ -8277,7 +8277,7 @@ mod pq_aggregator {
             rig.vote(1);
             let first = rig.request();
             assert_eq!(rig.tags(&first), [1]);
-            rig.advance_ms(700);
+            rig.advance_ms(120);
             let proof = FakeProof::new(&[[1; 64]], b"proof");
             rig.receive_response(first.request_id, FakeAnswer::Proven(&proof));
             if !same_loop {
@@ -8285,12 +8285,12 @@ mod pq_aggregator {
                 assert!(rig.requests().is_empty());
             }
             rig.vote(2);
-            if same_loop {
-                let second = rig.request();
-                assert_eq!(rig.tags(&second), [1, 2]);
-            } else {
-                assert!(rig.requests().is_empty(), "a cold merge would miss the deadline");
-            }
+            let second = rig.request();
+            assert_eq!(
+                rig.tags(&second),
+                [1, 2],
+                "an idle start costs no more, same loop {same_loop}"
+            );
         }
     }
 
@@ -8304,7 +8304,7 @@ mod pq_aggregator {
         rig.vote(2);
 
         let pin = rig.fill_tcache();
-        rig.advance_ms(700);
+        rig.advance_ms(120);
         rig.respond(first.request_id, &[[1; 64]]);
         assert!(rig.requests().is_empty());
         drop(pin);
@@ -8335,7 +8335,7 @@ mod pq_aggregator {
             rig.ready();
             rig.vote(7);
             let warmup = rig.request();
-            rig.advance_ms(800);
+            rig.advance_ms(130);
             rig.respond(warmup.request_id, &[[7; 64]]);
 
             let pq = &mut rig.tile.pq_aggregator;

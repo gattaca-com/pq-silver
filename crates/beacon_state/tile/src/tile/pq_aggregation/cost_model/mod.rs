@@ -1,22 +1,28 @@
-use std::collections::VecDeque;
+use std::{array, collections::VecDeque};
 
-use silver_common::Nanos;
+use silver_common::{Nanos, leanvm::ProofLen};
 
-/// Merge, idle start, input proof, signature, claim of an input proof.
-const TERMS: usize = 5;
-const PROOF: usize = 2;
-const SIGNATURE: usize = 3;
-const CLAIM: usize = 4;
+pub(super) use self::trace_shape::{ChildProof, TableRows};
+
+mod trace_shape;
+
+/// Per request, padded Keccak row, other padded word, VM cycle, Keccak row,
+/// and committed codeword word.
+const TERMS: usize = 6;
 const WINDOW: usize = 32;
 /// The pull towards the scaled defaults, against one sample's relative error.
 /// Strong enough to pin a term the window never exercises, weak enough that
 /// a few samples of one merge shape outweigh it.
 const PRIOR_WEIGHT: f64 = 0.01;
-/// Seconds per term, from the devnet boxes. Once a request is answered only
-/// their ratios matter: the fit scales them to the box.
-const DEFAULT_SECONDS: [f64; TERMS] = [0.25, 0.45, 0.2, 0.004, 0.000_2];
+/// Seconds per term on the devnet stand-in: one core of an EPYC 4585PX at
+/// leanVM's `x86v4` tier, fitted on 105 bench shapes and 190 replay merges.
+/// The online fit scales each term to the box.
+const DEFAULT_SECONDS: [f64; TERMS] = [0.049_4, 2.278e-6, 3.171e-8, 1.264e-7, 1.824e-5, 6.754e-9];
+const LOG_INV_RATE: u8 = 2;
+/// A fresh merge's Keccak table holds `2^15` rows from 88 votes to 175.
+const KECCAK_2_15_VOTES: (usize, usize) = (88, 175);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct MergeShape {
     /// The request did not go out straight after a response.
     pub idle: bool,
@@ -25,31 +31,59 @@ pub(super) struct MergeShape {
     /// Summed over the input proofs.
     pub claims_in: usize,
     pub request_bytes: usize,
+    pub children: TableRows,
 }
 
 impl MergeShape {
+    pub(super) fn with_proof(self, len: ProofLen) -> Self {
+        let shape = Self { request_bytes: self.request_bytes + len.bytes(), ..self };
+        shape.with_child(ChildProof::of(len))
+    }
+
+    /// The model does not price request bytes, so they stay.
+    pub(super) fn with_child(mut self, child: ChildProof) -> Self {
+        self.proofs += 1;
+        self.claims_in += child.claims;
+        self.children.add_child(child);
+        self
+    }
+
+    /// The proof this merge makes, holding `claims`.
+    pub(super) fn output(&self, claims: usize) -> ChildProof {
+        ChildProof { mu: self.mu(), log_inv_rate: LOG_INV_RATE, claims }
+    }
+
+    pub(super) fn mu(&self) -> u8 {
+        self.children.trace(self.signatures, self.proofs).mu
+    }
+
     fn features(&self) -> [f64; TERMS] {
-        let idle = f64::from(u8::from(self.idle));
-        [1.0, idle, self.proofs as f64, self.signatures as f64, self.claims_in as f64]
+        let trace = self.children.trace(self.signatures, self.proofs);
+        let codeword = 2f64.powi(i32::from(trace.mu + LOG_INV_RATE));
+        let (keccak, other) = (trace.keccak_padded, trace.other_words);
+        [1.0, keccak, other, trace.cycles, trace.keccak_rows, codeword]
     }
 }
 
 struct Sample {
-    features: [f64; TERMS],
+    /// Each term's seconds at the defaults.
+    terms: [f64; TERMS],
     seconds: f64,
 }
 
 /// Fits up to `WINDOW` proof-producing requests with measurable round trips.
 ///
-/// The fit minimises relative errors, pulled weakly towards the defaults
-/// scaled to the box. So a term the window never exercises stays at its
-/// scaled default.
+/// The fit scales each term of the defaults. It minimises relative errors,
+/// pulled weakly towards the defaults scaled to the box. So a term the
+/// window never exercises stays at its scaled default. Fitting scales rather
+/// than seconds keeps the equations well conditioned: the terms' units differ
+/// by eight orders of magnitude.
 pub(super) struct CostModel {
     /// Every term is positive, so the prior and the scale are defined.
     defaults: [f64; TERMS],
     window: VecDeque<Sample>,
-    /// Seconds per term, at least zero.
-    coefficients: [f64; TERMS],
+    /// Of each default, at least zero.
+    scales: [f64; TERMS],
     /// The geometric mean of round trip over what the defaults predict. A
     /// median flips between merge shapes that cost the defaults' ratios apart.
     scale: f64,
@@ -74,24 +108,37 @@ impl CostModel {
     fn new(defaults: [f64; TERMS]) -> Self {
         debug_assert!(defaults.iter().all(|&seconds| seconds > 0.0));
         let window = VecDeque::with_capacity(WINDOW);
-        let coefficients = defaults;
-        Self { defaults, window, coefficients, scale: 1.0, margin: 1.0, overdue: 1.0 }
+        Self { defaults, window, scales: [1.0; TERMS], scale: 1.0, margin: 1.0, overdue: 1.0 }
     }
 
     pub(super) fn predict(&self, shape: &MergeShape) -> Nanos {
-        Nanos::from_secs_f64(dot(&self.coefficients, &shape.features()))
+        Nanos::from_secs_f64(self.seconds(shape))
     }
 
     pub(super) fn planned(&self, shape: &MergeShape) -> Nanos {
-        Nanos::from_secs_f64(self.margin() * dot(&self.coefficients, &shape.features()))
+        Nanos::from_secs_f64(self.margin() * self.seconds(shape))
     }
 
+    /// What an input proof of `claims` adds to an empty merge.
     pub(super) fn proof_seconds(&self, claims: usize) -> f64 {
-        self.coefficients[PROOF] + self.coefficients[CLAIM] * claims as f64
+        let empty = MergeShape::default();
+        self.seconds(&empty.with_child(ChildProof::fresh(claims))) - self.seconds(&empty)
     }
 
+    /// A vote's cost while the Keccak table holds it.
     pub(super) fn signature_seconds(&self) -> f64 {
-        self.coefficients[SIGNATURE]
+        let votes = |signatures| MergeShape { signatures, ..MergeShape::default() };
+        let (first, last) = KECCAK_2_15_VOTES;
+        (self.seconds(&votes(last)) - self.seconds(&votes(first))) / (last - first) as f64
+    }
+
+    fn seconds(&self, shape: &MergeShape) -> f64 {
+        dot(&self.scales, &self.terms(shape))
+    }
+
+    fn terms(&self, shape: &MergeShape) -> [f64; TERMS] {
+        let features = shape.features();
+        array::from_fn(|term| self.defaults[term] * features[term])
     }
 
     pub(super) fn longest_round_trip(&self) -> Option<Nanos> {
@@ -126,22 +173,23 @@ impl CostModel {
         if self.window.len() == WINDOW {
             self.window.pop_front();
         }
-        self.window.push_back(Sample { features: shape.features(), seconds });
+        let terms = self.terms(shape);
+        self.window.push_back(Sample { terms, seconds });
         self.overdue = 1.0;
         self.refit(seconds / predicted.as_secs());
     }
 
     fn refit(&mut self, newest_ratio: f64) {
         let log_ratios = (self.window.iter())
-            .map(|sample| (sample.seconds / dot(&self.defaults, &sample.features)).ln());
+            .map(|sample| (sample.seconds / sample.terms.iter().sum::<f64>()).ln());
         self.scale = (log_ratios.sum::<f64>() / self.window.len() as f64).exp();
-        let prior = self.defaults.map(|seconds| self.scale * seconds);
+        let prior = [self.scale; TERMS];
         let fitted = self.fit(&prior);
         if fitted.iter().all(|seconds| seconds.is_finite()) {
-            self.coefficients = fitted;
+            self.scales = fitted;
         }
-        let residuals = (self.window.iter())
-            .map(|sample| sample.seconds / dot(&self.coefficients, &sample.features));
+        let residuals =
+            (self.window.iter()).map(|sample| sample.seconds / dot(&self.scales, &sample.terms));
         self.margin =
             (residuals.chain([newest_ratio])).filter(|ratio| ratio.is_finite()).fold(1.0, f64::max);
     }
@@ -177,7 +225,7 @@ impl NormalEquations {
         let mut matrix = [[0.0; TERMS]; TERMS];
         let mut rhs = [0.0; TERMS];
         for sample in window {
-            let weighted = sample.features.map(|feature| feature / sample.seconds);
+            let weighted = sample.terms.map(|term| term / sample.seconds);
             for ((row, value), &left) in matrix.iter_mut().zip(&mut rhs).zip(&weighted) {
                 for (cell, &right) in row.iter_mut().zip(&weighted) {
                     *cell += left * right;

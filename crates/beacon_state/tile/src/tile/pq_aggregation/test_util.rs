@@ -131,7 +131,7 @@ pub(super) fn visit_groups(groups: &[Group], visit: &mut VisitMember<'_>) -> boo
 }
 
 pub(super) fn signature_batch(signatures: usize) -> MergeShape {
-    MergeShape { idle: false, proofs: 0, signatures, claims_in: 0, request_bytes: 0 }
+    MergeShape { signatures, ..MergeShape::default() }
 }
 
 /// The claim of position `position` of committee `index` voting `data`, the

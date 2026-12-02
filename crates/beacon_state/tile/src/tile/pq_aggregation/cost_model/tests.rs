@@ -270,3 +270,26 @@ fn a_misjudged_cold_start_inflates_only_the_next_plan() {
     let twice_the_longest = Nanos::from_millis(2 * 698);
     assert!(model.planned(&next) < twice_the_longest, "{:?}", model.planned(&next));
 }
+
+/// Round trips from one leanVM core: each slot proves one vote fresh, then
+/// adds about 50 votes to that proof. The two shapes cost the defaults'
+/// ratios 10× apart, so a median scale flipped with every fresh sample.
+#[test]
+fn alternating_fresh_and_added_merges_keep_the_added_cost() {
+    let fresh = MergeShape { idle: true, proofs: 0, signatures: 1, claims_in: 0, request_bytes: 0 };
+    let added =
+        |signatures| MergeShape { idle: false, proofs: 1, signatures, claims_in: 1, ..fresh };
+    let answer = |model: &mut CostModel, shape: MergeShape, round_trip_ms| {
+        let predicted = model.predict(&shape);
+        model.record(&shape, predicted, Nanos::from_millis(round_trip_ms));
+    };
+    let mut model = CostModel::default();
+    for (signatures, added_ms, fresh_ms) in [(43, 1_201, 134), (52, 1_072, 127), (49, 1_153, 147)] {
+        answer(&mut model, fresh, 110);
+        answer(&mut model, added(signatures), added_ms);
+        answer(&mut model, fresh, fresh_ms);
+        let next = model.predict(&added(50));
+        assert!(next > Nanos::from_millis(600), "{next:?} after a fresh merge");
+        assert!(model.margin() < 2.0, "{}", model.margin());
+    }
+}

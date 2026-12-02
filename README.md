@@ -174,9 +174,9 @@ Silver exports three families of the [PQ measurement spec](https://github.com/et
 
 | Selector | Exported |
 | --- | --- |
-| `pq` | The `pq.*` events, as logs. |
-| `cl` | The `eth.cl.context` and `eth.cl.object_*` events for signed blocks and execution payload envelopes, as logs. |
-| `bandwidth` | `eth.cl.traffic_context` as a log, and the `eth.cl.gossip.io` and `eth.cl.gossip.messages` counters as metrics. |
+| `pq` | `pq.context`, `pq.aggregate_processed` and the `pq.operation_*` events, as logs. |
+| `cl` | `eth.cl.context`, and `eth.cl.object_published` and `eth.cl.object_processed` for signed blocks, as logs. |
+| `bandwidth` | `eth.cl.traffic_context` as a log. No `eth.cl.gossip.*` counter is exported. |
 
 Enable the export with `--telemetry-events=pq,cl,bandwidth`, or in the node configuration:
 
@@ -186,34 +186,68 @@ events = ["pq", "cl", "bandwidth"]
 endpoint = "http://xatu-sentry:4317"
 ```
 
-`--telemetry-endpoint` overrides the endpoint. Logs and metrics go to the same endpoint, which is plain HTTP/2: TLS is not supported.
+`--telemetry-endpoint` overrides the endpoint, which is plain HTTP/2: TLS is not supported.
 `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`, for example `OTEL_RESOURCE_ATTRIBUTES=eth.node.id=node-1`. It can also set `service.name`, which defaults to `silver`.
-`OTEL_METRIC_EXPORT_INTERVAL` sets the metric interval in milliseconds. The default is 60000.
 The exporter-health counters are served as `silver_events_total{group="pq_measurement"}` on the Prometheus listener.
 
-A duty ends with `pq.duty_completed` at its publication, or when the aggregator drops its proofs:
+Each family exports only what matches the specification exactly. Its context event declares every other hook unavailable, with the reason and the source location.
 
-| Duty | Dropped at | Outcome when dropped |
+The `pq` family:
+
+| Event | Exported |
+| --- | --- |
+| `pq.aggregate_processed` | The first validation of a gossiped aggregate: its verdict, validation finish, proof verification time and decoded vote. `queued`, `started` and `usable` are `not_exposed`. |
+| `pq.operation_admitted`, `pq.operation_completed` | Each prover call, with its backend start and finish. A refused call has neither. |
+| `pq.aggregate_received` | Not emitted: no clock is read when an aggregate is delivered. |
+| `pq.aggregate_published` | Not emitted: the peer fan-out returns no result. |
+| `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: a published duty needs that result, and no hook reads the proposal schedule, the collection close or the selection. |
+
+`pq.context` gives the reasons in `hooks`:
+
+| Hook | Declared | Reason |
 | --- | --- | --- |
-| Committee, slot `S` | Start of slot `S + 2` | `failed` after a refused publication, `no_inputs` without a stored vote, else `missed_deadline`. |
-| Proposal, slot `S` | Start of slot `S + 1` | `failed` after a refused block, else `missed_deadline`. |
+| `receipt` | unavailable | No clock is read at delivery. |
+| `validation_start` | unavailable | The one clock read precedes the fork, slot-window and duplicate gates. |
+| `validation_finish` | available | After proof verification for an accepted aggregate, else after the handler returns. |
+| `usable` | unavailable | The one clock read is the store of a merge input. A block packs the proof only after a later merge. |
+| `publish` | unavailable | As for `pq.aggregate_published`. |
+| `backend_start`, `backend_finish` | available | Around one prover call. The interval includes proof serialization. |
+| `caller_scope` | unavailable | The aggregator reads no clock around the prover request. |
 
-`pq.deadline_unix_ns` is the drop time.
-A duty whose proof the validator client read has no outcome when dropped: another node may publish it.
+`pq.duty` on an operation names the duty its proof target serves. No duty record resolves it.
 
-The `cl` family covers these hooks, which `eth.cl.context` describes:
+The `bandwidth` family declares every descriptor direction `not_exposed` in `eth.cl.traffic_context`:
+
+| Direction | Reason |
+| --- | --- |
+| Receive | The count skips a publish entry without a data field. A frame over the peer's byte rate is dropped undecoded. |
+| Transmit | The count parses each queued frame again for its payload length. A frame whose buffer slot is reused under that read is queued uncounted. |
+
+The execution payload envelope descriptor is `not_applicable` when the fork schedule has no Gloas fork.
+
+The `cl` family, for blocks alone:
 
 | Event | Blocks | Envelopes |
 | --- | --- | --- |
-| `eth.cl.object_published` | Local submissions, from handoff to peer fan-out. | Same. |
-| `eth.cl.object_received`, `eth.cl.object_processed` | The first validation of a gossiped or locally submitted object. | Same. |
-| `eth.cl.object_stage` | `import`, for every imported block. | `data_availability`, then `execution` (the `engine_newPayload` status), then `import`. |
+| `eth.cl.object_published` | The handoff of a local submission, and whether validation refused it. | Not emitted. |
+| `eth.cl.object_processed` | The first validation of a gossiped or locally submitted block. | Not emitted. |
+| `eth.cl.object_received`, `eth.cl.object_stage` | Not emitted. | Not emitted. |
 
-Silver has no decode step: validation reads the SSZ in place. Both decode points equal the validation start.
-An envelope's `import` follows its EL answer, so the two stages are nanoseconds apart.
-Blocks and envelopes replayed from disk have no stage.
-The later validation of a parked object, and objects fetched by RPC, have no `eth.cl.object_processed`.
-The stages of such objects carry no receipt or attempt reference.
+Every other hook is declared in `eth.cl.context`, with its source location:
+
+| Hook | Blocks | Envelopes | Reason |
+| --- | --- | --- | --- |
+| `handoff` | `available` | `not_exposed` | Parking an envelope for its unseen block ends as an ignore does. |
+| `network_result` | `not_exposed` | `not_exposed` | The peer fan-out returns no result. No publication is reported `accepted`; an unrefused one ends `not_observed` after two slots. |
+| `receipt` | `not_exposed` | `not_exposed` | No clock is read at delivery. |
+| `decode` | `not_applicable` | `not_applicable` | Validation reads the SSZ in place. |
+| `validation` | `available` | `not_exposed` | Blocks: the first validation only. Envelopes: as for `handoff`. |
+| `import` | `not_exposed` | `not_exposed` | Import errors have no hook. |
+| `payload_available` | `not_applicable` | `not_exposed` | Finalized sync skips the check, and a dropped wait has no hook. |
+| `execution_validation` | `not_applicable` | `not_exposed` | The engine tile reports an engine error as `SYNCING`. |
+
+Deferred retries, RPC and replay processing have no `eth.cl.object_processed`, nor do blocks received while syncing.
+Every publication has role `api_submission`: no duty record is exported for an `originator` to reference.
 
 ## Docker and Kubernetes
 

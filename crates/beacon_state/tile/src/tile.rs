@@ -14,12 +14,12 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    ClObjectKind, ClStageResult, DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange,
-    HeadRoots, LeanVmReady, LeanVmResp, NewGossipMsg, Origin, PayloadResolution,
-    PayloadValidationStatus, PqMeasurement, ProduceBlockFailure, PtcObservation, ReplayBlock,
-    RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine,
-    SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader,
-    TCacheTable, TProducer, TReadMode, TileId, compute_subnet_for_attestation, hex32,
+    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, LeanVmReady,
+    LeanVmResp, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PqMeasurement,
+    ProduceBlockFailure, PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse,
+    RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError,
+    TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
+    compute_subnet_for_attestation, hex32,
     leanvm::MAX_REQUEST_LEN,
     ssz_view::{MAX_VALIDATORS_PER_COMMITTEE, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
@@ -1056,12 +1056,6 @@ impl BeaconStateTile {
                     StagedVerdict::Kept => {}
                     StagedVerdict::NotStaged => {
                         let envelope = self.pending_envelopes.take_verdict(&r.block_root);
-                        if let Some(envelope) = &envelope &&
-                            ClObjectKind::measuring()
-                        {
-                            let answered = ClStageResult::Execution(r.status);
-                            Self::measure_envelope_stage(&envelope.read, answered, producers);
-                        }
                         if let Some(envelope) = &envelope &&
                             r.rejects_body()
                         {

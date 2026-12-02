@@ -4,7 +4,7 @@ use flux::{
 };
 
 use crate::{
-    ClAttempt, ClObjectKind, ClStage, MessageId, PqMergeFailure, PqTarget, declare_counters,
+    ClAttempt, ClObjectKind, MessageId, PqMergeFailure, PqTarget, declare_counters,
     merkle::bitlist_len,
 };
 
@@ -22,15 +22,14 @@ pub const PQ_SAMPLE_BITS: usize = 2048;
 #[repr(C)]
 pub enum PqMeasurement {
     Aggregate(PqAggregateSample),
-    /// The peer manager fanned out an aggregate, a block or an envelope the
-    /// beacon API submitted.
+    /// The peer manager fanned out an aggregate or a block the beacon API
+    /// submitted.
     LocalSent {
         message: MessageId,
         requested: IngestionTime,
         returned: IngestionTime,
     },
-    /// The beacon API submitted a block or an envelope for validation and
-    /// gossip.
+    /// The beacon API submitted a block for validation and gossip.
     LocalSubmitted {
         kind: ClObjectKind,
         message: MessageId,
@@ -38,7 +37,6 @@ pub enum PqMeasurement {
         handoff: IngestionTime,
     },
     Object(ClAttempt),
-    ObjectStage(ClStage),
     /// Validation refused a message the beacon API submitted.
     LocalRefused {
         message: MessageId,
@@ -123,7 +121,6 @@ pub struct PqAggregateSample {
     pub local: bool,
     pub verdict: PqAggregateVerdict,
     pub ssz_len: u32,
-    pub received: IngestionTime,
     /// `None`: a stateless check ended the validation.
     pub started: Option<IngestionTime>,
     pub finished: IngestionTime,

@@ -6,17 +6,16 @@ use std::{
 
 use silver_beacon_state_data::{BeaconStateOwner, SpecConfig};
 use silver_common::{
-    ClAttempt, ClObject, ClObjectKind, ClOutcome, ClStage, ClStageResult, GossipCategory,
-    GossipPayloadCopies, IngestionTime, MessageId, Nanos, PayloadValidationStatus,
+    ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipCategory, IngestionTime, MessageId, Nanos,
     PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqMeasurement, PqMeasurementCounters,
-    PqMergeFailure, PqPooled, PqTarget, PqVoteSlots,
+    PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, RefusalCode,
 };
 use silver_config::{Config, Overrides};
 use silver_httpcore::{Readiness, TokenRange};
 
 use super::{
     Batch, Event, FLUSH_RECORDS, MAX_ATTEMPTS, OtelEnvironment, Sent, Telemetry,
-    cl::{HELD_STAGES_MAX, PUBLICATIONS_MAX},
+    cl::PUBLICATIONS_MAX,
     otlp::{
         Malformed,
         decoded::{Any, fields, key_values},
@@ -34,7 +33,6 @@ const DATA_ROOT: [u8; 32] = [0xaa; 32];
 const AGGREGATE: PqTarget =
     PqTarget::Aggregate { slot: SLOT, committee: COMMITTEE, data: 0xaaaa_aaaa };
 const BLOCK: PqTarget = PqTarget::Block { slot: SLOT + 1 };
-const HOUR: Duration = Duration::from_secs(3600);
 
 fn telemetry() -> Telemetry {
     // Nothing listens: the test sends nothing.
@@ -42,11 +40,11 @@ fn telemetry() -> Telemetry {
 }
 
 fn telemetry_to(endpoint: &str) -> Telemetry {
-    exporting(&format!("[telemetry]\nevents = [\"pq\"]\nendpoint = \"{endpoint}\""), HOUR)
+    exporting(&format!("[telemetry]\nevents = [\"pq\"]\nendpoint = \"{endpoint}\""))
 }
 
 /// Counters default to the node's own files.
-fn exporting(config: &str, metric_export_interval: Duration) -> Telemetry {
+fn exporting(config: &str) -> Telemetry {
     static COUNTERS: Once = Once::new();
     COUNTERS.call_once(|| {
         let base = std::env::temp_dir().join(format!("silver-telemetry-{}", std::process::id()));
@@ -54,7 +52,6 @@ fn exporting(config: &str, metric_export_interval: Duration) -> Telemetry {
     });
     let environment = OtelEnvironment {
         resource_attributes: "eth.node.id=node-1,service.name=silver-bn".to_owned(),
-        metric_export_interval,
     };
     Telemetry::new(
         &Config::from_toml(config, Overrides::default()).unwrap(),
@@ -113,7 +110,6 @@ fn sample(local: bool, now: IngestionTime) -> PqAggregateSample {
         local,
         verdict: PqAggregateVerdict::Accepted,
         ssz_len: 1500,
-        received: now,
         started: Some(now),
         finished: now,
         proof_verify: Some(Nanos::from_millis(5)),
@@ -146,52 +142,23 @@ const AGGREGATE_TARGET: PqMeasurement = PqMeasurement::AggregateTarget {
     committee_len: 8,
     committees_per_slot: 2,
 };
-const DUE: Nanos = Nanos::from_secs(500);
-
-fn committee_duty(committee: u16, now: IngestionTime) -> PqMeasurement {
-    PqMeasurement::AggregateDuty {
-        slot: SLOT,
-        committee,
-        known: now,
-        due: DUE,
-        collect_until: Nanos::from_secs(499),
-        committee_len: 8,
-        committees_per_slot: 2,
-    }
-}
-
-/// The fan-out of the message `sample` names.
-fn sent(now: IngestionTime) -> PqMeasurement {
-    PqMeasurement::LocalSent { message: MessageId { id: [7; 20] }, requested: now, returned: now }
-}
-
-fn refused_aggregate(now: IngestionTime) -> PqMeasurement {
-    PqMeasurement::Aggregate(PqAggregateSample {
-        verdict: PqAggregateVerdict::Rejected,
-        pooled: PqPooled::NotReached,
-        ..sample(true, now)
-    })
-}
-
-fn expired(committee: u16, now: IngestionTime) -> PqMeasurement {
-    PqMeasurement::AggregateDutyExpired { slot: SLOT, committee, at: now, cutoff: DUE }
-}
 
 #[test]
-fn a_committee_duty_runs_from_schedule_to_publication() {
+fn a_committee_proof_runs_from_admission_to_completion() {
     let mut telemetry = telemetry();
     let now = IngestionTime::now();
+    let proved = |request_id| PqMeasurement::Proved { request_id, started: now, finished: now };
+    let refused = PqMergeFailure::ProverRefused { code: RefusalCode::InvalidInput };
     let measurements = [
-        committee_duty(COMMITTEE, now),
         AGGREGATE_TARGET,
         merge_sent(1, AGGREGATE, 0, now),
-        PqMeasurement::Proved { request_id: 1, started: now, finished: now },
+        proved(1),
         settled(1, None, now),
         merge_sent(2, AGGREGATE, 1, now),
         settled(2, Some(PqMergeFailure::NoAnswer), now),
-        PqMeasurement::ProofRead { target: AGGREGATE, at: now },
-        PqMeasurement::Aggregate(sample(true, now)),
-        sent(now),
+        merge_sent(3, AGGREGATE, 1, now),
+        proved(3),
+        settled(3, Some(refused), now),
     ];
     measurements.into_iter().for_each(|measurement| telemetry.on_measurement(measurement));
 
@@ -199,86 +166,108 @@ fn a_committee_duty_runs_from_schedule_to_publication() {
     let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
     assert_eq!(names, [
         "pq.context",
-        "pq.duty_scheduled",
         "pq.operation_admitted",
         "pq.operation_completed",
         "pq.operation_admitted",
         "pq.operation_completed",
-        "pq.aggregate_published",
-        "pq.duty_completed",
+        "pq.operation_admitted",
+        "pq.operation_completed",
     ]);
     for (seq, record) in records.iter().enumerate() {
         assert_eq!(record.attributes["eth.telemetry.event_seq"], Any::Int(seq as u64));
         assert_eq!(record.attributes["eth.telemetry.schema_version"].str(), "eth.telemetry/0.4");
     }
 
-    let duty = records[1].data("duty");
-    assert_eq!(duty.get("id").str(), "committee-40-3");
-    assert_eq!(*records[1].data("committee_members"), Any::Int(8));
-    assert_eq!(*records[1].data("committees_per_slot"), Any::Int(2));
-
-    let from_signatures = records[2].data("workload");
+    let from_signatures = records[1].data("workload");
     assert_eq!(from_signatures.get("kind").str(), "committee");
     assert_eq!(*from_signatures.get("signatures"), Any::Int(8));
     assert_eq!(*from_signatures.get("committees_per_slot"), Any::Int(2));
-    assert_eq!(records[3].data("workload"), from_signatures);
-    assert_eq!(records[3].data("outcome").str(), "success");
-    assert_eq!(records[3].data("started").get("process_id"), duty.get("process_id"));
-    assert_eq!(records[3].data("ready_kind").str(), "committee");
+    assert_eq!(*from_signatures.get("committee_members"), Any::Int(8));
+    let duty = records[1].data("duty");
+    assert_eq!(duty.get("id").str(), "committee-40-3");
+    assert_eq!(records[2].data("workload"), from_signatures);
+    assert_eq!(records[2].data("outcome").str(), "success");
+    assert_eq!(records[2].data("started").get("process_id"), duty.get("process_id"));
+    assert_eq!(records[2].data("ready_kind").str(), "committee");
 
-    let merge = records[4].data("workload");
+    let merge = records[3].data("workload");
     assert_eq!(merge.get("kind").str(), "merge");
     assert_eq!(*merge.get("attempt_index"), Any::Int(1));
+    assert_eq!(*merge.get("input_messages"), Any::Int(1));
     assert_eq!(*merge.get("vote_slots"), Any::List(vec![Any::Int(SLOT - 1), Any::Int(SLOT)]));
     assert_eq!(merge.get("baseline").get("id").str(), "operation-1");
-    assert_eq!(records[5].data("outcome").str(), "failed");
-    assert_eq!(records[5].data("started").get("missing").str(), "not_reached");
-    assert_eq!(records[5].attributes["error.type"].str(), "backend_error");
-    assert!(!records[5].has("ready_kind"));
+    assert_eq!(records[4].data("outcome").str(), "failed");
+    assert_eq!(records[4].data("started").get("missing").str(), "not_reached");
+    assert_eq!(records[4].attributes["error.type"].str(), "other");
+    assert!(!records[4].has("ready_kind"));
 
-    let published = &records[6];
-    let topic = "/eth2/01020304/beacon_aggregate_and_proof/ssz_snappy";
-    assert_eq!(published.data("message").get("topic").str(), topic);
-    assert_eq!(published.data("message").get("gossip_id").str(), format!("0x{}", "07".repeat(20)));
-    assert_eq!(published.data("outcome").str(), "accepted");
-    assert_eq!(published.data("duty"), duty);
-    // The failed merge left the proof of the first request in place.
-    assert_eq!(published.data("operation").get("id").str(), "operation-1");
-    let bits = published.data("vote").get("aggregation_bits");
-    assert_eq!(*bits.get("bit_length"), Any::Int(8));
-    assert_eq!(bits.get("ssz").str(), "0xff01");
-    assert_eq!(*published.data("vote").get("signers"), Any::Int(8));
-
-    assert_eq!(records[7].data("outcome").str(), "published");
-    assert_eq!(records[7].data("publication"), published.data("publication"));
-    assert_eq!(*records[7].data("selected_signers"), Any::Int(8));
+    // The refused call may have ended before the backend ran.
+    let refused = &records[6];
+    assert_eq!(refused.data("outcome").str(), "failed");
+    for backend in ["started", "backend_finished"] {
+        assert_eq!(refused.data(backend).get("missing").str(), "not_exposed");
+    }
 }
 
 #[test]
-fn a_second_publication_does_not_complete_the_duty_again() {
+fn publications_and_duties_are_not_exported() {
     let mut telemetry = telemetry();
     let now = IngestionTime::now();
-    telemetry.on_measurement(committee_duty(COMMITTEE, now));
-    telemetry.on_measurement(AGGREGATE_TARGET);
-    for _ in 0..2 {
-        telemetry.on_measurement(PqMeasurement::Aggregate(sample(true, now)));
-        telemetry.on_measurement(sent(now));
-    }
-    let records = records(&telemetry);
-    let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
-    assert_eq!(names[2..], [
-        "pq.aggregate_published",
-        "pq.duty_completed",
-        "pq.aggregate_published"
-    ]);
-    assert_ne!(records[2].data("publication"), records[4].data("publication"));
+    let message = MessageId { id: [7; 20] };
+    let refused = PqAggregateSample {
+        verdict: PqAggregateVerdict::Rejected,
+        pooled: PqPooled::NotReached,
+        ..sample(true, now)
+    };
+    let measurements = [
+        PqMeasurement::AggregateDuty {
+            slot: SLOT,
+            committee: COMMITTEE,
+            known: now,
+            due: Nanos::from_secs(500),
+            collect_until: Nanos::from_secs(499),
+            committee_len: 8,
+            committees_per_slot: 2,
+        },
+        AGGREGATE_TARGET,
+        PqMeasurement::ProofRead { target: AGGREGATE, at: now },
+        PqMeasurement::Aggregate(sample(true, now)),
+        PqMeasurement::LocalSent { message, requested: now, returned: now },
+        PqMeasurement::Aggregate(refused),
+        PqMeasurement::AggregateDutyExpired {
+            slot: SLOT,
+            committee: COMMITTEE,
+            at: now,
+            cutoff: Nanos::from_secs(500),
+        },
+        PqMeasurement::BlockDuty { block_slot: SLOT + 1, known: now },
+        PqMeasurement::LocalSubmitted {
+            kind: ClObjectKind::BeaconBlock,
+            message,
+            slot: SLOT + 1,
+            handoff: now,
+        },
+        PqMeasurement::LocalRefused { message, at: now },
+        PqMeasurement::BlockDutyExpired {
+            block_slot: SLOT + 1,
+            at: now,
+            cutoff: Nanos::from_secs(500),
+        },
+    ];
+    measurements.into_iter().for_each(|measurement| telemetry.on_measurement(measurement));
+
+    let [context] = &records(&telemetry)[..] else { panic!("the context alone") };
+    let publish = context.data("hooks").get("publish").str();
+    assert!(publish.starts_with("unavailable"));
+    assert!(publish.contains("pq.aggregate_published is not emitted"));
+    assert!(publish.contains("pq.duty_scheduled and pq.duty_completed are not emitted"));
 }
 
 #[test]
 fn a_block_proof_merge_names_its_proposal() {
     let mut telemetry = telemetry();
     let now = IngestionTime::now();
-    // No duty is known yet: nothing to attribute the merge to.
+    // No target is open yet: nothing to attribute the merge to.
     telemetry.on_measurement(merge_sent(1, BLOCK, 2, now));
     telemetry.on_measurement(settled(1, None, now));
     telemetry.on_measurement(PqMeasurement::BlockDuty { block_slot: SLOT + 1, known: now });
@@ -287,25 +276,19 @@ fn a_block_proof_merge_names_its_proposal() {
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
-    assert_eq!(names[1..], [
-        "pq.duty_scheduled",
-        "pq.operation_admitted",
-        "pq.operation_completed"
-    ]);
-    assert_eq!(records[1].data("kind").str(), "proposal");
-    assert!(!records[1].has("committee_index"));
-    let workload = records[2].data("workload");
+    assert_eq!(names[1..], ["pq.operation_admitted", "pq.operation_completed"]);
+    let workload = records[1].data("workload");
     assert_eq!(workload.get("purpose").str(), "proposal_preparation");
     assert_eq!(*workload.get("proposal_slot"), Any::Int(SLOT + 1));
     assert_eq!(*workload.get("input_proofs"), Any::Int(2));
-    assert_eq!(records[2].data("duty").get("id").str(), "proposal-41");
-    assert_eq!(records[3].data("outcome").str(), "discarded_late");
+    assert_eq!(records[1].data("duty").get("id").str(), "proposal-41");
+    assert_eq!(records[2].data("outcome").str(), "discarded_late");
     // The prover ran, but its call was not seen.
-    assert_eq!(records[3].data("started").get("missing").str(), "not_exposed");
+    assert_eq!(records[2].data("started").get("missing").str(), "not_exposed");
 }
 
 #[test]
-fn received_aggregates_report_where_validation_ended() {
+fn gossiped_aggregates_report_where_validation_ended() {
     let mut telemetry = telemetry();
     let now = IngestionTime::now();
     let stored = sample(false, now);
@@ -340,12 +323,17 @@ fn received_aggregates_report_where_validation_ended() {
     }
 
     let records = records(&telemetry);
-    assert_eq!(records.len(), 1 + 2 * 5);
+    // No receipt is exported: no clock is read at delivery.
+    assert_eq!(records.len(), 1 + 5);
+    let hooks = records[0].data("hooks");
+    assert!(hooks.get("receipt").get("code_location").str().starts_with("unavailable"));
+    for hook in ["validation_start", "usable"] {
+        assert!(hooks.get(hook).str().starts_with("unavailable"), "{hook}");
+    }
     let processed = |at: usize| {
-        let (received, processed) = (&records[2 * at + 1], &records[2 * at + 2]);
-        assert_eq!(received.name, "pq.aggregate_received");
+        let processed = &records[at + 1];
         assert_eq!(processed.name, "pq.aggregate_processed");
-        assert_eq!(received.data("attempt"), processed.data("receipt_attempt"));
+        assert_eq!(processed.data("attempt"), processed.data("receipt_attempt"));
         assert_eq!(processed.data("attempt").get("id").str(), format!("attempt-{at}"));
         processed
     };
@@ -356,7 +344,11 @@ fn received_aggregates_report_where_validation_ended() {
 
     let stored = processed(0);
     assert_eq!(outcome(stored), ["accepted", "inserted", "none", "pool", "decoded"]);
-    assert!(stored.data("usable").get("unix_ns").str().len() == 19);
+    // The start precedes the gates, and the store is of a merge input.
+    for unavailable in ["queued", "started", "usable"] {
+        assert_eq!(stored.data(unavailable).get("missing").str(), "not_exposed");
+    }
+    assert!(stored.data("finished").get("unix_ns").str().len() == 19);
     assert_eq!(stored.data("proof_verify_ns").str(), "5000000");
     assert_eq!(*stored.data("vote").get("committee").get("members"), Any::Int(8));
     assert_eq!(*stored.data("sizes").get("proof_bytes"), Any::Int(1000));
@@ -367,7 +359,8 @@ fn received_aggregates_report_where_validation_ended() {
     assert_eq!(unwanted.data("usable").get("missing").str(), "not_applicable");
 
     let seen = processed(2);
-    assert_eq!(outcome(seen), ["ignored", "not_applicable", "duplicate", "validation", "decoded"]);
+    assert_eq!(outcome(seen), ["ignored", "not_applicable", "other", "validation", "decoded"]);
+    assert_eq!(seen.data("usable").get("missing").str(), "not_reached");
     assert!(!seen.attributes.contains_key("error.type"));
 
     let prechecked = processed(3);
@@ -396,156 +389,8 @@ fn received_aggregates_report_where_validation_ended() {
     assert!(!malformed.has("vote") && !malformed.has("sizes") && !malformed.has("proof_verify_ns"));
 }
 
-#[test]
-fn a_refused_local_aggregate_is_a_failed_publication() {
-    let mut telemetry = telemetry();
-    let now = IngestionTime::now();
-    telemetry.on_measurement(refused_aggregate(now));
-    let records = records(&telemetry);
-    assert_eq!(records[1].name, "pq.aggregate_published");
-    assert_eq!(records[1].data("outcome").str(), "failed");
-    assert_eq!(records[1].data("returned").get("missing").str(), "not_reached");
-    assert_eq!(records[1].attributes["error.type"].str(), "invalid");
-    assert!(!records[1].has("handoff"));
-}
-
-#[test]
-fn an_expired_committee_duty_ends_by_what_it_reached() {
-    let mut telemetry = telemetry();
-    let now = IngestionTime::now();
-    let (no_votes, no_proof, refused, served) = (0, 1, COMMITTEE, 4);
-    for committee in [no_votes, no_proof, refused, served] {
-        telemetry.on_measurement(committee_duty(committee, now));
-    }
-    let target = |committee| PqTarget::Aggregate { slot: SLOT, committee, data: 0xaaaa_aaaa };
-    for committee in [no_proof, served] {
-        telemetry.on_measurement(PqMeasurement::AggregateTarget {
-            slot: SLOT,
-            committee,
-            data: 0xaaaa_aaaa,
-            committee_len: 8,
-            committees_per_slot: 2,
-        });
-    }
-    // The VC read before a proof existed: it had nothing to publish.
-    telemetry.on_measurement(PqMeasurement::ProofRead { target: target(no_proof), at: now });
-    telemetry.on_measurement(AGGREGATE_TARGET);
-    telemetry.on_measurement(refused_aggregate(now));
-    telemetry.on_measurement(merge_sent(1, target(served), 0, now));
-    telemetry.on_measurement(settled(1, None, now));
-    telemetry.on_measurement(PqMeasurement::ProofRead { target: target(served), at: now });
-    let before = records(&telemetry).len();
-
-    for committee in [no_votes, no_proof, refused, served] {
-        telemetry.on_measurement(expired(committee, now));
-        telemetry.on_measurement(expired(committee, now));
-    }
-    let records = records(&telemetry);
-    let completed = &records[before..];
-    // The served proof may be published through another node.
-    let ended: Vec<_> = completed
-        .iter()
-        .map(|record| (record.data("duty").get("id").str(), record.data("outcome").str()))
-        .collect();
-    assert_eq!(ended, [
-        ("committee-40-0", "no_inputs"),
-        ("committee-40-1", "missed_deadline"),
-        ("committee-40-3", "failed"),
-    ]);
-
-    assert_eq!(completed[0].data("reason").str(), "no_inputs");
-    assert!(!completed[0].attributes.contains_key("error.type"));
-    assert_eq!(completed[0].data("collection_closed").get("missing").str(), "not_reached");
-
-    let scheduled = &records[1];
-    assert_eq!(scheduled.name, "pq.duty_scheduled");
-    assert_eq!(completed[1].data("deadline_unix_ns"), scheduled.data("scheduled_publish_unix_ns"));
-    assert_eq!(completed[1].data("reason").str(), "deadline");
-    assert_eq!(completed[1].attributes["error.type"].str(), "deadline");
-    assert!(completed[1].data("collection_closed").get("unix_ns").str().len() > 1);
-    assert!(!completed[1].has("published_at") && !completed[1].has("publication"));
-
-    assert_eq!(completed[2].data("reason").str(), "invalid");
-    assert_eq!(completed[2].attributes["error.type"].str(), "invalid");
-    assert!(!completed[2].has("deadline_unix_ns"));
-}
-
-#[test]
-fn a_proposal_duty_ends_at_publication_or_expiry() {
-    let mut telemetry = telemetry();
-    let now = IngestionTime::now();
-    let (published, unread, refused, produced) = (SLOT + 1, SLOT + 2, SLOT + 3, SLOT + 4);
-    for block_slot in [published, unread, refused, produced] {
-        telemetry.on_measurement(PqMeasurement::BlockDuty { block_slot, known: now });
-    }
-    let message = |slot: u64| MessageId { id: [slot as u8; 20] };
-    let submitted = |slot| PqMeasurement::LocalSubmitted {
-        kind: ClObjectKind::BeaconBlock,
-        message: message(slot),
-        slot,
-        handoff: now,
-    };
-    let fanned_out =
-        |slot| PqMeasurement::LocalSent { message: message(slot), requested: now, returned: now };
-    let read = |slot| PqMeasurement::ProofRead { target: PqTarget::Block { slot }, at: now };
-    let before = records(&telemetry).len();
-
-    telemetry.on_measurement(merge_sent(1, BLOCK, 2, now));
-    telemetry.on_measurement(settled(1, None, now));
-    telemetry.on_measurement(read(published));
-    telemetry.on_measurement(submitted(published));
-    telemetry.on_measurement(fanned_out(published));
-    telemetry.on_measurement(fanned_out(published));
-    telemetry.on_measurement(submitted(refused));
-    telemetry.on_measurement(PqMeasurement::LocalRefused { message: message(refused), at: now });
-    // The block was produced: another node may publish it.
-    telemetry.on_measurement(read(produced));
-    for block_slot in [published, unread, refused, produced] {
-        telemetry.on_measurement(PqMeasurement::BlockDutyExpired {
-            block_slot,
-            at: now,
-            cutoff: DUE,
-        });
-    }
-
-    let records = records(&telemetry);
-    let completed: Vec<_> =
-        records[before..].iter().filter(|record| record.name == "pq.duty_completed").collect();
-    let ended: Vec<_> = completed
-        .iter()
-        .map(|record| (record.data("duty").get("id").str(), record.data("outcome").str()))
-        .collect();
-    assert_eq!(ended, [
-        ("proposal-41", "published"),
-        ("proposal-42", "missed_deadline"),
-        ("proposal-43", "failed"),
-    ]);
-
-    let published = completed[0];
-    assert_eq!(published.data("kind").str(), "proposal");
-    assert_eq!(published.data("reason").str(), "none");
-    assert_eq!(
-        published.data("selection_time").get("process_id"),
-        published.data("duty").get("process_id")
-    );
-    let Any::List(selected) = published.data("selected_operations") else { panic!("no list") };
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].get("id").str(), "operation-1");
-    assert_eq!(*published.data("reused_messages"), Any::List(vec![]));
-    assert!(published.has("published_at") && !published.has("collection_closed"));
-
-    let missed = completed[1];
-    assert_eq!(missed.data("selection_time").get("missing").str(), "not_reached");
-    assert_eq!(*missed.data("selected_operations"), Any::List(vec![]));
-    assert!(missed.data("deadline_unix_ns").str().len() > 1);
-    assert_eq!(missed.attributes["error.type"].str(), "deadline");
-
-    assert_eq!(completed[2].data("reason").str(), "other");
-    assert_eq!(completed[2].attributes["error.type"].str(), "other");
-}
-
 fn cl_telemetry() -> Telemetry {
-    exporting("[telemetry]\nevents = [\"cl\"]\nendpoint = \"http://127.0.0.1:9\"", HOUR)
+    exporting("[telemetry]\nevents = [\"cl\"]\nendpoint = \"http://127.0.0.1:9\"")
 }
 
 fn cl_object(kind: ClObjectKind, slot: u64) -> ClObject {
@@ -567,7 +412,6 @@ fn cl_attempt(object: ClObject, local: bool, outcome: ClOutcome, now: IngestionT
         message: MessageId { id: [object.slot as u8 * if envelope { 2 } else { 1 }; 20] },
         fork_digest: [0x01, 0x02, 0x03, 0x04],
         local,
-        received: now,
         started: now,
         finished: now,
         outcome,
@@ -576,15 +420,10 @@ fn cl_attempt(object: ClObject, local: bool, outcome: ClOutcome, now: IngestionT
 }
 
 #[test]
-fn a_gossiped_object_is_received_processed_and_staged() {
+fn a_gossiped_block_is_processed_without_a_receipt_or_a_stage() {
     let mut telemetry = cl_telemetry();
     let now = IngestionTime::now();
     let block = cl_object(ClObjectKind::BeaconBlock, SLOT);
-    let envelope = cl_object(ClObjectKind::ExecutionPayloadEnvelope, SLOT);
-    let refused = cl_object(ClObjectKind::ExecutionPayloadEnvelope, SLOT + 2);
-    let stage =
-        |object, result| PqMeasurement::ObjectStage(ClStage { object, observed: now, result });
-    let gossiped = |object, outcome| PqMeasurement::Object(cl_attempt(object, false, outcome, now));
     let malformed = ClAttempt {
         object: None,
         ..cl_attempt(
@@ -594,137 +433,116 @@ fn a_gossiped_object_is_received_processed_and_staged() {
             now,
         )
     };
-    // A stage reached within a validation is measured before that validation.
-    for measurement in [
-        stage(block, ClStageResult::Imported),
-        gossiped(block, ClOutcome::Accepted),
-        stage(envelope, ClStageResult::DataAvailable),
-        gossiped(envelope, ClOutcome::Accepted),
-        stage(envelope, ClStageResult::Execution(PayloadValidationStatus::Valid)),
-        stage(envelope, ClStageResult::Imported),
-        gossiped(refused, ClOutcome::Accepted),
-        stage(refused, ClStageResult::Execution(PayloadValidationStatus::Invalid)),
-        PqMeasurement::Object(malformed),
-    ] {
-        telemetry.on_measurement(measurement);
-    }
+    telemetry.on_measurement(PqMeasurement::Object(cl_attempt(
+        block,
+        false,
+        ClOutcome::Accepted,
+        now,
+    )));
+    telemetry.on_measurement(PqMeasurement::Object(malformed));
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| &record.name[b"eth.cl.".len()..]).collect();
-    assert_eq!(names, [
-        "context",
-        "object_received",
-        "object_processed",
-        "object_stage",
-        "object_received",
-        "object_processed",
-        "object_stage",
-        "object_stage",
-        "object_stage",
-        "object_received",
-        "object_processed",
-        "object_stage",
-        "object_received",
-        "object_processed",
-    ]);
+    assert_eq!(names, ["context", "object_processed", "object_processed"]);
     for record in &records {
         assert_eq!(record.attributes["eth.telemetry.context_id"].str(), "cl-0");
     }
     let Any::List(coverage) = records[0].cl("coverage") else { panic!("no list") };
-    assert_eq!(
-        coverage[0].get("hooks").get("payload_available").get("status").str(),
-        "not_applicable"
+    let statuses = |kind: usize| {
+        let hooks = coverage[kind].get("hooks");
+        [
+            "handoff",
+            "network_result",
+            "receipt",
+            "decode",
+            "validation",
+            "import",
+            "payload_available",
+            "execution_validation",
+        ]
+        .map(|hook| hooks.get(hook).get("status").str())
+    };
+    assert_eq!(statuses(0), [
+        "available",
+        "not_exposed",
+        "not_exposed",
+        "not_applicable",
+        "available",
+        "not_exposed",
+        "not_applicable",
+        "not_applicable",
+    ]);
+    assert_eq!(statuses(1), [
+        "not_exposed",
+        "not_exposed",
+        "not_exposed",
+        "not_applicable",
+        "not_exposed",
+        "not_exposed",
+        "not_exposed",
+        "not_exposed",
+    ]);
+    assert_eq!(*coverage[1].get("publication_roles"), Any::List(Vec::new()));
+    for position in ["decompression", "deduplication", "validation_queue"] {
+        assert_eq!(coverage[0].get(&format!("receipt_after_{position}")).str(), "unknown");
+    }
+    let validation = coverage[0].get("hooks").get("validation").get("description").str();
+    assert!(
+        validation.contains("Deferred retries, RPC and replay processing are not instrumented")
     );
-    assert_eq!(coverage[1].get("hooks").get("payload_available").get("status").str(), "available");
 
-    let (received, processed, stage) = (&records[1], &records[2], &records[3]);
-    assert_eq!(received.cl("source").str(), "gossip");
+    let processed = &records[1];
     let topic = "/eth2/01020304/beacon_block/ssz_snappy";
-    assert_eq!(received.cl("message").get("topic").str(), topic);
-    assert_eq!(processed.cl("receipt"), received.cl("receipt"));
+    assert_eq!(processed.cl("message").get("topic").str(), topic);
     assert_eq!(processed.cl("outcome").str(), "accepted");
     assert_eq!(*processed.cl("object").get("proposer_index"), Any::Int(7));
-    // Silver has no decode step.
-    assert_eq!(processed.cl("decode_started"), processed.cl("validation_started"));
-    assert_eq!(processed.cl("decode_finished"), processed.cl("validation_started"));
+    assert_eq!(processed.cl("admitted"), processed.cl("validation_started"));
+    for decode in ["decode_started", "decode_finished"] {
+        assert_eq!(processed.cl(decode).get("missing").str(), "not_applicable");
+    }
     let readiness = processed.cl("readiness");
-    assert_eq!(readiness.get("imported"), stage.cl("observed"));
+    assert_eq!(readiness.get("imported").get("missing").str(), "not_exposed");
     assert_eq!(readiness.get("execution_status").str(), "not_applicable");
-    assert_eq!(stage.cl("stage").str(), "import");
-    assert_eq!(stage.cl("outcome").str(), "success");
-    assert_eq!(stage.cl("related_attempt"), processed.cl("attempt"));
 
-    let processed = &records[5];
-    let object = processed.cl("object");
-    assert_eq!(object.get("builder_index").str(), u64::MAX.to_string());
-    assert_eq!(object.get("signed_envelope_root").get("missing").str(), "not_exposed");
-    let readiness = processed.cl("readiness");
-    assert_eq!(readiness.get("payload_available"), records[6].cl("observed"));
-    assert_eq!(readiness.get("imported").get("missing").str(), "not_reached");
-    assert_eq!(readiness.get("execution_status").str(), "not_observed");
-    let stages: Vec<_> = records[6..9]
-        .iter()
-        .map(|stage| {
-            assert_eq!(stage.cl("related_receipt"), processed.cl("receipt"));
-            (stage.cl("stage").str(), stage.cl("outcome").str())
-        })
-        .collect();
-    assert_eq!(stages, [
-        ("data_availability", "success"),
-        ("execution", "valid"),
-        ("import", "success")
-    ]);
-
-    let refused = &records[11];
-    assert_eq!(refused.cl("outcome").str(), "invalid");
-    assert_eq!(refused.attributes["error.type"].str(), "invalid_object");
-    assert_eq!(refused.cl("related_attempt"), records[10].cl("attempt"));
-
-    let undecoded = &records[13];
-    assert_eq!(undecoded.cl("outcome").str(), "decode_error");
+    let undecoded = &records[2];
+    assert_eq!(undecoded.cl("outcome").str(), "rejected");
     assert_eq!(undecoded.cl("object").get("missing").str(), "not_decoded");
-    assert_eq!(undecoded.cl("decode_finished"), undecoded.cl("terminal"));
-    assert_eq!(undecoded.cl("validation_started").get("missing").str(), "not_reached");
-    assert_eq!(undecoded.attributes["error.type"].str(), "decode_error");
+    assert_eq!(undecoded.cl("validation_finished"), undecoded.cl("terminal"));
+    assert_eq!(undecoded.attributes["error.type"].str(), "invalid");
 }
 
 #[test]
-fn a_local_object_is_published_once_validated_and_fanned_out() {
+fn a_local_block_publication_ends_by_its_validation_refusal_or_timeout() {
     let mut telemetry = cl_telemetry();
     let now = IngestionTime::now();
-    let block = |slot| cl_object(ClObjectKind::BeaconBlock, slot);
-    let submitted = |attempt: &ClAttempt| PqMeasurement::LocalSubmitted {
+    let two_slots = Nanos::from_secs(2 * 12);
+    let two_slots_ago = IngestionTime::from_real_at(Nanos(now.real().0 - two_slots.0), now);
+    let block =
+        |slot, outcome| cl_attempt(cl_object(ClObjectKind::BeaconBlock, slot), true, outcome, now);
+    let submitted = |attempt: &ClAttempt, handoff| PqMeasurement::LocalSubmitted {
         kind: attempt.kind,
         message: attempt.message,
         slot: attempt.object.unwrap().slot,
-        handoff: now,
+        handoff,
     };
-    let fanned_out = |attempt: &ClAttempt| PqMeasurement::LocalSent {
-        message: attempt.message,
-        requested: now,
-        returned: now,
-    };
-    let proposed = cl_attempt(block(SLOT), true, ClOutcome::Accepted, now);
-    let relayed = cl_attempt(block(SLOT + 1), true, ClOutcome::Accepted, now);
-    let refused = cl_attempt(block(SLOT + 2), true, ClOutcome::Rejected, now);
-    let known = cl_attempt(block(SLOT + 3), true, ClOutcome::Duplicate, now);
-    let self_built = cl_object(ClObjectKind::ExecutionPayloadEnvelope, SLOT);
-    let self_built = cl_attempt(self_built, true, ClOutcome::Accepted, now);
+    let accepted = block(SLOT, ClOutcome::Accepted);
+    let rejected = block(SLOT + 2, ClOutcome::Rejected);
+    let known = block(SLOT + 3, ClOutcome::Duplicate);
+    let ignored = block(SLOT + 4, ClOutcome::Ignored);
 
+    // A proposer duty of the slot does not make the node the originator.
     telemetry.on_measurement(PqMeasurement::BlockDuty { block_slot: SLOT, known: now });
-    for attempt in [&proposed, &self_built] {
-        telemetry.on_measurement(submitted(attempt));
-        telemetry.on_measurement(PqMeasurement::Object(*attempt));
-        telemetry.on_measurement(fanned_out(attempt));
-    }
-    // The fan-out may be measured before the validation that caused it.
-    telemetry.on_measurement(submitted(&relayed));
-    telemetry.on_measurement(fanned_out(&relayed));
-    telemetry.on_measurement(PqMeasurement::Object(relayed));
-    for attempt in [&refused, &known] {
-        telemetry.on_measurement(submitted(attempt));
+    telemetry.on_measurement(submitted(&accepted, two_slots_ago));
+    telemetry.on_measurement(PqMeasurement::Object(accepted));
+    for attempt in [&rejected, &known, &ignored] {
+        telemetry.on_measurement(submitted(attempt, now));
         telemetry.on_measurement(PqMeasurement::Object(*attempt));
     }
+    // The fan-out returns no result, so its measurement closes nothing.
+    let message = accepted.message;
+    telemetry.on_measurement(PqMeasurement::LocalSent { message, requested: now, returned: now });
+    telemetry.on_measurement(PqMeasurement::LocalRefused { message: ignored.message, at: now });
+    telemetry.cl.as_mut().expect("cl is selected").spin(&mut telemetry.outbox);
 
     let records = records(&telemetry);
     let published: Vec<_> =
@@ -736,33 +554,29 @@ fn a_local_object_is_published_once_validated_and_fanned_out() {
         })
         .collect();
     assert_eq!(outcomes, [
-        ("originator", "accepted", "none"),
-        ("originator", "accepted", "none"),
-        ("api_submission", "accepted", "none"),
         ("api_submission", "failed", "invalid"),
         ("api_submission", "duplicate_suppressed", "duplicate"),
+        ("api_submission", "failed", "other"),
+        ("api_submission", "not_observed", "timeout"),
     ]);
 
-    let block = published[0];
-    assert_eq!(block.cl("origin").get("basis").str(), "local_duty");
-    assert_eq!(block.cl("origin").get("reference").str(), "proposal-40");
-    assert_eq!(block.cl("invoked").get("process_id"), block.cl("publication").get("process_id"));
-    assert_eq!(block.cl("object").get("beacon_block_root").str(), format!("0x{}", "28".repeat(32)));
-    assert_eq!(published[1].cl("object_kind").str(), "execution_payload_envelope");
-    assert_eq!(published[2].cl("origin").get("basis").str(), "unknown");
+    let rejected = published[0];
+    assert_eq!(rejected.cl("invoked").get("missing").str(), "not_reached");
+    assert_eq!(rejected.attributes["error.type"].str(), "invalid");
+    assert!(!published[1].attributes.contains_key("error.type"));
 
-    let refused = published[3];
-    assert_eq!(refused.cl("invoked").get("missing").str(), "not_reached");
-    assert_eq!(refused.attributes["error.type"].str(), "invalid");
-    assert!(!published[4].attributes.contains_key("error.type"));
-    let received: Vec<_> =
-        records.iter().filter(|record| record.name == "eth.cl.object_received").collect();
-    assert!(received.iter().all(|record| record.cl("source").str() == "api"));
+    let block = published[3];
+    assert_eq!(block.cl("origin").get("basis").str(), "unknown");
+    assert_eq!(block.cl("object").get("beacon_block_root").str(), format!("0x{}", "28".repeat(32)));
+    for unobserved in ["invoked", "returned"] {
+        assert_eq!(block.cl(unobserved).get("missing").str(), "not_exposed");
+    }
+    assert!(records.iter().all(|record| record.name != "eth.cl.object_received"));
 }
 
-/// The exporter holds a bounded number of each: one more evicts the oldest.
+/// One more than the exporter holds evicts the oldest.
 #[test]
-fn a_publication_or_stage_without_its_validation_is_still_exported() {
+fn a_publication_without_its_validation_is_still_exported() {
     let mut telemetry = cl_telemetry();
     let now = IngestionTime::now();
     for slot in 0..=PUBLICATIONS_MAX as u64 {
@@ -773,42 +587,30 @@ fn a_publication_or_stage_without_its_validation_is_still_exported() {
             handoff: now,
         });
     }
-    for slot in 0..=HELD_STAGES_MAX as u64 {
-        let object = cl_object(ClObjectKind::BeaconBlock, slot);
-        let imported = ClStage { object, observed: now, result: ClStageResult::Imported };
-        telemetry.on_measurement(PqMeasurement::ObjectStage(imported));
-    }
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
-    assert_eq!(names, ["eth.cl.context", "eth.cl.object_published", "eth.cl.object_stage"]);
+    assert_eq!(names, ["eth.cl.context", "eth.cl.object_published"]);
 
-    let (published, stage) = (&records[1], &records[2]);
+    let published = &records[1];
     assert_eq!(published.cl("outcome").str(), "not_observed");
     assert_eq!(published.cl("reason").str(), "timeout");
     assert_eq!(published.attributes["error.type"].str(), "timeout");
     for unobserved in ["object", "message", "invoked", "returned"] {
         assert_eq!(published.cl(unobserved).get("missing").str(), "not_exposed");
     }
-    assert_eq!(*stage.cl("object").get("slot"), Any::Int(0));
-    for unobserved in ["message", "related_receipt", "related_attempt"] {
-        assert_eq!(stage.cl(unobserved).get("missing").str(), "not_exposed");
-    }
 }
 
-/// Neither waits for a later measurement.
 #[test]
-fn spin_exports_an_old_stage_and_an_unanswered_publication() {
+fn spin_exports_an_unanswered_publication_after_two_slots() {
     let now = IngestionTime::now();
-    let ago = |elapsed: Nanos| IngestionTime::from_real_at(Nanos(now.real().0 - elapsed.0), now);
-    // Two mainnet slots, and the hold of a stage.
-    for (handoff, observed, exported) in [
-        (now, now, vec!["eth.cl.context"]),
-        (ago(Nanos::from_secs(25)), ago(Nanos::from_secs(2)), vec![
-            "eth.cl.context",
-            "eth.cl.object_stage",
-            "eth.cl.object_published",
-        ]),
+    let mainnet_slots = |slots: u64| {
+        let elapsed = Nanos::from_secs(12 * slots);
+        IngestionTime::from_real_at(Nanos(now.real().0 - elapsed.0), now)
+    };
+    for (handoff, exported) in [
+        (now, vec!["eth.cl.context"]),
+        (mainnet_slots(2), vec!["eth.cl.context", "eth.cl.object_published"]),
     ] {
         let mut telemetry = cl_telemetry();
         telemetry.on_measurement(PqMeasurement::LocalSubmitted {
@@ -817,15 +619,12 @@ fn spin_exports_an_old_stage_and_an_unanswered_publication() {
             slot: SLOT,
             handoff,
         });
-        let object = cl_object(ClObjectKind::BeaconBlock, SLOT);
-        let imported = ClStage { object, observed, result: ClStageResult::Imported };
-        telemetry.on_measurement(PqMeasurement::ObjectStage(imported));
         telemetry.cl.as_mut().expect("cl is selected").spin(&mut telemetry.outbox);
 
         let records = records(&telemetry);
         let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
         assert_eq!(names, exported);
-        if let Some(published) = records.get(2) {
+        if let Some(published) = records.get(1) {
             assert_eq!(published.cl("outcome").str(), "not_observed");
         }
     }
@@ -936,8 +735,8 @@ fn a_full_batch_is_exported_at_once_and_acknowledged() {
     });
     let mut telemetry = telemetry_to(&endpoint);
     let now = IngestionTime::now();
-    for block_slot in 1..FLUSH_RECORDS as u64 {
-        telemetry.on_measurement(PqMeasurement::BlockDuty { block_slot, known: now });
+    for _ in 1..FLUSH_RECORDS {
+        telemetry.on_measurement(PqMeasurement::Aggregate(sample(false, now)));
     }
 
     let mut readiness = Readiness::new(8);
@@ -967,7 +766,7 @@ fn a_full_batch_is_exported_at_once_and_acknowledged() {
 fn the_traffic_context_declares_every_descriptor() {
     let config = "partial_columns = \"send_only\"\n[telemetry]\nevents = [\"bandwidth\"]\nendpoint \
                   = \"http://127.0.0.1:9\"";
-    let mut telemetry = exporting(config, HOUR);
+    let mut telemetry = exporting(config);
     let readiness = Readiness::new(8);
     telemetry.spin(readiness.events(), readiness.registry());
     telemetry.spin(readiness.events(), readiness.registry());
@@ -992,86 +791,34 @@ fn the_traffic_context_declares_every_descriptor() {
         })
         .collect();
     assert_eq!(declared.len(), GossipCategory::ALL.len() + 2);
+    // No direction is counted at the boundary the profile fixes.
     assert_eq!(
         declared[1],
-        (&Any::Int(1), "aggregate", "complete_payload", "observed", "observed")
+        (&Any::Int(1), "aggregate", "complete_payload", "not_exposed", "not_exposed")
+    );
+    // The mainnet schedule of the test has no Gloas fork.
+    assert_eq!(
+        declared[3],
+        (
+            &Any::Int(3),
+            "execution_payload_envelope",
+            "complete_payload",
+            "not_applicable",
+            "not_applicable"
+        )
     );
     assert_eq!(
         declared[7],
         (&Any::Int(7), "data_availability", "partial_metadata", "not_exposed", "not_exposed")
     );
-}
-
-#[test]
-fn gossip_totals_are_exported_as_cumulative_sums() {
-    let (received, request) = mpsc::channel();
-    let (endpoint, server) = serve(move |listener| {
-        let mut peer = Peer::accept(listener, &[]);
-        let request = peer.request();
-        peer.respond(request.stream, &[]);
-        received.send(request).unwrap();
-    });
-    let config = format!("[telemetry]\nevents = [\"bandwidth\"]\nendpoint = \"{endpoint}\"");
-    let mut telemetry = exporting(&config, Duration::from_millis(10));
-    // No other test counts this category.
-    GossipPayloadCopies::Queued.add(GossipCategory::BeaconBlock, 1000);
-    GossipPayloadCopies::Queued.add(GossipCategory::BeaconBlock, 500);
-
-    let mut readiness = Readiness::new(8);
-    let give_up = Instant::now() + Duration::from_secs(10);
-    let request = loop {
-        readiness.wait(Duration::from_millis(5));
-        telemetry.spin(readiness.events(), readiness.registry());
-        if let Ok(request) = request.try_recv() {
-            break request;
+    for direction in ["rx", "tx"] {
+        for descriptor in [1, 7] {
+            let hook = descriptors[descriptor].get(direction).get("hook").str();
+            assert!(hook.starts_with("not exposed: "), "{hook}");
         }
-        assert!(Instant::now() < give_up, "no metrics were exported");
-    };
-
-    let path = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
-    assert!(request.headers.contains(&(":path".to_owned(), path.to_owned())));
-    let [(1, resource_metrics)] = fields(&request.body[5..])[..] else {
-        panic!("one ResourceMetrics")
-    };
-    let [(1, resource), (2, scope_metrics)] = fields(resource_metrics)[..] else {
-        panic!("a resource, then one ScopeMetrics")
-    };
-    assert_eq!(key_values(resource, 1)["eth.node.id"].str(), "node-1");
-    let [(1, _), (2, io), (2, messages)] = fields(scope_metrics)[..] else {
-        panic!("a scope, then two metrics")
-    };
-
-    for (metric, name, unit, queued_blocks) in
-        [(io, "eth.cl.gossip.io", "By", 1500), (messages, "eth.cl.gossip.messages", "{message}", 2)]
-    {
-        let [(1, metric_name), (3, metric_unit), (7, sum)] = fields(metric)[..] else {
-            panic!("a name, a unit and a sum")
-        };
-        assert_eq!((metric_name, metric_unit), (name.as_bytes(), unit.as_bytes()));
-        // aggregation_temporality: CUMULATIVE, is_monotonic: true
-        assert!(sum.ends_with(&[0x10, 0x02, 0x18, 0x01]));
-        let points = fields(sum);
-        assert_eq!(points.len(), 2 * GossipCategory::ALL.len());
-        let (_, point) = points
-            .into_iter()
-            .find(|(_, point)| {
-                let attributes = key_values(point, 7);
-                attributes["eth.cl.gossip.category"].str() == "beacon_block" &&
-                    attributes["network.io.direction"].str() == "transmit"
-            })
-            .expect("a point per series");
-        assert_eq!(key_values(point, 7)["eth.cl.gossip.representation"].str(), "complete_payload");
-        // start_time_unix_nano, time_unix_nano and as_int lead the point.
-        let [since, at, value] = [(0, 0x11), (9, 0x19), (18, 0x31)].map(|(start, tag)| {
-            assert_eq!(point[start], tag);
-            u64::from_le_bytes(point[start + 1..start + 9].try_into().unwrap())
-        });
-        assert!(since > 0 && since <= at);
-        assert_eq!(value, queued_blocks, "{name}");
     }
-
-    drop(telemetry);
-    server.join().unwrap();
+    let hook = descriptors[1].get("tx").get("hook").str();
+    assert!(hook.contains("crates/network/src/p2p/quic/peer.rs"));
 }
 
 #[test]

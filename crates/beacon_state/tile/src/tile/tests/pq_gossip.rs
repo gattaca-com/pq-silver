@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
     },
 };
 use silver_common::{
-    ForkName, GossipDomain, LeanVmReq, ProposerPreparation, SlotSubnets,
+    ClObjectKind, ForkName, GossipDomain, LeanVmReq, ProposerPreparation, SlotSubnets,
     compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_view::{
@@ -639,36 +639,22 @@ fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     signed
 }
 
-/// The unsigned envelope is rejected: its attempt and stage still name it.
+/// Parking an envelope for its unseen block ends as an ignore does, so no
+/// envelope is measured.
 #[test]
-fn a_measured_envelope_attempt_and_stage_carry_its_identity() {
+fn an_envelope_is_not_measured() {
     let key = SecretKey::new(&[7; 32]);
     let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, 1);
     adapter.subscribe_broadcast::<PqMeasurement>();
     ClObjectKind::start_measuring();
-    let (slot, block_root): (Slot, _) = (1, [0xB1; 32]);
-    let signed = unsigned_self_built_envelope(slot, block_root);
+    let signed = unsigned_self_built_envelope(1, [0xB1; 32]);
 
     let msg = pq_gossip_msg(&mut tile, &mut gossip, &signed, GossipTopic::ExecutionPayload);
     tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
-    let read = tile.reader.acquire(tcache_write(&mut gossip, &signed));
-    let available = ClStageResult::DataAvailable;
-    BeaconStateTile::measure_envelope_stage(&read, available, &mut adapter.producers);
 
-    let mut measurements = Vec::new();
-    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
-    let [PqMeasurement::Object(attempt), PqMeasurement::ObjectStage(stage)] = measurements[..]
-    else {
-        panic!("an attempt, then a stage: {measurements:?}")
-    };
-    assert_eq!(attempt.outcome, ClOutcome::Rejected);
-    assert_eq!(stage.result, available);
-    for object in [attempt.object.expect("the envelope decodes"), stage.object] {
-        assert_eq!(object.kind, ClObjectKind::ExecutionPayloadEnvelope);
-        assert_eq!((object.slot, object.index), (slot, BUILDER_INDEX_SELF_BUILD));
-        assert_eq!(object.beacon_block_root, Some(block_root));
-        assert_eq!(object.execution_block_hash, Some([0; 32]));
-    }
+    let mut measured = 0;
+    adapter.consume(|_: PqMeasurement, _| measured += 1);
+    assert_eq!(measured, 0);
 }
 
 /// A PQ envelope that arrives before its block parks only once its signer's

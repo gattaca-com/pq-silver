@@ -12,10 +12,10 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
-    ClOutcome, ClStage, ClStageResult, EngineNewPayloadEnvelopeReq, EngineReq, GossipTopic,
-    IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos,
-    NewGossipMsg, PayloadValidationStatus, PeerEvent, PqAggregateSample, PqAggregateVerdict,
-    PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
+    ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, GossipTopic, IngestionTime,
+    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos, NewGossipMsg,
+    PayloadValidationStatus, PeerEvent, PqAggregateSample, PqAggregateVerdict, PqAggregateVote,
+    PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
     compute_subnet_for_attestation, hex32,
     metrics::timed,
     ssz_view::{
@@ -1832,9 +1832,6 @@ impl BeaconStateTile {
         let UnverifiedEnvelope { read, source, slot, .. } = envelope;
         self.fork_choice.mark_payload_verified(&block_root);
         if status != PayloadValidationStatus::Invalid {
-            if ClObjectKind::measuring() {
-                Self::measure_envelope_stage(&read, ClStageResult::Imported, producers);
-            }
             Self::emit_envelope_available(&read, source, slot, block_root, true, producers);
         }
         self.drain_awaiting_payload(block_root, producers);
@@ -1935,9 +1932,6 @@ impl BeaconStateTile {
             let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::Verified };
             self.pending_envelopes.park(block_root, parked);
             return Feedback::Accept;
-        }
-        if ClObjectKind::measuring() {
-            Self::measure_envelope_stage(&acquired, ClStageResult::DataAvailable, producers);
         }
 
         self.payload_execution_requests.insert(block_root, stf::envelope_execution_requests(ssz));
@@ -2530,7 +2524,6 @@ impl BeaconStateTile {
             local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
             verdict: PqAggregateVerdict::Rejected,
             ssz_len: signed.len() as u32,
-            received: IngestionTime::from_real_at(m.recv_ts, now),
             started: None,
             finished: now,
             proof_verify: None,
@@ -3003,10 +2996,8 @@ impl BeaconStateTile {
             }
             Feedback::Reject { .. } => ClOutcome::Rejected,
             Feedback::AlreadySeen | Feedback::BlockKnown(_) => ClOutcome::Duplicate,
-            Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => {
-                ClOutcome::UnknownParent
-            }
-            Feedback::Request(_) => ClOutcome::Deferred,
+            Feedback::RequestParent { .. } => ClOutcome::UnknownParent,
+            Feedback::AwaitParentPayload { .. } | Feedback::Request(_) => ClOutcome::Deferred,
             Feedback::Ignore | Feedback::TooOld | Feedback::Future => ClOutcome::Ignored,
         };
         let beacon_block_root = match *feedback {
@@ -3033,24 +3024,11 @@ impl BeaconStateTile {
             message: m.msg_hash,
             fork_digest: m.domain.digest(),
             local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
-            received: IngestionTime::from_real_at(m.recv_ts, started),
             started,
             finished,
             outcome,
             object,
         }));
-    }
-
-    pub(super) fn measure_envelope_stage(
-        envelope: &TRead,
-        result: ClStageResult,
-        producers: &mut Producers,
-    ) {
-        let observed = IngestionTime::now();
-        let Some(object) = envelope.buffer().ok().and_then(|(ssz, _)| envelope_object(ssz)) else {
-            return;
-        };
-        producers.produce(PqMeasurement::ObjectStage(ClStage { object, observed, result }));
     }
 
     /// A local block the parse did not relay, held by a `consensus` level or

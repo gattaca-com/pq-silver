@@ -1,12 +1,11 @@
-//! The `cl` family of `eth.telemetry/0.4`: signed blocks and envelopes from
-//! publication and receipt through validation to their readiness stages.
+//! The `cl` family of `eth.telemetry/0.4`: the publication and the first
+//! validation of signed blocks. Every other hook is declared unsupported.
 
 use std::collections::VecDeque;
 
-use silver_beacon_state_data::BUILDER_INDEX_SELF_BUILD;
 use silver_common::{
-    ClAttempt, ClObject, ClObjectKind, ClOutcome, ClStage, ClStageResult, GossipTopic,
-    IngestionTime, MessageId, Nanos, PayloadValidationStatus, PqMeasurement,
+    ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipTopic, IngestionTime, MessageId, Nanos,
+    PqMeasurement,
 };
 
 use super::{
@@ -22,12 +21,7 @@ const DEDUP_SLOTS: u64 = 64;
 const TRACKED_MAX: usize = 4096;
 const SUMMARY_TIMEOUT_SLOTS: u64 = 2;
 
-/// A stage reached within a validation precedes that validation's
-/// measurement. It is held this long to name the attempt.
-const STAGE_HOLD: Nanos = Nanos::from_secs(1);
-pub(super) const HELD_STAGES_MAX: usize = 16;
 pub(super) const PUBLICATIONS_MAX: usize = 16;
-const LOCAL_PROPOSALS_MAX: usize = 64;
 
 struct Hook {
     status: &'static str,
@@ -38,57 +32,100 @@ const fn available(description: &'static str) -> Hook {
     Hook { status: "available", description }
 }
 
-const HANDOFF: Hook =
-    available("silver_control LocalGossipHandler::submit, before the message is framed");
-const NETWORK_RESULT: Hook =
-    available("ControlTile: PeerManager fan-out of PeerEvent::SendGossip, call to return");
-const RECEIPT: Hook = available(
-    "silver_gossip: NewGossipMsg.recv_ts on the wall clock; the monotonic value is derived at \
-     validation start",
+const fn not_exposed(description: &'static str) -> Hook {
+    Hook { status: NOT_EXPOSED, description }
+}
+
+const HANDOFF: Hook = available(
+    "LocalGossipHandler::inject (crates/control/src/tile/local_gossip.rs), before the message is \
+     framed. A block refused before this point, or one the gossip handler does not take, has no \
+     record. Every publication is role api_submission with origin unknown: no local duty record \
+     is exported for an originator to reference.",
 );
-const DECODE: Hook = available(
-    "no decode step: validation reads the SSZ in place, so both points are the validation start; \
-     a message that fails its layout check ends its decode with the attempt",
+const NETWORK_RESULT: Hook = not_exposed(
+    "The PeerManager fan-out of PeerEvent::SendGossip (crates/control/src/tile.rs) returns no \
+     result, so no publication is reported accepted. One that validation neither rejects nor \
+     finds known ends not_observed two slots after its handoff.",
 );
+const RECEIPT: Hook = not_exposed(
+    "No hook at delivery: the first clock read is the validation start in \
+     BeaconStateTile::handle_gossip (crates/beacon_state/tile/src/tile/gossip.rs). \
+     eth.cl.object_received is not emitted. The exporter allocates the receipt reference of an \
+     attempt, one per delivery, and it names no record.",
+);
+const DECODE: Hook = Hook {
+    status: NOT_APPLICABLE,
+    description: "No decode step: validation reads the SSZ in place.",
+};
 const VALIDATION: Hook = available(
-    "BeaconStateTile::handle_gossip, around the topic's handler; a parked object's later \
-     validation is not exported",
+    "Initial validation in BeaconStateTile::handle_gossip \
+     (crates/beacon_state/tile/src/tile/gossip.rs) only, for gossip and beacon API blocks. \
+     Deferred retries, RPC and replay processing are not instrumented, nor are blocks received \
+     while syncing. admitted is the validation start: the tile validates a message as it takes \
+     it, and the wait before that is not measured. The interval spans the gossip checks, the \
+     state transition and the fork choice insert, so an accepted block is imported or awaits its \
+     data columns.",
 );
-const BLOCK_IMPORT: Hook =
-    available("BeaconStateTile::announce_imported entry: the block is in fork choice");
-const ENVELOPE_EXECUTION: Hook = available(
-    "BeaconStateTile::handle_engine_response: the engine_newPayload status of a pending envelope",
+const ENVELOPE_ATTEMPT: Hook = not_exposed(
+    "An envelope's validation and publication are not instrumented: \
+     BeaconStateTile::park_signed_envelope (crates/beacon_state/tile/src/tile/gossip.rs) parks \
+     one for its unseen block under the verdict of an ignore. No eth.cl.object_processed or \
+     eth.cl.object_published is emitted for an envelope.",
 );
-const ENVELOPE_IMPORT: Hook = available(
-    "BeaconStateTile::release_el_verified_envelope: fork choice holds the payload as verified; \
-     follows the EL answer, SYNCING and ACCEPTED included",
+const BLOCK_IMPORT: Hook = not_exposed(
+    "Not instrumented. BeaconStateTile::announce_imported \
+     (crates/beacon_state/tile/src/tile/block.rs) runs once fork choice holds the block, within \
+     the validation interval of a gossiped block.",
 );
-const ENVELOPE_AVAILABLE: Hook = available(
-    "BeaconStateTile::submit_verified_envelope: the block's data columns gate passes, before \
-     engine_newPayload; at once for a bid without blobs or during finalized sync",
+const ENVELOPE_EXECUTION: Hook = not_exposed(
+    "Not instrumented. The engine tile answers BeaconStateTile::handle_engine_response \
+     (crates/beacon_state/tile/src/tile.rs) with SYNCING for an engine error or timeout, and \
+     with VALID when no EL is configured.",
+);
+const ENVELOPE_IMPORT: Hook = not_exposed(
+    "Not instrumented. Fork choice takes the payload in \
+     BeaconStateTile::release_el_verified_envelope \
+     (crates/beacon_state/tile/src/tile/gossip.rs), after the EL answer.",
+);
+const ENVELOPE_AVAILABLE: Hook = not_exposed(
+    "Not instrumented. BeaconStateTile::submit_verified_envelope \
+     (crates/beacon_state/tile/src/tile/gossip.rs) checks the data columns of the envelope's \
+     block before engine_newPayload. Finalized sync skips the check.",
 );
 const NO_SUCH_STAGE: Hook =
     Hook { status: NOT_APPLICABLE, description: "a block has no such stage" };
 
 struct Coverage {
     kind: ClObjectKind,
+    handoff: Hook,
+    network_result: Hook,
+    validation: Hook,
     import: Hook,
     payload_available: Hook,
     execution_validation: Hook,
+    publication_roles: &'static [&'static str],
 }
 
 const COVERAGE: [Coverage; 2] = [
     Coverage {
         kind: ClObjectKind::BeaconBlock,
+        handoff: HANDOFF,
+        network_result: NETWORK_RESULT,
+        validation: VALIDATION,
         import: BLOCK_IMPORT,
         payload_available: NO_SUCH_STAGE,
         execution_validation: NO_SUCH_STAGE,
+        publication_roles: &["api_submission"],
     },
     Coverage {
         kind: ClObjectKind::ExecutionPayloadEnvelope,
+        handoff: ENVELOPE_ATTEMPT,
+        network_result: ENVELOPE_ATTEMPT,
+        validation: ENVELOPE_ATTEMPT,
         import: ENVELOPE_IMPORT,
         payload_available: ENVELOPE_AVAILABLE,
         execution_validation: ENVELOPE_EXECUTION,
+        publication_roles: &[],
     },
 ];
 
@@ -97,11 +134,11 @@ impl Coverage {
         to.str("object_kind", kind_name(self.kind));
         to.map("hooks", |hooks| {
             for (name, hook) in [
-                ("handoff", &HANDOFF),
-                ("network_result", &NETWORK_RESULT),
+                ("handoff", &self.handoff),
+                ("network_result", &self.network_result),
                 ("receipt", &RECEIPT),
                 ("decode", &DECODE),
-                ("validation", &VALIDATION),
+                ("validation", &self.validation),
                 ("import", &self.import),
                 ("payload_available", &self.payload_available),
                 ("execution_validation", &self.execution_validation),
@@ -112,16 +149,18 @@ impl Coverage {
                 });
             }
         });
-        to.str("receipt_after_decompression", "yes");
-        to.str("receipt_after_deduplication", "yes");
-        to.str("receipt_after_validation_queue", "no");
+        // No receipt is stamped, so its position has no value.
+        to.str("receipt_after_decompression", "unknown");
+        to.str("receipt_after_deduplication", "unknown");
+        to.str("receipt_after_validation_queue", "unknown");
         to.list("receive_sources", |sources| {
             sources.str("gossip");
             sources.str("api");
         });
         to.list("publication_roles", |roles| {
-            roles.str("originator");
-            roles.str("api_submission");
+            for role in self.publication_roles {
+                roles.str(role);
+            }
         });
     }
 }
@@ -180,28 +219,12 @@ impl Message {
     }
 }
 
-/// A validated object, kept to join its later stages.
-struct Tracked {
-    message: Message,
-    slot: u64,
-    beacon_block_root: Option<[u8; 32]>,
-    receipt: u64,
-    attempt: u64,
-}
-
-#[derive(Clone, Copy)]
-struct Sent {
-    requested: IngestionTime,
-    returned: IngestionTime,
-}
-
-/// A local object between its handoff and its fan-out. Its identity comes
-/// with its validation.
+/// A local object from its handoff to its refusal or timeout. Its identity
+/// comes with its validation.
 struct Publication {
     kind: ClObjectKind,
     message: MessageId,
     handoff: IngestionTime,
-    sent: Option<Sent>,
     validated: Option<ClAttempt>,
 }
 
@@ -209,7 +232,7 @@ struct Published {
     outcome: &'static str,
     reason: &'static str,
     terminal: IngestionTime,
-    /// Why the fan-out has no times.
+    /// Why the fan-out has no times: not reached, or not exposed.
     gap: &'static str,
 }
 
@@ -223,14 +246,8 @@ pub(super) struct ClContext {
 pub(super) struct ClEvents {
     process: ProcessId,
     slot_duration: Nanos,
-    tracked: VecDeque<Tracked>,
     publications: VecDeque<Publication>,
-    held_stages: VecDeque<ClStage>,
-    /// Block slots a local validator proposes.
-    local_proposals: VecDeque<u64>,
-    receipts: u64,
     attempts: u64,
-    stages: u64,
     published: u64,
 }
 
@@ -240,13 +257,8 @@ impl ClEvents {
         let events = Self {
             process,
             slot_duration: context.slot_duration,
-            tracked: VecDeque::new(),
             publications: VecDeque::new(),
-            held_stages: VecDeque::new(),
-            local_proposals: VecDeque::new(),
-            receipts: 0,
             attempts: 0,
-            stages: 0,
             published: 0,
         };
         events.context(context, out);
@@ -261,7 +273,7 @@ impl ClEvents {
                 chain.decimal("slot_duration_ns", context.slot_duration.0);
             });
             data.str("eth.cl.client_revision", &format!("silver/{}", context.client_commit));
-            data.str("eth.cl.instrumentation_revision", "silver-cl-1");
+            data.str("eth.cl.instrumentation_revision", "silver-cl-2");
             data.str("eth.cl.protocol", "gossipsub");
             data.str("eth.cl.protocol_variant", "baseline");
             data.str(
@@ -290,54 +302,28 @@ impl ClEvents {
     }
 
     pub(super) fn spin(&mut self, out: &mut Outbox) {
-        if self.held_stages.is_empty() && self.publications.is_empty() {
+        if self.publications.is_empty() {
             return;
         }
-        let now = IngestionTime::now();
-        self.release_held_stages(now, out);
-        self.expire_publications(now, out);
+        self.expire_publications(IngestionTime::now(), out);
     }
 
     pub(super) fn on_measurement(&mut self, measurement: PqMeasurement, out: &mut Outbox) {
         match measurement {
-            PqMeasurement::BlockDuty { block_slot, .. } => {
-                if self.local_proposals.len() == LOCAL_PROPOSALS_MAX {
-                    self.local_proposals.pop_front();
-                }
-                self.local_proposals.push_back(block_slot);
-            }
             PqMeasurement::LocalSubmitted { kind, message, handoff, .. } => {
                 if self.publications.len() == PUBLICATIONS_MAX {
                     self.close_oldest_publication(IngestionTime::now(), out);
                 }
-                let publication =
-                    Publication { kind, message, handoff, sent: None, validated: None };
+                let publication = Publication { kind, message, handoff, validated: None };
                 self.publications.push_back(publication);
-            }
-            PqMeasurement::LocalSent { message, requested, returned } => {
-                let Some(at) = self.publication_of(message) else { return };
-                self.publications[at].sent = Some(Sent { requested, returned });
-                if self.publications[at].validated.is_some() {
-                    self.close_publication(at, None, out);
-                }
             }
             PqMeasurement::LocalRefused { message, at: terminal } => {
                 let Some(at) = self.publication_of(message) else { return };
                 let refused =
                     Published { outcome: "failed", reason: "other", terminal, gap: NOT_REACHED };
-                self.close_publication(at, Some(refused), out);
+                self.close_publication(at, refused, out);
             }
             PqMeasurement::Object(attempt) => self.on_attempt(attempt, out),
-            PqMeasurement::ObjectStage(stage) => {
-                if self.tracked_at(&stage.object).is_some() {
-                    return self.on_stage(&stage, out);
-                }
-                if self.held_stages.len() == HELD_STAGES_MAX {
-                    let oldest = self.held_stages.pop_front().expect("the queue is full");
-                    self.on_stage(&oldest, out);
-                }
-                self.held_stages.push_back(stage);
-            }
             _ => {}
         }
     }
@@ -346,178 +332,63 @@ impl ClEvents {
         self.publications.iter().position(|publication| publication.message == message)
     }
 
-    fn tracked_at(&self, object: &ClObject) -> Option<usize> {
-        let root = object.beacon_block_root?;
-        self.tracked.iter().rposition(|tracked| {
-            tracked.message.kind == object.kind && tracked.beacon_block_root == Some(root)
-        })
-    }
-
     fn on_attempt(&mut self, attempt: ClAttempt, out: &mut Outbox) {
         let ClAttempt { kind, message, fork_digest, started, finished, .. } = attempt;
         let message = Message { kind, id: message, fork_digest };
-        let (receipt, attempt_id) = (self.receipts, self.attempts);
-        self.receipts += 1;
+        let attempt_id = self.attempts;
         self.attempts += 1;
-        let receipt_ref = format!("receipt-{receipt}");
         let process = &self.process;
-        out.record(Event::ObjectReceived, attempt.received.real(), None, |data| {
-            process.reference(data, "eth.cl.receipt", &receipt_ref);
-            data.str("eth.cl.object_kind", kind_name(kind));
-            message.write(data);
-            data.str("eth.cl.source", if attempt.local { "api" } else { "gossip" });
-            process.time(data, "eth.cl.received", attempt.received);
-        });
-
-        let root = attempt.object.and_then(|object| object.beacon_block_root);
-        let held = |stage: &ClStage| {
-            stage.object.kind == kind && root.is_some() && stage.object.beacon_block_root == root
+        let (outcome, reason) = match attempt.outcome {
+            ClOutcome::Accepted => ("accepted", "none"),
+            ClOutcome::Rejected => ("rejected", "invalid"),
+            ClOutcome::Duplicate => ("ignored", "duplicate"),
+            ClOutcome::Ignored => ("ignored", "other"),
+            ClOutcome::UnknownParent => ("deferred", "unknown_parent"),
+            ClOutcome::Deferred => ("deferred", "other"),
         };
-        let reached = |result| {
-            let reached = |stage: &&ClStage| held(stage) && stage.result == result;
-            self.held_stages.iter().find(reached).map(|stage| stage.observed)
-        };
-        let imported = reached(ClStageResult::Imported);
-        let payload_available = reached(ClStageResult::DataAvailable);
-        let (outcome, reason) = match (attempt.outcome, attempt.object) {
-            (_, None) => ("decode_error", "decode_error"),
-            (ClOutcome::Accepted, _) => ("accepted", "none"),
-            (ClOutcome::Rejected, _) => ("rejected", "invalid"),
-            (ClOutcome::Duplicate, _) => ("ignored", "duplicate"),
-            (ClOutcome::Ignored, _) => ("ignored", "other"),
-            (ClOutcome::UnknownParent, _) => ("deferred", "unknown_parent"),
-            (ClOutcome::Deferred, _) => ("deferred", "other"),
-        };
-        let error = matches!(outcome, "rejected" | "decode_error").then_some(reason);
-        let decoded = attempt.object.is_some();
+        let error = (outcome == "rejected").then_some(reason);
         out.record(Event::ObjectProcessed, finished.real(), error, |data| {
             process.reference(data, "eth.cl.attempt", &format!("attempt-{attempt_id}"));
-            process.reference(data, "eth.cl.receipt", &receipt_ref);
+            // One per delivery: only a delivery's first validation is measured.
+            // The schema requires the reference; no receipt is exported.
+            process.reference(data, "eth.cl.receipt", &format!("receipt-{attempt_id}"));
             data.str("eth.cl.object_kind", kind_name(kind));
             write_object(data, attempt.object.as_ref(), "not_decoded");
             message.write(data);
             process.time(data, "eth.cl.admitted", started);
-            process.time(data, "eth.cl.decode_started", started);
-            let decode_finished = if decoded { started } else { finished };
-            process.time(data, "eth.cl.decode_finished", decode_finished);
-            process.point(
-                data,
-                "eth.cl.validation_started",
-                decoded.then_some(started),
-                NOT_REACHED,
-            );
-            let validated = decoded.then_some(finished);
-            process.point(data, "eth.cl.validation_finished", validated, NOT_REACHED);
+            missing(data, "eth.cl.decode_started", NOT_APPLICABLE);
+            missing(data, "eth.cl.decode_finished", NOT_APPLICABLE);
+            process.time(data, "eth.cl.validation_started", started);
+            process.time(data, "eth.cl.validation_finished", finished);
             process.time(data, "eth.cl.terminal", finished);
             data.str("eth.cl.outcome", outcome);
             data.str("eth.cl.reason", reason);
-            data.map("eth.cl.readiness", |readiness| match kind {
-                ClObjectKind::BeaconBlock => {
-                    process.point(readiness, "imported", imported, NOT_REACHED);
-                    missing(readiness, "payload_available", NOT_APPLICABLE);
-                    missing(readiness, "execution_validated", NOT_APPLICABLE);
-                    readiness.str("execution_status", NOT_APPLICABLE);
-                }
-                ClObjectKind::ExecutionPayloadEnvelope => {
-                    missing(readiness, "imported", NOT_REACHED);
-                    process.point(readiness, "payload_available", payload_available, NOT_REACHED);
-                    missing(readiness, "execution_validated", NOT_REACHED);
-                    readiness.str("execution_status", "not_observed");
-                }
+            data.map("eth.cl.readiness", |readiness| {
+                let (gap, status) = match kind {
+                    ClObjectKind::BeaconBlock => (NOT_APPLICABLE, NOT_APPLICABLE),
+                    ClObjectKind::ExecutionPayloadEnvelope => (NOT_EXPOSED, "not_observed"),
+                };
+                missing(readiness, "imported", NOT_EXPOSED);
+                missing(readiness, "payload_available", gap);
+                missing(readiness, "execution_validated", gap);
+                readiness.str("execution_status", status);
             });
         });
-
-        if let Some(object) = attempt.object {
-            let slot = object.slot;
-            while self.tracked.len() == TRACKED_MAX ||
-                self.tracked.front().is_some_and(|oldest| oldest.slot + DEDUP_SLOTS <= slot)
-            {
-                self.tracked.pop_front();
-            }
-            self.tracked.push_back(Tracked {
-                message,
-                slot,
-                beacon_block_root: object.beacon_block_root,
-                receipt,
-                attempt: attempt_id,
-            });
-            while let Some(at) = self.held_stages.iter().position(held) {
-                let stage = self.held_stages.remove(at).expect("position is in range");
-                self.on_stage(&stage, out);
-            }
-        }
 
         if !attempt.local {
             return;
         }
         let Some(at) = self.publication_of(attempt.message) else { return };
         self.publications[at].validated = Some(attempt);
-        let unsent = |outcome, reason| {
-            Some(Published { outcome, reason, terminal: finished, gap: NOT_REACHED })
-        };
+        let unsent =
+            |outcome, reason| Published { outcome, reason, terminal: finished, gap: NOT_REACHED };
         let closed = match attempt.outcome {
             ClOutcome::Duplicate => unsent("duplicate_suppressed", "duplicate"),
             ClOutcome::Rejected => unsent("failed", "invalid"),
-            ClOutcome::Ignored => unsent("failed", "other"),
-            // A parked object may still be fanned out.
-            _ if self.publications[at].sent.is_none() => return,
-            _ => None,
+            // The fan-out returns no result: a refusal or the timeout closes it.
+            _ => return,
         };
         self.close_publication(at, closed, out);
-    }
-
-    fn on_stage(&mut self, stage: &ClStage, out: &mut Outbox) {
-        let tracked = self.tracked_at(&stage.object).map(|at| &self.tracked[at]);
-        let stage_id = format!("stage-{}", self.stages);
-        self.stages += 1;
-        let (name, outcome, reason) = match stage.result {
-            ClStageResult::Imported => ("import", "success", "none"),
-            ClStageResult::DataAvailable => ("data_availability", "success", "none"),
-            ClStageResult::Execution(status) => match status {
-                PayloadValidationStatus::Valid => ("execution", "valid", "none"),
-                PayloadValidationStatus::Invalid => ("execution", "invalid", "invalid_object"),
-                PayloadValidationStatus::Syncing => ("execution", "syncing", "none"),
-                PayloadValidationStatus::Accepted => ("execution", "accepted", "none"),
-            },
-        };
-        let error = (outcome == "invalid").then_some(reason);
-        let process = &self.process;
-        out.record(Event::ObjectStage, stage.observed.real(), error, |data| {
-            process.reference(data, "eth.cl.stage_id", &stage_id);
-            data.str("eth.cl.object_kind", kind_name(stage.object.kind));
-            write_object(data, Some(&stage.object), NOT_EXPOSED);
-            match tracked {
-                Some(tracked) => {
-                    tracked.message.write(data);
-                    let receipt = format!("receipt-{}", tracked.receipt);
-                    process.reference(data, "eth.cl.related_receipt", &receipt);
-                    let attempt = format!("attempt-{}", tracked.attempt);
-                    process.reference(data, "eth.cl.related_attempt", &attempt);
-                }
-                None => {
-                    for key in
-                        ["eth.cl.message", "eth.cl.related_receipt", "eth.cl.related_attempt"]
-                    {
-                        missing(data, key, NOT_EXPOSED);
-                    }
-                }
-            }
-            data.str("eth.cl.stage", name);
-            process.time(data, "eth.cl.observed", stage.observed);
-            data.str("eth.cl.outcome", outcome);
-            data.str("eth.cl.reason", reason);
-        });
-    }
-
-    /// A stage whose validation was not measured is exported without it.
-    fn release_held_stages(&mut self, now: IngestionTime, out: &mut Outbox) {
-        while let Some(oldest) = self.held_stages.front() {
-            if oldest.observed.real() + STAGE_HOLD > now.real() {
-                return;
-            }
-            let stage = self.held_stages.pop_front().expect("the front exists");
-            self.on_stage(&stage, out);
-        }
     }
 
     fn expire_publications(&mut self, now: IngestionTime, out: &mut Outbox) {
@@ -532,40 +403,23 @@ impl ClEvents {
 
     /// Without a result in time the fan-out is not observed.
     fn close_oldest_publication(&mut self, now: IngestionTime, out: &mut Outbox) {
-        let sent = self.publications.front().is_some_and(|oldest| oldest.sent.is_some());
         let unobserved = Published {
             outcome: "not_observed",
             reason: "timeout",
             terminal: now,
             gap: NOT_EXPOSED,
         };
-        self.close_publication(0, (!sent).then_some(unobserved), out);
+        self.close_publication(0, unobserved, out);
     }
 
-    /// `closed` is `None` for a fan-out that returned.
-    fn close_publication(&mut self, at: usize, closed: Option<Published>, out: &mut Outbox) {
+    fn close_publication(&mut self, at: usize, published: Published, out: &mut Outbox) {
         let Some(publication) = self.publications.remove(at) else { return };
-        let Publication { kind, message, handoff, sent, validated } = publication;
-        let published = closed.unwrap_or_else(|| {
-            let returned = sent.map_or(handoff, |sent| sent.returned);
-            let validated = validated.map_or(returned, |attempt| attempt.finished);
-            let terminal = if validated.real() > returned.real() { validated } else { returned };
-            Published { outcome: "accepted", reason: "none", terminal, gap: NOT_EXPOSED }
-        });
-        let sent = sent.filter(|_| published.outcome == "accepted");
+        let Publication { kind, message, handoff, validated } = publication;
         let identity = validated.and_then(|attempt| attempt.object);
-        let slot = identity.map(|object| object.slot);
-        let proposed_here = slot.is_some_and(|slot| self.local_proposals.contains(&slot));
-        let self_built = identity.is_some_and(|object| {
-            kind == ClObjectKind::BeaconBlock || object.index == BUILDER_INDEX_SELF_BUILD
-        });
-        let originator = proposed_here && self_built;
         let id = format!("publication-{}", self.published);
         self.published += 1;
 
-        let error = (published.outcome != "accepted" &&
-            published.outcome != "duplicate_suppressed")
-            .then_some(published.reason);
+        let error = (published.outcome != "duplicate_suppressed").then_some(published.reason);
         let process = &self.process;
         out.record(Event::ObjectPublished, published.terminal.real(), error, |data| {
             process.reference(data, "eth.cl.publication", &id);
@@ -577,19 +431,12 @@ impl ClEvents {
                 }
                 None => missing(data, "eth.cl.message", NOT_EXPOSED),
             }
-            data.str("eth.cl.role", if originator { "originator" } else { "api_submission" });
-            data.map("eth.cl.origin", |origin| match slot.filter(|_| originator) {
-                Some(slot) => {
-                    origin.str("basis", "local_duty");
-                    origin.str("reference", &format!("proposal-{slot}"));
-                }
-                None => origin.str("basis", "unknown"),
-            });
+            // An originator names a duty record, and none is exported.
+            data.str("eth.cl.role", "api_submission");
+            data.map("eth.cl.origin", |origin| origin.str("basis", "unknown"));
             process.time(data, "eth.cl.handoff", handoff);
-            let requested = sent.map(|sent| sent.requested);
-            process.point(data, "eth.cl.invoked", requested, published.gap);
-            let returned = sent.map(|sent| sent.returned);
-            process.point(data, "eth.cl.returned", returned, published.gap);
+            missing(data, "eth.cl.invoked", published.gap);
+            missing(data, "eth.cl.returned", published.gap);
             process.time(data, "eth.cl.terminal", published.terminal);
             data.str("eth.cl.outcome", published.outcome);
             data.str("eth.cl.reason", published.reason);

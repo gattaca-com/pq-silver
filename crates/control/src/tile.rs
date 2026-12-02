@@ -835,10 +835,7 @@ impl Tile<SilverSpine> for Controller {
             let local_publication = match event {
                 PeerEvent::SendGossip {
                     originator_stream_id,
-                    topic:
-                        GossipTopic::BeaconAggregateAndProof |
-                        GossipTopic::BeaconBlock |
-                        GossipTopic::ExecutionPayload,
+                    topic: GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconBlock,
                     msg_hash,
                     ..
                 } if originator_stream_id == LOCAL_GOSSIP_STREAM_ID => {

@@ -72,7 +72,7 @@ impl LocalGossipHandler {
         let handoff = IngestionTime::now();
         match gossip_handler.inject_local(topic, ssz, ssz_read, validation, Nanos::now()) {
             Ok(Some(message)) => {
-                if let Some(kind) = ClObjectKind::of(topic) {
+                if let Some(kind) = ClObjectKind::attempted(topic) {
                     producers.produce(PqMeasurement::LocalSubmitted {
                         kind,
                         message,

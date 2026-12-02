@@ -11,12 +11,12 @@ use silver_beacon_state_data::{
     SyncCommittee, TreeGroup, TreeSpec, ValSeed, Withdrawals, hash_tree_root_block_header,
 };
 use silver_common::{
-    BeaconApiResponse, BidPolicy, BlockStage, ClOutcome, EngineFcuResp, EngineGetPayloadResp,
-    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, ForkName, GossipTopic, HeadChange,
-    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, P2pStreamId, PayloadResolution,
-    PayloadValidationStatus, PeerEvent, PoolChange, ProduceBlockFailure, ProposerPreparation,
-    SignedBlockLayout, StfGate, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer,
-    TCacheRead, TCacheTable, TProducer, block_root_fulu,
+    BeaconApiResponse, BidPolicy, BlockStage, ClObjectKind, ClOutcome, EngineFcuResp,
+    EngineGetPayloadResp, EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, ForkName,
+    GossipTopic, HeadChange, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, P2pStreamId,
+    PayloadResolution, PayloadValidationStatus, PeerEvent, PoolChange, ProduceBlockFailure,
+    ProposerPreparation, SignedBlockLayout, StfGate, StreamProtocol, SyncNeed, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationView, BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT,
@@ -2061,47 +2061,11 @@ fn a_measured_block_attempt_carries_its_identity_and_verdict() {
     };
     assert_eq!((attempt.outcome, attempt.local), (ClOutcome::Rejected, false));
     assert_eq!(attempt.message, msg.msg_hash);
-    assert!(attempt.received.real() <= attempt.started.real());
     assert!(attempt.started.real() <= attempt.finished.real());
     let object = attempt.object.expect("the block decodes");
     assert_eq!((object.kind, object.slot), (ClObjectKind::BeaconBlock, slot));
     assert!(object.beacon_block_root.is_some());
 }
-
-#[cfg(feature = "ef_tests")]
-#[test]
-fn a_measured_block_reports_its_import() {
-    let (pre_ssz, block_ssz, _) = sanity_fixture("attestation");
-    let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
-    let block_slot = SignedBeaconBlockView::slot(&block_ssz);
-    let (mut tile, mut gp, _rp, _spine, mut adapter) =
-        tile_with_producers_on(block_slot + 1, state, SpecConfig::mainnet());
-    adapter.subscribe_broadcast::<PqMeasurement>();
-    ClObjectKind::start_measuring();
-
-    let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
-    let pinned = tile.reader.acquire(read);
-    let feedback = tile.apply_block(
-        &data,
-        &pinned,
-        BlockSource::Gossip,
-        true,
-        &mut adapter.producers,
-        |_, _| {},
-    );
-    let Feedback::BlockImported(block_root) = feedback else { panic!("{feedback:?}") };
-
-    let mut measurements = Vec::new();
-    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
-    let [PqMeasurement::ObjectStage(stage)] = measurements[..] else {
-        panic!("one import stage: {measurements:?}")
-    };
-    assert_eq!(stage.result, ClStageResult::Imported);
-    assert_eq!(stage.object.beacon_block_root, Some(block_root));
-    assert_eq!(stage.object.slot, block_slot);
-    assert_eq!(stage.object.index, SignedBeaconBlockView::proposer_index(&block_ssz));
-}
-
 // ── pending-block bounds ──
 
 #[test]

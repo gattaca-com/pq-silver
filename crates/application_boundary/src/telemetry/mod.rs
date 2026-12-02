@@ -1,7 +1,6 @@
 //! Exports the measurement events of `eth.telemetry/0.4` as OTLP logs over
-//! gRPC, and the gossip payload totals as OTLP metrics. Records queue in
-//! memory; a full queue or a dead receiver drops them and never blocks the
-//! tile.
+//! gRPC. Records queue in memory; a full queue or a dead receiver drops them
+//! and never blocks the tile.
 
 mod bandwidth;
 mod cl;
@@ -17,7 +16,7 @@ use std::{
 };
 
 use mio::{Events, Registry};
-use silver_beacon_state_data::{BeaconStateReader, SpecConfig};
+use silver_beacon_state_data::{BeaconStateReader, FAR_FUTURE_EPOCH, SpecConfig};
 use silver_common::{Nanos, PqMeasurement, PqMeasurementCounters};
 use silver_config::{Config, TelemetryEvents};
 use silver_httpcore::TokenRange;
@@ -265,26 +264,11 @@ struct Sent {
 pub struct OtelEnvironment {
     /// `OTEL_RESOURCE_ATTRIBUTES`.
     pub resource_attributes: String,
-    /// `OTEL_METRIC_EXPORT_INTERVAL`.
-    pub metric_export_interval: Duration,
 }
 
 impl OtelEnvironment {
-    /// The SDK default.
-    const METRIC_EXPORT_INTERVAL: Duration = Duration::from_secs(60);
-
     pub fn read() -> Result<Self, String> {
-        let metric_export_interval = match env::var("OTEL_METRIC_EXPORT_INTERVAL") {
-            Ok(millis) => match millis.parse() {
-                Ok(millis @ 1..) => Duration::from_millis(millis),
-                _ => return Err(format!("OTEL_METRIC_EXPORT_INTERVAL={millis}: not milliseconds")),
-            },
-            Err(_) => Self::METRIC_EXPORT_INTERVAL,
-        };
-        Ok(Self {
-            resource_attributes: env::var("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default(),
-            metric_export_interval,
-        })
+        Ok(Self { resource_attributes: env::var("OTEL_RESOURCE_ATTRIBUTES").unwrap_or_default() })
     }
 }
 
@@ -302,7 +286,7 @@ pub(crate) struct Telemetry {
 }
 
 impl Telemetry {
-    pub(crate) const SOCKETS: usize = 2;
+    pub(crate) const SOCKETS: usize = 1;
 
     pub(crate) fn new(
         config: &Config,
@@ -350,19 +334,17 @@ impl Telemetry {
         let network = spec.network_name();
         silver_log::info!(endpoint, node_id, process_id = %process.0, "telemetry export on");
 
-        let bandwidth = selected(TelemetryEvents::Bandwidth)
-            .then(|| {
-                let context = TrafficContext {
-                    network: network.to_string(),
-                    genesis_validators_root,
-                    genesis,
-                    slot_duration,
-                    client_commit: client_commit.to_owned(),
-                    partial_columns: config.partial_columns().supports_sending(),
-                };
-                Bandwidth::new(endpoint, tokens.at(1), environment.metric_export_interval, context)
+        let bandwidth = selected(TelemetryEvents::Bandwidth).then(|| {
+            Bandwidth::new(TrafficContext {
+                network: network.to_string(),
+                genesis_validators_root,
+                genesis,
+                slot_duration,
+                client_commit: client_commit.to_owned(),
+                gloas_scheduled: spec.gloas_fork_epoch != FAR_FUTURE_EPOCH,
+                partial_columns: config.partial_columns().supports_sending(),
             })
-            .transpose()?;
+        });
         let mut outbox = Outbox::default();
         let cl = selected(TelemetryEvents::Cl).then(|| {
             let context = ClContext {
@@ -395,7 +377,7 @@ impl Telemetry {
             cl.spin(&mut self.outbox);
         }
         if let Some(bandwidth) = &mut self.bandwidth {
-            bandwidth.spin(events, registry, &self.resource, &self.scope, &mut self.outbox);
+            bandwidth.spin(&mut self.outbox);
         }
         if let Some(outcome) = self.client.spin(events, registry) {
             let acknowledged = outcome.map(otlp::rejected_count);

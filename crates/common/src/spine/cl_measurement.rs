@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use flux::{timing::IngestionTime, type_hash_derive::TypeHash};
 
-use crate::{GossipTopic, MessageId, PayloadValidationStatus};
+use crate::{GossipTopic, MessageId};
 
 static MEASURING: AtomicBool = AtomicBool::new(false);
 
@@ -25,17 +25,16 @@ impl ClObjectKind {
         MEASURING.load(Ordering::Relaxed)
     }
 
-    pub fn of(topic: GossipTopic) -> Option<Self> {
-        match topic {
-            GossipTopic::BeaconBlock => Some(Self::BeaconBlock),
-            GossipTopic::ExecutionPayload => Some(Self::ExecutionPayloadEnvelope),
-            _ => None,
-        }
+    /// The kind whose validation and publication are measured on `topic`.
+    /// An envelope's are not: parking it for its unseen block ends as an
+    /// ignore does, and no verdict tells the two apart.
+    pub fn attempted(topic: GossipTopic) -> Option<Self> {
+        (topic == GossipTopic::BeaconBlock).then_some(Self::BeaconBlock)
     }
 
     #[inline]
     pub fn measured(topic: GossipTopic) -> Option<Self> {
-        Self::measuring().then(|| Self::of(topic)).flatten()
+        Self::measuring().then(|| Self::attempted(topic)).flatten()
     }
 }
 
@@ -60,12 +59,13 @@ pub enum ClOutcome {
     Rejected,
     Duplicate,
     Ignored,
-    /// Parked until its parent or its block arrives.
+    /// Parked until its parent arrives.
     UnknownParent,
+    /// Parked for another reason.
     Deferred,
 }
 
-/// One validation of a block or an envelope the gossip tile delivered.
+/// The first validation of an object the gossip tile delivered.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct ClAttempt {
@@ -74,29 +74,9 @@ pub struct ClAttempt {
     pub fork_digest: [u8; 4],
     /// The beacon API submitted it.
     pub local: bool,
-    pub received: IngestionTime,
     pub started: IngestionTime,
     pub finished: IngestionTime,
     pub outcome: ClOutcome,
     /// `None` for a message that does not decode.
     pub object: Option<ClObject>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
-#[repr(C, u8)]
-pub enum ClStageResult {
-    /// Fork choice holds the block, or the envelope's payload as verified.
-    Imported,
-    /// The envelope's block has its data columns, or needs none.
-    DataAvailable,
-    /// The EL answered `engine_newPayload` for the envelope.
-    Execution(PayloadValidationStatus),
-}
-
-#[derive(Clone, Copy, Debug, TypeHash)]
-#[repr(C)]
-pub struct ClStage {
-    pub object: ClObject,
-    pub observed: IngestionTime,
-    pub result: ClStageResult,
 }

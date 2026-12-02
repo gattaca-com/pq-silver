@@ -1634,6 +1634,14 @@ mod budget {
     }
 
     #[test]
+    fn the_devnet_preset_holds_one_merge_for_one_top_up() {
+        let devnet = "devnet".parse::<MergePolicy>().unwrap();
+        assert_eq!(devnet, MergePolicy::devnet());
+        assert_eq!(devnet, "latest:1".parse().unwrap());
+        assert_eq!(devnet.rate.to_string(), "1@24/2");
+    }
+
+    #[test]
     fn a_rate_schedule_parses_and_prints_its_text() {
         let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.rate);
         let schedule = |consumed, consumed_from_mu, last| RateSchedule {

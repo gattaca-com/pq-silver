@@ -7,7 +7,7 @@
 //! ```text
 //! pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--votes 1548] [--slots 2]
 //!           [--positions 3] [--reads 7200,9000]
-//!           [--policy greedy|latest:N|at:MS[,start=..,growth=..,fit=..]]
+//!           [--policy devnet|greedy|latest:N|at:MS[,start=..,growth=..,fit=..,rate=..]]
 //!           [--leanvm-cores 7] [--node-core 0] [--mock-core 8]
 //!           [--leanvm-version TAG@REV] [--base-dir DIR] [--out pq_replay.log]
 //! ```
@@ -95,7 +95,7 @@ impl Args {
 
     fn policy(&self) -> Result<MergePolicy, String> {
         let flag = if self.flags.contains_key("policy") { "policy" } else { "merge-start" };
-        let Some(value) = self.flags.get(flag) else { return Ok(MergePolicy::default()) };
+        let Some(value) = self.flags.get(flag) else { return Ok(MergePolicy::devnet()) };
         value.parse().map_err(|error| format!("--{flag}: {error}"))
     }
 }

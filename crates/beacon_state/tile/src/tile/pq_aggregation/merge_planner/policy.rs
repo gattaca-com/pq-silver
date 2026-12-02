@@ -147,6 +147,14 @@ impl Default for MergePolicy {
     }
 }
 
+impl MergePolicy {
+    /// The plan for one leanVM core: one merge held to leave room for one
+    /// top-up, its size stopping at a Keccak step, rate 1 where it pays.
+    pub fn devnet() -> Self {
+        Self::from(MergeStart::Latest { top_ups: 1 })
+    }
+}
+
 /// A held start also lifts the growth limit of the merge it holds.
 impl From<MergeStart> for MergePolicy {
     fn from(start: MergeStart) -> Self {
@@ -156,9 +164,10 @@ impl From<MergeStart> for MergePolicy {
     }
 }
 
-/// `PRESET[,key=value]…`. Presets: `greedy`, `latest:N`, `at:MS`. Keys:
-/// `start` (`vote`, `latest:N`, `at:MS`), `growth` (`P`, `none`, `PxN/Q`),
-/// `fit` (`P`), `rate` (`C@MU/L`, `C/L`, `R`). Percentages are integers.
+/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `at:MS`.
+/// Keys: `start` (`vote`, `latest:N`, `at:MS`), `growth` (`P`, `none`,
+/// `PxN/Q`), `fit` (`P`), `rate` (`C@MU/L`, `C/L`, `R`). Percentages are
+/// integers.
 impl FromStr for MergePolicy {
     type Err = String;
 
@@ -166,6 +175,7 @@ impl FromStr for MergePolicy {
         let mut parts = text.split(',');
         let mut policy = match parts.next().unwrap_or_default() {
             "greedy" | "first-vote" => Self::default(),
+            "devnet" => Self::devnet(),
             start => Self::from(start.parse::<MergeStart>()?),
         };
         for part in parts {

@@ -277,6 +277,7 @@ impl Merge {
             request_id,
             signatures: self.shape.signatures as u16,
             proofs: self.shape.proofs as u8,
+            log_inv_rate: self.shape.log_inv_rate,
             children,
             body,
         }
@@ -294,7 +295,7 @@ impl Merge {
         let (claims, gain) =
             (stored.group.positions.count_outside(covered), stored.useful.count_outside(covered));
         let opens = usize::from(touched.covered == Bits::default());
-        let shape = self.shape.with_proof(len);
+        let shape = budget.rated(self.shape.with_proof(len));
         if shape.proofs > MAX_PROOFS ||
             self.groups + opens > MAX_GROUPS ||
             !self.data.admits(&stored.group.committee.data)
@@ -336,7 +337,8 @@ impl Merge {
         let room = MAX_REQUEST_LEN.saturating_sub(self.shape.request_bytes) / SIGNED_CLAIM_SIZE;
         let signatures = MAX_SIGNATURES.saturating_sub(self.shape.signatures);
         let limit = claims.min(room).min(signatures).min(useful.count_outside(covered));
-        let refused = |count| budget.refuses(&self.with_signatures(count), self.taken() + count);
+        let refused =
+            |count| budget.refuses(&self.with_signatures(count, budget), self.taken() + count);
         if limit == 0 || refused(1) {
             return;
         }
@@ -357,16 +359,16 @@ impl Merge {
             .filter(|&position| useful.contains(position) && !covered.contains(position))
             .take(taken)
             .collect();
-        self.commit(self.with_signatures(taken), touched, &positions, taken, taken);
+        self.commit(self.with_signatures(taken, budget), touched, &positions, taken, taken);
         self.votes.push(VotePick { slot: group.slot(), index: group.index, positions });
     }
 
-    fn with_signatures(&self, count: usize) -> MergeShape {
-        MergeShape {
+    fn with_signatures(&self, count: usize, budget: &Budget<'_>) -> MergeShape {
+        budget.rated(MergeShape {
             signatures: self.shape.signatures + count,
             request_bytes: self.shape.request_bytes + count * SIGNED_CLAIM_SIZE,
             ..self.shape
-        }
+        })
     }
 
     /// Adds `claims` new claims at `positions` of a committee.

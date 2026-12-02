@@ -43,7 +43,7 @@ use silver_e2e::pq_replay::{
     ApiRead, ApiStandIn, ArrivalCurve, DueVote, GossipWriter, MockedPqTile, PqFixture, Report,
     RunSetup, SlotStarts, VoteBuilder,
 };
-use silver_leanvm::{LOG_INV_RATE, LeanVmTile, ProverConfig};
+use silver_leanvm::{LeanVmTile, ProverConfig};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -174,7 +174,7 @@ fn run() -> Result<String, String> {
         leanvm_cores.clone(),
         node_core,
         mock_core,
-        LOG_INV_RATE,
+        &policy.rate,
         &policy,
     );
     let leanvm_config = TileConfig::new(leanvm_cores[0], Some(ThreadNiceness::Highest));

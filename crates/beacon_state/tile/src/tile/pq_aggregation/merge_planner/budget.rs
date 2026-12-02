@@ -1,7 +1,10 @@
 use silver_common::Nanos;
 
 use super::{
-    super::cost_model::{CostModel, MergeShape},
+    super::{
+        cost_model::{CostModel, MergeShape},
+        proof_targets::TargetKey,
+    },
     Merge, MergePolicy, Sent, WAKE_SLACK,
     live_targets::Window,
 };
@@ -75,15 +78,41 @@ impl<'a> Budget<'a> {
         self.window.horizon.saturating_sub(self.now)
     }
 
+    /// `shape` at the rate the policy gives it. A merge is consumed unless
+    /// no one-input merge fits after it, which the consumed rate decides. A
+    /// block proof goes into a block.
+    pub(super) fn rated(&self, shape: MergeShape) -> MergeShape {
+        let schedule = self.policy.rate;
+        let last = MergeShape { log_inv_rate: schedule.last.get(), ..shape };
+        if matches!(self.window.key, TargetKey::BlockProof(_)) {
+            return last;
+        }
+        let consumed = MergeShape { log_inv_rate: schedule.consumed_at(shape.mu()).get(), ..shape };
+        let claims = shape.claims_in + shape.signatures;
+        if consumed.log_inv_rate == last.log_inv_rate || self.is_last(&consumed, claims) {
+            return last;
+        }
+        consumed
+    }
+
     /// How long a merge of `shape` may wait and still end by the horizon.
     fn spare(&self, shape: &MergeShape) -> Nanos {
         self.time_left().saturating_sub(self.policy.fit.of(self.model.planned(shape)))
     }
 
+    /// The plan of a one-input merge into the proof of `shape`, which holds
+    /// `claims`.
+    fn after(&self, shape: &MergeShape, claims: usize) -> Nanos {
+        self.model.planned(&self.window.key.one_input_merge(Some(shape.output(claims))))
+    }
+
+    fn is_last(&self, shape: &MergeShape, claims: usize) -> bool {
+        self.after(shape, claims) > self.spare(shape)
+    }
+
     fn hold(&self, merge: &Merge) -> Option<Nanos> {
         let spare = self.spare(merge.shape());
-        let output = merge.shape().output(merge.claims());
-        let after = self.model.planned(&self.window.key.one_input_merge(Some(output)));
+        let after = self.after(merge.shape(), merge.claims());
         let wait = if self.window.has_proof {
             (after > spare).then_some(spare)?
         } else {

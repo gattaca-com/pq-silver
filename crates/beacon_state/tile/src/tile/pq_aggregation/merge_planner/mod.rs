@@ -2,7 +2,7 @@ use flux::utils::ArrayVec;
 use silver_beacon_state_data::Slot;
 use silver_common::Nanos;
 
-pub use self::policy::{Growth, MergePolicy, MergeStart, Percent};
+pub use self::policy::{Growth, MergePolicy, MergeStart, Percent, Rate, RateSchedule};
 use self::{
     budget::{Budget, Outcome},
     live_targets::{Live, LiveTargets, MAX_LIVE, Window},

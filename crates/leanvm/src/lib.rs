@@ -38,7 +38,8 @@ use silver_common::{
 /// keeps one in flight, so a full queue means it lost track; past it each
 /// request is answered with `NoAnswer`.
 const MAX_QUEUED_AGGREGATES: usize = 16;
-pub const LOG_INV_RATE: usize = 2;
+/// The rates the aggregator asks for.
+const AGGREGATION_RATES: [usize; 2] = [1, 2];
 
 const _: () = {
     assert!(
@@ -283,7 +284,7 @@ fn read_request(reader: &mut TCacheReader, req: LeanVmReq) -> Result<Aggregation
     let aggregation = req
         .split(body)
         .map_err(malformed)
-        .and_then(|body| Aggregation::decode(body, request_id).map_err(refuse));
+        .and_then(|body| Aggregation::decode(body, request_id, req.log_inv_rate).map_err(refuse));
     if acquired.revalidate().is_err() {
         silver_log::warn!(request_id, "leanvm request lapped in the tcache");
         return Err(no_answer);
@@ -291,7 +292,7 @@ fn read_request(reader: &mut TCacheReader, req: LeanVmReq) -> Result<Aggregation
     aggregation
 }
 
-/// Every aggregate needs `LOG_INV_RATE`. Smaller size limits still allow
+/// The aggregate planner uses both rates. Smaller size limits still allow
 /// the tile to prove requests that fit.
 #[timed]
 fn start_prover(config: ProverConfig, cores: &[usize]) -> shimvm::Prover {
@@ -327,10 +328,10 @@ fn start_prover(config: ProverConfig, cores: &[usize]) -> shimvm::Prover {
 }
 
 fn check_limits(limits: &Limits) -> Result<(), String> {
-    if limits.rates.contains(&LOG_INV_RATE) {
+    if AGGREGATION_RATES.iter().all(|rate| limits.rates.contains(rate)) {
         Ok(())
     } else {
-        Err(format!("the leanvm prover allows rates {:?}, not {LOG_INV_RATE}", limits.rates))
+        Err(format!("the leanvm prover allows rates {:?}, the planner needs {AGGREGATION_RATES:?}", limits.rates))
     }
 }
 
@@ -342,10 +343,16 @@ fn unproven(request_id: u64) -> LeanVmResp {
 struct Aggregation {
     children: Vec<(AggregateClaims, AggregateProof)>,
     signatures: Vec<(LeanXmssPublicKey, lean_xmss::Message, LeanXmssSignature)>,
+    log_inv_rate: usize,
 }
 
 impl Aggregation {
-    fn decode(body: RequestBody<'_>, request_id: u64) -> Result<Self, RefusalCode> {
+    /// leanVM refuses a rate outside `1..=4` as invalid input.
+    fn decode(
+        body: RequestBody<'_>,
+        request_id: u64,
+        log_inv_rate: u8,
+    ) -> Result<Self, RefusalCode> {
         let children = body
             .children()
             .iter()
@@ -372,7 +379,7 @@ impl Aggregation {
                 (key, message, LeanXmssSignature::from_bytes(signature.as_array().unwrap()))
             })
             .collect();
-        Ok(Self { children, signatures })
+        Ok(Self { children, signatures, log_inv_rate: usize::from(log_inv_rate) })
     }
 
     #[timed]
@@ -382,26 +389,21 @@ impl Aggregation {
         request_id: u64,
     ) -> Result<(AggregateClaims, Vec<u8>), RefusalCode> {
         let (children, signatures) = (self.children.len(), self.signatures.len());
+        let rate = self.log_inv_rate;
         let node =
             Node { lean_xmss: self.signatures, lean_sphincs: vec![], children: self.children };
-        let Some(result) = prover.prove(vec![node], LOG_INV_RATE).into_iter().next() else {
+        let Some(result) = prover.prove(vec![node], rate).into_iter().next() else {
             silver_log::error!(request_id, "leanvm returned no result for the node");
             return Err(RefusalCode::ProvingFailed);
         };
         match result {
             Ok((claims, proof)) => {
-                silver_log::info!(
-                    request_id,
-                    children,
-                    signatures,
-                    rate = LOG_INV_RATE,
-                    "leanvm proven"
-                );
+                silver_log::info!(request_id, children, signatures, rate, "leanvm proven");
                 Ok((claims, proof.to_bytes()))
             }
             Err(error) => {
                 silver_log::warn!(
-                    request_id, children, signatures, rate = LOG_INV_RATE, %error, "leanvm refused"
+                    request_id, children, signatures, rate, %error, "leanvm refused"
                 );
                 Err(refusal_code(error))
             }

@@ -18,11 +18,12 @@ const PRIOR_WEIGHT: f64 = 0.01;
 /// leanVM's `x86v4` tier, fitted on 105 bench shapes and 190 replay merges.
 /// The online fit scales each term to the box.
 const DEFAULT_SECONDS: [f64; TERMS] = [0.049_4, 2.278e-6, 3.171e-8, 1.264e-7, 1.824e-5, 6.754e-9];
-const LOG_INV_RATE: u8 = 2;
+/// leanVM's rate until the planner picks one.
+const DEFAULT_LOG_INV_RATE: u8 = 2;
 /// A fresh merge's Keccak table holds `2^15` rows from 88 votes to 175.
 const KECCAK_2_15_VOTES: (usize, usize) = (88, 175);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MergeShape {
     /// The request did not go out straight after a response.
     pub idle: bool,
@@ -32,6 +33,21 @@ pub(super) struct MergeShape {
     pub claims_in: usize,
     pub request_bytes: usize,
     pub children: TableRows,
+    pub log_inv_rate: u8,
+}
+
+impl Default for MergeShape {
+    fn default() -> Self {
+        Self {
+            idle: false,
+            proofs: 0,
+            signatures: 0,
+            claims_in: 0,
+            request_bytes: 0,
+            children: TableRows::default(),
+            log_inv_rate: DEFAULT_LOG_INV_RATE,
+        }
+    }
 }
 
 impl MergeShape {
@@ -50,7 +66,7 @@ impl MergeShape {
 
     /// The proof this merge makes, holding `claims`.
     pub(super) fn output(&self, claims: usize) -> ChildProof {
-        ChildProof { mu: self.mu(), log_inv_rate: LOG_INV_RATE, claims }
+        ChildProof { mu: self.mu(), log_inv_rate: self.log_inv_rate, claims }
     }
 
     pub(super) fn mu(&self) -> u8 {
@@ -59,7 +75,7 @@ impl MergeShape {
 
     fn features(&self) -> [f64; TERMS] {
         let trace = self.children.trace(self.signatures, self.proofs);
-        let codeword = 2f64.powi(i32::from(trace.mu + LOG_INV_RATE));
+        let codeword = 2f64.powi(i32::from(trace.mu + self.log_inv_rate));
         let (keccak, other) = (trace.keccak_padded, trace.other_words);
         [1.0, keccak, other, trace.cycles, trace.keccak_rows, codeword]
     }

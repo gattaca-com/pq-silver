@@ -22,7 +22,7 @@ use silver_common::{
 };
 
 use super::{
-    LOG_INV_RATE, LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, ProverConfig, check_limits,
+    LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, ProverConfig, check_limits,
     decode_claim, read_request, refusal_code,
 };
 
@@ -132,6 +132,7 @@ impl Rig {
             request_id,
             signatures: signatures.len() as u16,
             proofs: proofs.len() as u8,
+            log_inv_rate: 2,
             children,
             body,
         }
@@ -193,6 +194,17 @@ fn signatures_of_a_request_reach_lean_vm_unchanged() {
     };
     assert_eq!((*decoded_key, *decoded_message), (key, message));
     assert_eq!(decoded_signature.to_bytes(), signature.to_bytes());
+}
+
+#[test]
+fn a_request_proves_at_its_own_rate() {
+    let mut rig = Rig::new(Vec::new());
+    let request = rig.prepare(1, &[[0; SIGNED_CLAIM_SIZE]], &[]);
+    for log_inv_rate in [1, 2, 3] {
+        let request = LeanVmReq { log_inv_rate, ..request };
+        let decoded = read_request(&mut rig.tile.reader, request).unwrap();
+        assert_eq!(decoded.log_inv_rate, usize::from(log_inv_rate));
+    }
 }
 
 #[test]
@@ -332,10 +344,10 @@ fn output_outside_the_response_format_is_refused() {
 #[test]
 fn limits_must_allow_the_rate_in_use() {
     let limits = |rates| Limits { leaf_cap: None, fan_in: MAX_PROOFS, rates };
-    assert!(check_limits(&limits(LOG_INV_RATE..=LOG_INV_RATE)).is_ok());
+    assert!(check_limits(&limits(1..=2)).is_ok());
     assert!(check_limits(&limits(1..=4)).is_ok());
-    assert!(check_limits(&limits(1..=LOG_INV_RATE - 1)).is_err());
-    assert!(check_limits(&limits(LOG_INV_RATE + 1..=4)).is_err());
+    assert!(check_limits(&limits(1..=1)).is_err());
+    assert!(check_limits(&limits(2..=4)).is_err());
 }
 
 #[test]

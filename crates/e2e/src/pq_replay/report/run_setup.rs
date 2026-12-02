@@ -1,4 +1,8 @@
-use std::{env, fmt::Debug, fs};
+use std::{
+    env,
+    fmt::{Debug, Display},
+    fs,
+};
 
 /// What sets leanVM's prove time in this run, read before the warm-up loads
 /// the box.
@@ -9,7 +13,7 @@ pub struct RunSetup {
     leanvm_cores: Vec<usize>,
     node_core: usize,
     mock_core: usize,
-    log_inv_rate: usize,
+    rate: String,
     policy: String,
     tier: String,
     tier_from_env: bool,
@@ -23,7 +27,7 @@ impl RunSetup {
         leanvm_cores: Vec<usize>,
         node_core: usize,
         mock_core: usize,
-        log_inv_rate: usize,
+        rate: &impl Display,
         policy: &impl Debug,
     ) -> Self {
         let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
@@ -37,7 +41,7 @@ impl RunSetup {
             leanvm_cores,
             node_core,
             mock_core,
-            log_inv_rate,
+            rate: rate.to_string(),
             policy: format!("{policy:?}"),
             tier: format!("{:?}", experimental_dispatch::tier()),
             tier_from_env: env::var("LEANVM_TIER").is_ok_and(|tier| !tier.is_empty()),
@@ -53,7 +57,7 @@ impl RunSetup {
         format!(
             "leanVM   {version}, tier {} ({chosen}): {}\n\
              cores    leanVM {} on {}, beacon tile on CPU {}, replay tile on CPU {}\n\
-             proofs   log_inv_rate {}, fixed\n\
+             proofs   log_inv_rate per merge, rate={}: consumed@mu/last\n\
              cpu      {}, load {} at start\n\
              policy   {}\n",
             self.tier,
@@ -62,7 +66,7 @@ impl RunSetup {
             cpus(cores),
             self.node_core,
             self.mock_core,
-            self.log_inv_rate,
+            self.rate,
             self.cpu,
             self.load,
             self.policy,

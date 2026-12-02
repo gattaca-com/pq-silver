@@ -305,6 +305,20 @@ fn one_vote_across_a_keccak_step_costs_as_much_as_fifty_inside_it() {
     }
 }
 
+/// Box E, one core: rate 1 is 13% faster for 700 fresh votes, and a rate-1
+/// proof costs the merge that consumes it 46–128 ms more.
+#[test]
+fn rate_1_proves_faster_and_costs_its_consumer_more() {
+    let model = CostModel::default();
+    let at = |log_inv_rate| MergeShape { log_inv_rate, ..votes(700) };
+    let saved = 1.0 - ms(&model, &at(1)) / ms(&model, &at(2));
+    assert!((0.05..0.25).contains(&saved), "{saved}");
+    let consumer =
+        |log_inv_rate| votes(150).with_child(ChildProof { mu: 25, log_inv_rate, claims: 700 });
+    let extra = ms(&model, &consumer(1)) - ms(&model, &consumer(2));
+    assert!((20.0..200.0).contains(&extra), "{extra}");
+}
+
 /// On the bench one input proof costs 110–125 votes of in-step time.
 #[test]
 fn an_input_proof_costs_a_hundred_votes_or_more() {

@@ -1536,14 +1536,17 @@ fn a_late_start_lifts_the_growth_cap_of_the_first_merge_only() {
 }
 
 mod budget {
+    use std::str::FromStr;
+
     use super::{
         super::{
             super::{
-                cost_model::CostModel,
+                cost_model::{CostModel, MergeShape},
                 test_util::{group, running_of, signature_batch},
             },
             budget::{Budget, Outcome},
             live_targets::Window,
+            policy::{Rate, RateSchedule},
         },
         *,
     };
@@ -1629,4 +1632,62 @@ mod budget {
         assert_eq!(parse("greedy,growth=none").growth.then, None);
         assert!("greedy,speed=2".parse::<MergePolicy>().is_err());
     }
+
+    #[test]
+    fn a_rate_schedule_parses_and_prints_its_text() {
+        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.rate);
+        let schedule = |consumed, consumed_from_mu, last| RateSchedule {
+            consumed: Rate::from_str(consumed).unwrap(),
+            consumed_from_mu,
+            last: Rate::from_str(last).unwrap(),
+        };
+        assert_eq!(parse("greedy,rate=1@24/2"), Ok(schedule("1", 24, "2")));
+        assert_eq!(parse("greedy,rate=1/2"), Ok(schedule("1", 0, "2")));
+        assert_eq!(parse("greedy,rate=3"), Ok(schedule("3", 0, "3")));
+        assert_eq!(parse("greedy"), Ok(RateSchedule::default()));
+        assert_eq!(RateSchedule::default().to_string(), "1@24/2");
+        for wrong in ["rate=0", "rate=5/2", "rate=1@x/2", "rate=1@24/"] {
+            assert!(parse(&format!("greedy,{wrong}")).is_err(), "{wrong}");
+        }
+    }
+
+    fn rated(window: Window, shape: MergeShape) -> u8 {
+        let model = CostModel::default();
+        Budget::new(window, true, NOW, &model, MergePolicy::default()).rated(shape).log_inv_rate
+    }
+
+    #[test]
+    fn a_consumed_merge_proves_at_rate_1_from_mu_24() {
+        let far = window(true, NOW + Nanos::from_secs(100));
+        assert_eq!(signature_batch(200).mu(), 24);
+        assert_eq!(rated(far, signature_batch(200)), 1);
+        assert_eq!(signature_batch(100).mu(), 23);
+        assert_eq!(rated(far, signature_batch(100)), 2);
+    }
+
+    #[test]
+    fn the_last_merge_before_its_horizon_proves_at_rate_2() {
+        let shape = signature_batch(200);
+        let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
+        let horizon = NOW + CostModel::default().planned(&at_rate_1) + Nanos::from_millis(10);
+        assert_eq!(rated(window(true, horizon), shape), 2, "no merge fits after it");
+    }
+
+    #[test]
+    fn a_block_proof_proves_at_the_last_rate() {
+        let far = Window {
+            key: TargetKey::BlockProof(BLOCK),
+            ..window(true, NOW + Nanos::from_secs(100))
+        };
+        assert_eq!(rated(far, signature_batch(200)), 2);
+    }
+}
+
+#[test]
+fn a_request_carries_the_rate_of_its_merge() {
+    let mut lane = Lane::new(NORMAL);
+    lane.votes(0..300);
+    let sent = lane.send(IDLE).unwrap();
+    assert_eq!(sent.shape.log_inv_rate, 1, "far from its deadline the merge is consumed");
+    assert_eq!(sent.request.log_inv_rate, sent.shape.log_inv_rate);
 }

@@ -258,7 +258,8 @@ impl Settled {
     pub(super) fn log(&self, now: Nanos, q: f64, ratio: f64) {
         let Self { sent, shape, round_trip, finished, .. } = self;
         let late = finished.is_ok() && now > sent.deadline;
-        let MergeShape { idle, proofs, signatures, claims_in, request_bytes, .. } = *shape;
+        let MergeShape { idle, proofs, signatures, claims_in, request_bytes, log_inv_rate, .. } =
+            *shape;
         let mu = shape.mu();
         let claims_out = *finished.as_ref().unwrap_or(&0);
         let (round_trip_ms, predicted_ms) = (round_trip.as_millis(), sent.predicted.as_millis());
@@ -280,6 +281,7 @@ impl Settled {
             claims_out,
             request_bytes,
             mu,
+            log_inv_rate,
             round_trip_ms,
             predicted_ms,
             q,

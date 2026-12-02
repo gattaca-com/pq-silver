@@ -40,7 +40,8 @@ const POLL_TIMEOUT: Duration = Duration::ZERO;
 
 const PEER_STATS_INTERVAL: Duration = Duration::from_millis(100);
 const PEER_STATS_BATCH: usize = 8;
-/// One sampled batch in this interval is also logged, target `path_stats`.
+/// One sampled batch in this interval is also logged, target `path_stats`, and
+/// the others at trace.
 const PATH_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A dead cluster node fails every Raft message to it: one warning per outage,
@@ -206,6 +207,20 @@ impl NetworkTile {
             self.inner.p2p_endpoint.sample_stats(now, PEER_STATS_BATCH, &mut |stats| {
                 if log {
                     silver_log::debug!(
+                        target: "path_stats",
+                        peer = ?stats.id,
+                        addr = %stats.addr,
+                        cwnd = stats.cwnd,
+                        send_window = stats.send_window,
+                        rtt_us = stats.rtt.as_micros() as u64,
+                        lost_packets = stats.lost_packets,
+                        tx_datagrams = stats.tx_datagrams,
+                        "path"
+                    );
+                } else {
+                    // Every other sample, at trace: the links' delays against each
+                    // other within a burst.
+                    silver_log::trace!(
                         target: "path_stats",
                         peer = ?stats.id,
                         addr = %stats.addr,

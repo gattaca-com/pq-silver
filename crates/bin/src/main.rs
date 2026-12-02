@@ -42,7 +42,7 @@ use silver_httpcore::Bind;
 use silver_leanvm::{LeanVmTile, ProverConfig};
 use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
 use silver_peer::PeerManager;
-use silver_storage::tile::StorageTile;
+use silver_storage::{latest_local_checkpoint, tile::StorageTile};
 
 use crate::{args::Args, checkpoint::BootCheckpoint, cluster::ClusterStartup};
 
@@ -146,9 +146,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let chain_config = config.chain()?;
     chain_config.require_pq_from_genesis()?;
     chain_config.require_committee_count_in_range()?;
+    chain_config.require_committee_counts_valid()?;
     chain_config.require_subnet_count_in_range()?;
     set_attestation_subnets_pq(chain_config.spec.attestation_subnet_count_pq as usize);
     chain_config.claim_data_dir_preset()?;
+    chain_config.claim_data_dir_committee_counts(
+        latest_local_checkpoint(&chain_config.data_dir).is_some(),
+    )?;
     if config.pbs().is_some() {
         return Err("PQ has no PBS: remove the [pbs] table and --pbs-endpoint".into());
     }

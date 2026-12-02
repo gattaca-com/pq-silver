@@ -553,6 +553,7 @@ impl BeaconStateTile {
         self.state.publish_state_id(anchor);
 
         self.assert_within_weak_subjectivity();
+        self.assert_committee_counts_fit_genesis();
 
         // Warm {E-1, E, E+1} shufflings and aggregates before the first
         // message, so no block or attestation pays a shuffle inline.
@@ -606,6 +607,24 @@ impl BeaconStateTile {
              ({ws_period} epochs); wall epoch {current_epoch} — refusing stale anchor \
              (override with --disable-weak-subjectivity)",
         );
+    }
+
+    /// Only a genesis state has the active set the stages were chosen for.
+    fn assert_committee_counts_fit_genesis(&mut self) {
+        if self.spec.x_committee_counts.is_empty() || self.head_state_slot() != 0 {
+            return;
+        }
+        let view = self.state.read_view(self.last_applied);
+        let active = &mut self.stf_scratch.active;
+        view.validators.active_indices_into(0, active);
+        if let Some(count) = self.spec.unfit_committee_count(active.len() as u64) {
+            panic!(
+                "X_COMMITTEE_COUNTS {:?}: {count} committees per slot do not fit the {} \
+                 validators active at genesis",
+                self.spec.x_committee_counts,
+                active.len(),
+            );
+        }
     }
 
     fn status_payload(&mut self, head_root: B256, head_idx: usize) -> [u8; STATUS_V2_SIZE] {

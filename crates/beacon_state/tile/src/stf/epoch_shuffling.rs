@@ -1,7 +1,7 @@
 use blst::min_pk::PublicKey;
 use silver_beacon_state_data::{
-    Epoch, MIN_SEED_LOOKAHEAD, RandaoMixesView, Slot, StateReadView, StateWriterView,
-    ValidatorsView, committee_range, committees_per_slot,
+    CommitteeCount, Epoch, MIN_SEED_LOOKAHEAD, RandaoMixesView, Slot, StateReadView,
+    StateWriterView, ValidatorsView, committee_range,
 };
 
 use crate::shuffling::{DOMAIN_BEACON_ATTESTER, Seed};
@@ -25,7 +25,7 @@ impl<'a> EpochShuffling<'a> {
             &rv.validators,
             &rv.randao_mixes,
             epoch,
-            rv.imm.max_committees_per_slot(epoch),
+            rv.imm.committee_count(epoch),
             buf,
         )
     }
@@ -36,7 +36,7 @@ impl<'a> EpochShuffling<'a> {
             &view.validators.reader(),
             &view.randao_mixes.reader(),
             target_epoch,
-            view.imm.max_committees_per_slot(target_epoch),
+            view.imm.committee_count(target_epoch),
             buf,
         )
     }
@@ -45,24 +45,24 @@ impl<'a> EpochShuffling<'a> {
         validators: &ValidatorsView,
         randao: &RandaoMixesView,
         epoch: Epoch,
-        max_committees_per_slot: usize,
+        committee_count: CommitteeCount,
         buf: &'a mut Vec<u32>,
     ) -> Self {
         let seed = Seed::from_randao(randao, epoch, DOMAIN_BEACON_ATTESTER);
         validators.active_indices_into(epoch, buf);
         let required_validator_count = buf.last().map_or(0, |&i| i as usize + 1);
         seed.shuffle(buf);
-        Self::new(buf, required_validator_count, max_committees_per_slot)
+        Self::new(buf, required_validator_count, committee_count)
     }
 
     pub(crate) fn new(
         shuffled: &'a [u32],
         required_validator_count: usize,
-        max_committees_per_slot: usize,
+        committee_count: CommitteeCount,
     ) -> Self {
         Self {
             shuffled,
-            committees_per_slot: committees_per_slot(shuffled.len(), max_committees_per_slot),
+            committees_per_slot: committee_count.per_slot(shuffled.len()),
             required_validator_count,
             committee_aggs: None,
         }

@@ -13,9 +13,10 @@ pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
 pub use silver_state_hashing::HashFormat;
 
 use crate::{
-    BalancesId, BlockRootsId, BuildersId, CurrentParticipationId, DecomposeError, EpochId, Eth1Id,
-    InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreregistrationsId,
+    BalancesId, BlockRootsId, BuildersId, CommitteeCount, CurrentParticipationId, DecomposeError,
+    EpochId, Eth1Id, InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreregistrationsId,
     PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId, StateRootsId, ValidatorsId,
+    X_COMMITTEE_COUNT_STAGE_EPOCHS,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -235,17 +236,21 @@ pub struct Immutable {
     pub pq_fork_version: Version,
     pub pq_fork_epoch: Epoch,
     pub x_max_committee_count_per_slot: usize,
+    pub x_committee_counts: Box<[u64]>,
 }
 
 impl Immutable {
-    /// The cap in spec `get_committee_count_per_slot` for `epoch`.
     #[inline]
-    pub fn max_committees_per_slot(&self, epoch: Epoch) -> usize {
-        if epoch >= self.pq_fork_epoch {
-            self.x_max_committee_count_per_slot
-        } else {
-            MAX_COMMITTEES_PER_SLOT
+    pub fn committee_count(&self, epoch: Epoch) -> CommitteeCount {
+        if epoch < self.pq_fork_epoch {
+            return CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64);
         }
+        let stages = &self.x_committee_counts;
+        if stages.is_empty() {
+            return CommitteeCount::Capped(self.x_max_committee_count_per_slot as u64);
+        }
+        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
+        CommitteeCount::Exact(stages[stage as usize])
     }
 
     /// Whether a state at `current_version` carries the Gloas tiers, which PQ
@@ -274,6 +279,7 @@ impl Default for Immutable {
             pq_fork_version: PQ_FORK_VERSION,
             pq_fork_epoch: FAR_FUTURE_EPOCH,
             x_max_committee_count_per_slot: MAX_COMMITTEES_PER_SLOT_PQ,
+            x_committee_counts: Box::default(),
         }
     }
 }

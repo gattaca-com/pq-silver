@@ -5,7 +5,8 @@ pub use builder_registry::{
 pub use builders::{BuildersGroup, BuildersId, BuildersView, BuildersWriteView, FinalizedBuilders};
 pub use checkpoint_state::CheckpointState;
 pub use committee::{
-    CommitteeSlot, ShufflingId, committee_at_position, committee_range, committees_per_slot,
+    CommitteeCount, CommitteeSlot, ShufflingId, committee_at_position, committee_range,
+    committees_per_slot,
 };
 pub use decompose::{DecomposeError, pq_validator_keys};
 pub use delta_view::{StateView, StateWriterView};
@@ -34,7 +35,9 @@ pub use preregistrations::{
     PreregistrationsGroup, PreregistrationsId, PreregistrationsView, PreregistrationsWriteView,
     ValidatorPreregistration,
 };
-pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
+pub use silver_chain_spec::{
+    BlobParameters, ForkName, ScheduledGasLimit, SpecConfig, X_COMMITTEE_COUNT_STAGE_EPOCHS,
+};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
 pub use slot_state::{

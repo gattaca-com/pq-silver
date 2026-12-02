@@ -935,6 +935,47 @@ mod tests {
     }
 
     #[test]
+    fn committee_counts_must_be_distinct_powers_of_two_within_the_cap() {
+        let mut chain = Config::mainnet().unwrap().chain().unwrap();
+        chain.spec.x_max_committee_count_per_slot = 8;
+        for (configured, accepted) in [
+            (&[][..], true),
+            (&[8, 4, 2, 1], true),
+            (&[1], true),
+            (&[2, 8], true),
+            (&[0], false),
+            (&[3], false),
+            (&[16], false),
+            (&[4, 2, 4], false),
+        ] {
+            chain.spec.x_committee_counts = configured.to_vec();
+            let checked = chain.require_committee_counts_valid();
+            assert_eq!(checked.is_ok(), accepted, "{configured:?}");
+            if let Err(err) = checked {
+                assert!(format!("{err}").contains("X_COMMITTEE_COUNTS"));
+            }
+        }
+    }
+
+    #[test]
+    fn committee_counts_are_read_in_order_and_a_bad_entry_is_refused() {
+        let load = |counts: &str| {
+            let dir = TempDir::new().unwrap();
+            write_file(dir.path(), "config.yaml", &format!("X_COMMITTEE_COUNTS: {counts}\n"));
+            let mut genesis = vec![0u8; 8];
+            genesis.extend_from_slice(&[0xab; 32]);
+            std::fs::write(dir.path().join("genesis.ssz"), genesis).unwrap();
+            let devnet = Network::Devnet(dir.path().to_owned());
+            Config::load(None, Overrides { network: Some(devnet), ..Overrides::default() })
+                .and_then(|cfg| cfg.chain())
+        };
+        assert_eq!(load("[16, 8, 4, 2, 1]").unwrap().spec.x_committee_counts, [16, 8, 4, 2, 1]);
+        assert_eq!(load("[]").unwrap().spec.x_committee_counts, [0; 0]);
+        assert!(load("[16, eight]").is_err());
+        assert!(load("16").is_err());
+    }
+
+    #[test]
     fn pq_subnet_count_must_be_a_power_of_two_within_the_attnets() {
         let mut chain = Config::mainnet().unwrap().chain().unwrap();
         for (configured, accepted) in [(0, false), (1, true), (2, true), (3, false), (32, false)] {

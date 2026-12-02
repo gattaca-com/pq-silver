@@ -1,8 +1,9 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH};
+use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH, TARGET_COMMITTEE_SIZE};
 use silver_ssz::{
     merkle::{B256, sha256},
     ssz_hash::hash_tree_root_fork_data,
+    ssz_view::MAX_VALIDATORS_PER_COMMITTEE,
 };
 use type_hash_derive::TypeHash;
 
@@ -21,6 +22,8 @@ const fn default_fork_version<const V: u32>() -> [u8; 4] {
 const fn unscheduled() -> u64 {
     u64::MAX
 }
+
+pub const X_COMMITTEE_COUNT_STAGE_EPOCHS: u64 = 8;
 
 /// A consensus-specs preset, as a config file's `PRESET_BASE` names it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -204,6 +207,11 @@ pub struct SpecConfig {
     /// committees; at most `MAX_COMMITTEES_PER_SLOT_PQ`.
     #[serde(default = "default_u64::<16>")]
     pub x_max_committee_count_per_slot: u64,
+    /// PQ committees of a slot by rotation stage, each stage
+    /// `X_COMMITTEE_COUNT_STAGE_EPOCHS` long from genesis. Empty: no rotation,
+    /// the cap decides.
+    #[serde(default)]
+    pub x_committee_counts: Vec<u64>,
     /// A power of two, at most 16.
     #[serde(default = "default_u64::<16>")]
     pub attestation_subnet_count_pq: u64,
@@ -429,6 +437,32 @@ impl SpecConfig {
             .filter(|entry| entry.epoch != unscheduled())
             .map(|entry| entry.max_blobs_per_block)
             .fold(self.max_blobs_per_block_electra, u64::max)
+    }
+
+    /// The first `X_COMMITTEE_COUNTS` entry that is not a power of two, is
+    /// above the cap, or repeats an earlier one.
+    pub fn invalid_committee_count(&self) -> Option<u64> {
+        let counts = &self.x_committee_counts;
+        let valid = |at: usize, count: u64| {
+            count.is_power_of_two() &&
+                count <= self.x_max_committee_count_per_slot &&
+                !counts[..at].contains(&count)
+        };
+        counts.iter().enumerate().find(|&(at, &count)| !valid(at, count)).map(|(_, &count)| count)
+    }
+
+    /// The first `X_COMMITTEE_COUNTS` entry a genesis of `active_validators`
+    /// cannot run: its committees would be empty, under
+    /// `TARGET_COMMITTEE_SIZE`, or over `MAX_VALIDATORS_PER_COMMITTEE`.
+    pub fn unfit_committee_count(&self, active_validators: u64) -> Option<u64> {
+        let per_slot = active_validators / SLOTS_PER_EPOCH;
+        let fits = |count: u64| {
+            (1..=per_slot).contains(&count) &&
+                count <= (per_slot / TARGET_COMMITTEE_SIZE as u64).max(1) &&
+                active_validators.div_ceil(SLOTS_PER_EPOCH * count) <=
+                    MAX_VALIDATORS_PER_COMMITTEE as u64
+        };
+        self.x_committee_counts.iter().copied().find(|&count| !fits(count))
     }
 
     /// Spec `get_blob_parameters`.
@@ -715,6 +749,7 @@ impl SpecConfig {
             pq_fork_version: default_fork_version::<0xe0000000>(),
             pq_fork_epoch: unscheduled(),
             x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
             attestation_subnet_count_pq: 16,
             blob_schedule: vec![
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
@@ -792,6 +827,7 @@ impl SpecConfig {
             pq_fork_version: default_fork_version::<0xe0000000>(),
             pq_fork_epoch: unscheduled(),
             x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
             attestation_subnet_count_pq: 16,
             blob_schedule: vec![
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
@@ -867,6 +903,7 @@ impl SpecConfig {
             pq_fork_version: default_fork_version::<0xe0000000>(),
             pq_fork_epoch: unscheduled(),
             x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
             attestation_subnet_count_pq: 16,
             blob_schedule: default_blob_schedule(),
             gas_limit_schedule: Vec::new(),
@@ -1006,6 +1043,25 @@ mod tests {
         assert_eq!(spec.terminal_total_difficulty, 58_750_000_000_000_000_000_000);
         assert_eq!(spec.terminal_block_hash, [0; 32]);
         assert_eq!(spec.terminal_block_hash_activation_epoch, u64::MAX);
+    }
+
+    #[test]
+    fn committee_counts_must_fit_the_genesis_active_set() {
+        let filling = |committees: u64| committees * SLOTS_PER_EPOCH * TARGET_COMMITTEE_SIZE as u64;
+        let largest = SLOTS_PER_EPOCH * MAX_VALIDATORS_PER_COMMITTEE as u64;
+        for (counts, active_validators, unfit) in [
+            (&[16, 8, 4, 2, 1][..], filling(16), None),
+            (&[2, 1], filling(3), None),
+            (&[2, 4, 1], filling(3), Some(4)),
+            (&[1], SLOTS_PER_EPOCH, None),
+            (&[1], SLOTS_PER_EPOCH - 1, Some(1)),
+            (&[1], largest, None),
+            (&[1], largest + 1, Some(1)),
+            (&[0], filling(1), Some(0)),
+        ] {
+            let spec = SpecConfig { x_committee_counts: counts.to_vec(), ..SpecConfig::mainnet() };
+            assert_eq!(spec.unfit_committee_count(active_validators), unfit, "{counts:?}");
+        }
     }
 
     /// `TERMINAL_TOTAL_DIFFICULTY` outgrows the `i64` a TOML integer holds, so

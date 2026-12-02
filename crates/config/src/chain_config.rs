@@ -119,6 +119,19 @@ impl ChainConfig {
         Ok(())
     }
 
+    pub fn require_committee_counts_valid(&self) -> Result<(), Error> {
+        let Some(count) = self.spec.invalid_committee_count() else {
+            return Ok(());
+        };
+        Err(Error::ConfigError(format!(
+            "{} sets X_COMMITTEE_COUNTS {:?}; {count} must be a power of two, at most \
+             X_MAX_COMMITTEE_COUNT_PER_SLOT {}, and listed once",
+            self.spec.network_name(),
+            self.spec.x_committee_counts,
+            self.spec.x_max_committee_count_per_slot,
+        )))
+    }
+
     /// Subnet prefixes take `log2` of the count, and the attnets a node tracks
     /// per aggregator fit 16 subnets.
     pub fn require_subnet_count_in_range(&self) -> Result<(), Error> {
@@ -173,6 +186,32 @@ impl ChainConfig {
         )))
     }
 
+    /// Binds `data_dir` to `X_COMMITTEE_COUNTS`. A state persisted under
+    /// another list holds committees this one does not give. No marker: the
+    /// list was empty.
+    pub fn claim_data_dir_committee_counts(&self, holds_state: bool) -> Result<(), Error> {
+        let dir = Path::new(&self.data_dir);
+        let marker = dir.join("committee_counts");
+        let configured = format!("{:?}", self.spec.x_committee_counts);
+        let found = match fs::read_to_string(&marker) {
+            Ok(found) => found,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => "[]".into(),
+            Err(e) => return Err(e.into()),
+        };
+        if found == configured {
+            return Ok(());
+        }
+        if holds_state {
+            return Err(Error::ConfigError(format!(
+                "{} holds states of X_COMMITTEE_COUNTS {found}, but {} sets {configured}",
+                dir.display(),
+                self.spec.network_name(),
+            )));
+        }
+        fs::create_dir_all(dir)?;
+        Ok(fs::write(marker, configured)?)
+    }
+
     pub fn node_chain(&self, genesis: &Genesis) -> NodeChain {
         NodeChain {
             genesis_unix_secs: genesis.unix_secs,
@@ -225,5 +264,22 @@ mod tests {
         fs::write(dir.path().join("node/preset"), "another").unwrap();
         let err = config.claim_data_dir_preset().unwrap_err();
         assert!(err.to_string().contains("another"), "{err}");
+    }
+
+    #[test]
+    fn data_dir_with_states_of_other_committee_counts_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = chain_config(&dir.path().join("node"));
+        config.claim_data_dir_committee_counts(true).unwrap();
+
+        config.spec.x_committee_counts = vec![2, 1];
+        let err = config.claim_data_dir_committee_counts(true).unwrap_err();
+        assert!(err.to_string().contains("[2, 1]"), "{err}");
+        config.claim_data_dir_committee_counts(false).unwrap();
+        config.claim_data_dir_committee_counts(true).unwrap();
+
+        config.spec.x_committee_counts = vec![];
+        let err = config.claim_data_dir_committee_counts(true).unwrap_err();
+        assert!(err.to_string().contains("[2, 1]"), "{err}");
     }
 }

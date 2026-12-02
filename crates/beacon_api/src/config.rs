@@ -360,6 +360,12 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
         json.end_object();
     }
     json.end_array();
+    json.key("X_COMMITTEE_COUNTS");
+    json.begin_array();
+    for count in &spec.x_committee_counts {
+        json.quoted_u64(*count);
+    }
+    json.end_array();
 
     json.end_object();
     json.end_object();
@@ -499,7 +505,7 @@ mod tests {
         serde_json::from_slice::<Value>(body).expect("valid JSON")["data"].clone()
     }
 
-    const SCHEDULES: [&str; 2] = ["BLOB_SCHEDULE", "GAS_LIMIT_SCHEDULE"];
+    const ARRAYS: [&str; 3] = ["BLOB_SCHEDULE", "GAS_LIMIT_SCHEDULE", "X_COMMITTEE_COUNTS"];
 
     fn spec_map(spec: &SpecConfig) -> Map<String, Value> {
         data(&spec_body(spec)).as_object().unwrap().clone()
@@ -512,7 +518,7 @@ mod tests {
     #[test]
     fn every_spec_value_is_a_quoted_decimal_or_lowercase_hex_string() {
         for (name, value) in spec_map(&SpecConfig::mainnet()) {
-            if SCHEDULES.contains(&name.as_str()) {
+            if ARRAYS.contains(&name.as_str()) {
                 continue;
             }
             let text = value.as_str().unwrap_or_else(|| panic!("{name} is not a string"));
@@ -540,11 +546,21 @@ mod tests {
         let body = String::from_utf8(spec_body(&SpecConfig::mainnet())).unwrap();
         let flat = &body[..body.find("\"BLOB_SCHEDULE\":").unwrap()];
         for name in spec_map(&SpecConfig::mainnet()).keys() {
-            if SCHEDULES.contains(&name.as_str()) {
+            if ARRAYS.contains(&name.as_str()) {
                 continue;
             }
             assert_eq!(flat.matches(&format!("\"{name}\":")).count(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn committee_counts_are_an_array_of_quoted_decimals_in_order() {
+        assert_eq!(spec_map(&SpecConfig::mainnet())["X_COMMITTEE_COUNTS"], serde_json::json!([]));
+        let spec = SpecConfig { x_committee_counts: vec![16, 8, 4, 2, 1], ..SpecConfig::mainnet() };
+        assert_eq!(
+            spec_map(&spec)["X_COMMITTEE_COUNTS"],
+            serde_json::json!(["16", "8", "4", "2", "1"])
+        );
     }
 
     /// Vouch derives signing domains, aggregator thresholds and the sync

@@ -57,7 +57,7 @@ pub struct LeanVmTile {
 enum Prover {
     /// No cores: every request is answered with `NoAnswer`.
     Off,
-    /// The tile's core first. Starts in `try_init`, on the tile's thread.
+    /// The tile's core first.
     Cold(Vec<usize>),
     Warm,
 }
@@ -72,10 +72,8 @@ impl Tile<SilverSpine> for LeanVmTile {
     /// before its first answer.
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        if let Prover::Cold(cores) = &self.prover {
-            start_prover(cores);
-            self.prover = Prover::Warm;
-            silver_log::info!("leanvm prover ready");
+        self.start_prover();
+        if let Prover::Warm = self.prover {
             adapter.set_ingestion_time(IngestionTime::now());
             adapter.produce(LeanVmReady);
         }
@@ -111,6 +109,16 @@ impl LeanVmTile {
             producer,
             aggregates: VecDeque::with_capacity(MAX_QUEUED_AGGREGATES),
             answers: Vec::new(),
+        }
+    }
+
+    /// Pins the calling thread to the tile's core, so call it on the thread
+    /// that runs the tile; `try_init` does unless it ran before.
+    pub fn start_prover(&mut self) {
+        if let Prover::Cold(cores) = &self.prover {
+            start_prover(cores);
+            self.prover = Prover::Warm;
+            silver_log::info!("leanvm prover ready");
         }
     }
 

@@ -15,7 +15,7 @@ use super::{
     Claim, VerifiedVote,
     claims::ClaimCheck,
     cost_model::MergeShape,
-    merge_planner::{Merge, MergePlanner, Scratch, Sent},
+    merge_planner::{Merge, MergePlanner, MergeStart, Scratch, Sent},
     proof_sources::ProofSources,
     proof_store::ProofStore,
     proof_targets::{LeafKey, ProofTargets},
@@ -104,6 +104,7 @@ pub struct PqAggregator {
     claim_check: ClaimCheck,
     next_request_id: u64,
     round_trip: Timer,
+    merge_start: MergeStart,
 }
 
 impl Default for PqAggregator {
@@ -122,11 +123,17 @@ impl Default for PqAggregator {
             claim_check: ClaimCheck::default(),
             next_request_id: 0,
             round_trip: Timer::new("silver", "leanvm_merge"),
+            merge_start: MergeStart::default(),
         }
     }
 }
 
 impl PqAggregator {
+    pub fn with_merge_start(mut self, start: MergeStart) -> Self {
+        self.merge_start = start;
+        self
+    }
+
     /// `last_position` is the last place a local aggregator holds in the
     /// vote's aggregation committee. It determines the aggregate proof
     /// deadline. Votes without a duty can still serve a local block proof.
@@ -417,6 +424,7 @@ impl PqAggregator {
             stats: &self.stats,
             imported: self.block_imported,
             now,
+            start: self.merge_start,
         }
     }
 
@@ -461,6 +469,7 @@ impl PqAggregator {
             stats: &self.stats,
             imported: self.block_imported,
             now,
+            start: self.merge_start,
         };
         let pass =
             planner.plan_next_merge(trigger != Trigger::Answer, &mut self.scratch, &mut self.merge);

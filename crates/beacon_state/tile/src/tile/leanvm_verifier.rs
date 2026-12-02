@@ -1,6 +1,12 @@
 use flux_profiler::timed;
 use lean_vm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_beacon_state_data::xmss::SignatureCheck;
 use silver_beacon_state_data::{ValidatorsView, pq::xmss_pubkey};
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_common::ssz_view::XMSS_SIGNATURE_SIZE;
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_crypto_simd::xmss::leaf_index;
 
 use crate::{
     stf::StarkClaims,
@@ -12,9 +18,13 @@ use crate::{
 pub enum LeanVmVerifier {
     /// Holds the claims of the proof being verified, sorted.
     LeanVm(Vec<Claim>),
-    /// Spec vectors and tests carry no real proofs.
+    /// Tests carry no real proofs.
     #[cfg(any(test, feature = "ef_tests"))]
     Fixed(bool),
+    /// The spec vectors' stand-in proof: the XMSS signature of each claim, in
+    /// claim order.
+    #[cfg(any(test, feature = "ef_tests"))]
+    Concatenated,
 }
 
 impl Default for LeanVmVerifier {
@@ -52,6 +62,8 @@ impl LeanVmVerifier {
             Self::LeanVm(sorted) => sorted,
             #[cfg(any(test, feature = "ef_tests"))]
             Self::Fixed(valid) => return *valid,
+            #[cfg(any(test, feature = "ef_tests"))]
+            Self::Concatenated => return verify_concatenated(claims, proof),
         };
         sorted.clear();
         sorted.extend(claims);
@@ -72,4 +84,25 @@ impl LeanVmVerifier {
         silver_log::debug!(valid, "leanvm proof verdict");
         valid
     }
+}
+
+/// Each signature is checked at the leaf it carries, since a leanVM claim binds
+/// no leaf index either.
+#[cfg(any(test, feature = "ef_tests"))]
+fn verify_concatenated(claims: impl IntoIterator<Item = Claim>, proof: &[u8]) -> bool {
+    let (signatures, rest) = proof.as_chunks::<XMSS_SIGNATURE_SIZE>();
+    let mut signatures = signatures.iter();
+    let all_valid = claims.into_iter().all(|claim| {
+        let (pubkey, message) = claim.split_first_chunk::<32>().expect("64-byte claim");
+        signatures.next().is_some_and(|signature| {
+            SignatureCheck {
+                public_key: pubkey,
+                leaf_index: u64::from(leaf_index(signature)),
+                signing_root: message.try_into().expect("64-byte claim"),
+                signature,
+            }
+            .verify()
+        })
+    });
+    all_valid && signatures.next().is_none() && rest.is_empty()
 }

@@ -4,9 +4,7 @@ use std::fs;
 
 mod ef_common;
 
-use ef_common::{
-    compare_states, iter_test_cases, load_state, load_state_gloas, pq_config, preset_tests_dir,
-};
+use ef_common::{compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir};
 use silver_beacon_state::stf;
 use silver_beacon_state_data::SpecConfig;
 
@@ -34,7 +32,7 @@ fn sanity_slots_fork(fork: &str, cfg: SpecConfig) {
         eprintln!("sanity_slots[{fork}]: no test cases at {}, skipping", base.display());
         return;
     }
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;

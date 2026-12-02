@@ -62,6 +62,15 @@ impl BeaconState {
     ) -> Result<Self, DecomposeError> {
         gloas::decompose(ssz, cfg, pubkeys, GloasLayout::GLOAS)
     }
+
+    #[doc(hidden)]
+    pub fn decompose_pq(ssz: &[u8], cfg: &SpecConfig) -> Result<Self, DecomposeError> {
+        let mut cfg = cfg.clone();
+        if let Some(current_version) = ssz.get(F3 + 4..F3 + 8) {
+            cfg.pq_fork_version = current_version.try_into().unwrap();
+        }
+        gloas::decompose(ssz, &cfg, None, GloasLayout::PQ)
+    }
 }
 
 /// Each validator's XMSS pubkey and VRF root in a PQ state's SSZ, in index

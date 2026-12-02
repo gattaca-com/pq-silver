@@ -1,7 +1,7 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     Builder, BuilderPendingPayment, BuilderPreregistration, BuilderRegistry, Epoch,
-    FAR_FUTURE_EPOCH, PAYLOAD_BUILDER_VERSION, PREREGISTRATION_EXPIRY_SLOTS, SLOTS_PER_EPOCH,
+    FAR_FUTURE_EPOCH, PAYLOAD_BUILDER_VERSION, PREREGISTRATION_EXPIRY_EPOCHS, SLOTS_PER_EPOCH,
     SpecConfig, StateWriterView, Withdrawals,
     pq::{KeyScheme, xmss_pubkey, xmss_pubkey_padded},
 };
@@ -87,17 +87,16 @@ pub fn process_builder_deposit_request(
         return;
     }
 
-    let state = view.slot.state();
-    let (current_epoch, parent_slot) =
-        (state.slot / SLOTS_PER_EPOCH, state.latest_execution_payload_bid.slot);
+    let current_epoch = view.slot.state().slot / SLOTS_PER_EPOCH;
     let scheme = view.builders.reader().scheme();
     let registry_pubkey = scheme.deposit_pubkey(&pubkey);
     if scheme == KeyScheme::Xmss &&
-        !view.preregistrations.builders().admit_deposit(
-            xmss_pubkey(&registry_pubkey),
-            parent_slot,
-            |binding| binding.withdrawal_credentials == credentials.0,
-        )
+        !view
+            .preregistrations
+            .builders()
+            .admit_deposit(xmss_pubkey(&registry_pubkey), |binding| {
+                binding.withdrawal_credentials == credentials.0
+            })
     {
         return;
     }
@@ -138,24 +137,19 @@ pub fn process_builder_deposit_request(
 
 #[timed]
 pub fn process_builder_preregistration_requests(view: &mut StateWriterView, data: &[u8]) {
-    let state = view.slot.state();
-    let (expiry_slot, parent_slot) =
-        (state.slot + PREREGISTRATION_EXPIRY_SLOTS, state.latest_execution_payload_bid.slot);
+    let expiry_epoch = view.slot.state().slot / SLOTS_PER_EPOCH + PREREGISTRATION_EXPIRY_EPOCHS;
     for request in data.as_chunks::<BUILDER_PREREGISTRATION_REQUEST_SIZE>().0 {
         let pubkey = *BuilderPreregistrationRequestView::pubkey(request);
         if view.builders.reader().find_by_pubkey(&xmss_pubkey_padded(&pubkey)).is_some() {
             continue;
         }
-        view.preregistrations.builders().admit(
-            BuilderPreregistration {
-                pubkey,
-                withdrawal_credentials: *BuilderPreregistrationRequestView::withdrawal_credentials(
-                    request,
-                ),
-                expiry_slot,
-            },
-            parent_slot,
-        );
+        view.preregistrations.builders().admit(BuilderPreregistration {
+            pubkey,
+            withdrawal_credentials: *BuilderPreregistrationRequestView::withdrawal_credentials(
+                request,
+            ),
+            expiry_epoch,
+        });
     }
 }
 

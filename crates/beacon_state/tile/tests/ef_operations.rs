@@ -5,13 +5,14 @@ use std::{fs, path::Path};
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, load_state_gloas, pq_config,
-    preset_tests_dir, snappy_decode,
+    LoadedState, compare_states, iter_test_cases, load_state, load_state_gloas, loader_for,
+    pq_config, preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state::{
     error::ExecutionPayloadBidError,
     ssz_hash::PayloadRoots,
     stf::{self, ShufflingRef},
+    tile::leanvm_verifier::LeanVmVerifier,
 };
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyFork, BodyOffsets, Payload, SLOTS_PER_EPOCH, SpecConfig,
@@ -68,7 +69,7 @@ fn operations_handler_cases(
     run: impl Fn(&Path, &mut LoadedState, &[u8]) -> bool,
 ) {
     let base = preset_tests_dir().join(fork).join("operations").join(handler_name);
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
     let cases = iter_test_cases(&base);
     if cases.is_empty() {
         eprintln!("{handler_name}: no test cases, skipping");
@@ -704,8 +705,6 @@ fn process_block_header(s: &mut LoadedState, op: &[u8], body_root: fn(&[u8]) -> 
     s.with_view_and_epoch(|view, e| stf::process_block_header(view, e, &header, block_root).is_ok())
 }
 
-/// PQ vectors stub XMSS, since an XMSS key takes minutes to generate: every
-/// signature and STARK proof verifies, so these run without signature checks.
 fn pq_handler(
     handler_name: &str,
     operation_file: &str,
@@ -725,23 +724,36 @@ fn pq_attester_slashing() {
     let cfg = pq_config();
     pq_handler("attester_slashing", "attester_slashing", true, move |s, op| {
         let list = as_list(op);
+        // The claims are collected on a view that is never committed, since
+        // the spec checks the proofs before it slashes.
+        let sid = s.state_id;
         let mut claims = stf::StarkClaims::default();
         claims.begin(&list);
-        let processed = s.with_view_and_epoch(|view, e| {
-            stf::process_attester_slashings(
-                view,
-                *e,
+        {
+            let (mut view, eg, _) = s.view();
+            let epoch = eg.view_opt(sid.epoch_idx);
+            let processed = stf::process_attester_slashings(
+                &mut view,
+                epoch,
                 &cfg,
                 &list,
                 &mut Vec::new(),
                 Some(&mut claims),
-            )
-            .is_ok()
-        });
-        if processed {
+            );
+            if processed.is_err() {
+                return false;
+            }
             assert_eq!(claims.statement_count(), 2, "one statement per slashed attestation");
+            let validators = view.validators.reader();
+            let proofs =
+                LeanVmVerifier::Concatenated.stark_proofs_valid(&claims, &list, &validators);
+            if proofs != Some(2) {
+                return false;
+            }
         }
-        processed
+        s.with_view_and_epoch(|view, e| {
+            stf::process_attester_slashings(view, *e, &cfg, &list, &mut Vec::new(), None).is_ok()
+        })
     });
 }
 
@@ -806,6 +818,15 @@ fn pq_parent_execution_payload() {
 fn pq_proposer_slashing() {
     let cfg = pq_config();
     pq_handler("proposer_slashing", "proposer_slashing", true, move |s, op| {
+        let sid = s.state_id;
+        {
+            let (p, eg, _) = s.view();
+            let ev = eg.view_opt(sid.epoch_idx);
+            let validators = p.validators.reader();
+            if stf::verify_proposer_slashing_signatures_pq(p.imm, &ev, &validators, op).is_err() {
+                return false;
+            }
+        }
         s.with_view_and_epoch(|view, e| stf::process_proposer_slashings(view, *e, &cfg, op).is_ok())
     });
 }

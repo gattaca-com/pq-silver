@@ -1,5 +1,7 @@
+mod grpc;
 #[cfg(feature = "metrics")]
 mod metrics;
+mod telemetry;
 
 use std::time::Duration;
 #[cfg(feature = "metrics")]
@@ -15,23 +17,28 @@ use silver_beacon_state_data::{BeaconStateReader, SpecConfig};
 use silver_common::SLOTS_PER_EPOCH;
 use silver_common::{
     BeaconApiResponse, BeaconStateEvent, BuilderBidsRequest, BuilderBidsResponse, DataColumnsEvent,
-    EngineResp, Enr, Identify, Keypair, PeerEvent, SidecarBidRequest, SidecarBidResponse,
-    SilverSpine, SyncUpdate, TCacheError, TCacheProducer, TCacheTable, TProducer,
+    EngineResp, Enr, Identify, Keypair, PeerEvent, PqMeasurement, SidecarBidRequest,
+    SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
+    TProducer,
 };
-use silver_config::{EngineConfig, PbsConfig};
+use silver_config::{Config, EngineConfig, PbsConfig};
 use silver_engine_api::EngineApi;
 use silver_httpcore::{Bind, Readiness, TokenRange};
 use silver_pbs::{BuilderBids, BuilderEvent, PbsClient, SidecarEvent};
 
+pub use crate::telemetry::OtelEnvironment;
+use crate::telemetry::Telemetry;
+
 /// A tenant added here takes the next share of a raised `TENANTS`, which keeps
 /// every share disjoint without a base to compute.
-const TENANTS: usize = 6 + cfg!(feature = "metrics") as usize;
+const TENANTS: usize = 7 + cfg!(feature = "metrics") as usize;
 const BEACON_TOKENS: TokenRange = TokenRange::share(0, TENANTS);
 const ENGINE_TOKENS: TokenRange = TokenRange::share(1, TENANTS);
 const PBS_TOKENS: TokenRange = TokenRange::share(2, TENANTS);
 const PBS_HEADER_TOKENS: TokenRange = TokenRange::share(3, TENANTS);
 const PBS_SUBMISSION_TOKENS: TokenRange = TokenRange::share(4, TENANTS);
 const BUILDER_TOKENS: TokenRange = TokenRange::share(5, TENANTS);
+const TELEMETRY_TOKENS: TokenRange = TokenRange::share(6, TENANTS);
 /// Above every share, so no tenant dispatches it.
 #[cfg(feature = "thread_park")]
 const WAKER_TOKEN: mio::Token = mio::Token(usize::MAX);
@@ -51,6 +58,7 @@ pub struct ApplicationBoundaryTile {
     engine: EngineApi,
     pbs: Option<PbsClient>,
     builder_bids: BuilderBids,
+    telemetry: Option<Telemetry>,
     /// The tile's one producer, shared by engine responses and the messages
     /// the beacon api publishes.
     processing: TProducer,
@@ -62,6 +70,9 @@ impl Tile<SilverSpine> for ApplicationBoundaryTile {
         adapter.subscribe_broadcast::<PeerEvent>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<SyncUpdate>();
+        if self.telemetry.is_some() {
+            adapter.subscribe_broadcast::<PqMeasurement>();
+        }
     }
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -133,6 +144,9 @@ impl Tile<SilverSpine> for ApplicationBoundaryTile {
             },
             &mut |request_id, body| builder_bids.submit_preferences(request_id, body),
         );
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.spin(readiness.events(), readiness.registry());
+        }
         #[cfg(feature = "metrics")]
         let did_work = self.metrics.as_mut().is_some_and(|m| m.pump(readiness)) || did_work;
         if did_work {
@@ -166,7 +180,8 @@ impl ApplicationBoundaryTile {
             max_connections +
             EngineApi::max_sockets(engine_config.max_connections) +
             PbsClient::MAX_SOCKETS +
-            BuilderBids::MAX_SOCKETS;
+            BuilderBids::MAX_SOCKETS +
+            Telemetry::SOCKETS;
         #[cfg(feature = "metrics")]
         let sockets = sockets + metrics::SOCKETS;
 
@@ -217,9 +232,33 @@ impl ApplicationBoundaryTile {
             engine,
             pbs,
             builder_bids,
+            telemetry: None,
             processing,
             worked: false,
         }
+    }
+
+    /// Starts the export of the event families `config.telemetry` selects to
+    /// its OTLP gRPC receiver.
+    pub fn export_telemetry(
+        &mut self,
+        config: &Config,
+        environment: &OtelEnvironment,
+        client_commit: &str,
+        prover_threads: usize,
+        spec: &SpecConfig,
+        state: BeaconStateReader,
+    ) -> Result<(), String> {
+        self.telemetry = Some(Telemetry::new(
+            config,
+            environment,
+            client_commit,
+            prover_threads,
+            spec,
+            state,
+            TELEMETRY_TOKENS,
+        )?);
+        Ok(())
     }
 
     #[cfg(feature = "metrics")]
@@ -242,6 +281,7 @@ impl ApplicationBoundaryTile {
             engine,
             pbs,
             processing,
+            telemetry,
             #[cfg(feature = "metrics")]
             metrics,
             ..
@@ -277,6 +317,10 @@ impl ApplicationBoundaryTile {
                     .send(request_id, call_path, body)
             })
         });
+
+        if let Some(telemetry) = telemetry {
+            adapter.consume(|measurement: PqMeasurement, _| telemetry.on_measurement(measurement));
+        }
 
         beacon.set_el_sync_status(engine.sync_status());
     }

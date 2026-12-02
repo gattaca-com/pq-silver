@@ -1,12 +1,9 @@
-use std::{mem, ops::RangeInclusive};
+use std::ops::RangeInclusive;
 
-use flux::{Timer, spine::SpineProducers};
-use rustc_hash::FxHashMap;
+use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 use silver_common::{
-    IngestionTime, LeanVmResp, Nanos, PqEvent, PqMeasurement, PqMergeFailure, PqTarget,
-    RefusalCode, TCacheProducer, TCacheReader, TProducer,
-    leanvm::{ProofBody, ProofLen},
+    IngestionTime, LeanVmResp, Nanos, PqEvent, PqMeasurement, PqTarget, TCacheReader, TProducer,
     merkle::bitlist_len,
     ssz_view::{ATTESTATION_PQ_FIXED, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE},
     ticker::SlotTicker,
@@ -14,130 +11,32 @@ use silver_common::{
 
 use super::{
     Claim, VerifiedVote,
-    attestation_root::{AttestationRoot, Candidate},
-    claims::ClaimCheck,
-    cost_model::MergeShape,
-    merge_planner::{Merge, MergePlanner, MergeStart, Scratch, Sent},
-    proof_sources::ProofSources,
-    proof_store::ProofStore,
-    proof_targets::{LeafKey, ProofTargets},
+    attestation_root::Candidate,
+    merge_planner::{MergePolicy, Planner},
+    pq_storage::PqStorage,
+    proof_targets::LeafKey,
     proved::POOL_SLOTS,
+    prover_client::ProverClient,
     running_proof::ProvedAggregate,
     slot_aggregates::AggregateRefused,
     stats::Stats,
 };
 use crate::{counters::BeaconStateCounters, tile::Producers};
 
-struct InFlight {
-    merge: Sent,
-    predicted: Nanos,
-    /// Since genesis, read once the request is written. A slow planner pass is
-    /// not prover time.
-    sent: Nanos,
-    /// On the wall clock the round trip `Timer` uses.
-    timer_start: Nanos,
-}
-
-/// The prover as the aggregator sees it: one request at a time, and none
-/// before it is ready. There is one per aggregator, so its size does not
-/// matter.
-#[derive(Default)]
-#[allow(clippy::large_enum_variant)]
-enum LeanVm {
-    #[default]
-    NotReady,
-    Idle,
-    Busy {
-        request_id: u64,
-        in_flight: InFlight,
-    },
-}
-
-impl LeanVm {
-    fn is_idle(&self) -> bool {
-        matches!(self, Self::Idle)
-    }
-
-    fn ready(&mut self) {
-        if let Self::NotReady = self {
-            *self = Self::Idle;
-        }
-    }
-
-    /// Becomes idle if `request_id` is in flight, handing it back.
-    fn take_answered(&mut self, request_id: u64) -> Option<InFlight> {
-        match mem::take(self) {
-            Self::Busy { request_id: id, in_flight } if id == request_id => {
-                *self = Self::Idle;
-                Some(in_flight)
-            }
-            other => {
-                *self = other;
-                None
-            }
-        }
-    }
-}
-
-/// Why the planner runs at the end of this loop. The strongest wins.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Trigger {
-    /// A stored vote or aggregate, a state change, or the armed time.
-    Event,
-    /// A response freed the prover. A request sent now is not an idle start.
-    Answer,
-}
-
 /// Events change state. Only `send_next` sends requests to leanVM.
+#[derive(Default)]
 pub struct PqAggregator {
-    /// The newest slot whose block imported.
-    block_imported: Slot,
-    roots: FxHashMap<(Slot, B256), AttestationRoot>,
-    sources: ProofSources,
-    proofs: ProofStore,
-    targets: ProofTargets,
     /// The local aggregator duties not yet pruned, by slot and committee.
     aggregator_duties: Vec<(Slot, u16)>,
-    /// The strongest trigger since the planner last ran.
-    pending: Option<Trigger>,
-    /// When the planner runs again if no event runs it first.
-    timer: Option<Nanos>,
-    leanvm: LeanVm,
+    storage: PqStorage,
+    planner: Planner,
+    prover: ProverClient,
     stats: Stats,
-    scratch: Box<Scratch>,
-    merge: Merge,
-    claim_check: ClaimCheck,
-    next_request_id: u64,
-    round_trip: Timer,
-    merge_start: MergeStart,
-}
-
-impl Default for PqAggregator {
-    fn default() -> Self {
-        Self {
-            block_imported: 0,
-            roots: Default::default(),
-            sources: ProofSources::default(),
-            proofs: ProofStore::default(),
-            targets: ProofTargets::default(),
-            aggregator_duties: Vec::new(),
-            pending: None,
-            timer: None,
-            leanvm: LeanVm::default(),
-            stats: Stats::default(),
-            scratch: Box::default(),
-            merge: Merge::default(),
-            claim_check: ClaimCheck::default(),
-            next_request_id: 0,
-            round_trip: Timer::new("silver", "leanvm_merge"),
-            merge_start: MergeStart::default(),
-        }
-    }
 }
 
 impl PqAggregator {
-    pub fn with_merge_start(mut self, start: MergeStart) -> Self {
-        self.merge_start = start;
+    pub fn with_merge_policy(mut self, policy: MergePolicy) -> Self {
+        self.planner = Planner::new(policy);
         self
     }
 
@@ -163,15 +62,14 @@ impl PqAggregator {
             silver_log::debug!(slot, "vote ahead of the PQ source window");
             return;
         }
-        let block = self.targets.block_wants_votes(slot);
+        let block = self.storage.block_wants_votes(slot);
         if block && !self.store_vote(vote) {
             return;
         }
         let Some(candidate) = Candidate::for_vote(vote, last_position, ticker, &self.stats) else {
             return
         };
-        let root = self.roots.entry((slot, vote.data_root)).or_default();
-        if let Some(duty) = root.on_vote(vote, candidate, block) &&
+        if let Some(duty) = self.storage.vote_for_root(vote, candidate, block) &&
             (block || self.store_vote(vote))
         {
             self.open_duty(vote.data_root, duty, ticker, producers);
@@ -179,11 +77,11 @@ impl PqAggregator {
     }
 
     fn store_vote(&mut self, vote: &VerifiedVote) -> bool {
-        if let Err(refused) = self.sources.add_vote(vote, &mut self.proofs) {
+        if let Err(refused) = self.storage.store_vote(vote) {
             silver_log::debug!(slot = vote.slot(), ?refused, "vote not stored");
             return false;
         }
-        self.notify(Trigger::Event);
+        self.planner.mark();
         true
     }
 
@@ -197,18 +95,18 @@ impl PqAggregator {
         if slot.saturating_add(1) < ticker.current_slot() {
             return;
         }
-        let Some(committees) = self.roots.entry((slot, root)).or_default().serve() else {
+        let Some(committees) = self.storage.serve_root(slot, root) else {
             return;
         };
         producers.produce(PqEvent::DataServed { slot, data: PqEvent::data_id(&root) });
         for waiting in committees.into_values() {
             if let Some(candidate) =
                 waiting.promote(root, ticker.since_genesis(), &self.stats, |vote| {
-                    self.sources.add_vote(vote, &mut self.proofs).is_ok()
+                    self.storage.store_vote(vote).is_ok()
                 })
             {
                 self.open_duty(root, candidate, ticker, producers);
-                self.notify(Trigger::Event);
+                self.planner.mark();
             }
         }
     }
@@ -229,7 +127,7 @@ impl PqAggregator {
         } = candidate;
         let key =
             LeafKey { slot: committee.slot(), committee_index: committee.index as u64, data_root };
-        if self.targets.open_aggregate_proof(key, committee, due, last_position) {
+        if self.storage.open_aggregate_proof(key, committee, due, last_position) {
             let data = PqEvent::data_id(&data_root);
             producers.produce(PqEvent::AggregateDuty {
                 slot: key.slot,
@@ -281,9 +179,9 @@ impl PqAggregator {
             silver_log::debug!(slot, "aggregate ahead of the PQ source window");
             return None;
         }
-        match self.sources.add_aggregate(attestation, attesters, claims, proof, &mut self.proofs) {
+        match self.storage.store_aggregate(attestation, attesters, claims, proof) {
             Ok(arrival) => {
-                self.notify(Trigger::Event);
+                self.planner.mark();
                 return Some(arrival);
             }
             Err(AggregateRefused::Malformed) => {
@@ -336,8 +234,6 @@ impl PqAggregator {
         });
     }
 
-    /// A response to a request that is not in flight is logged and dropped.
-    /// A body that cannot be read counts as no answer.
     pub fn on_response(
         &mut self,
         resp: LeanVmResp,
@@ -345,54 +241,22 @@ impl PqAggregator {
         reader: &mut TCacheReader,
         producers: &mut Producers,
     ) {
-        let request_id = resp.request_id();
-        let Some(in_flight) = self.leanvm.take_answered(request_id) else {
-            silver_log::error!(request_id, "leanvm response to no request in flight");
+        let Some(settled) = self.prover.receive(resp, now, reader, &mut self.storage) else {
             return;
         };
-        if !matches!(resp, LeanVmResp::NoAnswer { .. }) {
-            self.round_trip.emit_latency_from_nanos(in_flight.timer_start, Nanos::now());
-        }
-        let refusal = match resp {
-            LeanVmResp::Refused { reason, .. } => Some(reason),
-            _ => None,
-        };
-        let acquired;
-        let response = match resp {
-            LeanVmResp::Proven { claims, proof, body, .. } => {
-                // Hold the pin through settle so the checked bytes can replace the old proof.
-                acquired = reader.is_open(body.id()).then(|| reader.acquire_strict(body)).flatten();
-                let checked = acquired.as_ref().and_then(|read| {
-                    let (body, _) = read.buffer().ok()?;
-                    let proof = ProofLen { claims, proof }.split(body);
-                    read.revalidate().ok()?;
-                    Some(proof)
-                });
-                match checked {
-                    Some(Ok(proof)) => Ok(proof),
-                    Some(Err(reason)) => {
-                        silver_log::warn!(request_id, ?reason, "leanvm response refused");
-                        Err("malformed response")
-                    }
-                    None => {
-                        silver_log::error!(request_id, "leanvm response unreadable");
-                        Err("no answer")
-                    }
-                }
-            }
-            LeanVmResp::Refused { reason, .. } => {
-                silver_log::warn!(request_id, ?reason, "leanvm prover rejected the batch");
-                Err("rejected by the leanvm prover")
-            }
-            LeanVmResp::NoAnswer { .. } => Err("no answer"),
-        };
-        self.settle(request_id, in_flight, response, refusal, now, producers);
-        self.notify(Trigger::Answer);
+        producers.produce(settled.event());
+        producers.produce(settled.measurement());
+        let q = self.stats.cost().margin();
+        let (shape, predicted) = (&settled.shape, settled.sent.predicted);
+        let proved = settled.finished.is_ok();
+        let ratio = self.stats.record_answer(shape, predicted, settled.round_trip, proved);
+        settled.log(now, q, ratio);
+        self.planner.mark();
     }
 
     pub fn on_prover_ready(&mut self) {
-        self.leanvm.ready();
-        self.notify(Trigger::Event);
+        self.prover.ready();
+        self.planner.mark();
     }
 
     /// Called as slot `floor + 1` starts. Its block may still take the votes
@@ -408,30 +272,24 @@ impl PqAggregator {
             producers.produce(PqMeasurement::AggregateDutyExpired { slot, committee, at, cutoff });
             false
         });
-        for &block_slot in self.targets.block_proofs().range(..=floor).map(|(slot, _)| slot) {
+        for block_slot in self.storage.expiring_blocks(floor) {
             producers.produce(PqMeasurement::BlockDutyExpired { block_slot, at, cutoff });
         }
-        self.roots.retain(|(slot, _), _| *slot >= floor);
-        self.targets.prune_before(floor, &mut self.proofs);
-        self.sources.prune_before(floor.saturating_sub(POOL_SLOTS), &mut self.proofs);
-        self.notify(Trigger::Event);
+        self.storage.prune_before(floor);
+        self.planner.mark();
     }
 
     /// An import can open older votes and aggregates for the next block proof.
     pub fn on_block_imported(&mut self, slot: Slot) {
-        self.block_imported = self.block_imported.max(slot);
-        self.notify(Trigger::Event);
+        self.storage.on_block_imported(slot);
+        self.planner.mark();
     }
 
     /// Marks the votes of `validators` for attestation slot `slot` as included.
     pub fn on_chain(&mut self, slot: Slot, validators: &[u32]) {
-        if slot >= self.block_imported {
-            let imported = self.block_imported;
-            silver_log::error!(slot, imported, "on-chain PQ attestation did not precede its block");
-            return;
+        if self.storage.include_on_chain(slot, validators) {
+            self.planner.mark();
         }
-        self.sources.include_on_chain(slot, validators, &mut self.proofs);
-        self.notify(Trigger::Event);
     }
 
     /// `slots` are the block slots of `proposal_window` a local validator
@@ -444,19 +302,19 @@ impl PqAggregator {
         producers: &mut Producers,
     ) {
         for &block_slot in slots {
-            if !self.targets.has_block_proof(block_slot) {
+            if !self.storage.has_block_proof(block_slot) {
                 producers.produce(PqEvent::BlockDuty { block_slot });
                 producers
                     .produce(PqMeasurement::BlockDuty { block_slot, known: IngestionTime::now() });
             }
         }
-        self.targets.set_local_proposals(slots, is_gloas, ticker);
-        self.notify(Trigger::Event);
+        self.storage.set_local_proposals(slots, is_gloas, ticker);
+        self.planner.mark();
     }
 
     /// Whether a local block may include the votes of attestation slot `slot`.
     pub fn block_wants_votes(&self, slot: Slot) -> bool {
-        self.targets.block_wants_votes(slot)
+        self.storage.block_wants_votes(slot)
     }
 
     /// The block slots at `wall_slot` whose proofs may take aggregates now.
@@ -465,20 +323,8 @@ impl PqAggregator {
         wall_slot + 1..=wall_slot + MIN_ATTESTATION_INCLUSION_DELAY_PQ - 1 + POOL_SLOTS
     }
 
-    /// Keeps the stronger of `trigger` and the pending one.
-    fn notify(&mut self, trigger: Trigger) {
-        self.pending = Some(self.pending.map_or(trigger, |pending| pending.max(trigger)));
-    }
-
-    /// Brings the timer forward to `at`. `None` leaves it.
-    fn arm(&mut self, at: Option<Nanos>) {
-        if let Some(at) = at {
-            self.timer = Some(self.timer.map_or(at, |held| held.min(at)));
-        }
-    }
-
     /// The tile calls this after processing the loop's events. A full tcache
-    /// preserves the planner's trigger for the next loop.
+    /// keeps the pass due for the next loop.
     pub fn send_next(
         &mut self,
         ticker: &SlotTicker,
@@ -486,109 +332,20 @@ impl PqAggregator {
         producers: &mut Producers,
     ) {
         let now = ticker.since_genesis();
-        if let LeanVm::Busy { in_flight, .. } = &self.leanvm {
-            self.stats.overdue(in_flight.predicted, now.saturating_sub(in_flight.sent));
+        if let Some((predicted, age)) = self.prover.in_flight(now) {
+            self.stats.overdue(predicted, age);
         }
-        self.run_planner(now, ticker, tcache, producers);
-    }
-
-    fn planner(&self, now: Nanos) -> MergePlanner<'_> {
-        MergePlanner {
-            sources: &self.sources,
-            proofs: &self.proofs,
-            targets: &self.targets,
-            stats: &self.stats,
-            imported: self.block_imported,
-            now,
-            start: self.merge_start,
-        }
-    }
-
-    /// Returns the next gate of a target that still has no proof.
-    fn take_best_aggregates(&mut self, now: Nanos, producers: &mut Producers) -> Option<Nanos> {
-        let mut after = None;
-        while let Some(slot) = self.targets.next_bare_block_proof(after) {
-            after = Some(slot);
-            let planner = self.planner(now);
-            let Some(best) = planner.best_aggregate(slot) else { continue };
-            let (id, group, arrival) = (best.proof, best.group, best.arrival);
-            self.targets.take_best_aggregate(slot, id, group, &mut self.proofs);
-            producers.produce(PqEvent::AggregateTaken { block_slot: slot, arrival });
-        }
-        self.planner(now).best_aggregate_gate()
-    }
-
-    /// Runs the planner if a trigger is pending or the timer is due.
-    /// Block targets take their best aggregates even while the prover is busy.
-    /// With a busy prover the trigger is dropped until the answer arrives.
-    fn run_planner(
-        &mut self,
-        now: Nanos,
-        ticker: &SlotTicker,
-        tcache: &mut TProducer,
-        producers: &mut Producers,
-    ) {
-        if self.timer.is_some_and(|at| now >= at) {
-            self.timer = None;
-            self.notify(Trigger::Event);
-        }
-        let Some(trigger) = self.pending.take() else { return };
-        let gate = self.take_best_aggregates(now, producers);
-        if !self.leanvm.is_idle() {
-            self.arm(gate);
+        if !self.planner.take_due(now) {
             return;
         }
-        let planner = MergePlanner {
-            sources: &self.sources,
-            proofs: &self.proofs,
-            targets: &self.targets,
-            stats: &self.stats,
-            imported: self.block_imported,
-            now,
-            start: self.merge_start,
+        self.planner.seed(&mut self.storage, &self.stats, now, producers);
+        let Some(draft) = self.prover.draft() else { return };
+        let Some(sent) = self.planner.plan(&self.storage, &self.stats, now, draft) else {
+            return self.prover.rest();
         };
-        let pass =
-            planner.plan_next_merge(trigger != Trigger::Answer, &mut self.scratch, &mut self.merge);
-        self.timer = pass.wake;
-        let Some(merge) = pass.sent else { return };
-        let Some(body) = tcache.write_with(self.merge.shape().request_bytes, |out| {
-            self.merge.write(out, planner.proofs, planner.sources)
-        }) else {
-            self.pending = Some(trigger);
-            return;
-        };
-        for id in self.merge.proof_ids() {
-            self.proofs.share(id);
+        if self.prover.send(sent, &mut self.storage, ticker, tcache, producers).is_err() {
+            self.planner.mark();
         }
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
-        let shape = self.merge.shape();
-        let predicted = self.stats.cost().predict(shape);
-        let sent = ticker.since_genesis();
-        let timer_start = Nanos::now();
-        producers.produce(PqEvent::MergeSent {
-            request_id,
-            target: merge.key.pq_target(),
-            proofs: shape.proofs as u16,
-            signatures: shape.signatures as u16,
-            claims_in: shape.claims_in as u32,
-            predicted,
-            idle: shape.idle,
-        });
-        self.merge.report(request_id, &self.sources, producers);
-        producers.produce(PqMeasurement::MergeSent {
-            request_id,
-            target: merge.key.pq_target(),
-            queued: IngestionTime::now(),
-            proofs: shape.proofs as u16,
-            signatures: shape.signatures as u16,
-            data: self.merge.named_data() as u16,
-            vote_slots: self.merge.vote_slots(),
-            extends: self.merge.running_id().is_some(),
-        });
-        let in_flight = InFlight { merge, predicted, sent, timer_start };
-        self.leanvm = LeanVm::Busy { request_id, in_flight };
-        producers.produce(self.merge.request(request_id, body, &self.proofs));
     }
 
     /// A read without a target does not train the deadline estimate.
@@ -601,16 +358,16 @@ impl PqAggregator {
         producers: &mut Producers,
     ) -> Option<ProvedAggregate<'_>> {
         let key = LeafKey { slot, committee_index, data_root };
-        self.notify(Trigger::Event);
-        let target = self.targets.aggregate_proofs().get(&key)?;
+        self.planner.mark();
+        let (target, claims) = self.storage.aggregate_proof(&key)?;
         self.stats.aggregate_proof_read(key.slot, target.due, target.last_position, ticker);
-        let claims = target.proof.id.map_or(0, |id| self.proofs.claims(id).len()) as u32;
+        let claims = claims as u32;
         producers.produce(PqEvent::ProofRead { target: key.pq_target(), claims });
         producers.produce(PqMeasurement::ProofRead {
             target: key.pq_target(),
             at: IngestionTime::now(),
         });
-        target.proof.aggregate(&self.proofs)
+        self.storage.served_aggregate(target)
     }
 
     pub fn on_block_proof_read(
@@ -620,99 +377,15 @@ impl PqAggregator {
         producers: &mut Producers,
     ) {
         self.stats.block_proof_read(block_slot, ticker);
-        let claims = self.targets.block_claims(block_slot, &self.proofs) as u32;
+        let claims = self.storage.block_claims(block_slot) as u32;
         let target = PqTarget::Block { slot: block_slot };
         producers.produce(PqEvent::ProofRead { target, claims });
         producers.produce(PqMeasurement::ProofRead { target, at: IngestionTime::now() });
-        self.notify(Trigger::Event);
+        self.planner.mark();
     }
 
     /// The attestations and proof for the body of the block at `slot`.
     pub fn block_proof(&self, slot: Slot) -> Option<(Vec<Vec<u8>>, &[u8])> {
-        self.targets.block_proof(slot, &self.proofs)
-    }
-
-    /// The log line allows reconstructing each request's cost.
-    /// Only requests that produce a proof train the model, since refusals may
-    /// skip proving.
-    fn settle(
-        &mut self,
-        request_id: u64,
-        in_flight: InFlight,
-        response: Result<ProofBody<'_>, &'static str>,
-        refusal: Option<RefusalCode>,
-        now: Nanos,
-        producers: &mut Producers,
-    ) {
-        let InFlight { merge, predicted, sent, .. } = in_flight;
-        let shape = *self.merge.shape();
-        let slot = Some(merge.key.slot());
-        let proof_len = response.as_ref().map_or(0, |proof| proof.proof().len());
-        let finished = self.targets.settle(
-            &merge.key,
-            response,
-            self.merge.running_id(),
-            &mut self.proofs,
-            &mut self.claim_check,
-            |proofs, visit| self.merge.visit_members(proofs, &self.sources, visit),
-        );
-        for id in self.merge.proof_ids() {
-            self.proofs.release(id);
-        }
-        let failure = finished.err().map(|reason| merge_failure(reason, refusal));
-        let claims = *finished.as_ref().unwrap_or(&0) as u32;
-        producers.produce(PqEvent::MergeSettled { request_id, claims, failure });
-        producers.produce(PqMeasurement::MergeSettled {
-            request_id,
-            settled: IngestionTime::now(),
-            claims,
-            proof_len: proof_len as u32,
-            failure,
-        });
-        let late = finished.is_ok() && now > merge.deadline;
-        let round_trip = now.saturating_sub(sent);
-        let q = self.stats.cost().margin();
-        let ratio = self.stats.record_answer(&shape, predicted, round_trip, finished.is_ok());
-        let MergeShape { idle, proofs, signatures, claims_in, request_bytes } = shape;
-        let claims_out = *finished.as_ref().unwrap_or(&0);
-        let (round_trip_ms, predicted_ms) = (round_trip.as_millis(), predicted.as_millis());
-        let outcome = if late { "late" } else { finished.err().unwrap_or("ok") };
-        let target = merge.key.name();
-        let (groups, new_votes) = (merge.groups, merge.new_votes);
-        let slack_ms = merge.horizon.as_millis() - now.as_millis();
-        silver_log::debug!(
-            target,
-            slot,
-            groups,
-            new_votes,
-            slack_ms,
-            idle,
-            proofs,
-            signatures,
-            claims_in,
-            claims_out,
-            request_bytes,
-            round_trip_ms,
-            predicted_ms,
-            q,
-            ratio,
-            outcome,
-            "leanvm merge"
-        );
-    }
-}
-
-/// Why a merge failed, from the settle reason and the answer's status byte.
-/// Why a merge failed: leanVM's refusal, else the settle reason.
-fn merge_failure(reason: &str, refusal: Option<RefusalCode>) -> PqMergeFailure {
-    if let Some(code) = refusal {
-        return PqMergeFailure::ProverRefused { code };
-    }
-    match reason {
-        "no answer" => PqMergeFailure::NoAnswer,
-        "the proof covers other claims" => PqMergeFailure::OtherClaims,
-        "too many aggregate proofs" => PqMergeFailure::TooManyAggregateProofs,
-        "the target was pruned" => PqMergeFailure::TargetPruned,
-        _ => PqMergeFailure::MalformedAnswer,
+        self.storage.block_proof(slot)
     }
 }

@@ -317,7 +317,7 @@ impl Lane {
             stats: &self.stats,
             imported: self.imported,
             now: self.now(),
-            start: self.start,
+            policy: self.start.into(),
         }
     }
 
@@ -365,7 +365,7 @@ impl Lane {
             stats: &self.stats,
             imported: self.imported,
             now: self.now(),
-            start: self.start,
+            policy: self.start.into(),
         };
         let mut merge = Merge::default();
         let pass = planner.plan_next_merge(idle, &mut self.scratch, &mut merge);

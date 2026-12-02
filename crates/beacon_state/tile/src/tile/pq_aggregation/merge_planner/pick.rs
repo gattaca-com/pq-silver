@@ -1,7 +1,7 @@
 use flux::{spine::SpineProducers, utils::ArrayVec};
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    LeanVmReq, Nanos, PqEvent, PqMergeVotes, PqVoteSlots, TCacheRead,
+    LeanVmReq, PqEvent, PqMergeVotes, PqVoteSlots, TCacheRead,
     leanvm::{
         MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, ProofLen, RequestBody,
         SIGNED_CLAIM_SIZE,
@@ -22,6 +22,7 @@ use super::{
         slot_votes::{StoredVote, VoteGroup},
     },
     MergePlanner, TargetKey,
+    budget::Budget,
     queue::{PickQueue, Source, Touched},
 };
 use crate::tile::Producers;
@@ -106,28 +107,12 @@ impl MergePlanner<'_> {
     /// first, while every cap, the fit and the growth guard allow. A pick
     /// changes only the gains of its own committee, so only those are ranked
     /// again.
-    pub(super) fn pick(
-        &self,
-        key: &TargetKey,
-        time_left: Nanos,
-        idle: bool,
-        scratch: &mut PickQueue,
-        merge: &mut Merge,
-    ) {
+    pub(super) fn pick(&self, budget: &Budget<'_>, scratch: &mut PickQueue, merge: &mut Merge) {
+        let key = &budget.window.key;
         let (running, _) = self.target(key);
         let model = self.stats.cost();
-        let guarded = running.id.is_some() || !self.start.holds_a_bare_target();
-        let refused_in_time = |shape: &MergeShape, inputs| {
-            let planned = model.planned(shape);
-            if (running.id.is_some() || inputs > 1) && planned > time_left {
-                return true;
-            }
-            let longest = model.longest_round_trip();
-            let grows = longest.is_none_or(|longest| planned > Nanos(longest.0.saturating_mul(2)));
-            guarded && inputs > 1 && grows
-        };
         let running_len = running.id.map_or_else(ProofLen::default, |id| self.proofs.len(id));
-        merge.start(running, running_len, idle);
+        merge.start(running, running_len, budget.idle);
         scratch.clear();
         match key {
             TargetKey::AggregateProof(key) => {
@@ -157,16 +142,11 @@ impl MergePlanner<'_> {
             let taken = merge.taken();
             match candidate.source {
                 Source::Aggregate(index) => {
-                    merge.add_aggregate(
-                        entry.aggregates.at(index),
-                        covered,
-                        self.proofs,
-                        refused_in_time,
-                    );
+                    merge.add_aggregate(entry.aggregates.at(index), covered, self.proofs, budget);
                 }
                 Source::Votes(index) => {
                     let group = entry.votes.at(index);
-                    merge.add_votes(group, covered, &candidate.useful, refused_in_time);
+                    merge.add_votes(group, covered, &candidate.useful, budget);
                 }
             }
             if merge.taken() > taken {
@@ -312,7 +292,7 @@ impl Merge {
         stored: &StoredAggregate,
         touched: &mut Touched,
         proofs: &ProofStore,
-        refused_in_time: impl Fn(&MergeShape, usize) -> bool,
+        budget: &Budget<'_>,
     ) {
         let len = proofs.len(stored.proof);
         let claims_in = len.claims as usize;
@@ -338,7 +318,7 @@ impl Merge {
             return;
         }
         // Proofs of `MAX_STARK_PROOF_SIZE` at most never reach this cap.
-        if shape.request_bytes > MAX_REQUEST_LEN || refused_in_time(&shape, self.taken() + 1) {
+        if shape.request_bytes > MAX_REQUEST_LEN || budget.refuses(&shape, self.taken() + 1) {
             return;
         }
         let new_positions = stored.group.positions.outside(covered);
@@ -354,7 +334,7 @@ impl Merge {
         group: VoteGroup<'_>,
         touched: &mut Touched,
         useful: &Bits,
-        refused_in_time: impl Fn(&MergeShape, usize) -> bool,
+        budget: &Budget<'_>,
     ) {
         let covered = &touched.covered;
         let opens = usize::from(touched.covered == Bits::default());
@@ -367,7 +347,7 @@ impl Merge {
         let room = MAX_REQUEST_LEN.saturating_sub(self.shape.request_bytes) / SIGNED_CLAIM_SIZE;
         let signatures = MAX_SIGNATURES.saturating_sub(self.shape.signatures);
         let limit = claims.min(room).min(signatures).min(useful.count_outside(covered));
-        let refused = |count| refused_in_time(&self.with_signatures(count), self.taken() + count);
+        let refused = |count| budget.refuses(&self.with_signatures(count), self.taken() + count);
         if limit == 0 || refused(1) {
             return;
         }

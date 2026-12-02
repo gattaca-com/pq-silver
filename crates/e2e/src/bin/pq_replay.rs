@@ -7,12 +7,13 @@
 //! ```text
 //! pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--votes 1548] [--slots 2]
 //!           [--positions 3] [--reads 7200,9000]
-//!           [--merge-start first-vote|latest:N] [--leanvm-cores 7]
-//!           [--node-core 0] [--mock-core 8]
+//!           [--policy greedy|latest:N|at:MS[,start=..,growth=..,fit=..]]
+//!           [--leanvm-cores 7] [--node-core 0] [--mock-core 8]
 //!           [--leanvm-version TAG@REV] [--base-dir DIR] [--out pq_replay.log]
 //! ```
 //!
-//! Build the fixture with `pq_fixtures synth`; it sets the committee size.
+//! `--merge-start` is an alias of `--policy`. Build the fixture with
+//! `pq_fixtures synth`; it sets the committee size.
 
 use std::{
     collections::HashMap,
@@ -30,7 +31,7 @@ use flux::{
     utils::ThreadNiceness,
 };
 use mimalloc::MiMalloc;
-use silver_beacon_state::{BeaconStateTile, tile::pq_aggregation::MergeStart};
+use silver_beacon_state::{BeaconStateTile, tile::pq_aggregation::MergePolicy};
 use silver_beacon_state_data::{CheckpointState, SLOTS_PER_EPOCH};
 use silver_common::{
     Nanos, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
@@ -92,15 +93,10 @@ impl Args {
         value.split(',').map(|item| item.parse().map_err(|_| format!("--{flag}: {item}"))).collect()
     }
 
-    fn merge_start(&self) -> Result<MergeStart, String> {
-        match self.flags.get("merge-start").map(String::as_str) {
-            None | Some("first-vote") => Ok(MergeStart::AtFirstVote),
-            Some(latest) => latest
-                .strip_prefix("latest:")
-                .and_then(|top_ups| top_ups.parse().ok())
-                .map(|top_ups| MergeStart::Latest { top_ups })
-                .ok_or(format!("--merge-start: first-vote or latest:N, got {latest}")),
-        }
+    fn policy(&self) -> Result<MergePolicy, String> {
+        let flag = if self.flags.contains_key("policy") { "policy" } else { "merge-start" };
+        let Some(value) = self.flags.get(flag) else { return Ok(MergePolicy::default()) };
+        value.parse().map_err(|error| format!("--{flag}: {error}"))
     }
 }
 
@@ -132,7 +128,7 @@ fn run() -> Result<String, String> {
     let slot_count: usize = args.get("slots", Some(2))?;
     let positions = args.list("positions", "3")?;
     let reads_ms = args.list("reads", "7200,9000")?;
-    let merge_start = args.merge_start()?;
+    let policy = args.policy()?;
     let leanvm_count = args.get("leanvm-cores", Some(7))?;
     let node_core = args.get("node-core", Some(0))?;
     let mock_core = args.get("mock-core", Some(8))?;
@@ -179,7 +175,7 @@ fn run() -> Result<String, String> {
         node_core,
         mock_core,
         LOG_INV_RATE,
-        &merge_start,
+        &policy,
     );
     let leanvm_config = TileConfig::new(leanvm_cores[0], Some(ThreadNiceness::Highest));
     let mut leanvm_tile =
@@ -227,7 +223,7 @@ fn run() -> Result<String, String> {
         None,
         EngineConfig::default().get_payload_timeout(),
     )
-    .with_merge_start(merge_start);
+    .with_merge_policy(policy);
 
     let (outcome, result) = mpsc::channel();
     let slot = Nanos::from_millis(spec.slot_duration_ms());

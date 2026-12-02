@@ -98,7 +98,7 @@ nextest:
   cargo nextest r --locked --features "silver_beacon_state/ef_tests,silver_e2e/lh-client,silver_state_hashing/multi-owner" --cargo-profile release-with-debug --no-fail-fast --status-level skip
 
 # Run the perf-regression harness on the committed mainnet fixtures.
-# Release-only (no debug-assertions — they skew the counters); reads crates/e2e/data/perf (git-lfs). CI runs this too.
+# Release-only (no debug-assertions — they skew the counters); reads crates/e2e/data/perf (git-lfs).
 # Pass a path to also dump the raw #[timed] FXT trace (Perfetto/magic-trace), e.g. `just perf-local perf-local.fxt`.
 perf-local file="" events="instructions,cycles,l1d-misses,l2-misses,l3-misses":
   PERF_FXT="{{file}}" PERF_EVENTS="{{events}}" cargo test --locked --release -p silver_e2e --features perf-counters,alloc-profile --test sync_pm_bs_perf -- --ignored --nocapture

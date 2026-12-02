@@ -3,11 +3,12 @@ use std::{collections::VecDeque, io::Write, str, time::Instant};
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
-    GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerControl, PeerEvent, SelfBuiltGossip,
-    SilverSpine, StreamProtocol, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader,
-    TCacheTable, TProducer, TReadMode, TileId, cell_store::PartialColumnsMode, msg_id_valid_snappy,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
+    GossipMsgIn, GossipMsgOut, GossipPayloadCopies, GossipTopic, GossipTraffic, GossipTrafficBytes,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerControl, PeerEvent,
+    SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
+    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
+    cell_store::PartialColumnsMode, msg_id_valid_snappy,
 };
 
 use crate::{
@@ -557,6 +558,13 @@ impl GossipHandler {
                 }
 
                 for gossip_msg in &gossip_proto.publish {
+                    let parsed = self.domains.parse(gossip_msg.topic);
+                    if GossipPayloadCopies::enabled() {
+                        if let (Ok((topic, _)), Some(snappy_data)) = (&parsed, gossip_msg.data) {
+                            GossipPayloadCopies::Received
+                                .add(GossipCategory::of(*topic), snappy_data.len());
+                        }
+                    }
                     if gossip_msg.key.is_some() ||
                         gossip_msg.signature.is_some() ||
                         gossip_msg.seqno.is_some() ||
@@ -569,7 +577,6 @@ impl GossipHandler {
                         continue;
                     }
                     if let Some(snappy_data) = gossip_msg.data {
-                        let parsed = self.domains.parse(gossip_msg.topic);
                         if let Ok((topic, _)) = parsed {
                             GossipTrafficBytes::Recv
                                 .add(GossipTraffic::of(topic), snappy_data.len());

@@ -13,8 +13,8 @@ use quinn_proto::{
     VarInt,
 };
 use silver_common::{
-    CacheFrameRef, ClusterLinkStats, GossipTraffic, P2pConnectionStats, P2pStreamId, PeerId,
-    RpcOffence, RpcSeverity, StreamProtocol, TRead,
+    CacheFrameRef, ClusterLinkStats, GossipPayloadCopies, GossipTraffic, P2pConnectionStats,
+    P2pStreamId, PeerId, RpcOffence, RpcSeverity, StreamProtocol, TRead,
 };
 
 use crate::{
@@ -249,6 +249,9 @@ impl Peer {
         };
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let OutboundBuffer::Gossip(buffer) = &mut stream.out_buffer {
+                if GossipPayloadCopies::enabled() {
+                    msg.count_queued_payload();
+                }
                 let dropped = buffer.add_msg(msg);
                 stream.needs_spin = true;
                 return dropped.map_or(SendResult::Ok, |msg| SendResult::Dropped(Some(msg)));

@@ -1,6 +1,6 @@
 use std::fmt::{self, Display};
 
-use flux::spine::SpineProducers;
+use flux::{spine::SpineProducers, timing::Instant};
 use silver_beacon_state_data::{
     B256, BLSPubkey, BidBuilderError, BuilderRegistry, Epoch, ExecutionPayloadBid, ForkName,
     MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS,
@@ -12,8 +12,9 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, EngineNewPayloadEnvelopeReq, EngineReq,
-    GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg,
-    PayloadValidationStatus, PeerEvent, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
+    GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK,
+    Nanos, NewGossipMsg, PayloadValidationStatus, PeerEvent, PqAggregateSample, PqAggregateVerdict,
+    PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
     compute_subnet_for_attestation, hex32,
     metrics::timed,
     ssz_view::{
@@ -2437,6 +2438,9 @@ impl BeaconStateTile {
         data: &[u8],
         producers: &mut Producers,
     ) -> Feedback {
+        if m.topic == GossipTopic::BeaconAggregateAndProof {
+            return self.handle_pq_aggregate_gossip(m, data, producers);
+        }
         if let Err(feedback) = self.precheck_pq_gossip(m.topic, data) {
             return feedback;
         }
@@ -2458,7 +2462,6 @@ impl BeaconStateTile {
                 BlockSource::Gossip,
                 producers,
             ),
-            GossipTopic::BeaconAggregateAndProof => self.handle_pq_aggregate(data, producers),
             GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(data),
             _ => Feedback::Ignore,
         }
@@ -2500,11 +2503,81 @@ impl BeaconStateTile {
         data.source_epoch() == justified.epoch && *data.source_root() == justified.root
     }
 
-    fn handle_pq_aggregate(&mut self, signed: &[u8], producers: &mut Producers) -> Feedback {
+    /// Validates an aggregate and publishes the measurement of it.
+    fn handle_pq_aggregate_gossip(
+        &mut self,
+        m: &NewGossipMsg,
+        signed: &[u8],
+        producers: &mut Producers,
+    ) -> Feedback {
+        let now = IngestionTime::now();
+        let mut sample = PqAggregateSample {
+            message: m.msg_hash,
+            fork_digest: m.domain.digest(),
+            local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
+            verdict: PqAggregateVerdict::Rejected,
+            ssz_len: signed.len() as u32,
+            received: IngestionTime::from_real_at(m.recv_ts, now),
+            started: None,
+            finished: now,
+            proof_verify: None,
+            pooled: PqPooled::NotReached,
+            vote: None,
+        };
+        // The precheck does not tell a layout failure from its other rejects.
+        if m.topic.check_pq_signed_message(signed).is_ok() {
+            sample.vote = self.pq_aggregate_vote(signed);
+        }
+        let feedback = match self.precheck_pq_gossip(m.topic, signed) {
+            Ok(()) => self.handle_pq_aggregate(signed, &mut sample, producers),
+            Err(feedback) => feedback,
+        };
+        sample.verdict = match feedback {
+            Feedback::Accept => PqAggregateVerdict::Accepted,
+            Feedback::Reject { .. } => PqAggregateVerdict::Rejected,
+            Feedback::AlreadySeen => PqAggregateVerdict::AlreadySeen,
+            Feedback::Future => PqAggregateVerdict::Future,
+            Feedback::TooOld => PqAggregateVerdict::TooOld,
+            _ => PqAggregateVerdict::Ignored,
+        };
+        // An accepted aggregate finished before its pool insertion.
+        if feedback != Feedback::Accept {
+            sample.finished = IngestionTime::now();
+        }
+        producers.produce(PqMeasurement::Aggregate(sample));
+        feedback
+    }
+
+    fn pq_aggregate_vote(&mut self, signed: &[u8]) -> Option<PqAggregateVote> {
+        let data = SignedAggregateAndProofPqView::agg_data(signed);
+        let mut vote = PqAggregateVote::new(
+            data.slot(),
+            self.attestation_root_memo.data_root(data.as_bytes()),
+            SignedAggregateAndProofPqView::proof(signed).len(),
+            SignedAggregateAndProofPqView::agg_aggregation_bits(signed),
+        )?;
+        let committee_bits =
+            bitvector_word(SignedAggregateAndProofPqView::agg_committee_bits(signed));
+        vote.committee =
+            (committee_bits.count_ones() == 1).then(|| committee_bits.trailing_zeros() as u16);
+        Some(vote)
+    }
+
+    fn handle_pq_aggregate(
+        &mut self,
+        signed: &[u8],
+        sample: &mut PqAggregateSample,
+        producers: &mut Producers,
+    ) -> Feedback {
+        sample.started = Some(IngestionTime::now());
         let (state_id, votes, coverage) = match self.check_pq_aggregate(signed) {
             Ok(checked) => checked,
             Err(feedback) => return feedback,
         };
+        // The check matched the bitlist to the committee it read.
+        if let Some(vote) = &mut sample.vote {
+            vote.committee_len = Some(vote.bit_len as u16);
+        }
         let position = match self.verify_pq_aggregator(signed, state_id, &votes) {
             Ok(position) => position,
             Err(feedback) => return feedback,
@@ -2527,10 +2600,18 @@ impl BeaconStateTile {
         if merges && let Some(out) = self.pq_claims.get_mut(..attesters.len()) {
             out.iter_mut().zip(claims.clone()).for_each(|(out, claim)| *out = claim);
         }
-        if !self.leanvm_verifier.verify(claims, SignedAggregateAndProofPqView::proof(signed)) {
+        let verify_start = Instant::now();
+        let valid =
+            self.leanvm_verifier.verify(claims, SignedAggregateAndProofPqView::proof(signed));
+        sample.finished = IngestionTime::now();
+        sample.proof_verify =
+            Some(Nanos::from(sample.finished.internal().elapsed_since(verify_start)));
+        if !valid {
             return Feedback::reject("STARK proof invalid");
         }
-        self.commit_pq_aggregate(signed, votes, position, coverage, merges, producers)
+        sample.pooled =
+            self.commit_pq_aggregate(signed, votes, position, coverage, merges, producers);
+        Feedback::Accept
     }
 
     fn check_pq_aggregate(
@@ -2675,7 +2756,7 @@ impl BeaconStateTile {
         coverage: Coverage,
         merges: bool,
         producers: &mut Producers,
-    ) -> Feedback {
+    ) -> PqPooled {
         let target = aggregate.target;
         let (slot, committee_index) = (target.attestation_slot, aggregate.committee_index);
         let bits = SignedAggregateAndProofPqView::agg_aggregation_bits(signed);
@@ -2703,6 +2784,11 @@ impl BeaconStateTile {
                 )
             })
             .flatten();
+        let pooled = match (merges, arrival) {
+            (false, _) => PqPooled::Unwanted,
+            (true, None) => PqPooled::Refused,
+            (true, Some(_)) => PqPooled::Stored { usable: IngestionTime::now() },
+        };
         let aggregator = aggregate.aggregator_index as u32;
         self.pq_aggregator.note_aggregate(
             attestation,
@@ -2712,7 +2798,7 @@ impl BeaconStateTile {
             arrival,
             producers,
         );
-        Feedback::Accept
+        pooled
     }
 
     fn commit_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {

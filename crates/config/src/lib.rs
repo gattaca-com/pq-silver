@@ -1,5 +1,6 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -133,6 +134,44 @@ impl Default for MetricsConfig {
     }
 }
 
+/// Export of measurement events as OTLP logs, and of the bandwidth profile's
+/// metrics, over gRPC.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryConfig {
+    /// Empty: no export.
+    pub events: Vec<TelemetryEvents>,
+    /// `http://host:port` of the receiver. TLS is not supported.
+    pub endpoint: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self { events: Vec::new(), endpoint: "http://localhost:4317".into() }
+    }
+}
+
+/// An event family of the PQ measurement spec.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TelemetryEvents {
+    Pq,
+    Bandwidth,
+}
+
+impl FromStr for TelemetryEvents {
+    type Err = String;
+
+    fn from_str(selector: &str) -> Result<Self, String> {
+        match selector {
+            "pq" => Ok(Self::Pq),
+            "bandwidth" => Ok(Self::Bandwidth),
+            "cl" => Err(format!("silver does not export the {selector} events")),
+            _ => Err(format!("unknown event selector {selector:?}")),
+        }
+    }
+}
+
 /// The core each tile's thread is pinned to, and the logger's. Cores may
 /// repeat: an idle tile parks, so tiles can share a core. The leanVM prover
 /// takes physical cores after the highest of these. By default every tile
@@ -171,6 +210,8 @@ impl TileCores {
 pub struct Config {
     #[serde(default)]
     pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub tile_cores: TileCores,
     #[serde(default)]
@@ -293,6 +334,12 @@ impl Config {
         if let Some(count) = overrides.leanvm_cores {
             self.leanvm_cores = Some(count);
         }
+        if let Some(events) = overrides.telemetry_events {
+            self.telemetry.events = events;
+        }
+        if let Some(endpoint) = overrides.telemetry_endpoint {
+            self.telemetry.endpoint = endpoint;
+        }
     }
 }
 
@@ -305,6 +352,8 @@ pub struct Overrides {
     pub unsafe_no_el: bool,
     pub pbs_endpoint: Option<String>,
     pub leanvm_cores: Option<usize>,
+    pub telemetry_events: Option<Vec<TelemetryEvents>>,
+    pub telemetry_endpoint: Option<String>,
 }
 
 impl Config {
@@ -318,7 +367,7 @@ impl Config {
         Self::from_toml("", Overrides::default())
     }
 
-    fn from_toml(text: &str, overrides: Overrides) -> Result<Self, Error> {
+    pub fn from_toml(text: &str, overrides: Overrides) -> Result<Self, Error> {
         let mut config: Self = toml::from_str(text)?;
         if config.gossip_max_bytes_per_second == 0 {
             return Err(Error::ConfigError("gossip_max_bytes_per_second must be positive".into()));
@@ -669,6 +718,20 @@ mod tests {
         assert_eq!(cfg.leanvm_cores(), Some(4));
         let flag = Overrides { leanvm_cores: Some(2), ..Overrides::default() };
         assert_eq!(Config::from_toml(toml, flag).unwrap().leanvm_cores(), Some(2));
+    }
+
+    #[test]
+    fn telemetry_selects_the_exported_families() {
+        let selected = |events: &str| events.split(',').map(str::parse).collect::<Result<_, _>>();
+        let overrides = Overrides { telemetry_events: selected("pq").ok(), ..Default::default() };
+        let cfg = Config::from_toml("[telemetry]\nevents = [\"bandwidth\"]", overrides).unwrap();
+        assert_eq!(cfg.telemetry.events, [TelemetryEvents::Pq]);
+        assert_eq!(
+            selected("pq,bandwidth"),
+            Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Bandwidth])
+        );
+        assert!(selected("pq,cl").is_err_and(|error: String| error.contains("cl")));
+        assert!(selected("").is_err());
     }
 
     #[test]

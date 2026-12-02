@@ -11,11 +11,11 @@ use flux::{
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, GossipDomain,
-    GossipTopic, IngestionTime, LocalGossipFailure, P2pSend, PeerControl, PeerEvent, PeerStats,
-    RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse, RpcResponseInbound,
-    SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate,
-    TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TRead,
-    TReadMode, TileId,
+    GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, P2pSend, PeerControl,
+    PeerEvent, PeerStats, PqMeasurement, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound,
+    RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers,
+    SlotSubnets, SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead,
+    TCacheReader, TCacheTable, TProducer, TRead, TReadMode, TileId,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
@@ -832,6 +832,17 @@ impl Tile<SilverSpine> for Controller {
                 exchange.validated_sender(originator_stream_id.peer(), column);
             }
             let partial_serving = serving_column.is_some();
+            let local_aggregate = match event {
+                PeerEvent::SendGossip {
+                    originator_stream_id,
+                    topic: GossipTopic::BeaconAggregateAndProof,
+                    msg_hash,
+                    ..
+                } if originator_stream_id == LOCAL_GOSSIP_STREAM_ID => {
+                    Some((msg_hash, IngestionTime::now()))
+                }
+                _ => None,
+            };
             self.peer_manager.handle_event_with_partial(event, now, partial_serving, &mut |evt| {
                 handle_peer_control(
                     &mut self.gossip_handler,
@@ -840,6 +851,10 @@ impl Tile<SilverSpine> for Controller {
                     producers,
                 )
             });
+            if let Some((message, requested)) = local_aggregate {
+                let returned = IngestionTime::now();
+                producers.produce(PqMeasurement::AggregateSent { message, requested, returned });
+            }
         });
 
         // Consume every validation outcome already queued before expiring

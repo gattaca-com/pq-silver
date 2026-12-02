@@ -41,4 +41,4 @@ crates/beacon_state/
 
 To test run `cargo test -p silver_beacon_state`.
 
-For EF test vectors run `make` to fetch them first (published at [`consensus-spec-tests`](https://github.com/ethereum/consensus-specs/releases)) and then `cargo test -p silver_beacon_state --features ef_tests`.
+For EF test vectors run `make` to fetch them first (published at [`consensus-spec-tests`](https://github.com/ethereum/consensus-specs/releases); the pq overlay comes from a workflow run's artifacts and needs an authenticated `gh`) and then `cargo test -p silver_beacon_state --features ef_tests`.

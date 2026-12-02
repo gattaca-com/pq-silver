@@ -5,7 +5,7 @@ use std::fs;
 mod ef_common;
 
 use ef_common::{
-    compare_states, iter_test_cases, load_state, load_state_gloas, pq_config, preset_tests_dir,
+    compare_states, iter_test_cases, load_state, loader_for, pq_config, preset_tests_dir,
     snappy_decode,
 };
 use silver_beacon_state::stf::{self, BlockInput, BlockVotes, ShufflingRef, StfScratch};
@@ -107,7 +107,7 @@ fn sanity_blocks_fork(fork: &str, cfg: SpecConfig) {
         eprintln!("sanity_blocks[{fork}]: no test cases, skipping");
         return;
     }
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;

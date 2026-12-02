@@ -5,7 +5,7 @@ use flux_profiler::timed;
 use rustc_hash::FxHashSet;
 use silver_beacon_state_data::{
     BalancesWriteView, Epoch, Immutable, PENDING_CONSOLIDATIONS_LIMIT,
-    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_SLOTS, PendingConsolidation,
+    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS, PendingConsolidation,
     PendingDeposit, PendingPartialWithdrawal, PendingView, PendingWriteView, SLOTS_PER_EPOCH,
     SpecConfig, StateWriterView, ValidatorPreregistration, ValidatorsView, ValidatorsWriteView,
     Withdrawals,
@@ -146,7 +146,7 @@ pub(crate) fn process_execution_requests(
 pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
     let count = data.len() / DEPOSIT_REQUEST_SIZE;
     let state = view.slot.state();
-    let (cur_slot, parent_slot) = (state.slot, state.latest_execution_payload_bid.slot);
+    let cur_slot = state.slot;
     let scheme = view.validators.reader().scheme();
 
     for i in 0..count {
@@ -160,7 +160,6 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
         if scheme == KeyScheme::Xmss &&
             !view.preregistrations.validators().admit_deposit(
                 xmss_pubkey(&scheme.deposit_pubkey(&pubkey)),
-                parent_slot,
                 |binding| {
                     binding.withdrawal_credentials == credentials.0 &&
                         binding.vrf_root == signature[..32]
@@ -185,9 +184,7 @@ pub fn process_validator_preregistration_requests(view: &mut StateWriterView, da
         return;
     }
     let pending_keys = pending_validator_keys(&view.pending.reader());
-    let state = view.slot.state();
-    let (expiry_slot, parent_slot) =
-        (state.slot + PREREGISTRATION_EXPIRY_SLOTS, state.latest_execution_payload_bid.slot);
+    let expiry_epoch = view.slot.state().slot / SLOTS_PER_EPOCH + PREREGISTRATION_EXPIRY_EPOCHS;
     for request in data.as_chunks::<VALIDATOR_PREREGISTRATION_REQUEST_SIZE>().0 {
         let pubkey = *ValidatorPreregistrationRequestView::pubkey(request);
         if view.validators.find_by_pubkey(&xmss_pubkey_padded(&pubkey)).is_some() ||
@@ -195,16 +192,14 @@ pub fn process_validator_preregistration_requests(view: &mut StateWriterView, da
         {
             continue;
         }
-        view.preregistrations.validators().admit(
-            ValidatorPreregistration {
-                pubkey,
-                withdrawal_credentials:
-                    *ValidatorPreregistrationRequestView::withdrawal_credentials(request),
-                vrf_root: *ValidatorPreregistrationRequestView::vrf_root(request),
-                expiry_slot,
-            },
-            parent_slot,
-        );
+        view.preregistrations.validators().admit(ValidatorPreregistration {
+            pubkey,
+            withdrawal_credentials: *ValidatorPreregistrationRequestView::withdrawal_credentials(
+                request,
+            ),
+            vrf_root: *ValidatorPreregistrationRequestView::vrf_root(request),
+            expiry_epoch,
+        });
     }
 }
 

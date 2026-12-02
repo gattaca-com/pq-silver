@@ -7,9 +7,8 @@ use silver_beacon_state_data::{
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, Epoch, EpochBalances, EpochView, EpochWriteView,
     Eth1WriteView, HistoricalSummary, LongtailGroup, LongtailId, LongtailWriteView,
     MIN_SEED_LOOKAHEAD, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, PROPOSER_LOOKAHEAD_SIZE,
-    Preregistration, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
-    SlotStateWriteView, SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG,
-    ValidatorsView, bls,
+    SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SlotStateWriteView,
+    SpecConfig, StateWriterView, SyncCommittees, TIMELY_TARGET_FLAG, ValidatorsView, bls,
     pq::{KeyScheme, deposit_vrf_root, xmss_pubkey},
 };
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
@@ -539,10 +538,13 @@ fn reseed_epoch_balances(view: &mut StateWriterView, next_epoch: Epoch) {
     *view.slot.epoch_balances_mut() = reseeded;
 }
 
+/// Measured against the latest payload, whose requests the next block still
+/// checks against these bindings, so empty epochs cannot drop one early.
 pub fn process_preregistration_expiry(view: &mut StateWriterView) {
-    let parent_slot = view.slot.state().latest_execution_payload_bid.slot;
-    view.preregistrations.validators().retain(|binding| binding.is_active(parent_slot));
-    view.preregistrations.builders().retain(|binding| binding.is_active(parent_slot));
+    let latest_payload_epoch =
+        view.slot.state().latest_execution_payload_bid.slot / SLOTS_PER_EPOCH;
+    view.preregistrations.validators().retain(|b| latest_payload_epoch < b.expiry_epoch);
+    view.preregistrations.builders().retain(|b| latest_payload_epoch < b.expiry_epoch);
 }
 
 pub fn process_eth1_data_reset(eth1: &mut Eth1WriteView, current_epoch: Epoch) {

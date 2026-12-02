@@ -1788,10 +1788,7 @@ impl BeaconStateTile {
         }
         let state_id = node.state_id;
         let rv = self.state.read_view(state_id);
-        let verify_xmss = !self.xmss_stubbed;
-        if let Err(e) =
-            stf::verify_execution_payload_envelope(&rv, &self.spec, layout, ssz, verify_xmss)
-        {
+        if let Err(e) = stf::verify_execution_payload_envelope(&rv, &self.spec, layout, ssz) {
             silver_log::info!(error = %e, "execution_payload_envelope rejected");
             return EnvelopeCheck::Reject;
         }

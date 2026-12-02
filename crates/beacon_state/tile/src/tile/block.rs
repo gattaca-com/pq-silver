@@ -625,13 +625,12 @@ impl BeaconStateTile {
             fork: parsed.fork,
             shuffling: &sref,
         };
-        let stubbed = self.xmss_stubbed && pq;
         let transition = stf::apply_block(
             &self.spec,
             &mut fork,
             &input,
             &mut self.stf_scratch,
-            (!stubbed).then_some(&mut self.sig_batch),
+            Some(&mut self.sig_batch),
             &mut votes,
         );
         if let Err(e) = transition {
@@ -643,14 +642,9 @@ impl BeaconStateTile {
         let gate = if !pq {
             StfGate::Now
         } else {
-            // The STF collected the claims only for a PQ block it verified.
-            let proofs = if stubbed {
-                Some(0)
-            } else {
-                let validators = &fork.read().validators;
-                self.leanvm_verifier.stark_proofs_valid(&self.stf_scratch.stark, data, validators)
-            };
-            match proofs {
+            let validators = &fork.read().validators;
+            match self.leanvm_verifier.stark_proofs_valid(&self.stf_scratch.stark, data, validators)
+            {
                 Some(0) => StfGate::NoAttestations,
                 Some(_) => StfGate::Verify,
                 None => {
@@ -1006,9 +1000,6 @@ impl BeaconStateTile {
                 SignedBeaconBlockView::signature(data),
                 &signing_root,
             );
-        }
-        if self.xmss_stubbed {
-            return true;
         }
         let Some(public_key) = rv.validator_xmss_pubkey(proposer_index) else { return false };
         SignatureCheck {

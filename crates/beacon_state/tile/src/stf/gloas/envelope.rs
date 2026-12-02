@@ -21,13 +21,12 @@ use super::parent_payload::RequestsLayout;
 use crate::error::EnvelopeError as E;
 
 /// `layout` is the envelope's block's: it sets the signature scheme and the
-/// execution requests type. `verify_xmss` is false only where XMSS is stubbed.
+/// execution requests type.
 pub fn verify_execution_payload_envelope(
     rv: &StateReadView,
     cfg: &SpecConfig,
     layout: SignedBlockLayout,
     signed: &[u8],
-    verify_xmss: bool,
 ) -> Result<(), E> {
     if envelope_layout(signed) != Some(layout) {
         return Err(E::Malformed);
@@ -84,9 +83,6 @@ pub fn verify_execution_payload_envelope(
         return Err(E::TooManyWithdrawals { count, max: MAX_WITHDRAWALS_PER_PAYLOAD });
     }
 
-    if is_pq && !verify_xmss {
-        return Ok(());
-    }
     let fork_version = rv.epoch.fork_version_at(rv.slot.current_epoch());
     let proposer_index = Some(state.latest_block_header.proposer_index);
     verify_envelope_signature(rv, layout, signed, fork_version, proposer_index)

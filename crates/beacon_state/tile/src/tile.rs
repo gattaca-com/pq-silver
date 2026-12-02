@@ -78,7 +78,7 @@ mod fork_choice;
 mod fork_data_roots;
 mod gossip;
 mod held_blocks;
-mod leanvm_verifier;
+pub mod leanvm_verifier;
 mod orphan_pool;
 mod payload_attestation_pool;
 mod payload_attributes;
@@ -294,8 +294,6 @@ pub struct BeaconStateTile {
     pending_bounds: PendingBounds,
 
     verify_weak_subjectivity: bool,
-    /// Spec vectors stub XMSS: every PQ signature and STARK proof verifies.
-    xmss_stubbed: bool,
 
     // Last: acquired reads above point into it.
     reader: TCacheReader,
@@ -398,7 +396,6 @@ impl BeaconStateTile {
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
             verify_weak_subjectivity,
-            xmss_stubbed: false,
             reader: TCacheReader::new(tcaches),
         };
         tile.seed_anchor(anchor, anchor_header, val_cap);
@@ -1417,10 +1414,8 @@ impl BeaconStateTile {
         &self.fork_choice
     }
 
-    /// Spec vectors stub XMSS, so every PQ signature and STARK proof passes.
-    pub fn ef_stub_xmss(&mut self) {
-        self.xmss_stubbed = true;
-        self.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    pub fn ef_concatenated_proofs(&mut self) {
+        self.leanvm_verifier = LeanVmVerifier::Concatenated;
     }
 
     pub fn ef_tick(&mut self, since_genesis_ms: u64) {
@@ -1485,15 +1480,23 @@ impl BeaconStateTile {
     }
 
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
+        use silver_beacon_state_data::xmss::SignatureCheck;
         use silver_common::ssz_view::{
             PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PayloadAttestationMessagePqView as Message,
         };
 
         if let Ok(message) = <&[u8; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE]>::try_from(ssz) {
-            debug_assert!(self.xmss_stubbed, "PQ vectors stub XMSS");
             let resolved =
                 self.resolve_ptc_vote(Message::validator_index(message), Message::data(message));
-            let Ok((vote, _)) = resolved else { return false };
+            let Ok((vote, state_id)) = resolved else { return false };
+            let rv = self.state.read_view(state_id);
+            let Some(pubkey) = rv.validator_xmss_pubkey(vote.validator as usize) else {
+                return false;
+            };
+            let domain = Self::ptc_domain(&mut self.fork_data_roots, &rv, vote.slot);
+            if !SignatureCheck::payload_attestation_message(message, pubkey, &domain).verify() {
+                return false;
+            }
             if !self.record_pq_ptc_vote(&vote) {
                 return false;
             }

@@ -2,7 +2,7 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
     Error, VcSpine,
     ssz_view::XMSSPubkey,
-    vc_spine::{SignAnswer, SignerEvent, SignerRequest, SlotReport, VcStat},
+    vc_spine::{SignerEvent, SignerRequest, SlotReport, VcStat},
 };
 
 use crate::{
@@ -17,8 +17,7 @@ pub struct ValidatorTile {
     duties: Duties,
     requests: BeaconRequests,
     signs: SignRequests,
-    /// The current slot's, completed and sent to surfer when it ends.
-    slot_report: Option<SlotReport>,
+    prepared_slot: Option<u64>,
     /// The latest the node announced.
     head_slot: u64,
     loading: LoadingKeys,
@@ -49,7 +48,7 @@ impl ValidatorTile {
             duties: Duties::new(config, Vec::new()),
             requests: BeaconRequests::default(),
             signs: SignRequests::default(),
-            slot_report: None,
+            prepared_slot: None,
             head_slot: 0,
             loading: LoadingKeys { pubkeys: Vec::new(), signers_loading: config.signer_tiles },
         })
@@ -73,19 +72,24 @@ impl Tile<VcSpine> for ValidatorTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
-        let Self { beacon_link, duties, requests, signs, slot_report, head_slot, loading } = self;
+        let Self { beacon_link, duties, requests, signs, prepared_slot, head_slot, loading } = self;
         beacon_link.spin(requests, |event| {
             if let BeaconEvent::Head(head) = &event {
                 *head_slot = head.slot;
             }
             duties.on_beacon_event(event, signs)
         });
-        // Before the tick starts the next slot, while the duties still hold
-        // how this one's ended.
-        if let Some(slot) = duties.current_slot() &&
-            let Some(mut ended) = slot_report.take_if(|report| report.slot != slot)
+        // A request to an unhealthy node fails at once, and its duty retries
+        // only from the next slot. The first tick once healthy starts the slot.
+        // Slots still end while it is unhealthy, so each is reported.
+        let ended = if let Some(genesis_time) = beacon_link.genesis_time() &&
+            beacon_link.is_healthy()
         {
-            duties.record_outcomes(&mut ended);
+            duties.on_tick(genesis_time, requests, signs)
+        } else {
+            duties.current_slot().and_then(|slot| duties.end_slot(slot))
+        };
+        if let Some(ended) = ended {
             adapter.produce(VcStat::Slot(SlotReport {
                 node_healthy: beacon_link.is_healthy(),
                 head_slot: *head_slot,
@@ -93,17 +97,10 @@ impl Tile<VcSpine> for ValidatorTile {
                 ..ended
             }));
         }
-        // A request to an unhealthy node fails at once, and its duty retries
-        // only from the next slot. The first tick once healthy starts the slot.
-        if let Some(genesis_time) = beacon_link.genesis_time() &&
-            beacon_link.is_healthy()
-        {
-            duties.on_tick(genesis_time, requests, signs);
-        }
         if let Some(slot) = duties.current_slot() &&
-            slot_report.is_none()
+            *prepared_slot != Some(slot)
         {
-            *slot_report = Some(duties.slot_report(slot));
+            *prepared_slot = Some(slot);
             adapter.produce(SignerRequest::PrepareFor { slot });
         }
         signs.drain(|request| adapter.produce(SignerRequest::Sign(request)));
@@ -111,15 +108,6 @@ impl Tile<VcSpine> for ValidatorTile {
             SignerEvent::KeyLoaded(pubkey) => loading.pubkeys.push(pubkey),
             SignerEvent::Ready => loading.on_ready(|pubkey| duties.key_loaded(pubkey)),
             SignerEvent::Signed { request, answer } => {
-                if let Some(report) =
-                    slot_report.as_mut().filter(|report| report.slot == request.slot)
-                {
-                    let count = &mut report.signed[request.purpose.kind()];
-                    match answer {
-                        SignAnswer::Refused => count.refused += 1,
-                        SignAnswer::Signature(_) | SignAnswer::VrfProof(_) => count.signed += 1,
-                    }
-                }
                 duties.on_signed(&request, &answer, requests)
             }
         });

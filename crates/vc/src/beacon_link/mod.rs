@@ -82,8 +82,6 @@ impl BeaconLink {
         self.beacon_node.is_healthy()
     }
 
-    /// Sends the queued requests before waiting on the sockets, so a request
-    /// queued since the last spin does not wait out the poll timeout.
     /// Every beacon node call's outcome and round trip since the last take.
     pub fn take_calls(&mut self) -> [CallStats; BeaconCall::COUNT] {
         self.beacon_node.take_calls()

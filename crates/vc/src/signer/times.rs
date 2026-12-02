@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use silver_common::vc_spine::{
-    DONE_BIN_MS, DONE_BINS, SignPurpose, SignRequest, SignStats, SigningReport,
+    DONE_BIN_MS, DONE_BINS, SignKind, SignRequest, SignStats, SigningReport,
 };
 
 /// A signature in a prepared tree takes ~18 ms on one core; one this slow
@@ -16,7 +16,7 @@ pub struct SigningTimes {
     slot: Option<u64>,
     /// When this tile heard the slot start.
     started: Option<Instant>,
-    kinds: [SignStats; SignPurpose::KINDS.len()],
+    kinds: [SignStats; SignKind::COUNT],
     queued_max: u32,
     prepares: SignStats,
     done_bins: [u16; DONE_BINS],
@@ -26,17 +26,16 @@ impl SigningTimes {
     pub fn answered(&mut self, request: &SignRequest, ok: bool, waited: Duration, took: Duration) {
         let kind = request.purpose.kind();
         // A reveal's first proof builds its VRF tree, which logs on its own.
-        let xmss = !matches!(request.purpose, SignPurpose::Randao { .. });
+        let xmss = kind != SignKind::Randao;
         if xmss && took > SLOW {
             let ms = took.as_millis() as u64;
-            let kind = SignPurpose::KINDS[kind];
-            silver_log::warn!(slot = request.slot, kind, ms, "slow signature");
+            silver_log::warn!(slot = request.slot, kind = kind.name(), ms, "slow signature");
         }
         let done_ms = self.done_ms();
         let bin = (done_ms / DONE_BIN_MS) as usize;
         let bin = &mut self.done_bins[bin.min(DONE_BINS - 1)];
         *bin = bin.saturating_add(1);
-        self.kinds[kind].record(ok, micros(waited), micros(took), done_ms);
+        self.kinds[kind as usize].record(ok, micros(waited), micros(took), done_ms);
     }
 
     fn done_ms(&self) -> u32 {
@@ -63,15 +62,15 @@ impl SigningTimes {
             self.started = Some(Instant::now());
             return None;
         };
-        for (name, kind) in SignPurpose::KINDS.iter().zip(&self.kinds) {
-            if kind.count > 0 {
+        for (kind, stats) in SignKind::ALL.iter().zip(&self.kinds) {
+            if stats.count > 0 {
                 silver_log::info!(
                     slot = ended,
-                    kind = *name,
-                    count = kind.count,
-                    avg_ms = kind.took_avg_us() / 1_000,
-                    max_ms = kind.took_max_us / 1_000,
-                    max_wait_ms = kind.waited_max_us / 1_000,
+                    kind = kind.name(),
+                    count = stats.count,
+                    avg_ms = stats.took_avg_us() / 1_000,
+                    max_ms = stats.took_max_us / 1_000,
+                    max_wait_ms = stats.waited_max_us / 1_000,
                     "signed"
                 );
             }
@@ -95,7 +94,7 @@ fn micros(duration: Duration) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::vc_spine::KeyWork;
+    use silver_common::vc_spine::{KeyWork, SignPurpose};
 
     use super::*;
 
@@ -123,13 +122,17 @@ mod tests {
         assert!(times.slot_started(5).is_none(), "the same slot keeps counting");
 
         let report = times.slot_started(6).expect("slot 5 ended");
-        let attestations = report.kinds[0];
+        let attestations = report.kinds[SignKind::Attestation as usize];
         assert_eq!((report.slot, report.queued_max), (5, 4));
         assert_eq!((attestations.count, attestations.refused), (2, 1));
         assert_eq!((attestations.took_max_us, attestations.waited_max_us), (20_000, 3_000));
-        assert_eq!(report.kinds[5].count, 1);
+        assert_eq!(report.kinds[SignKind::Block as usize].count, 1);
         assert_eq!(report.done_bins.iter().map(|&count| u32::from(count)).sum::<u32>(), 3);
         assert_eq!(report.done_bins[0], 3, "all done within the first bin");
-        assert!(times.slot_started(7).is_some_and(|report| report.kinds[0].count == 0));
+        assert!(
+            times
+                .slot_started(7)
+                .is_some_and(|report| report.kinds[SignKind::Attestation as usize].count == 0)
+        );
     }
 }

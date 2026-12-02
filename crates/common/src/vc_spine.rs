@@ -16,7 +16,6 @@ pub struct VcSpine {
     pub signer_requests: SpineQueue<SignerRequest>,
     #[queue(size(2usize.pow(13)))]
     pub signer_events: SpineQueue<SignerEvent>,
-    /// Each tile's report of every slot that ended, for surfer.
     #[queue(size(2usize.pow(10)))]
     pub vc_stats: SpineQueue<VcStat>,
 }
@@ -68,29 +67,64 @@ pub enum SignPurpose {
 }
 
 impl SignPurpose {
-    pub const KINDS: [&str; 7] = [
-        "attestation",
-        "aggregate",
-        "payload attestation",
-        "proposer preferences",
-        "RANDAO reveal",
-        "block",
-        "envelope",
-    ];
-
-    /// Its index in `KINDS`.
-    pub fn kind(&self) -> usize {
+    pub fn kind(&self) -> SignKind {
         match self {
-            Self::Attestation { .. } => 0,
-            Self::Aggregate { .. } => 1,
-            Self::PayloadAttestation { .. } => 2,
-            Self::ProposerPreferences { .. } => 3,
-            Self::Randao { .. } => 4,
-            Self::Block => 5,
-            Self::Envelope => 6,
+            Self::Attestation { .. } => SignKind::Attestation,
+            Self::Aggregate { .. } => SignKind::Aggregate,
+            Self::PayloadAttestation { .. } => SignKind::PayloadAttestation,
+            Self::ProposerPreferences { .. } => SignKind::ProposerPreferences,
+            Self::Randao { .. } => SignKind::Randao,
+            Self::Block => SignKind::Block,
+            Self::Envelope => SignKind::Envelope,
         }
     }
 }
+
+/// A `SignPurpose` without its fields; it indexes per-kind arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SignKind {
+    Attestation,
+    Aggregate,
+    PayloadAttestation,
+    ProposerPreferences,
+    Randao,
+    Block,
+    Envelope,
+}
+
+impl SignKind {
+    pub const ALL: [Self; 7] = [
+        Self::Attestation,
+        Self::Aggregate,
+        Self::PayloadAttestation,
+        Self::ProposerPreferences,
+        Self::Randao,
+        Self::Block,
+        Self::Envelope,
+    ];
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Attestation => "attestation",
+            Self::Aggregate => "aggregate",
+            Self::PayloadAttestation => "payload attestation",
+            Self::ProposerPreferences => "proposer preferences",
+            Self::Randao => "RANDAO reveal",
+            Self::Block => "block",
+            Self::Envelope => "envelope",
+        }
+    }
+}
+
+const _: () = {
+    let mut at = 0;
+    while at < SignKind::COUNT {
+        assert!(SignKind::ALL[at] as usize == at, "SignKind::ALL out of declaration order");
+        at += 1;
+    }
+};
 
 /// Where a served `{"aggregate", "proof"}` object sits in the duty tile's
 /// buffer of its slot's aggregates.
@@ -147,9 +181,7 @@ pub struct SlotReport {
     pub next_proposals: NextProposals,
     pub attestation: Vote,
     pub payload_attestation: Vote,
-    /// Answers the signer tiles gave for the slot's duties, by
-    /// `SignPurpose::kind`.
-    pub signed: [SignCount; SignPurpose::KINDS.len()],
+    pub signed: [SignCount; SignKind::COUNT],
     pub proposal: ProposalOutcome,
 }
 
@@ -186,7 +218,17 @@ pub struct SignCount {
     pub refused: u32,
 }
 
-/// How far a slot's proposal got, in order.
+impl SignCount {
+    pub fn record(&mut self, answer: &SignAnswer) {
+        match answer {
+            SignAnswer::Refused => self.refused += 1,
+            SignAnswer::Signature(_) | SignAnswer::VrfProof(_) => self.signed += 1,
+        }
+    }
+}
+
+/// How far a slot's proposal got by the slot's end, in order. Any stage
+/// short of `Published` missed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, TypeHash)]
 #[repr(u8)]
 pub enum ProposalStage {
@@ -208,8 +250,6 @@ pub enum ProposalStage {
 #[repr(C)]
 pub struct ProposalOutcome {
     pub stage: ProposalStage,
-    /// It stopped at `stage`.
-    pub missed: bool,
     pub validator_index: u64,
     /// Zero until a block is produced.
     pub block_root: [u8; 32],
@@ -253,7 +293,7 @@ impl NextProposals {
     }
 }
 
-/// The beacon node calls a VC makes, by kind.
+/// The beacon node calls a VC makes, by kind; it indexes per-call arrays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 #[repr(u8)]
 pub enum BeaconCall {
@@ -276,34 +316,64 @@ pub enum BeaconCall {
 }
 
 impl BeaconCall {
-    pub const COUNT: usize = Self::NAMES.len();
-    pub const NAMES: [&str; 16] = [
-        "validator indices",
-        "attester duties",
-        "proposer duties",
-        "ptc duties",
-        "subscriptions",
-        "prepare proposers",
-        "attestation data",
-        "aggregate",
-        "payload att. data",
-        "produce block",
-        "pub attestations",
-        "pub aggregates",
-        "pub payload atts",
-        "pub preferences",
-        "pub block",
-        "pub envelope",
+    pub const ALL: [Self; 16] = [
+        Self::ValidatorIndices,
+        Self::AttesterDuties,
+        Self::ProposerDuties,
+        Self::PtcDuties,
+        Self::Subscriptions,
+        Self::PrepareProposers,
+        Self::AttestationData,
+        Self::AggregateAttestation,
+        Self::PayloadAttestationData,
+        Self::ProduceBlock,
+        Self::PublishAttestations,
+        Self::PublishAggregates,
+        Self::PublishPayloadAttestations,
+        Self::PublishPreferences,
+        Self::PublishBlock,
+        Self::PublishEnvelope,
     ];
+    pub const COUNT: usize = Self::ALL.len();
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ValidatorIndices => "validator indices",
+            Self::AttesterDuties => "attester duties",
+            Self::ProposerDuties => "proposer duties",
+            Self::PtcDuties => "ptc duties",
+            Self::Subscriptions => "subscriptions",
+            Self::PrepareProposers => "prepare proposers",
+            Self::AttestationData => "attestation data",
+            Self::AggregateAttestation => "aggregate",
+            Self::PayloadAttestationData => "payload att. data",
+            Self::ProduceBlock => "produce block",
+            Self::PublishAttestations => "pub attestations",
+            Self::PublishAggregates => "pub aggregates",
+            Self::PublishPayloadAttestations => "pub payload atts",
+            Self::PublishPreferences => "pub preferences",
+            Self::PublishBlock => "pub block",
+            Self::PublishEnvelope => "pub envelope",
+        }
+    }
 }
 
+const _: () = {
+    let mut at = 0;
+    while at < BeaconCall::COUNT {
+        assert!(BeaconCall::ALL[at] as usize == at, "BeaconCall::ALL out of declaration order");
+        at += 1;
+    }
+};
+
 /// One kind of call: how many the node answered or failed, the objects
-/// they carried, and their round trips.
+/// they carried, and their round trips. An unsent call has no round trip.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
 #[repr(C)]
 pub struct CallStats {
     pub ok: u32,
     pub failed: u32,
+    pub unsent: u32,
     /// Objects in the answered publishes; one per other call.
     pub items: u32,
     pub rtt_max_us: u32,
@@ -322,20 +392,29 @@ impl CallStats {
         self.rtt_max_us = self.rtt_max_us.max(rtt_us);
     }
 
+    pub fn record_unsent(&mut self) {
+        self.unsent += 1;
+    }
+
     pub fn add(&mut self, other: &Self) {
         self.ok += other.ok;
         self.failed += other.failed;
+        self.unsent += other.unsent;
         self.items += other.items;
         self.rtt_total_us += other.rtt_total_us;
         self.rtt_max_us = self.rtt_max_us.max(other.rtt_max_us);
     }
 
     pub fn calls(&self) -> u32 {
-        self.ok + self.failed
+        self.ok + self.failures()
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failed + self.unsent
     }
 
     pub fn rtt_avg_us(&self) -> u64 {
-        self.rtt_total_us / u64::from(self.calls().max(1))
+        self.rtt_total_us / u64::from((self.ok + self.failed).max(1))
     }
 }
 
@@ -354,8 +433,8 @@ pub struct SigningReport {
     pub keys: u32,
     /// The most requests waiting for the signer at once.
     pub queued_max: u32,
-    /// By `SignPurpose::kind`.
-    pub kinds: [SignStats; SignPurpose::KINDS.len()],
+    /// By `SignKind`.
+    pub kinds: [SignStats; SignKind::COUNT],
     /// One per key per bottom tree.
     pub prepares: SignStats,
     /// Signatures and proofs finished, by `DONE_BIN_MS` into the slot.

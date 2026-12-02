@@ -8,7 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Cell, Paragraph, Row, Sparkline, Table},
 };
 use silver_common::vc_spine::{
-    BeaconCall, CallStats, DONE_BIN_MS, ProposalOutcome, ProposalStage, SignCount, SignPurpose,
+    BeaconCall, CallStats, DONE_BIN_MS, ProposalOutcome, ProposalStage, SignCount, SignKind,
     SignStats, SlotDuties, SlotReport, Vote, VoteOutcome,
 };
 
@@ -35,7 +35,7 @@ struct RowStats<'a> {
 
 fn row_stats(app: &App, row: Option<u64>) -> Option<RowStats<'_>> {
     const NO_CALLS: [CallStats; BeaconCall::COUNT] =
-        [CallStats { ok: 0, failed: 0, items: 0, rtt_max_us: 0, rtt_total_us: 0 }; _];
+        [CallStats { ok: 0, failed: 0, unsent: 0, items: 0, rtt_max_us: 0, rtt_total_us: 0 }; _];
     match row {
         None => {
             let totals = app.vc.totals();
@@ -100,9 +100,9 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         f.render_widget(Paragraph::new("waiting for the duty tile's first slot").style(DIM), inner);
         return;
     };
-    let signers = app.vc.slots().iter().rev().find(|held| held.signing.signers > 0);
+    let signers = app.vc.slots().iter().rev().find(|held| held.signers > 0);
     let (signer_tiles, signer_keys) =
-        signers.map_or((0, 0), |held| (held.signing.signers, held.signing.keys));
+        signers.map_or((0, 0), |held| (held.signers, held.signer_keys));
     let lag = latest.slot.saturating_sub(latest.head_slot);
     let node = if latest.node_healthy {
         Span::styled("healthy", GOOD)
@@ -141,7 +141,7 @@ fn done_window(stats: &SignStats) -> Cell<'static> {
     Cell::from(format!("{}–{}", secs(stats.done_first_ms), secs(stats.done_last_ms)))
 }
 
-/// Blank for a slot nothing was signed in.
+/// `·` for a slot nothing was signed in.
 fn timing(stats: &SignStats, us: u64) -> Cell<'static> {
     if stats.count == 0 { Cell::from("·").style(DIM) } else { Cell::from(ms(us)) }
 }
@@ -153,7 +153,7 @@ fn ms(us: u64) -> String {
 /// Objects published, and failed calls if any.
 fn published(calls: &[CallStats; BeaconCall::COUNT], call: BeaconCall) -> Cell<'static> {
     let stats = calls[call as usize];
-    match (stats.items, stats.failed) {
+    match (stats.items, stats.failures()) {
         (0, 0) => Cell::from("·").style(DIM),
         (items, 0) => Cell::from(items.to_string()),
         (items, failed) => Cell::from(format!("{items} ✗{failed}")).style(BAD),
@@ -183,16 +183,17 @@ fn stage_name(stage: ProposalStage) -> &'static str {
     }
 }
 
+/// The stage a proposal reached by its slot's end; any short of published
+/// missed.
 fn proposal_text(proposal: &ProposalOutcome) -> (String, Style) {
-    match (proposal.stage, proposal.missed) {
-        (ProposalStage::None, _) => ("·".to_string(), DIM),
-        (ProposalStage::Published, false) => ("✓ published".to_string(), GOOD),
+    match proposal.stage {
+        ProposalStage::None => ("·".to_string(), DIM),
+        ProposalStage::Published => ("✓ published".to_string(), GOOD),
         // The block went out; only its envelope did not.
-        (ProposalStage::SigningEnvelope | ProposalStage::PublishingEnvelope, true) => {
+        ProposalStage::SigningEnvelope | ProposalStage::PublishingEnvelope => {
             ("✓ block, ✗ envelope".to_string(), PENDING)
         }
-        (stage, true) => (format!("✗ {}", stage_name(stage)), BAD),
-        (stage, false) => (format!("… {}", stage_name(stage)), PENDING),
+        stage => (format!("✗ {}", stage_name(stage)), BAD),
     }
 }
 
@@ -223,9 +224,9 @@ fn draw_slots(f: &mut Frame, area: Rect, app: &mut App) {
             "ptc",
             "prop",
             "head voted",
-            "attested",
-            "aggs",
-            "ptc pub",
+            "att sent",
+            "agg sent",
+            "ptc sent",
             "proposal",
             "signed",
             "refused",
@@ -299,8 +300,8 @@ fn draw_slots(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(5),
         Constraint::Length(11),
         Constraint::Length(9),
-        Constraint::Length(7),
-        Constraint::Length(8),
+        Constraint::Length(9),
+        Constraint::Length(9),
         Constraint::Length(20),
         Constraint::Length(7),
         Constraint::Length(8),
@@ -312,7 +313,9 @@ fn draw_slots(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(6),
         Constraint::Min(9),
     ];
-    let title = " slots — our duties, what was published, and signing ";
+    // Duties, votes and the proposal are of the row's slot. Sends, signing
+    // and calls are what finished while that slot was the current one.
+    let title = " slots — duties by duty slot; sends and signing by when they finished ";
     let table = Table::new(rows, widths)
         .header(header)
         .block(Block::default().borders(Borders::ALL).title(title));
@@ -337,7 +340,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
 fn signed_text(duties: u32, signed: &SignCount) -> String {
     let refused =
         if signed.refused > 0 { format!(", {} refused", signed.refused) } else { String::new() };
-    format!("signed {}/{duties}{refused}", signed.signed)
+    format!("signed {}/{duties} by slot end{refused}", signed.signed)
 }
 
 /// How each kind of duty ended: the head voted for, the proposal's stage.
@@ -350,7 +353,7 @@ fn draw_outcomes(f: &mut Frame, area: Rect, stats: &RowStats<'_>, label: &str) {
     };
     let lines = match (stats.report, stats.outcomes) {
         (Some(report), _) => {
-            let kind = |purpose: usize| &report.signed[purpose];
+            let kind = |kind: SignKind| &report.signed[kind as usize];
             let (vote, vote_style) = vote_text(&report.attestation);
             let (ptc, ptc_style) = vote_text(&report.payload_attestation);
             let payload = match report.payload_attestation.outcome {
@@ -376,16 +379,22 @@ fn draw_outcomes(f: &mut Frame, area: Rect, stats: &RowStats<'_>, label: &str) {
                 Line::from(vec![
                     name("attestation"),
                     Span::styled(vote, vote_style),
-                    Span::raw(format!("  {}", signed_text(report.duties.attesters, kind(0)))),
+                    Span::raw(format!(
+                        "  {}",
+                        signed_text(report.duties.attesters, kind(SignKind::Attestation))
+                    )),
                 ]),
                 Line::from(vec![
                     name("PTC vote"),
                     Span::styled(ptc, ptc_style),
-                    Span::raw(format!("{payload}  {}", signed_text(report.duties.ptc, kind(2)))),
+                    Span::raw(format!(
+                        "{payload}  {}",
+                        signed_text(report.duties.ptc, kind(SignKind::PayloadAttestation))
+                    )),
                 ]),
                 Line::from(vec![
                     name("aggregates"),
-                    Span::raw(signed_text(report.duties.aggregators, kind(1))),
+                    Span::raw(signed_text(report.duties.aggregators, kind(SignKind::Aggregate))),
                 ]),
                 Line::from(vec![
                     name("proposal"),
@@ -401,7 +410,7 @@ fn draw_outcomes(f: &mut Frame, area: Rect, stats: &RowStats<'_>, label: &str) {
                     Span::raw(format!("{}/{} slots {verb}", done.done, done.due)),
                 ])
             };
-            let aggregates = &outcomes.signed[1];
+            let aggregates = &outcomes.signed[SignKind::Aggregate as usize];
             vec![
                 line("attestation", outcomes.attestations, "voted"),
                 line("PTC vote", outcomes.payload_attestations, "voted"),
@@ -442,10 +451,10 @@ fn draw_signing(f: &mut Frame, area: Rect, signing: &Signing, label: &str) {
         ["kind", "count", "refused", "avg ms", "max ms", "wait ms", "done s"]
             .map(|title| Cell::from(title).style(bold)),
     );
-    let kinds = SignPurpose::KINDS.iter().zip(&signing.kinds);
+    let kinds = SignKind::ALL.iter().zip(&signing.kinds);
     let rows: Vec<Row> = kinds
         .filter(|(_, stats)| stats.count > 0)
-        .map(|(name, stats)| sign_row(name, stats))
+        .map(|(kind, stats)| sign_row(kind.name(), stats))
         .chain((signing.prepares.count > 0).then(|| sign_row("bottom tree", &signing.prepares)))
         .collect();
     let widths = [
@@ -509,18 +518,18 @@ fn draw_calls(f: &mut Frame, area: Rect, calls: &[CallStats; BeaconCall::COUNT],
         ["beacon node call", "ok", "failed", "objects", "avg ms", "max ms"]
             .map(|title| Cell::from(title).style(bold)),
     );
-    let rows: Vec<Row> = BeaconCall::NAMES
+    let rows: Vec<Row> = BeaconCall::ALL
         .iter()
         .zip(calls)
         .filter(|(_, stats)| stats.calls() > 0)
-        .map(|(name, stats)| {
+        .map(|(call, stats)| {
             Row::new(vec![
-                Cell::from(name.to_string()),
+                Cell::from(call.name()),
                 Cell::from(stats.ok.to_string()),
-                if stats.failed == 0 {
+                if stats.failures() == 0 {
                     Cell::from("·").style(DIM)
                 } else {
-                    Cell::from(stats.failed.to_string()).style(BAD)
+                    Cell::from(stats.failures().to_string()).style(BAD)
                 },
                 Cell::from(stats.items.to_string()),
                 Cell::from(ms(stats.rtt_avg_us())),

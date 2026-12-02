@@ -13,6 +13,7 @@ use silver_common::{
     ssz_view::{AttestationDataView, PayloadAttestationDataView, XMSSPubkey},
     vc_spine::{
         NextProposals, ProposalDuty, SignAnswer, SignPurpose, SignRequest, SlotDuties, SlotReport,
+        Vote,
     },
     xmss::{SlotDuty, attestation_leaf},
 };
@@ -44,6 +45,7 @@ pub struct Duties {
     aggregations: Aggregations,
     payload_attestations: DataRound,
     proposer: Option<Proposer>,
+    slot_report: Option<SlotReport>,
 }
 
 impl Duties {
@@ -59,6 +61,7 @@ impl Duties {
             aggregations: Aggregations::new(),
             payload_attestations: DataRound::new("payload attestations"),
             proposer: config.proposals.map(Proposer::new),
+            slot_report: None,
         }
     }
 
@@ -129,6 +132,9 @@ impl Duties {
         requests: &mut BeaconRequests,
     ) {
         let slot = request.slot;
+        if let Some(report) = self.slot_report.as_mut().filter(|report| report.slot == slot) {
+            report.signed[request.purpose.kind() as usize].record(answer);
+        }
         let signature = match answer {
             SignAnswer::Signature(signature) => Some(signature),
             SignAnswer::VrfProof(_) | SignAnswer::Refused => None,
@@ -192,8 +198,17 @@ impl Duties {
         }
     }
 
-    /// What is known of `slot` as it starts: our keys and their duties.
-    pub fn slot_report(&self, slot: u64) -> SlotReport {
+    /// Ends the reported slot once `slot` is past it, and reports `slot`
+    /// from then. The ended slot's outcomes are read from the duties, so
+    /// this runs before the next slot starts.
+    pub fn end_slot(&mut self, slot: u64) -> Option<SlotReport> {
+        let ended = self.slot_report.take_if(|report| report.slot < slot);
+        self.slot_report.get_or_insert(SlotReport { slot, ..SlotReport::default() });
+        ended.map(|report| self.completed(report))
+    }
+
+    fn completed(&self, report: SlotReport) -> SlotReport {
+        let slot = report.slot;
         let attesters = self.schedule.attesters_at(slot);
         let aggregators = attesters.iter().filter(|duty| duty.aggregator_position.is_some());
         let mut proposers = 0;
@@ -205,32 +220,27 @@ impl Duties {
                 break;
             }
         }
+        let ptc = self.schedule.ptc_at(slot);
+        let vote_if =
+            |due: bool, round: &DataRound| if due { round.vote(slot) } else { Vote::default() };
         SlotReport {
-            slot,
             keys: self.validators.len() as u32,
             indices_known: self.validators.known() as u32,
             duties: SlotDuties {
                 attesters: attesters.len() as u32,
                 aggregators: aggregators.count() as u32,
-                ptc: self.schedule.ptc_at(slot).len() as u32,
+                ptc: ptc.len() as u32,
                 proposers,
             },
             next_proposals,
-            ..SlotReport::default()
-        }
-    }
-
-    /// How the duties of `report`'s slot ended, before the next slot starts.
-    pub fn record_outcomes(&self, report: &mut SlotReport) {
-        let slot = report.slot;
-        if report.duties.attesters > 0 {
-            report.attestation = self.attestations.vote(slot);
-        }
-        if report.duties.ptc > 0 {
-            report.payload_attestation = self.payload_attestations.vote(slot);
-        }
-        if let Some(proposer) = &self.proposer {
-            report.proposal = proposer.outcome(slot);
+            attestation: vote_if(!attesters.is_empty(), &self.attestations),
+            payload_attestation: vote_if(!ptc.is_empty(), &self.payload_attestations),
+            proposal: self
+                .proposer
+                .as_ref()
+                .map(|proposer| proposer.outcome(slot))
+                .unwrap_or_default(),
+            ..report
         }
     }
 
@@ -243,17 +253,14 @@ impl Duties {
         genesis_time: u64,
         requests: &mut BeaconRequests,
         signs: &mut SignRequests,
-    ) {
+    ) -> Option<SlotReport> {
         if self.clock.is_none() {
             self.clock = DutyClock::start(genesis_time, self.slot_duration_ms);
         }
-        let Some(clock) = &mut self.clock else { return };
-        let slot = match clock.tick() {
-            Some(Tick { slot, phase }) => {
-                self.on_phase(slot, phase, requests);
-                slot
-            }
-            None => clock.current_slot(),
+        let clock = self.clock.as_mut()?;
+        let (slot, ended) = match clock.tick() {
+            Some(Tick { slot, phase }) => (slot, self.on_phase(slot, phase, requests)),
+            None => (clock.current_slot(), None),
         };
 
         self.schedule.request_due(slot, &self.validators, requests);
@@ -269,11 +276,18 @@ impl Duties {
             proposer.send_preferences(slot, schedule, validators, domains, signs);
             proposer.propose(slot, schedule, requests);
         }
+        ended
     }
 
-    fn on_phase(&mut self, slot: u64, phase: DutyPhase, requests: &mut BeaconRequests) {
+    fn on_phase(
+        &mut self,
+        slot: u64,
+        phase: DutyPhase,
+        requests: &mut BeaconRequests,
+    ) -> Option<SlotReport> {
         match phase {
             DutyPhase::SlotStart => {
+                let ended = self.end_slot(slot);
                 let epoch = slot / SLOTS_PER_EPOCH;
                 self.validators.request_indices(epoch, requests);
                 self.schedule.roll(epoch);
@@ -283,11 +297,13 @@ impl Duties {
                     }
                     proposer.slot_started(slot);
                 }
+                return ended;
             }
             DutyPhase::AttestationDue => self.attestations.due(slot),
             DutyPhase::AggregateDue { position } => self.fetch_aggregates(slot, position, requests),
             DutyPhase::PayloadAttestationDue => self.payload_attestations.due(slot),
         }
+        None
     }
 
     /// A round due with no duties yet waits within its slot for them.
@@ -479,7 +495,7 @@ mod tests {
             PAYLOAD_ATTESTATION_DATA_SIZE, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
         },
         test_util::{SynthBid, SynthBlock, empty_signed_envelope_pq},
-        vc_spine::{KeyWork, ProposalOutcome, ProposalStage, VoteOutcome},
+        vc_spine::{KeyWork, ProposalOutcome, ProposalStage, SignKind, VoteOutcome},
     };
 
     use super::*;
@@ -648,6 +664,10 @@ mod tests {
             self.event(event);
         }
 
+        fn start(&mut self, slot: u64) -> Option<SlotReport> {
+            self.duties.on_phase(slot, DutyPhase::SlotStart, &mut self.requests)
+        }
+
         fn proposer(&mut self) -> &mut Proposer {
             self.duties.proposer.as_mut().unwrap()
         }
@@ -752,18 +772,31 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_report_names_its_duties_and_the_head_voted_for() {
+    fn the_next_slot_start_reports_how_the_slot_ended() {
         let mut harness = Harness::attesters();
-        let mut report = harness.duties.slot_report(SLOT);
-        assert_eq!((report.keys, report.duties.attesters, report.duties.aggregators), (2, 2, 1));
-        harness.duties.record_outcomes(&mut report);
-        assert_eq!(report.attestation.outcome, VoteOutcome::NotFetched);
+        assert!(harness.start(SLOT).is_none(), "no slot ended yet");
+        harness.sent();
+        let signing = harness.attest(data_json(SLOT, EPOCH));
+        harness.sign(&signing[0], 0xa1);
+        harness.refuse(&signing[1]);
 
-        harness.attest(data_json(SLOT, EPOCH));
-        harness.duties.record_outcomes(&mut report);
+        let report = harness.start(SLOT + 1).expect("SLOT ended");
+        assert_eq!(report.slot, SLOT);
+        assert_eq!((report.keys, report.duties.attesters, report.duties.aggregators), (2, 2, 1));
         assert_eq!(report.attestation.outcome, VoteOutcome::Voted);
         assert_eq!(report.attestation.block_root, [0x11; 32]);
         assert_eq!(report.payload_attestation.outcome, VoteOutcome::NoDuty, "no PTC duty");
+        let attestations = report.signed[SignKind::Attestation as usize];
+        assert_eq!((attestations.signed, attestations.refused), (1, 1));
+        assert!(harness.start(SLOT + 1).is_none(), "reported once");
+    }
+
+    #[test]
+    fn a_slot_unvoted_at_its_end_reports_its_round_unfetched() {
+        let mut harness = Harness::attesters();
+        harness.start(SLOT);
+        let report = harness.start(SLOT + 1).expect("SLOT ended");
+        assert_eq!(report.attestation.outcome, VoteOutcome::NotFetched);
     }
 
     #[test]
@@ -1039,7 +1072,7 @@ mod tests {
         harness.propose();
         assert!(harness.sent().is_empty(), "the slot's proposal ended");
         let outcome = harness.proposer().outcome(SLOT);
-        assert_eq!((outcome.stage, outcome.missed), (ProposalStage::Producing, true));
+        assert_eq!(outcome.stage, ProposalStage::Producing, "missed while producing");
         assert_eq!((outcome.validator_index, outcome.block_root), (7, [0; 32]));
     }
 
@@ -1090,8 +1123,7 @@ mod tests {
         assert_eq!(outcome.block_root, block_root);
 
         harness.accept(envelope_publish[0].0, BeaconRequest::PublishEnvelope { blobs: false });
-        let outcome = harness.proposer().outcome(SLOT);
-        assert_eq!((outcome.stage, outcome.missed), (ProposalStage::Published, false));
+        assert_eq!(harness.proposer().outcome(SLOT).stage, ProposalStage::Published);
         assert_eq!(harness.proposer().outcome(SLOT + 1), ProposalOutcome::default());
     }
 }

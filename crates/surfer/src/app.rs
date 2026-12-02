@@ -1,4 +1,4 @@
-use std::{collections::HashSet, path::Path};
+use std::collections::HashSet;
 
 use flux::timing::Nanos;
 use ratatui::widgets::TableState;
@@ -160,7 +160,8 @@ impl App {
         tcaches: Vec<CounterSet>,
         timings: Vec<TimingSet>,
         tilemetrics: Vec<TileMetricsSet>,
-        base_dir: &Path,
+        peers: Peers,
+        vc: Vc,
         events: EventsPane,
         attestations: AttestationsPane,
         flamegraph: Flamegraph,
@@ -175,7 +176,7 @@ impl App {
             timings_selection: 0,
             tilemetrics,
             tiles_selection: 0,
-            peers: Peers::open(base_dir),
+            peers,
             peers_selected: None,
             peers_display_order: Vec::new(),
             peers_sort_col: 11,
@@ -183,7 +184,7 @@ impl App {
             gossip_selected: None,
             gossip_display_order: Vec::new(),
             attestations,
-            vc: Vc::open(base_dir),
+            vc,
             vc_selected: None,
             vc_display_order: Vec::new(),
             events,

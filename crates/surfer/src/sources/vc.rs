@@ -9,7 +9,7 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
     VcSpine,
     vc_spine::{
-        BeaconCall, CallStats, DONE_BINS, ProposalStage, SignCount, SignPurpose, SignStats,
+        BeaconCall, CallStats, DONE_BINS, ProposalStage, SignCount, SignKind, SignStats,
         SigningReport, SlotDuties, SlotReport, VcStat, Vote, VoteOutcome,
     },
 };
@@ -19,10 +19,8 @@ const SLOT_HISTORY_LEN: usize = 64;
 /// Every signer tile's report of one slot, added up.
 #[derive(Clone, Copy, Default)]
 pub struct Signing {
-    pub signers: u32,
-    pub keys: u32,
     pub queued_max: u32,
-    pub kinds: [SignStats; SignPurpose::KINDS.len()],
+    pub kinds: [SignStats; SignKind::COUNT],
     pub prepares: SignStats,
     /// Signatures and proofs finished, by `DONE_BIN_MS` into their slot.
     pub done_bins: [u64; DONE_BINS],
@@ -30,8 +28,6 @@ pub struct Signing {
 
 impl Signing {
     fn add(&mut self, report: &SigningReport) {
-        self.signers += 1;
-        self.keys += report.keys;
         self.queued_max = self.queued_max.max(report.queued_max);
         self.kinds.iter_mut().zip(&report.kinds).for_each(|(kind, other)| kind.add(other));
         self.prepares.add(&report.prepares);
@@ -51,6 +47,9 @@ pub struct VcSlot {
     pub slot: u64,
     pub report: Option<SlotReport>,
     pub signing: Signing,
+    /// The signer tiles that reported the slot, and their keys.
+    pub signers: u32,
+    pub signer_keys: u32,
 }
 
 /// Everything reported since surfer attached.
@@ -84,7 +83,7 @@ pub struct Outcomes {
     pub payload_attestations: Tally,
     /// Our proposals that published.
     pub proposals: Tally,
-    pub signed: [SignCount; SignPurpose::KINDS.len()],
+    pub signed: [SignCount; SignKind::COUNT],
 }
 
 impl Outcomes {
@@ -92,9 +91,8 @@ impl Outcomes {
         let voted = |vote: &Vote| vote.outcome == VoteOutcome::Voted;
         self.attestations.add(report.duties.attesters > 0, voted(&report.attestation));
         self.payload_attestations.add(report.duties.ptc > 0, voted(&report.payload_attestation));
-        let proposal = &report.proposal;
-        let published = proposal.stage == ProposalStage::Published && !proposal.missed;
-        self.proposals.add(proposal.stage != ProposalStage::None, published);
+        let stage = report.proposal.stage;
+        self.proposals.add(stage != ProposalStage::None, stage == ProposalStage::Published);
         for (total, slot) in self.signed.iter_mut().zip(&report.signed) {
             total.signed += slot.signed;
             total.refused += slot.refused;
@@ -129,7 +127,10 @@ impl VcStatsTile {
             }
             VcStat::Signing(report) => {
                 self.totals.signing.add(&report);
-                self.slot_mut(report.slot).signing.add(&report);
+                let held = self.slot_mut(report.slot);
+                held.signing.add(&report);
+                held.signers += 1;
+                held.signer_keys += report.keys;
             }
         }
         if self.slots.len() > SLOT_HISTORY_LEN {
@@ -140,7 +141,14 @@ impl VcStatsTile {
     fn slot_mut(&mut self, slot: u64) -> &mut VcSlot {
         let at = self.slots.partition_point(|held| held.slot < slot);
         if self.slots.get(at).is_none_or(|held| held.slot != slot) {
-            self.slots.insert(at, VcSlot { slot, report: None, signing: Signing::default() });
+            let held = VcSlot {
+                slot,
+                report: None,
+                signing: Signing::default(),
+                signers: 0,
+                signer_keys: 0,
+            };
+            self.slots.insert(at, held);
         }
         &mut self.slots[at]
     }
@@ -199,7 +207,7 @@ mod tests {
     fn signing(slot: u64, signer: u32, count: u32) -> VcStat {
         let mut report =
             SigningReport { slot, signer, keys: 2, queued_max: signer, ..Default::default() };
-        report.kinds[0] =
+        report.kinds[SignKind::Attestation as usize] =
             SignStats { count, took_total_us: 18_000 * u64::from(count), ..Default::default() };
         VcStat::Signing(report)
     }
@@ -215,7 +223,7 @@ mod tests {
         let slots: Vec<_> = tile.slots.iter().map(|held| held.slot).collect();
         assert_eq!(slots, [5, 6]);
         let five = &tile.slots[0];
-        assert_eq!((five.signing.signers, five.signing.keys, five.signing.queued_max), (2, 4, 1));
+        assert_eq!((five.signers, five.signer_keys, five.signing.queued_max), (2, 4, 1));
         assert_eq!(five.signing.signatures().count, 3);
         assert_eq!(five.report.map(|report| report.keys), Some(4));
         assert!(tile.slots[1].report.is_none());

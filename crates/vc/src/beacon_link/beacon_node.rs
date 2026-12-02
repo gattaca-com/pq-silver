@@ -53,6 +53,10 @@ impl Calls {
         let rtt_us = took.as_micros_u64().min(u64::from(u32::MAX)) as u32;
         self.0[request.call() as usize].record(ok, request.items(), rtt_us);
     }
+
+    fn unsent(&mut self, request: BeaconRequest) {
+        self.0[request.call() as usize].record_unsent();
+    }
 }
 
 pub struct BeaconNode {
@@ -120,7 +124,7 @@ impl BeaconNode {
     ) {
         if !self.health.is_healthy() {
             silver_log::warn!(path, "beacon node unhealthy; request not sent");
-            self.calls.record(request, false, Duration::ZERO);
+            self.calls.unsent(request);
             return on_event(BeaconEvent::Failed { id, request });
         }
         let media = request.media_type();
@@ -142,7 +146,7 @@ impl BeaconNode {
             }
             None => {
                 silver_log::warn!(path, "beacon node request not sent");
-                self.calls.record(request, false, Duration::ZERO);
+                self.calls.unsent(request);
                 on_event(BeaconEvent::Failed { id, request });
             }
         }

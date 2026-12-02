@@ -62,10 +62,9 @@ impl SlotPage<'_> {
         }
         .map(|held| held.size);
         let mut table = Table::new(vec![
-            Column::left("leanVM job"),
-            Column::right("sent"),
-            Column::right("settled"),
-            Column::right("took"),
+            Column::left("proof"),
+            Column::right("start"),
+            Column::right("time"),
             Column::right("predicted"),
             Column::left("prover"),
             Column::right("proofs"),
@@ -102,7 +101,6 @@ impl SlotPage<'_> {
         vec![
             format!("#{}", job.id),
             self.secs(job.sent),
-            job.settled.map_or("—".into(), |at| self.secs(at)),
             job.settled.map_or("—".into(), |at| ms(at.saturating_sub(job.sent))),
             ms(job.predicted),
             if job.idle { "idle" } else { "warm" }.into(),
@@ -117,11 +115,11 @@ impl SlotPage<'_> {
         let served = size.map_or("served".into(), |size| {
             format!("served, {} of the committee", share(read.claims, size))
         });
-        let mut row = vec![String::new(); 10];
+        let mut row = vec![String::new(); 9];
         row[0] = "▼ read".into();
         row[1] = self.secs(read.at);
-        row[8] = read.claims.to_string();
-        row[9] = served;
+        row[7] = read.claims.to_string();
+        row[8] = served;
         row
     }
 }

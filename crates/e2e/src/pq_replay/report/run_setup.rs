@@ -52,13 +52,14 @@ impl RunSetup {
         let cores = &self.leanvm_cores;
         format!(
             "leanVM   {version}, tier {} ({chosen}): {}\n\
-             cores    leanVM {cores:?} ({}), beacon state {}, replay {}\n\
+             cores    leanVM {} on {}, beacon tile on CPU {}, replay tile on CPU {}\n\
              proofs   log_inv_rate {}, fixed\n\
              cpu      {}, load {} at start\n\
              policy   {}\n",
             self.tier,
             instruction_sets(&self.tier),
-            cores.len(),
+            count(cores.len(), "core"),
+            cpus(cores),
             self.node_core,
             self.mock_core,
             self.log_inv_rate,
@@ -66,6 +67,23 @@ impl RunSetup {
             self.load,
             self.policy,
         )
+    }
+}
+
+fn count(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {noun}") } else { format!("{n} {noun}s") }
+}
+
+/// `CPU 1`, `CPUs 1-7`, or `CPUs 1, 3`.
+fn cpus(list: &[usize]) -> String {
+    match list {
+        [] => "no CPU".into(),
+        [one] => format!("CPU {one}"),
+        [first, .., last] if last - first + 1 == list.len() => format!("CPUs {first}-{last}"),
+        _ => {
+            let names: Vec<_> = list.iter().map(usize::to_string).collect();
+            format!("CPUs {}", names.join(", "))
+        }
     }
 }
 

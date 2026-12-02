@@ -58,6 +58,8 @@ pub(super) struct RunningProof {
     pub id: Option<ProofId>,
     groups: ProvedGroups,
     failures: u8,
+    /// Merges that replaced the proof. A taken aggregate is not one.
+    merges: u32,
 }
 
 impl RunningProof {
@@ -134,6 +136,7 @@ impl RunningProof {
                 });
                 self.id = Some(proofs.replace_response(self.id, running, response));
                 self.failures = 0;
+                self.merges += 1;
                 Ok(())
             }
             Err(reason) => {
@@ -161,6 +164,10 @@ impl RunningProof {
     ) -> Option<(Vec<Vec<u8>>, &'a [u8])> {
         let id = self.id?;
         Some((on_chain_attestations(self.groups()), proofs.proof(id)))
+    }
+
+    pub(super) fn merges(&self) -> u32 {
+        self.merges
     }
 
     pub(super) fn is_stopped(&self) -> bool {

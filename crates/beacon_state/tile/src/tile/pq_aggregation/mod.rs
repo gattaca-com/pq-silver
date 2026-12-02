@@ -12,10 +12,12 @@ mod claims;
 mod cost_model;
 mod deadline_tracker;
 mod merge_planner;
+mod pq_storage;
 mod proof_sources;
 mod proof_store;
 mod proof_targets;
 mod proved;
+mod prover_client;
 mod running_proof;
 mod segments;
 mod slot_aggregates;
@@ -26,4 +28,4 @@ pub(super) mod test_util;
 
 pub use aggregator::PqAggregator;
 pub use claims::{Claim, VerifiedVote, claim};
-pub use merge_planner::MergeStart;
+pub use merge_planner::{Growth, MergePolicy, MergeStart, Percent};

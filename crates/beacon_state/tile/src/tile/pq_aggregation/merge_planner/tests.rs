@@ -1496,3 +1496,126 @@ fn top_ups_start_the_first_merge_earlier() {
     };
     assert!(held_until(2) < held_until(0));
 }
+
+#[test]
+fn a_mark_runs_one_pass() {
+    let mut planner = Planner::default();
+    assert!(!planner.take_due(Nanos(0)), "quiet");
+    planner.mark();
+    planner.mark();
+    assert!(planner.take_due(Nanos(0)));
+    assert!(!planner.take_due(Nanos(0)), "the pass cleared the mark");
+}
+
+#[test]
+fn the_default_growth_cap_is_twice_the_longest_round_trip() {
+    let growth = MergePolicy::default().growth;
+    let longest = Some(Nanos::from_millis(1_500));
+    assert_eq!(growth.cap(0, longest), Nanos::from_millis(3_000));
+    assert_eq!(growth.cap(5, longest), Nanos::from_millis(3_000));
+    assert_eq!(growth.cap(0, None), Nanos(0), "a cold window takes one input");
+}
+
+#[test]
+fn a_late_start_lifts_the_growth_cap_of_the_first_merge_only() {
+    let growth = MergePolicy::from(PROVE_ONCE).growth;
+    let longest = Some(Nanos::from_millis(1_500));
+    assert_eq!(growth.cap(0, None), Nanos(u64::MAX));
+    assert_eq!(growth.cap(1, longest), Nanos::from_millis(3_000));
+}
+
+mod budget {
+    use super::{
+        super::{
+            super::{
+                cost_model::CostModel,
+                test_util::{group, running_of, signature_batch},
+            },
+            budget::{Budget, Outcome},
+            live_targets::Window,
+        },
+        *,
+    };
+
+    const NOW: Nanos = Nanos::from_secs(100);
+
+    fn window(has_proof: bool, horizon: Nanos) -> Window {
+        let key = TargetKey::AggregateProof(key(0));
+        let merges = u32::from(has_proof);
+        Window { key, deadline: NOW + Nanos::from_millis(10), horizon, has_proof, merges }
+    }
+
+    #[test]
+    fn only_a_bare_target_sends_one_input_past_its_horizon() {
+        let model = CostModel::default();
+        let horizon = NOW + Nanos::from_millis(10);
+        let budget = |has_proof| {
+            Budget::new(window(has_proof, horizon), true, NOW, &model, MergePolicy::default())
+        };
+        assert!(!budget(false).refuses(&signature_batch(1), 1));
+        assert!(budget(false).refuses(&signature_batch(2), 2));
+        assert!(budget(true).refuses(&signature_batch(1), 1));
+    }
+
+    #[test]
+    fn an_empty_merge_retries_at_an_earlier_horizon() {
+        let model = CostModel::default();
+        let retry = |horizon| {
+            let budget = Budget::new(window(true, horizon), true, NOW, &model, Default::default());
+            let Outcome::Skip { retry } = budget.outcome(&Merge::default()) else {
+                panic!("an empty merge is skipped")
+            };
+            retry
+        };
+        let earlier = NOW + Nanos::from_millis(5);
+        assert_eq!(retry(earlier), Some(earlier));
+        assert_eq!(retry(NOW + Nanos::from_millis(10)), None, "the horizon is the deadline");
+    }
+
+    #[test]
+    fn a_fit_margin_refuses_a_merge_that_ends_exactly_at_the_horizon() {
+        let model = CostModel::default();
+        let shape = signature_batch(1);
+        let horizon = NOW + model.planned(&shape);
+        let budget = |fit| {
+            let policy = MergePolicy { fit: Percent(fit), ..MergePolicy::default() };
+            Budget::new(window(true, horizon), true, NOW, &model, policy)
+        };
+        assert!(!budget(100).refuses(&shape, 1));
+        assert!(budget(125).refuses(&shape, 1));
+    }
+
+    #[test]
+    fn only_a_merge_counts_towards_the_growth_schedule() {
+        let (running, _) = running_of(&[group(SLOT, 0, &[0, 1])], b"proof");
+        assert_eq!(running.merges(), 1);
+    }
+
+    #[test]
+    fn a_fixed_start_holds_the_first_merge_until_then() {
+        let before_deadline = Nanos::from_secs(3);
+        let mut lane = cold_lane(MergeStart::At { before_deadline });
+        assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+        let wake = lane.wake.unwrap();
+        let start = deadline() - before_deadline;
+        assert!(wake <= start && wake + WAKE_SLACK >= start, "{wake:?} vs {start:?}");
+        assert_eq!(lane.send_when_due().shape.signatures, 50, "one merge takes every vote");
+    }
+
+    #[test]
+    fn a_policy_parses_from_a_preset_and_overrides() {
+        let parse = |text: &str| text.parse::<MergePolicy>().unwrap();
+        assert_eq!(parse("greedy"), MergePolicy::default());
+        assert_eq!(parse("first-vote"), MergePolicy::default());
+        assert_eq!(parse("latest:0"), MergePolicy::from(PROVE_ONCE));
+        let before_deadline = Nanos::from_millis(3_200);
+        assert_eq!(parse("at:3200"), MergePolicy::from(MergeStart::At { before_deadline }));
+        let custom = parse("greedy,start=latest:1,growth=100x3/200,fit=125");
+        assert_eq!(custom.start, MergeStart::Latest { top_ups: 1 });
+        let early = Some(Percent(100));
+        assert_eq!(custom.growth, Growth { early, early_merges: 3, then: Some(Percent(200)) });
+        assert_eq!(custom.fit, Percent(125));
+        assert_eq!(parse("greedy,growth=none").growth.then, None);
+        assert!("greedy,speed=2".parse::<MergePolicy>().is_err());
+    }
+}

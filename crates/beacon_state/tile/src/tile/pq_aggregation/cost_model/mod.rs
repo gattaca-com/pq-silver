@@ -33,8 +33,6 @@ impl MergeShape {
 struct Sample {
     features: [f64; TERMS],
     seconds: f64,
-    /// The round trip over the prediction made before the request went out.
-    ratio: f64,
 }
 
 /// Fits up to `WINDOW` proof-producing requests with measurable round trips.
@@ -50,7 +48,10 @@ pub(super) struct CostModel {
     coefficients: [f64; TERMS],
     /// The median round trip over what the defaults predict.
     scale: f64,
-    /// The largest round trip over its prediction in the window, at least 1.
+    /// The largest round trip over the current fit's prediction in the
+    /// window, or the newest over its prediction at send time, at least 1.
+    /// Older send-time ratios judge models already refitted: one cold-start
+    /// misprediction would inflate every plan for a whole window.
     margin: f64,
     /// A floor under `margin`, from a request seen past its plan. It holds
     /// until the next sample, so it outlives a slow request that ends
@@ -120,13 +121,12 @@ impl CostModel {
         if self.window.len() == WINDOW {
             self.window.pop_front();
         }
-        let ratio = seconds / predicted.as_secs();
-        self.window.push_back(Sample { features: shape.features(), seconds, ratio });
+        self.window.push_back(Sample { features: shape.features(), seconds });
         self.overdue = 1.0;
-        self.refit();
+        self.refit(seconds / predicted.as_secs());
     }
 
-    fn refit(&mut self) {
+    fn refit(&mut self, newest_ratio: f64) {
         let mut ratios: Vec<f64> = (self.window.iter())
             .map(|sample| sample.seconds / dot(&self.defaults, &sample.features))
             .collect();
@@ -137,10 +137,10 @@ impl CostModel {
         if fitted.iter().all(|seconds| seconds.is_finite()) {
             self.coefficients = fitted;
         }
-        self.margin = (self.window.iter())
-            .map(|sample| sample.ratio)
-            .filter(|ratio| ratio.is_finite())
-            .fold(1.0, f64::max);
+        let residuals = (self.window.iter())
+            .map(|sample| sample.seconds / dot(&self.coefficients, &sample.features));
+        self.margin =
+            (residuals.chain([newest_ratio])).filter(|ratio| ratio.is_finite()).fold(1.0, f64::max);
     }
 
     /// Solves with every coefficient free, then fixes the most negative one

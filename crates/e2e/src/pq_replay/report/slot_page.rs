@@ -61,17 +61,6 @@ impl SlotPage<'_> {
             PqTarget::Block { .. } => None,
         }
         .map(|held| held.size);
-        let title = match (target.target, &target.duty) {
-            (PqTarget::Aggregate { committee, data, .. }, Some(duty)) => format!(
-                "committee {committee} proof (data {data}), aggregator p{} due {:.3}s",
-                duty.position,
-                duty.due.as_millis() / 1_000.0
-            ),
-            (PqTarget::Aggregate { committee, data, .. }, None) => {
-                format!("committee {committee} proof (data {data})")
-            }
-            (PqTarget::Block { slot }, _) => format!("proposal {slot} proof"),
-        };
         let mut table = Table::new(vec![
             Column::left("leanVM job"),
             Column::right("sent"),
@@ -92,7 +81,7 @@ impl SlotPage<'_> {
             table.row(self.job_row(job, &target.reads));
         }
         reads.for_each(|read| table.row(self.read_row(read, size)));
-        let _ = write!(out, "\n{title}\n{}", table.render());
+        let _ = write!(out, "\n{}", table.render());
     }
 
     fn job_row(&self, job: &Job, reads: &[Read]) -> Vec<String> {

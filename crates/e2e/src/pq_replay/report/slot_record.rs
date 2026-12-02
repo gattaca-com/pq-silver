@@ -22,15 +22,8 @@ pub struct Committee {
 
 pub struct Target {
     pub target: PqTarget,
-    pub duty: Option<Duty>,
     pub jobs: Vec<Job>,
     pub reads: Vec<Read>,
-}
-
-/// `due` is into the slot.
-pub struct Duty {
-    pub position: u8,
-    pub due: Nanos,
 }
 
 #[derive(Clone, Copy)]
@@ -65,7 +58,7 @@ impl SlotRecord {
             Some(index) => index,
             None => {
                 let reads = Vec::new();
-                self.targets.push(Target { target, duty: None, jobs: Vec::new(), reads });
+                self.targets.push(Target { target, jobs: Vec::new(), reads });
                 self.targets.len() - 1
             }
         };

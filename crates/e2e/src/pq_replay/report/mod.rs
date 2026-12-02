@@ -10,7 +10,7 @@ use silver_common::{Nanos, PqEvent, PqMergeVotes, PqTarget, SilverSpine};
 
 use self::{
     slot_page::SlotPage,
-    slot_record::{Duty, Job, Read, SlotRecord, Target},
+    slot_record::{Job, Read, SlotRecord, Target},
 };
 
 mod slot_axis;
@@ -80,9 +80,8 @@ impl Report {
             PqEvent::Vote { slot, committee, committee_len, .. } => {
                 self.slots.entry(slot).or_default().on_vote(committee, committee_len, at);
             }
-            PqEvent::AggregateDuty { slot, committee, data, position, due } => {
-                self.target(PqTarget::Aggregate { slot, committee, data }).duty =
-                    Some(Duty { position, due });
+            PqEvent::AggregateDuty { slot, committee, data, .. } => {
+                self.target(PqTarget::Aggregate { slot, committee, data });
             }
             PqEvent::BlockDuty { block_slot } => {
                 self.target(PqTarget::Block { slot: block_slot });

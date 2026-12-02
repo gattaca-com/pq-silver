@@ -73,7 +73,7 @@ impl ShufflingEntry {
         stf::EpochShuffling::new(
             &self.shuffled_indices,
             self.required_validator_count,
-            self.id.map_or(0, |id| id.max_committees_per_slot as usize),
+            self.id.map(|id| id.committee_count).unwrap_or_default(),
         )
         .with_committee_aggs(aggs)
     }
@@ -116,7 +116,7 @@ impl ShufflingEntry {
         let shuffling = stf::EpochShuffling::new(
             &self.shuffled_indices,
             self.required_validator_count,
-            self.id.map_or(0, |id| id.max_committees_per_slot as usize),
+            self.id.map(|id| id.committee_count).unwrap_or_default(),
         );
         for slot_in_epoch in 0..SLOTS_PER_EPOCH {
             for ci in 0..shuffling.committees_per_slot {

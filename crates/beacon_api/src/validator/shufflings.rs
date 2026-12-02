@@ -1,6 +1,4 @@
-use silver_beacon_state_data::{
-    Epoch, ShufflingId, Slot, StateReadView, committee_range, committees_per_slot,
-};
+use silver_beacon_state_data::{Epoch, ShufflingId, Slot, StateReadView, committee_range};
 
 /// The epoch shufflings Beacon State posts for its head: the current and next
 /// epoch, and the previous one while it is still held.
@@ -80,8 +78,7 @@ impl Shuffling {
     }
 
     pub(crate) fn committees_per_slot(&self) -> usize {
-        let max = self.id.map_or(0, |id| id.max_committees_per_slot as usize);
-        committees_per_slot(self.order.len(), max)
+        self.id.map(|id| id.committee_count).unwrap_or_default().per_slot(self.order.len())
     }
 
     pub(crate) fn position(&self, validator_index: u64) -> Option<u32> {
@@ -99,7 +96,7 @@ impl Shuffling {
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::SLOTS_PER_EPOCH;
+    use silver_beacon_state_data::{CommitteeCount, SLOTS_PER_EPOCH};
     use silver_common::ssz_view::MAX_COMMITTEES_PER_SLOT;
 
     use super::*;
@@ -111,7 +108,7 @@ mod tests {
             epoch,
             dependent_root: [0; 32],
             is_pq: false,
-            max_committees_per_slot: MAX_COMMITTEES_PER_SLOT as u64,
+            committee_count: CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64),
         }
     }
 

@@ -1,6 +1,6 @@
 use silver_beacon_state_data::{
     AGGREGATORS_PER_COMMITTEE, BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork,
-    HashFormat, ValidatorsGroup,
+    HashFormat, ValidatorsGroup, X_COMMITTEE_COUNT_STAGE_EPOCHS,
     pq::PQ_FORK_VERSION,
     xmss::{
         LeafOffset, SignatureCheck, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
@@ -52,6 +52,15 @@ fn pq_tile(
     slot: Slot,
     wall_slot: Slot,
 ) -> (BeaconStateTile, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+    pq_tile_rotating(pubkey, slot, wall_slot, &[])
+}
+
+fn pq_tile_rotating(
+    pubkey: &XMSSPubkey,
+    slot: Slot,
+    wall_slot: Slot,
+    committee_counts: &[u64],
+) -> (BeaconStateTile, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
     let (mut tile, gossip, _rpc, spine, adapter) =
         tile_with_producers_on(wall_slot, BeaconState::empty_test(0), pq_spec());
     let checkpoint = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
@@ -71,6 +80,10 @@ fn pq_tile(
         FinalizedValidators::try_new_xmss(&xmss_validator(pubkey).repeat(VALIDATORS)).unwrap(),
         HashFormat::Progressive,
     );
+    if !committee_counts.is_empty() {
+        state.immutable.pq_fork_epoch = 0;
+        state.immutable.x_committee_counts = committee_counts.into();
+    }
     arm_tile_state(&mut tile, state, &seeds, slot);
     (tile, gossip, spine, adapter)
 }
@@ -98,6 +111,49 @@ fn gossip_verdicts(adapter: &mut SpineAdapter<SilverSpine>) -> (usize, usize) {
         _ => {}
     });
     verdicts
+}
+
+/// One state serves three epochs, each split by its own rotation stage: in
+/// its shuffling, and in the aggregation committee window as the epoch
+/// transitions fill it.
+#[test]
+fn committees_follow_the_rotation_stage_of_their_own_epoch() {
+    const COUNTS: [u64; 2] = [4, 2];
+    let last_of_first_stage = X_COMMITTEE_COUNT_STAGE_EPOCHS - 1;
+    let start = (last_of_first_stage - 1) * SLOTS_PER_EPOCH - 1;
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, ..) = pq_tile_rotating(&key.public_key(), start, start, &COUNTS);
+
+    let spec = pq_spec();
+    let state_slot = last_of_first_stage * SLOTS_PER_EPOCH;
+    let advanced = BeaconStateTile::process_slots_advance(
+        &mut tile.state,
+        &spec,
+        &mut tile.stf_scratch,
+        tile.last_applied,
+        state_slot,
+    );
+    let view = tile.state.read_view(advanced);
+    let window = view.epoch.aggregation_committee_window();
+
+    let mut indices = Vec::new();
+    for (epoch, per_slot) in
+        [(last_of_first_stage - 1, 4), (last_of_first_stage, 4), (last_of_first_stage + 1, 2)]
+    {
+        let shuffling = stf::EpochShuffling::from_state(&view, epoch, &mut indices);
+        assert_eq!(shuffling.committees_per_slot, per_slot, "epoch {epoch}");
+        let slot = epoch * SLOTS_PER_EPOCH;
+        let members: usize =
+            (0..per_slot).map(|index| shuffling.committee(slot, index).len()).sum();
+        assert_eq!(members, VALIDATORS / SLOTS_PER_EPOCH as usize, "epoch {epoch}");
+
+        // The start state had no window, so the epoch before the state's is empty.
+        if epoch >= last_of_first_stage {
+            let filled = (0..)
+                .take_while(|&index| window.committee(last_of_first_stage, slot, index).is_some());
+            assert_eq!(filled.count(), per_slot, "window of epoch {epoch}");
+        }
+    }
 }
 
 #[test]

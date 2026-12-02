@@ -7007,6 +7007,7 @@ dependencies = [
  "blst",
  "buffa",
  "c-kzg",
+ "experimental_dispatch",
  "flux",
  "futures",
  "hdrhistogram",

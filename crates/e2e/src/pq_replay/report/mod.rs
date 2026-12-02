@@ -8,11 +8,13 @@ use flux::{spine::SpineAdapter, timing::InternalMessage};
 use silver_beacon_state_data::Slot;
 use silver_common::{Nanos, PqEvent, PqMergeVotes, PqTarget, SilverSpine};
 
+pub use self::run_setup::RunSetup;
 use self::{
     slot_page::SlotPage,
     slot_record::{Job, Read, SlotRecord, Target},
 };
 
+mod run_setup;
 mod slot_axis;
 mod slot_page;
 mod slot_record;

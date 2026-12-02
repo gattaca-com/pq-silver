@@ -165,6 +165,8 @@ itoa = "1"
 # compiles for the target's CPU features: `scripts/build-prod.sh` builds it
 # once per CPU tier, or the x86-64 baseline proves about 3x slower.
 lean_vm = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.19.2", features = ["experimental_prover"] }
+# Only for the tier leanVM dispatched to, which `lean_vm` does not re-export.
+experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.19.2" }
 libc = "0.2"
 linkme = "0.3.36"
 milhouse = { version = "0.9", default-features = false }

@@ -9,7 +9,7 @@
 //!           [--positions 3] [--reads 7200,9000]
 //!           [--merge-start first-vote|latest:N] [--leanvm-cores 7]
 //!           [--node-core 0] [--mock-core 8]
-//!           [--base-dir DIR] [--out pq_replay.log]
+//!           [--leanvm-version TAG@REV] [--base-dir DIR] [--out pq_replay.log]
 //! ```
 //!
 //! Build the fixture with `pq_fixtures synth`; it sets the committee size.
@@ -39,9 +39,9 @@ use silver_common::{
 use silver_config::{EngineConfig, SyncingConfig};
 use silver_e2e::pq_replay::{
     ApiRead, ApiStandIn, ArrivalCurve, DueVote, GossipWriter, MockedPqTile, PqFixture, Report,
-    SlotStarts, VoteBuilder,
+    RunSetup, SlotStarts, VoteBuilder,
 };
-use silver_leanvm::LeanVmTile;
+use silver_leanvm::{LOG_INV_RATE, LeanVmTile};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -159,6 +159,14 @@ fn run() -> Result<String, String> {
     let mut leanvm_cores = silver_leanvm::physical_cores(node_core + 1);
     leanvm_cores.retain(|&core| core != mock_core);
     leanvm_cores.truncate(leanvm_count);
+    let setup = RunSetup::new(
+        args.flags.get("leanvm-version").cloned(),
+        leanvm_cores.clone(),
+        node_core,
+        mock_core,
+        LOG_INV_RATE,
+        &merge_start,
+    );
     let leanvm_config = TileConfig::new(leanvm_cores[0], Some(ThreadNiceness::Highest));
     let mut leanvm_tile = LeanVmTile::new(leanvm_cores.clone(), tcaches, leanvm);
     let warm_up_start = Instant::now();
@@ -227,8 +235,7 @@ fn run() -> Result<String, String> {
     );
     eprintln!(
         "pq_replay: leanVM warmed up in {warm_up_took:.1?}, genesis {genesis}, slots {slots:?}, \
-         positions {positions:?}, reads {reads_ms:?} ms, {merge_start:?}, beacon state on \
-         {node_core}, leanVM on {leanvm_cores:?}, replay on {mock_core}, log {}",
+         positions {positions:?}, reads {reads_ms:?} ms, log {}",
         out.display()
     );
 
@@ -252,5 +259,6 @@ fn run() -> Result<String, String> {
         attach_tile(mocked, scoped, TileConfig::background(Some(mock_core), None));
         run_leanvm();
     });
-    result.recv().map_err(|_| "the replay ended without a report".to_owned())?
+    let summary = result.recv().map_err(|_| "the replay ended without a report".to_owned())??;
+    Ok(setup.render() + &summary)
 }

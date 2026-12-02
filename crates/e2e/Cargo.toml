@@ -47,13 +47,18 @@ libp2p = { version = "0.56", default-features = false, features = [
 ], optional = true }
 async-trait = { version = "0.1", optional = true }
 tokio = { version = "1", features = ["rt", "time", "macros"], optional = true }
+experimental_dispatch = { workspace = true, optional = true }
 
 [features]
 default = []
 lh-client = ["dep:futures", "dep:libp2p", "dep:tokio", "dep:async-trait"]
 alloc-profile = ["silver_common/alloc-profile"]
 # `pq_replay` as the node runs: SIMD XMSS verify and parked tiles.
-pq-replay = ["silver_beacon_state/crypto_simd", "silver_common/thread_park"]
+pq-replay = [
+    "silver_beacon_state/crypto_simd",
+    "silver_common/thread_park",
+    "dep:experimental_dispatch",
+]
 # leanVM's prover per CPU tier; build as `scripts/build-prod.sh` does.
 leanvm_cpu_tiers = ["silver_leanvm/cpu_tiers"]
 # Adds a hardware-counter column (LLC-miss/call, IPC) to the perf call tree

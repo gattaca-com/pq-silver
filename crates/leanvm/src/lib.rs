@@ -36,7 +36,7 @@ use silver_common::{
 /// keeps one in flight, so a full queue means it lost track; past it each
 /// request is answered with `NoAnswer`.
 const MAX_QUEUED_AGGREGATES: usize = 16;
-const LOG_INV_RATE: usize = 2;
+pub const LOG_INV_RATE: usize = 2;
 
 const _: () = {
     assert!(

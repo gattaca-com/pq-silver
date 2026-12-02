@@ -15,7 +15,7 @@ pub use api_stand_in::{ApiRead, ApiStandIn};
 pub use arrivals::ArrivalCurve;
 pub use fixture::PqFixture;
 pub use gossip_writer::GossipWriter;
-pub use report::{Report, SlotStarts};
+pub use report::{Report, RunSetup, SlotStarts};
 pub use synth::SynthPlan;
 pub use tile::{DueVote, MockedPqTile};
 pub use vote_builder::VoteBuilder;

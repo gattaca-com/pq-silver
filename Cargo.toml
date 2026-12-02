@@ -121,7 +121,7 @@ flux-sse = { git = "https://github.com/gattaca-com/flux", rev = "539bf86d97f5d56
 flux-network = { git = "https://github.com/gattaca-com/flux", rev = "539bf86d97f5d56ff5b7f58cfea6c1bbafbe6714"}
 flux-utils = { git = "https://github.com/gattaca-com/flux", rev = "539bf86d97f5d56ff5b7f58cfea6c1bbafbe6714", features = ["bytes"]}
 flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "539bf86d97f5d56ff5b7f58cfea6c1bbafbe6714"}
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", rev = "351f7ae421529ce164ed747eee1f78bdeaec3e80" }
+lean_xmss = { git = "https://github.com/gattaca-com/leanVM", tag = "bindings-v0.19.2-gattaca.1" }
 type-hash = { git = "https://github.com/gattaca-com/flux", rev = "539bf86d97f5d56ff5b7f58cfea6c1bbafbe6714"}
 type-hash-derive = { git = "https://github.com/gattaca-com/flux", rev = "539bf86d97f5d56ff5b7f58cfea6c1bbafbe6714"}
 
@@ -192,7 +192,7 @@ serde_json = "1.0.135"
 serde_yml = "0.0.12"
 # `scripts/build-prod.sh` builds the prover for each CPU tier. By default,
 # the prover selects the fastest tier the host supports.
-shimvm = { git = "https://github.com/gattaca-com/shimvm", rev = "002ce163803363301108e12f3d10da2ebb4afe61" }
+shimvm = { git = "https://github.com/gattaca-com/shimvm", tag = "v0.1.0" }
 simd-json = "0.17.0"
 toml = "0.8"
 webpki-roots = "1"

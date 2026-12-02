@@ -8,11 +8,11 @@ fn builder(seed: u8) -> BuilderPreregistration {
     keyed(u32::from(seed), u64::from(seed))
 }
 
-fn keyed(key: u32, expiry_slot: u64) -> BuilderPreregistration {
+fn keyed(key: u32, expiry_epoch: u64) -> BuilderPreregistration {
     let mut pubkey = [0; 32];
     pubkey[..4].copy_from_slice(&key.to_le_bytes());
     pubkey[31] = 1;
-    BuilderPreregistration { pubkey, withdrawal_credentials: pubkey, expiry_slot }
+    BuilderPreregistration { pubkey, withdrawal_credentials: pubkey, expiry_epoch }
 }
 
 fn base_of(records: &[BuilderPreregistration]) -> Preregistrations {
@@ -46,7 +46,7 @@ fn roll(
 }
 
 fn consume(w: &mut ListWriter<'_, '_, BuilderPreregistration>, record: BuilderPreregistration) {
-    assert!(w.admit_deposit(&record.pubkey, 0, |binding| *binding == record));
+    assert!(w.admit_deposit(&record.pubkey, |binding| *binding == record));
 }
 
 #[test]
@@ -54,22 +54,25 @@ fn writes_do_not_leak_into_the_parent_or_the_base() {
     let mut g = PreregistrationsGroup::new(base());
     let parent = g.roll_fresh().commit();
     let appended = roll(&mut g, parent, |w| w.push(builder(2)));
-    let renewed = BuilderPreregistration { expiry_slot: 9, ..builder(1) };
-    let overwritten = roll(&mut g, appended, |w| w.admit(renewed, 1));
-    let removed = roll(&mut g, overwritten, |w| consume(w, builder(2)));
+    let renewed = BuilderPreregistration { expiry_epoch: 9, ..builder(1) };
+    let readmitted = roll(&mut g, appended, |w| {
+        consume(w, builder(1));
+        w.admit(renewed);
+    });
+    let removed = roll(&mut g, readmitted, |w| consume(w, builder(2)));
 
     assert_eq!(builders(&g, parent), [builder(1)]);
     assert_eq!(builders(&g, appended), [builder(1), builder(2)]);
-    assert_eq!(builders(&g, overwritten), [renewed, builder(2)]);
+    assert_eq!(builders(&g, readmitted), [builder(2), renewed]);
     assert_eq!(builders(&g, removed), [renewed]);
     assert_eq!(g.finalized().builders.as_slice(), [builder(1)]);
-    for id in [parent, appended, overwritten, removed] {
+    for id in [parent, appended, readmitted, removed] {
         assert_root_is_fresh(g.view(id).builders);
     }
 }
 
 /// Survivors rebase whatever they did to the winner's records: kept,
-/// overwritten, removed, or followed by their own.
+/// readmitted, removed, or followed by their own.
 #[test]
 fn finalize_promotes_the_winner_and_rebases_survivors() {
     let mut g = PreregistrationsGroup::new(base_of(&[builder(1), builder(2), builder(3)]));
@@ -80,10 +83,11 @@ fn finalize_promotes_the_winner_and_rebases_survivors() {
         w.push(builder(5));
     });
     let appender = roll(&mut g, winner, |w| w.push(builder(6)));
-    let renewed = BuilderPreregistration { expiry_slot: 90, ..builder(5) };
+    let renewed = BuilderPreregistration { expiry_epoch: 90, ..builder(5) };
     let editor = roll(&mut g, winner, |w| {
         consume(w, builder(4));
-        w.admit(renewed, 5);
+        consume(w, builder(5));
+        w.admit(renewed);
         consume(w, builder(1));
         w.push(builder(7));
     });
@@ -113,34 +117,23 @@ fn decode_rejects_a_partial_record() {
     assert!(Preregistrations::from_ssz(&[], &ssz).is_err());
 }
 
-/// A binding holds until the parent payload's slot reaches its expiry.
 #[test]
-fn bindings_expire_at_their_expiry_slot() {
-    assert!(builder(5).is_active(4));
-    assert!(!builder(5).is_active(5));
-}
-
-/// `builder(1)` expires at slot 1. At parent slot 0 it binds its key, so a new
-/// request for the key is a no-op; at slot 1 the request replaces it in place.
-#[test]
-fn admission_replaces_only_an_expired_binding() {
+fn admission_skips_a_bound_key() {
     let mut g = PreregistrationsGroup::new(base());
     let parent = g.roll_fresh().commit();
-    let renewed = BuilderPreregistration { expiry_slot: 9, ..builder(1) };
+    let renewed = BuilderPreregistration { expiry_epoch: 9, ..builder(1) };
 
-    let while_active = roll(&mut g, parent, |w| w.admit(renewed, 0));
-    let after_expiry = roll(&mut g, while_active, |w| {
-        w.admit(renewed, 1);
-        w.admit(builder(2), 1);
+    let admitted = roll(&mut g, parent, |w| {
+        w.admit(renewed);
+        w.admit(builder(2));
     });
 
-    assert_eq!(builders(&g, while_active), [builder(1)]);
-    assert_eq!(builders(&g, after_expiry), [renewed, builder(2)]);
-    assert_root_is_fresh(g.view(after_expiry).builders);
+    assert_eq!(builders(&g, admitted), [builder(1), builder(2)]);
+    assert_root_is_fresh(g.view(admitted).builders);
 }
 
 #[test]
-fn matching_deposit_consumes_an_active_binding() {
+fn matching_deposit_consumes_a_binding() {
     let mut g = PreregistrationsGroup::new(base());
     let parent = g.roll_fresh().commit();
     let with_two = roll(&mut g, parent, |w| w.push(builder(2)));
@@ -150,13 +143,13 @@ fn matching_deposit_consumes_an_active_binding() {
 
     let mut outcomes = Vec::new();
     let consumed = roll(&mut g, with_two, |w| {
-        outcomes.push(w.admit_deposit(&builder(1).pubkey, 0, matches(9)));
-        outcomes.push(w.admit_deposit(&builder(1).pubkey, 0, matches(1)));
-        outcomes.push(w.admit_deposit(&builder(2).pubkey, 2, matches(9)));
-        outcomes.push(w.admit_deposit(&builder(7).pubkey, 0, matches(9)));
+        outcomes.push(w.admit_deposit(&builder(1).pubkey, matches(9)));
+        outcomes.push(w.admit_deposit(&builder(1).pubkey, matches(1)));
+        outcomes.push(w.admit_deposit(&builder(2).pubkey, matches(9)));
+        outcomes.push(w.admit_deposit(&builder(7).pubkey, matches(9)));
     });
 
-    assert_eq!(outcomes, [false, true, true, true]);
+    assert_eq!(outcomes, [false, true, false, true]);
     assert_eq!(builders(&g, consumed), [builder(2)]);
     assert_root_is_fresh(g.view(consumed).builders);
 }
@@ -166,11 +159,12 @@ fn retain_drops_records_wherever_they_live() {
     let mut g = PreregistrationsGroup::new(base_of(&[builder(1), builder(2), builder(3)]));
     let parent = g.roll_fresh().commit();
     let edited = roll(&mut g, parent, |w| {
-        w.admit(keyed(2, 50), 2);
+        consume(w, builder(2));
+        w.admit(keyed(2, 50));
         w.push(builder(4));
         w.push(keyed(5, 60));
     });
-    let swept = roll(&mut g, edited, |w| w.retain(|record| record.expiry_slot > 3));
+    let swept = roll(&mut g, edited, |w| w.retain(|record| record.expiry_epoch > 3));
 
     assert_eq!(builders(&g, swept), [keyed(2, 50), builder(4), keyed(5, 60)]);
     assert_root_is_fresh(g.view(swept).builders);
@@ -188,7 +182,6 @@ impl Draws {
     }
 }
 
-/// Every expiry is past slot 0, where `consume` checks bindings.
 fn edit_both(
     w: &mut ListWriter<'_, '_, BuilderPreregistration>,
     model: &mut Vec<BuilderPreregistration>,
@@ -203,10 +196,11 @@ fn edit_both(
             model.push(record);
         }
         1 if !model.is_empty() => {
-            let i = draws.below(model.len());
-            let renewed = BuilderPreregistration { expiry_slot: 99, ..model[i] };
-            w.admit(renewed, model[i].expiry_slot);
-            model[i] = renewed;
+            let record = model.remove(draws.below(model.len()));
+            let renewed = BuilderPreregistration { expiry_epoch: 99, ..record };
+            consume(w, record);
+            w.admit(renewed);
+            model.push(renewed);
         }
         2 if !model.is_empty() => {
             let record = model.remove(draws.below(model.len()));
@@ -214,15 +208,15 @@ fn edit_both(
         }
         _ => {
             let cutoff = draws.below(9) as u64;
-            w.retain(|record| record.expiry_slot > cutoff);
-            model.retain(|record| record.expiry_slot > cutoff);
+            w.retain(|record| record.expiry_epoch > cutoff);
+            model.retain(|record| record.expiry_epoch > cutoff);
         }
     }
 }
 
 /// Random edits on two sibling forks. Every few steps one fork's head is
 /// finalized together with a descendant that edits further, so the rebase
-/// meets the winner's records kept, overwritten, removed and appended to.
+/// meets the winner's records kept, readmitted, removed and appended to.
 #[test]
 fn matches_a_vec_model_across_forks_and_finalization() {
     let mut draws = Draws(0x9e37_79b9_7f4a_7c15);

@@ -3,8 +3,7 @@
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, load_state_gloas, pq_config,
-    preset_tests_dir,
+    LoadedState, compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir,
 };
 use silver_beacon_state::stf::{self, HISTORICAL_SUMMARY_PERIOD};
 use silver_beacon_state_data::{EPOCHS_PER_SYNC_COMMITTEE_PERIOD, SpecConfig};
@@ -28,7 +27,7 @@ fn epoch_handler_fork(fork: &str, handler_name: &str, run: impl Fn(&mut LoadedSt
         return;
     }
 
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;

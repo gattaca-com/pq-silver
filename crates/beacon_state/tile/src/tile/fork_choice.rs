@@ -219,7 +219,11 @@ impl BeaconStateTile {
         })
     }
 
-    fn ptc_domain(fork_data_roots: &mut ForkDataRoots, rv: &StateReadView, slot: Slot) -> B256 {
+    pub(super) fn ptc_domain(
+        fork_data_roots: &mut ForkDataRoots,
+        rv: &StateReadView,
+        slot: Slot,
+    ) -> B256 {
         let fork_version = rv.epoch.fork_version_at(slot / SLOTS_PER_EPOCH);
         bls::domain_from_fork_data(
             bls::DOMAIN_PTC_ATTESTER,

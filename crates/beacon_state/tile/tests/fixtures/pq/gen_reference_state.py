@@ -213,7 +213,7 @@ def state():
                     pubkey=b(spec.XMSSPubkey),
                     withdrawal_credentials=b(spec.Bytes32),
                     vrf_root=b(spec.Root),
-                    expiry_slot=small(),
+                    expiry_epoch=small(),
                 )
                 for _ in range(3)
             ]
@@ -223,7 +223,7 @@ def state():
                 spec.BuilderPreregistration(
                     pubkey=b(spec.XMSSPubkey),
                     withdrawal_credentials=b(spec.Bytes32),
-                    expiry_slot=small(),
+                    expiry_epoch=small(),
                 )
                 for _ in range(2)
             ]

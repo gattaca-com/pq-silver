@@ -17,7 +17,7 @@ use silver_common::TCacheId;
 #[path = "support/loaded_state.rs"]
 mod loaded_state;
 #[allow(unused_imports)]
-pub use loaded_state::{LoadedState, load_state, load_state_gloas, snappy_decode};
+pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, snappy_decode};
 
 /// The PQ EF config: mainnet preset with Gloas and PQ active from genesis.
 pub fn pq_config() -> SpecConfig {
@@ -493,7 +493,6 @@ pub fn ef_tile_with_spec(
     use silver_common::{TCache, TCacheProducer, TCacheTable};
     use silver_config::{EngineConfig, SyncingConfig};
 
-    // PQ vectors stub XMSS, since an XMSS key takes minutes to generate.
     let pq = state.is_finalized_pq();
     let ticker = SlotTicker::new(0, &spec, std::time::Duration::from_secs(4));
     // Producers stay bound through `new`; the tile's consumers keep their caches
@@ -520,7 +519,7 @@ pub fn ef_tile_with_spec(
     );
     tile.open_tcaches().unwrap();
     if pq {
-        tile.ef_stub_xmss();
+        tile.ef_concatenated_proofs();
     }
     tile
 }

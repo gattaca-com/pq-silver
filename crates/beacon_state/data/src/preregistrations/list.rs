@@ -9,7 +9,7 @@ use crate::{
     DecomposeError,
     decompose::common::checked_count,
     tree::{TreeView, TreeWriteView},
-    types::{B256, PREREGISTRATIONS_LIMIT, Slot},
+    types::{B256, PREREGISTRATIONS_LIMIT},
 };
 
 pub struct FinalizedList<T: Preregistration> {
@@ -24,11 +24,8 @@ impl<T: Preregistration> Default for FinalizedList<T> {
 }
 
 impl<T: Preregistration> FinalizedList<T> {
-    /// The lists are unbounded: `PREREGISTRATIONS_LIMIT` caps only the active
-    /// records at admission, and expired ones stay until the epoch sweep.
     pub(crate) fn from_ssz(ssz: &[u8], field: &'static str) -> Result<Self, DecomposeError> {
-        const UNCAPPED: usize = usize::MAX;
-        let count = checked_count(ssz.len(), T::SSZ_SIZE, field, UNCAPPED)?;
+        let count = checked_count(ssz.len(), T::SSZ_SIZE, field, PREREGISTRATIONS_LIMIT)?;
         let mut list = Self { records: RetainedVec::with_capacity(count), ..Self::default() };
         for record in ssz.chunks_exact(T::SSZ_SIZE).map(T::from_ssz) {
             list.append(record);
@@ -236,10 +233,6 @@ impl<'a, T: Preregistration> ListView<'a, T> {
         };
         index as u32
     }
-
-    fn active_count(&self, parent_slot: Slot) -> usize {
-        self.iter().filter(|record| record.is_active(parent_slot)).count()
-    }
 }
 
 pub struct ListWriter<'w, 'a, T: Preregistration> {
@@ -266,21 +259,6 @@ impl<'w, 'a, T: Preregistration> ListWriter<'w, 'a, T> {
     pub(super) fn push(&mut self, record: T) {
         self.delta.appended.push(record);
         let index = self.roots.append_empty();
-        self.roots.set(index, record.hash_tree_root());
-    }
-
-    fn set(&mut self, location: Location, record: T) {
-        let index = self.reader().effective_index(location);
-        let delta = &mut *self.delta;
-        match location {
-            Location::Base(position) => {
-                match delta.overwritten.binary_search_by_key(&position, |&(p, _)| p) {
-                    Ok(i) => delta.overwritten[i].1 = record,
-                    Err(i) => delta.overwritten.insert(i, (position, record)),
-                }
-            }
-            Location::Appended(i) => delta.appended[i] = record,
-        }
         self.roots.set(index, record.hash_tree_root());
     }
 
@@ -344,41 +322,21 @@ impl<'w, 'a, T: Preregistration> ListWriter<'w, 'a, T> {
     }
 
     /// Spec preregistration admission, once the registry has no record of the
-    /// key. A no-op while the key holds an active binding, or while
-    /// `PREREGISTRATIONS_LIMIT` bindings are active. An expired binding of the
-    /// key is replaced in place, as the state root commits to the order.
-    pub fn admit(&mut self, record: T, parent_slot: Slot) {
+    /// key. A no-op while the key holds a binding or the list is full.
+    pub fn admit(&mut self, record: T) {
         let reader = self.reader();
-        let existing = reader.find(record.pubkey());
-        if existing.is_some_and(|(_, binding)| binding.is_active(parent_slot)) {
+        if reader.len() >= PREREGISTRATIONS_LIMIT || reader.find(record.pubkey()).is_some() {
             return;
         }
-        // Fewer records than the limit cannot hold the limit's active ones.
-        if reader.len() >= PREREGISTRATIONS_LIMIT &&
-            reader.active_count(parent_slot) >= PREREGISTRATIONS_LIMIT
-        {
-            return;
-        }
-        match existing {
-            Some((location, _)) => self.set(location, record),
-            None => self.push(record),
-        }
+        self.push(record);
     }
 
-    /// Whether a deposit for `pubkey` may proceed. A key with an active
-    /// binding admits only a deposit that `matches` it, which consumes it.
-    pub fn admit_deposit(
-        &mut self,
-        pubkey: &XMSSPubkey,
-        parent_slot: Slot,
-        matches: impl FnOnce(&T) -> bool,
-    ) -> bool {
+    /// Whether a deposit for `pubkey` may proceed. A key with a binding admits
+    /// only a deposit that `matches` it, which consumes it.
+    pub fn admit_deposit(&mut self, pubkey: &XMSSPubkey, matches: impl FnOnce(&T) -> bool) -> bool {
         let Some((location, binding)) = self.reader().find(pubkey) else {
             return true;
         };
-        if !binding.is_active(parent_slot) {
-            return true;
-        }
         if !matches(&binding) {
             return false;
         }

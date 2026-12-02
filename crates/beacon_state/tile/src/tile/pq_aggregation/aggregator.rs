@@ -3,8 +3,8 @@ use std::{mem, ops::RangeInclusive};
 use flux::{Timer, spine::SpineProducers};
 use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 use silver_common::{
-    LeanVmResp, Nanos, PqEvent, PqMergeFailure, PqTarget, RefusalCode, TCacheProducer,
-    TCacheReader, TProducer,
+    IngestionTime, LeanVmResp, Nanos, PqEvent, PqMeasurement, PqMergeFailure, PqTarget,
+    RefusalCode, TCacheProducer, TCacheReader, TProducer,
     leanvm::{ProofBody, ProofLen},
     merkle::bitlist_len,
     ssz_view::{ATTESTATION_PQ_FIXED, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE},
@@ -177,6 +177,15 @@ impl PqAggregator {
                 data: key.data_id(),
                 position: last_position as u8,
                 due: due.saturating_sub(ticker.slot_start(key.slot)),
+            });
+            producers.produce(PqMeasurement::AggregateDuty {
+                slot: key.slot,
+                committee: key.committee_index as u16,
+                data: key.data_id(),
+                known: IngestionTime::now(),
+                due,
+                collect_until: self.stats.aggregate_proof_deadline(due, last_position),
+                committee_len: vote.committee_len as u16,
             });
         }
         self.notify(Trigger::Event);
@@ -354,6 +363,8 @@ impl PqAggregator {
         for &block_slot in slots {
             if !self.targets.has_block_proof(block_slot) {
                 producers.produce(PqEvent::BlockDuty { block_slot });
+                producers
+                    .produce(PqMeasurement::BlockDuty { block_slot, known: IngestionTime::now() });
             }
         }
         self.targets.set_local_proposals(slots, is_gloas, ticker);
@@ -480,6 +491,16 @@ impl PqAggregator {
             idle: shape.idle,
         });
         self.merge.report(request_id, &self.sources, producers);
+        producers.produce(PqMeasurement::MergeSent {
+            request_id,
+            target: merge.key.pq_target(),
+            queued: IngestionTime::now(),
+            proofs: shape.proofs as u16,
+            signatures: shape.signatures as u16,
+            data: self.merge.named_data() as u16,
+            vote_slots: self.merge.vote_slots(),
+            extends: self.merge.running_id().is_some(),
+        });
         let in_flight = InFlight { merge, predicted, sent, timer_start };
         self.leanvm = LeanVm::Busy { request_id, in_flight };
         producers.produce(self.merge.request(request_id, body, &self.proofs));
@@ -500,6 +521,10 @@ impl PqAggregator {
         self.stats.aggregate_proof_read(key.slot, target.due, target.last_position, ticker);
         let claims = target.proof.id.map_or(0, |id| self.proofs.claims(id).len()) as u32;
         producers.produce(PqEvent::ProofRead { target: key.pq_target(), claims });
+        producers.produce(PqMeasurement::ProofRead {
+            target: key.pq_target(),
+            at: IngestionTime::now(),
+        });
         target.proof.aggregate(&self.proofs)
     }
 
@@ -511,8 +536,9 @@ impl PqAggregator {
     ) {
         self.stats.block_proof_read(block_slot, ticker);
         let claims = self.targets.block_claims(block_slot, &self.proofs) as u32;
-        producers
-            .produce(PqEvent::ProofRead { target: PqTarget::Block { slot: block_slot }, claims });
+        let target = PqTarget::Block { slot: block_slot };
+        producers.produce(PqEvent::ProofRead { target, claims });
+        producers.produce(PqMeasurement::ProofRead { target, at: IngestionTime::now() });
         self.notify(Trigger::Event);
     }
 
@@ -536,6 +562,7 @@ impl PqAggregator {
         let InFlight { merge, predicted, sent, .. } = in_flight;
         let shape = *self.merge.shape();
         let slot = Some(merge.key.slot());
+        let proof_len = response.as_ref().map_or(0, |proof| proof.proof().len());
         let finished = self.targets.settle(
             &merge.key,
             response,
@@ -550,6 +577,13 @@ impl PqAggregator {
         let failure = finished.err().map(|reason| merge_failure(reason, refusal));
         let claims = *finished.as_ref().unwrap_or(&0) as u32;
         producers.produce(PqEvent::MergeSettled { request_id, claims, failure });
+        producers.produce(PqMeasurement::MergeSettled {
+            request_id,
+            settled: IngestionTime::now(),
+            claims,
+            proof_len: proof_len as u32,
+            failure,
+        });
         let late = finished.is_ok() && now > merge.deadline;
         let round_trip = now.saturating_sub(sent);
         let q = self.stats.cost().margin();

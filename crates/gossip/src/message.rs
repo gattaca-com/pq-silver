@@ -271,6 +271,7 @@ fn read_message_length(
 mod tests {
     use silver_common::{
         ForkName, StreamProtocol, TCache, TCacheId, TCacheReader, TReadMode, encode_varint,
+        publish_payload_len,
     };
 
     use super::*;
@@ -384,6 +385,18 @@ mod tests {
         assert!(matches!(replay.as_slice(), [GossipHandlerEvent::PeerEvent(
             PeerEvent::GossipDuplicate { p2p_peer: 1, .. }
         )]));
+    }
+
+    #[test]
+    fn the_publish_frame_states_its_payload_length() {
+        let mut protobuf = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let wire = GossipTopic::BeaconBlock.to_wire("00000000");
+        for len in [0, 1, 127, 128, 20_000] {
+            let read =
+                copy_compressed_to_protobuf_output(&mut protobuf, &vec![7; len], &wire).unwrap();
+            let frame = protobuf.read_buffer(read).unwrap();
+            assert_eq!(publish_payload_len(&frame), Some(len));
+        }
     }
 
     #[test]

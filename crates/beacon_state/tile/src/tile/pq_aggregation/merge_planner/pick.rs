@@ -1,7 +1,7 @@
 use flux::{spine::SpineProducers, utils::ArrayVec};
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    LeanVmReq, Nanos, PqEvent, PqMergeVotes, TCacheRead,
+    LeanVmReq, Nanos, PqEvent, PqMergeVotes, PqVoteSlots, TCacheRead,
     leanvm::{
         MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, ProofLen, RequestBody,
         SIGNED_CLAIM_SIZE,
@@ -236,6 +236,16 @@ impl Merge {
 
     pub fn running_id(&self) -> Option<ProofId> {
         self.running
+    }
+
+    /// How many attestation data the merged proof names.
+    pub fn named_data(&self) -> usize {
+        self.data.0.len()
+    }
+
+    /// The slots of the votes the merged proof covers.
+    pub fn vote_slots(&self) -> PqVoteSlots {
+        PqVoteSlots::of(self.data.0.iter().map(|data| AttestationDataView::new(data).slot()))
     }
 
     pub fn visit_members(

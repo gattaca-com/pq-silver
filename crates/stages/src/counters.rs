@@ -2,7 +2,7 @@ use std::{fs, io, path::Path, slice, sync::atomic::AtomicU64};
 
 use silver_beacon_state::BeaconStateCounters;
 use silver_columns::DataColumnCounters;
-use silver_common::{TCacheCounters, metrics::mmap_readonly};
+use silver_common::{PqMeasurementCounters, TCacheCounters, metrics::mmap_readonly};
 use silver_control::{ClusterCounters, ControlCounters};
 use silver_network::NetworkCounters;
 use silver_peer::PeerCounters;
@@ -23,6 +23,7 @@ pub fn counter_schema(group: &str) -> Option<(&'static [&'static str], &'static 
         "network" => Some((NetworkCounters::NAMES, NetworkCounters::GAUGES)),
         "peer" => Some((PeerCounters::NAMES, PeerCounters::GAUGES)),
         "tcache" => Some((TCacheCounters::NAMES, TCacheCounters::GAUGES)),
+        "pq_measurement" => Some((PqMeasurementCounters::NAMES, PqMeasurementCounters::GAUGES)),
         _ => None,
     }
 }

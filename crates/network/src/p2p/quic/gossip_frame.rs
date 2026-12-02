@@ -4,7 +4,7 @@ use bytes::Bytes;
 use fxhash::FxHashMap;
 use silver_common::{
     AcquiredCacheFrame, AcquiredCacheSegment, AcquiredRange, CacheFrameView, GossipMsgOut,
-    GossipTraffic, P2pSend, TRead,
+    GossipPayloadCopies, GossipTraffic, P2pSend, TRead, publish_payload_len,
 };
 
 use super::{Leased, leased::OutboundLeaseWheel};
@@ -23,6 +23,18 @@ pub(crate) enum OutboundGossip {
 }
 
 impl OutboundGossip {
+    /// Counts the complete publish payload of a frame the peer's outbound
+    /// queue takes. Segmented frames carry partial messages only.
+    pub(crate) fn count_queued_payload(&self) {
+        let Self::Contiguous(frame, traffic) = self else { return };
+        let Some(category) = traffic.category() else { return };
+        let payload_len = frame.buffer().ok().and_then(|(frame, _)| publish_payload_len(frame));
+        // A slot reused under the read yields a torn length.
+        if let (Some(payload_len), Ok(())) = (payload_len, frame.revalidate()) {
+            GossipPayloadCopies::Queued.add(category, payload_len);
+        }
+    }
+
     pub(crate) fn into_message(self, peer_id: usize) -> P2pSend {
         match self {
             Self::Contiguous(read, traffic) => {

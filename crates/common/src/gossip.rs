@@ -41,7 +41,10 @@ mod traffic;
 pub use hash::{
     MESSAGE_ID_LEN, MessageId, MessageIdHashState, msg_id_invalid_snappy, msg_id_valid_snappy,
 };
-pub use traffic::{GossipTraffic, GossipTrafficBytes};
+pub use traffic::{
+    GossipCategory, GossipPayloadCopies, GossipPayloadTotal, GossipTraffic, GossipTrafficBytes,
+    publish_payload_len,
+};
 
 pub const MAX_GOSSIP_UNCOMPRESSED_PAYLOAD_SIZE: usize = MAX_PAYLOAD_SIZE;
 pub const MAX_GOSSIP_COMPRESSED_PAYLOAD_SIZE: usize =

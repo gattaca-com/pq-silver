@@ -8,7 +8,7 @@ use flux::{
 };
 use mimalloc::MiMalloc;
 use quinn_proto::{Endpoint, EndpointConfig};
-use silver_application_boundary::ApplicationBoundaryTile;
+use silver_application_boundary::{ApplicationBoundaryTile, OtelEnvironment};
 use silver_beacon_state::{BeaconStateTile, SlotTicker};
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_columns::tile::DataColumnsTile;
@@ -441,6 +441,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         Some(&core) => TileConfig::new(core, Some(ThreadNiceness::Highest)),
         None => TileConfig::background(None, Some(flux::timing::Duration::from_millis(1))),
     };
+    let mut application_boundary_tile = application_boundary_tile;
+    if !config.telemetry.events.is_empty() {
+        application_boundary_tile.export_telemetry(
+            &config,
+            &OtelEnvironment::read()?,
+            env!("SILVER_BUILD_COMMIT"),
+            leanvm_cores.len(),
+            &spec,
+            beacon_state_tile.reader(),
+        )?;
+    }
     let leanvm_tile = LeanVmTile::new(leanvm_cores, tcaches, leanvm_producer);
 
     // Spine

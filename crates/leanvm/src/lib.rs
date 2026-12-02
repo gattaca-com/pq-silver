@@ -24,8 +24,8 @@ use lean_vm::{
     lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
 };
 use silver_common::{
-    IngestionTime, LeanVmReady, LeanVmReq, LeanVmResp, RefusalCode, SilverSpine, TCacheError,
-    TCacheId, TCacheProducer, TCacheReader, TCacheTable, TProducer, TReadMode,
+    IngestionTime, LeanVmReady, LeanVmReq, LeanVmResp, PqMeasurement, RefusalCode, SilverSpine,
+    TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TProducer, TReadMode,
     leanvm::{
         Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, ProofBody, ProofLen,
         RequestBody, SIGNED_CLAIM_SIZE, XMSS_SIGNATURE_SIZE,
@@ -86,7 +86,11 @@ impl Tile<SilverSpine> for LeanVmTile {
         self.producer.loop_start();
         self.intake(adapter);
         if let Some((request_id, aggregation)) = self.aggregates.pop_front() {
-            let response = match aggregation.prove(request_id) {
+            let started = IngestionTime::now();
+            let proved = aggregation.prove(request_id);
+            let finished = IngestionTime::now();
+            adapter.produce(PqMeasurement::Proved { request_id, started, finished });
+            let response = match proved {
                 Ok((claims, proof)) => self.write_proven(request_id, &claims, &proof),
                 Err(reason) => LeanVmResp::Refused { request_id, reason },
             };

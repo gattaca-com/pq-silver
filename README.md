@@ -168,6 +168,28 @@ The application boundary tile publishes snapshots every second.
 It looks for new metric sources once per epoch, so a source created by a tile appears within an epoch. Flux timer histograms count samples observed since the collector attached.
 For example, `histogram_quantile(0.99, sum by (le, source) (rate(silver_timer_duration_seconds_bucket{channel="processing"}[5m])))` gives processing p99 by source.
 
+## PQ measurement events
+
+Silver exports two families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.4`) over OTLP gRPC:
+
+| Selector | Exported |
+| --- | --- |
+| `pq` | The `pq.*` events, as logs. |
+| `bandwidth` | `eth.cl.traffic_context` as a log, and the `eth.cl.gossip.io` and `eth.cl.gossip.messages` counters as metrics. |
+
+Enable the export with `--telemetry-events=pq,bandwidth`, or in the node configuration:
+
+```toml
+[telemetry]
+events = ["pq", "bandwidth"]
+endpoint = "http://xatu-sentry:4317"
+```
+
+`--telemetry-endpoint` overrides the endpoint. Logs and metrics go to the same endpoint, which is plain HTTP/2: TLS is not supported.
+`OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`, for example `OTEL_RESOURCE_ATTRIBUTES=eth.node.id=node-1`. It can also set `service.name`, which defaults to `silver`.
+`OTEL_METRIC_EXPORT_INTERVAL` sets the metric interval in milliseconds. The default is 60000.
+The exporter-health counters are served as `silver_events_total{group="pq_measurement"}` on the Prometheus listener.
+
 ## Docker and Kubernetes
 
 Release images are available as GitHub packages:

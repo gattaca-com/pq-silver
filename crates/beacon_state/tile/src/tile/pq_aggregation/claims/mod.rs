@@ -56,6 +56,8 @@ pub struct VerifiedVote<'a> {
     /// Index in the committee, which has `committee_len` members.
     pub committee_position: usize,
     pub committee_len: usize,
+    /// Of the vote's epoch.
+    pub committees_per_slot: usize,
 }
 
 impl VerifiedVote<'_> {

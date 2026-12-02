@@ -222,6 +222,7 @@ impl Single {
             validator: self.position as u32,
             committee_position: self.position,
             committee_len: self.committee_len,
+            committees_per_slot: 1,
         };
         use_vote(&vote)
     }

@@ -1,6 +1,6 @@
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{AGGREGATORS_PER_COMMITTEE, Slot};
-use silver_common::SlotSubnets;
+use silver_common::{IngestionTime, SlotSubnets};
 
 const _: () = assert!(SlotSubnets::POSITIONS_PER_SUBNET == AGGREGATORS_PER_COMMITTEE as u64);
 
@@ -10,23 +10,44 @@ struct Aggregating {
     positions: u64,
 }
 
+/// A local aggregator's duty on `subnet`, as its subscription stated it.
+pub(super) struct SubscribedDuty {
+    pub(super) slot: Slot,
+    pub(super) subnet: u64,
+    pub(super) known: IngestionTime,
+}
+
 /// The attestation subnets a local validator aggregates on, per slot.
 #[derive(Default)]
 pub(super) struct AggregatorSubnets {
     by_slot: FxHashMap<Slot, Aggregating>,
+    /// A committee is known only once its slot's shuffling is.
+    unscheduled: Vec<SubscribedDuty>,
 }
 
 impl AggregatorSubnets {
     pub(super) fn record(&mut self, encoded: &[u8]) {
+        let known = IngestionTime::now();
         for SlotSubnets { slot, aggregating, aggregator_positions, .. } in
             SlotSubnets::decode_all(encoded)
         {
             if aggregating != 0 {
                 let held = self.by_slot.entry(slot).or_default();
+                let mut new = aggregating & !held.subnets;
                 held.subnets |= aggregating;
                 held.positions |= aggregator_positions;
+                while new != 0 {
+                    let subnet = new.trailing_zeros().into();
+                    self.unscheduled.push(SubscribedDuty { slot, subnet, known });
+                    new &= new - 1;
+                }
             }
         }
+    }
+
+    /// The duties of slots up to `slot` not taken before.
+    pub(super) fn take_unscheduled(&mut self, slot: Slot) -> Vec<SubscribedDuty> {
+        self.unscheduled.extract_if(.., |duty| duty.slot <= slot).collect()
     }
 
     pub(super) fn aggregates(&self, slot: Slot, subnet: u64) -> bool {
@@ -44,6 +65,7 @@ impl AggregatorSubnets {
 
     pub(super) fn prune_before(&mut self, floor: Slot) {
         self.by_slot.retain(|&slot, _| slot >= floor);
+        self.unscheduled.retain(|duty| duty.slot >= floor);
     }
 }
 
@@ -82,8 +104,14 @@ mod tests {
         assert_eq!(subnets.last_position(7, 3), None, "attesting only");
         assert_eq!(subnets.last_position(8, 5), Some(3), "no place named: the last");
 
+        let duties = subnets.take_unscheduled(7);
+        let subscribed: Vec<_> = duties.iter().map(|duty| (duty.slot, duty.subnet)).collect();
+        assert_eq!(subscribed, [(7, 2), (7, 0)], "one duty per subnet, slot 8 is not due");
+        assert!(subnets.take_unscheduled(7).is_empty());
+
         subnets.prune_before(8);
         assert!(!subnets.aggregates(7, 2));
         assert!(subnets.aggregates(8, 5));
+        assert_eq!(subnets.take_unscheduled(8).len(), 1);
     }
 }

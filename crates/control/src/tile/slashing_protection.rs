@@ -67,7 +67,7 @@ impl PendingRequest {
         producers: &mut SilverSpineProducers,
     ) {
         if self.answered {
-            LocalGossipHandler::publish_unawaited(message, gossip_handler);
+            LocalGossipHandler::publish_unawaited(message, gossip_handler, producers);
         } else {
             local_gossip.submit(message, now, gossip_handler, producers);
         }

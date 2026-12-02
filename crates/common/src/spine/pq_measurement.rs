@@ -3,12 +3,15 @@ use flux::{
     type_hash_derive::TypeHash,
 };
 
-use crate::{MessageId, PqMergeFailure, PqTarget, declare_counters, merkle::bitlist_len};
+use crate::{
+    ClAttempt, ClObjectKind, ClStage, MessageId, PqMergeFailure, PqTarget, declare_counters,
+    merkle::bitlist_len,
+};
 
 /// Data bits of the longest aggregation bitlist a sample carries.
 pub const PQ_SAMPLE_BITS: usize = 2048;
 
-/// What the PQ measurement exporter reports. A time is read where its event
+/// What the measurement exporter reports. A time is read where its event
 /// happens, on the wall clock and on the TSC, so tiles share one monotonic
 /// origin.
 #[expect(
@@ -19,28 +22,64 @@ pub const PQ_SAMPLE_BITS: usize = 2048;
 #[repr(C)]
 pub enum PqMeasurement {
     Aggregate(PqAggregateSample),
-    /// The peer manager fanned out an aggregate the beacon API submitted.
-    AggregateSent {
+    /// The peer manager fanned out an aggregate, a block or an envelope the
+    /// beacon API submitted.
+    LocalSent {
         message: MessageId,
         requested: IngestionTime,
         returned: IngestionTime,
     },
-    /// A local aggregator's proof for a committee opened. `due` and
-    /// `collect_until` are since genesis.
+    /// The beacon API submitted a block or an envelope for validation and
+    /// gossip.
+    LocalSubmitted {
+        kind: ClObjectKind,
+        message: MessageId,
+        slot: u64,
+        handoff: IngestionTime,
+    },
+    Object(ClAttempt),
+    ObjectStage(ClStage),
+    /// Validation refused a message the beacon API submitted.
+    LocalRefused {
+        message: MessageId,
+        at: IngestionTime,
+    },
+    /// A local aggregator's duty for a committee. `due` and `collect_until`
+    /// are since genesis.
     AggregateDuty {
         slot: u64,
         committee: u16,
-        /// As in `PqTarget::Aggregate`.
-        data: u32,
         known: IngestionTime,
         due: Nanos,
         collect_until: Nanos,
         committee_len: u16,
+        committees_per_slot: u8,
+    },
+    /// A local aggregator's proof for one vote data of a committee opened.
+    AggregateTarget {
+        slot: u64,
+        committee: u16,
+        /// As in `PqTarget::Aggregate`.
+        data: u32,
+        committee_len: u16,
+        committees_per_slot: u8,
     },
     /// A local proposal's block proof opened.
     BlockDuty {
         block_slot: u64,
         known: IngestionTime,
+    },
+    /// The aggregator dropped the duty's proofs at `cutoff`, since genesis.
+    AggregateDutyExpired {
+        slot: u64,
+        committee: u16,
+        at: IngestionTime,
+        cutoff: Nanos,
+    },
+    BlockDutyExpired {
+        block_slot: u64,
+        at: IngestionTime,
+        cutoff: Nanos,
     },
     MergeSent {
         request_id: u64,
@@ -224,5 +263,15 @@ declare_counters! {
         // rejected.
         MetricExportErrors,
         MetricPointsRejected,
+        GeneratedClContext,
+        GeneratedObjectPublished,
+        GeneratedObjectReceived,
+        GeneratedObjectProcessed,
+        GeneratedObjectStage,
+        DroppedClContext,
+        DroppedObjectPublished,
+        DroppedObjectReceived,
+        DroppedObjectProcessed,
+        DroppedObjectStage,
     }
 }

@@ -11,7 +11,7 @@ use silver_beacon_state_data::{
     SyncCommittee, TreeGroup, TreeSpec, ValSeed, Withdrawals, hash_tree_root_block_header,
 };
 use silver_common::{
-    BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
+    BeaconApiResponse, BidPolicy, BlockStage, ClOutcome, EngineFcuResp, EngineGetPayloadResp,
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, ForkName, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, P2pStreamId, PayloadResolution,
     PayloadValidationStatus, PeerEvent, PoolChange, ProduceBlockFailure, ProposerPreparation,
@@ -2034,6 +2034,72 @@ fn block_relay_requires_a_resolved_proposer() {
             );
         }
     }
+}
+
+/// The fixture block fails its state transition: the attempt still names it.
+#[test]
+fn a_measured_block_attempt_carries_its_identity_and_verdict() {
+    const PARENT_SLOT: u64 = 10;
+    let slot = PARENT_SLOT + 1;
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(slot);
+    seed_tile(&mut tile, 4, PARENT_SLOT);
+    adapter.subscribe_broadcast::<PqMeasurement>();
+    ClObjectKind::start_measuring();
+
+    let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
+    let bytes = fulu_block_with_payload(slot, stamp, 0);
+    let msg = NewGossipMsg {
+        recv_ts: Nanos::now(),
+        ..gossip_msg(&mut gp, &bytes, GossipTopic::BeaconBlock)
+    };
+    assert!(tile.handle_gossip(msg.ssz, msg, true, true, &mut adapter.producers));
+
+    let mut measurements = Vec::new();
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [PqMeasurement::Object(attempt)] = measurements[..] else {
+        panic!("one attempt: {measurements:?}")
+    };
+    assert_eq!((attempt.outcome, attempt.local), (ClOutcome::Rejected, false));
+    assert_eq!(attempt.message, msg.msg_hash);
+    assert!(attempt.received.real() <= attempt.started.real());
+    assert!(attempt.started.real() <= attempt.finished.real());
+    let object = attempt.object.expect("the block decodes");
+    assert_eq!((object.kind, object.slot), (ClObjectKind::BeaconBlock, slot));
+    assert!(object.beacon_block_root.is_some());
+}
+
+#[cfg(feature = "ef_tests")]
+#[test]
+fn a_measured_block_reports_its_import() {
+    let (pre_ssz, block_ssz, _) = sanity_fixture("attestation");
+    let state = BeaconState::from_checkpoint(&pre_ssz, &SpecConfig::mainnet(), &[]).unwrap();
+    let block_slot = SignedBeaconBlockView::slot(&block_ssz);
+    let (mut tile, mut gp, _rp, _spine, mut adapter) =
+        tile_with_producers_on(block_slot + 1, state, SpecConfig::mainnet());
+    adapter.subscribe_broadcast::<PqMeasurement>();
+    ClObjectKind::start_measuring();
+
+    let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
+    let pinned = tile.reader.acquire(read);
+    let feedback = tile.apply_block(
+        &data,
+        &pinned,
+        BlockSource::Gossip,
+        true,
+        &mut adapter.producers,
+        |_, _| {},
+    );
+    let Feedback::BlockImported(block_root) = feedback else { panic!("{feedback:?}") };
+
+    let mut measurements = Vec::new();
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [PqMeasurement::ObjectStage(stage)] = measurements[..] else {
+        panic!("one import stage: {measurements:?}")
+    };
+    assert_eq!(stage.result, ClStageResult::Imported);
+    assert_eq!(stage.object.beacon_block_root, Some(block_root));
+    assert_eq!(stage.object.slot, block_slot);
+    assert_eq!(stage.object.index, SignedBeaconBlockView::proposer_index(&block_ssz));
 }
 
 // ── pending-block bounds ──
@@ -7842,6 +7908,7 @@ mod pq_aggregator {
                 validator,
                 committee_position: tag as usize,
                 committee_len: COMMITTEE_LEN,
+                committees_per_slot: 1,
             };
             let producers = &mut self.adapter.producers;
             self.tile.pq_aggregator.add_vote(&vote, last_position, &self.tile.ticker, producers);
@@ -7865,10 +7932,15 @@ mod pq_aggregator {
             self.send_next();
         }
 
+        fn prune_before(&mut self, floor: Slot) {
+            let producers = &mut self.adapter.producers;
+            self.tile.pq_aggregator.prune_before(floor, &self.tile.ticker, producers);
+        }
+
         fn start_slot_without_a_block(&mut self, slot: Slot) {
             let start_ms = self.tile.ticker.slot_start(slot).as_millis_u64();
             self.tile.ticker.set_since_genesis_ms(start_ms);
-            self.tile.pq_aggregator.prune_before(slot - 1);
+            self.prune_before(slot - 1);
             self.send_next();
         }
 
@@ -8098,7 +8170,7 @@ mod pq_aggregator {
         let block = SLOT + 2;
         rig.propose(&[block]);
         rig.store_vote(SLOT - 3, DATA_ROOT, 1, None);
-        rig.tile.pq_aggregator.prune_before(block - 1);
+        rig.prune_before(block - 1);
         rig.store_vote(SLOT - 4, DATA_ROOT, 2, None);
         rig.store_vote(SLOT, DATA_ROOT, 3, None);
         rig.tile.pq_aggregator.on_block_imported(block - 1);
@@ -8348,7 +8420,7 @@ mod pq_aggregator {
             rig.store_vote(SLOT + 3, DATA_ROOT, 3, None);
             rig.at_slot_ms(SLOT + 7, 11_999);
             if prune {
-                rig.tile.pq_aggregator.prune_before(block);
+                rig.prune_before(block);
             }
             rig.store_vote(SLOT + 8, DATA_ROOT, 6, Some(0));
 

@@ -368,6 +368,63 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     assert_eq!(requests, 1, "the vote goes to the prover");
 }
 
+/// A subscribed aggregator duty is scheduled once, with its committee as the
+/// shuffling has it. It expires as the aggregator prunes its slot.
+#[test]
+fn a_subscribed_aggregator_duty_is_scheduled_then_expires() {
+    let key = SecretKey::new(&[7; 32]);
+    let wall_slot = 30;
+    let (mut tile, _gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, wall_slot);
+    let subscription = |slot: Slot| {
+        let subnet = compute_subnet_for_attestation(ForkName::Pq, 1, slot, 0);
+        let mut encoded = [0; SlotSubnets::SIZE];
+        SlotSubnets {
+            slot,
+            attesting: 1 << subnet,
+            aggregating: 1 << subnet,
+            aggregator_positions: SlotSubnets::position_bit(subnet, 1),
+        }
+        .encode(&mut encoded);
+        encoded
+    };
+    adapter.subscribe_broadcast::<PqMeasurement>();
+    tile.aggregator_subnets.record(&subscription(wall_slot));
+    tile.aggregator_subnets.record(&subscription(wall_slot + 1));
+
+    let mut measurements = Vec::new();
+    tile.schedule_aggregator_duties(wall_slot, &mut adapter.producers);
+    tile.schedule_aggregator_duties(wall_slot, &mut adapter.producers);
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [
+        PqMeasurement::AggregateDuty {
+            slot,
+            committee,
+            due,
+            committee_len,
+            committees_per_slot,
+            ..
+        },
+    ] = measurements[..]
+    else {
+        panic!("one duty is due: {measurements:?}")
+    };
+    assert_eq!((slot, committee), (wall_slot, 0));
+    assert_eq!((committee_len as usize, committees_per_slot), (VALIDATORS / 32, 1));
+    assert_eq!(due, tile.ticker.pq_aggregate_due(wall_slot, 1));
+
+    measurements.clear();
+    for floor in [wall_slot, wall_slot + 1] {
+        tile.pq_aggregator.prune_before(floor, &tile.ticker, &mut adapter.producers);
+    }
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [PqMeasurement::AggregateDutyExpired { slot, committee, cutoff, .. }] = measurements[..]
+    else {
+        panic!("the scheduled duty expires once: {measurements:?}")
+    };
+    assert_eq!((slot, committee), (wall_slot, 0));
+    assert_eq!(cutoff, tile.ticker.slot_start(wall_slot + 2));
+}
+
 const AGGREGATE_SLOT: Slot = 2 * SLOTS_PER_EPOCH;
 /// In a `SignedAggregateAndProof`: its message, the aggregate's offset, then
 /// the attestation data.
@@ -560,17 +617,8 @@ fn aggregate_counts_only_once_signed_and_proven() {
     assert_eq!(second, (0, 0), "aggregator already seen");
 }
 
-/// A PQ envelope that arrives before its block parks only once its signer's
-/// XMSS signature verifies against the parent's registry.
-#[test]
-fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
-    let key = SecretKey::new(&[7; 32]);
-    let pubkey = key.public_key();
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&pubkey, 0, 1);
-    adapter.consume(|_: PeerEvent, _| {});
-
-    let slot: Slot = 1;
-    let block_root = [0xB1; 32];
+/// A canonical PQ envelope, its signature zeroed.
+fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     let requests_start = EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS;
     let mut signed = vec![0; SIGNED_PQ_FIXED + requests_start + 8 * 4];
     signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
@@ -588,6 +636,53 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
     for offset in message[requests_start..].chunks_exact_mut(4) {
         offset.copy_from_slice(&32u32.to_le_bytes());
     }
+    signed
+}
+
+/// The unsigned envelope is rejected: its attempt and stage still name it.
+#[test]
+fn a_measured_envelope_attempt_and_stage_carry_its_identity() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, 1);
+    adapter.subscribe_broadcast::<PqMeasurement>();
+    ClObjectKind::start_measuring();
+    let (slot, block_root): (Slot, _) = (1, [0xB1; 32]);
+    let signed = unsigned_self_built_envelope(slot, block_root);
+
+    let msg = pq_gossip_msg(&mut tile, &mut gossip, &signed, GossipTopic::ExecutionPayload);
+    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    let read = tile.reader.acquire(tcache_write(&mut gossip, &signed));
+    let available = ClStageResult::DataAvailable;
+    BeaconStateTile::measure_envelope_stage(&read, available, &mut adapter.producers);
+
+    let mut measurements = Vec::new();
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [PqMeasurement::Object(attempt), PqMeasurement::ObjectStage(stage)] = measurements[..]
+    else {
+        panic!("an attempt, then a stage: {measurements:?}")
+    };
+    assert_eq!(attempt.outcome, ClOutcome::Rejected);
+    assert_eq!(stage.result, available);
+    for object in [attempt.object.expect("the envelope decodes"), stage.object] {
+        assert_eq!(object.kind, ClObjectKind::ExecutionPayloadEnvelope);
+        assert_eq!((object.slot, object.index), (slot, BUILDER_INDEX_SELF_BUILD));
+        assert_eq!(object.beacon_block_root, Some(block_root));
+        assert_eq!(object.execution_block_hash, Some([0; 32]));
+    }
+}
+
+/// A PQ envelope that arrives before its block parks only once its signer's
+/// XMSS signature verifies against the parent's registry.
+#[test]
+fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
+    let key = SecretKey::new(&[7; 32]);
+    let pubkey = key.public_key();
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&pubkey, 0, 1);
+    adapter.consume(|_: PeerEvent, _| {});
+
+    let slot: Slot = 1;
+    let block_root = [0xB1; 32];
+    let mut signed = unsigned_self_built_envelope(slot, block_root);
 
     let domain = domain(bls::DOMAIN_BEACON_BUILDER);
     let check = SignatureCheck::execution_payload_envelope(&signed, slot, &pubkey, &domain)

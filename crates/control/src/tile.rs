@@ -832,10 +832,13 @@ impl Tile<SilverSpine> for Controller {
                 exchange.validated_sender(originator_stream_id.peer(), column);
             }
             let partial_serving = serving_column.is_some();
-            let local_aggregate = match event {
+            let local_publication = match event {
                 PeerEvent::SendGossip {
                     originator_stream_id,
-                    topic: GossipTopic::BeaconAggregateAndProof,
+                    topic:
+                        GossipTopic::BeaconAggregateAndProof |
+                        GossipTopic::BeaconBlock |
+                        GossipTopic::ExecutionPayload,
                     msg_hash,
                     ..
                 } if originator_stream_id == LOCAL_GOSSIP_STREAM_ID => {
@@ -851,9 +854,9 @@ impl Tile<SilverSpine> for Controller {
                     producers,
                 )
             });
-            if let Some((message, requested)) = local_aggregate {
+            if let Some((message, requested)) = local_publication {
                 let returned = IngestionTime::now();
-                producers.produce(PqMeasurement::AggregateSent { message, requested, returned });
+                producers.produce(PqMeasurement::LocalSent { message, requested, returned });
             }
         });
 

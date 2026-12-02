@@ -93,6 +93,8 @@ pub struct PqAggregator {
     sources: ProofSources,
     proofs: ProofStore,
     targets: ProofTargets,
+    /// The local aggregator duties not yet pruned, by slot and committee.
+    aggregator_duties: Vec<(Slot, u16)>,
     /// The strongest trigger since the planner last ran.
     pending: Option<Trigger>,
     /// When the planner runs again if no event runs it first.
@@ -113,6 +115,7 @@ impl Default for PqAggregator {
             sources: ProofSources::default(),
             proofs: ProofStore::default(),
             targets: ProofTargets::default(),
+            aggregator_duties: Vec::new(),
             pending: None,
             timer: None,
             leanvm: LeanVm::default(),
@@ -178,17 +181,28 @@ impl PqAggregator {
                 position: last_position as u8,
                 due: due.saturating_sub(ticker.slot_start(key.slot)),
             });
-            producers.produce(PqMeasurement::AggregateDuty {
+            producers.produce(PqMeasurement::AggregateTarget {
                 slot: key.slot,
                 committee: key.committee_index as u16,
                 data: key.data_id(),
-                known: IngestionTime::now(),
-                due,
-                collect_until: self.stats.aggregate_proof_deadline(due, last_position),
                 committee_len: vote.committee_len as u16,
+                committees_per_slot: vote.committees_per_slot as u8,
             });
         }
         self.notify(Trigger::Event);
+    }
+
+    /// A local aggregator of `committee` at `slot`, whose aggregate is `due`
+    /// since genesis. Returns when its proofs stop taking votes, since genesis.
+    pub fn open_aggregator_duty(
+        &mut self,
+        slot: Slot,
+        committee: u16,
+        due: Nanos,
+        last_position: u64,
+    ) -> Nanos {
+        self.aggregator_duties.push((slot, committee));
+        self.stats.aggregate_proof_deadline(due, last_position)
     }
 
     /// Only a newly stored aggregate triggers a pass. Returns the stored
@@ -328,7 +342,19 @@ impl PqAggregator {
     /// Called as slot `floor + 1` starts. Its block may still take the votes
     /// and aggregates of `POOL_SLOTS` slots before `floor`.
     /// The in-flight request keeps the prover busy if its target is pruned.
-    pub fn prune_before(&mut self, floor: Slot) {
+    pub fn prune_before(&mut self, floor: Slot, ticker: &SlotTicker, producers: &mut Producers) {
+        let at = IngestionTime::now();
+        let cutoff = ticker.slot_start(floor + 1);
+        self.aggregator_duties.retain(|&(slot, committee)| {
+            if slot >= floor {
+                return true;
+            }
+            producers.produce(PqMeasurement::AggregateDutyExpired { slot, committee, at, cutoff });
+            false
+        });
+        for &block_slot in self.targets.block_proofs().range(..=floor).map(|(slot, _)| slot) {
+            producers.produce(PqMeasurement::BlockDutyExpired { block_slot, at, cutoff });
+        }
         self.targets.prune_before(floor, &mut self.proofs);
         self.sources.prune_before(floor.saturating_sub(POOL_SLOTS), &mut self.proofs);
         self.notify(Trigger::Event);

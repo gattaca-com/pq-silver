@@ -156,6 +156,7 @@ impl Default for TelemetryConfig {
 #[serde(rename_all = "lowercase")]
 pub enum TelemetryEvents {
     Pq,
+    Cl,
     Bandwidth,
 }
 
@@ -166,7 +167,7 @@ impl FromStr for TelemetryEvents {
         match selector {
             "pq" => Ok(Self::Pq),
             "bandwidth" => Ok(Self::Bandwidth),
-            "cl" => Err(format!("silver does not export the {selector} events")),
+            "cl" => Ok(Self::Cl),
             _ => Err(format!("unknown event selector {selector:?}")),
         }
     }
@@ -730,7 +731,8 @@ mod tests {
             selected("pq,bandwidth"),
             Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Bandwidth])
         );
-        assert!(selected("pq,cl").is_err_and(|error: String| error.contains("cl")));
+        assert_eq!(selected("pq,cl"), Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Cl]));
+        assert!(selected("pq,el").is_err_and(|error: String| error.contains("el")));
         assert!(selected("").is_err());
     }
 

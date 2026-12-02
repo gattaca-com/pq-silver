@@ -6,8 +6,9 @@ use silver_beacon_state_data::{
     xmss::{LeafOffset, SignatureCheck, compute_xmss_leaf_index},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
-    SignedBlockLayout, StfGate, StfStamp, SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
+    BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, ClStage, ClStageResult,
+    EngineFcuReq, EngineNewPayloadReq, EngineReq, IngestionTime, PqMeasurement, SignedBlockLayout,
+    StfGate, StfStamp, SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
@@ -303,6 +304,9 @@ impl BeaconStateTile {
         source: BlockSource,
         producers: &mut Producers,
     ) {
+        if ClObjectKind::measuring() {
+            self.measure_import(block_root, slot, producers);
+        }
         producers.produce(BeaconStateEvent::PersistBlock { ssz, source, slot, block_root });
 
         self.send_fcu(producers);
@@ -314,6 +318,22 @@ impl BeaconStateTile {
 
         self.replay_orphans(block_root, producers);
         self.precompute_for_next_block();
+    }
+
+    fn measure_import(&self, block_root: B256, slot: Slot, producers: &mut Producers) {
+        let observed = IngestionTime::now();
+        let Some(node) = self.fork_choice.find_node_idx(&block_root) else { return };
+        let state_id = self.fork_choice.nodes[node].state_id;
+        let header = self.state.read_view(state_id).slot.state().latest_block_header;
+        let object = ClObject {
+            kind: ClObjectKind::BeaconBlock,
+            slot,
+            beacon_block_root: Some(block_root),
+            index: header.proposer_index,
+            execution_block_hash: None,
+        };
+        let result = ClStageResult::Imported;
+        producers.produce(PqMeasurement::ObjectStage(ClStage { object, observed, result }));
     }
 
     fn send_fcu(&mut self, producers: &mut Producers) {

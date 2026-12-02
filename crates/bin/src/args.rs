@@ -34,7 +34,7 @@ pub struct Args {
     #[arg(long)]
     leanvm_cores: Option<usize>,
     /// Measurement families to export over OTLP gRPC, comma separated: `pq`,
-    /// `bandwidth`. `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`.
+    /// `cl`, `bandwidth`. `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`.
     #[arg(long, value_delimiter = ',')]
     telemetry_events: Option<Vec<TelemetryEvents>>,
     /// OTLP gRPC receiver of the events, e.g. `http://xatu-sentry:4317`.

@@ -4,6 +4,7 @@
 //! tile.
 
 mod bandwidth;
+mod cl;
 mod otlp;
 mod pq;
 
@@ -23,6 +24,7 @@ use silver_httpcore::TokenRange;
 
 use self::{
     bandwidth::{Bandwidth, TrafficContext},
+    cl::{ClContext, ClEvents},
     otlp::{KeyValues, Malformed},
     pq::{PqEvents, ProcessId},
 };
@@ -56,10 +58,15 @@ enum Event {
     DutyScheduled,
     DutyCompleted,
     TrafficContext,
+    ClContext,
+    ObjectPublished,
+    ObjectReceived,
+    ObjectProcessed,
+    ObjectStage,
 }
 
 impl Event {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 14] = [
         Self::Context,
         Self::AggregateReceived,
         Self::AggregateProcessed,
@@ -69,6 +76,11 @@ impl Event {
         Self::DutyScheduled,
         Self::DutyCompleted,
         Self::TrafficContext,
+        Self::ClContext,
+        Self::ObjectPublished,
+        Self::ObjectReceived,
+        Self::ObjectProcessed,
+        Self::ObjectStage,
     ];
 
     fn name(self) -> &'static str {
@@ -82,6 +94,11 @@ impl Event {
             Self::DutyScheduled => "pq.duty_scheduled",
             Self::DutyCompleted => "pq.duty_completed",
             Self::TrafficContext => "eth.cl.traffic_context",
+            Self::ClContext => "eth.cl.context",
+            Self::ObjectPublished => "eth.cl.object_published",
+            Self::ObjectReceived => "eth.cl.object_received",
+            Self::ObjectProcessed => "eth.cl.object_processed",
+            Self::ObjectStage => "eth.cl.object_stage",
         }
     }
 
@@ -90,6 +107,11 @@ impl Event {
     fn context_id(self) -> &'static str {
         match self {
             Self::TrafficContext => "traffic-0",
+            Self::ClContext |
+            Self::ObjectPublished |
+            Self::ObjectReceived |
+            Self::ObjectProcessed |
+            Self::ObjectStage => "cl-0",
             _ => "pq-0",
         }
     }
@@ -105,6 +127,11 @@ impl Event {
             Self::DutyScheduled => PqMeasurementCounters::GeneratedDutyScheduled,
             Self::DutyCompleted => PqMeasurementCounters::GeneratedDutyCompleted,
             Self::TrafficContext => PqMeasurementCounters::GeneratedTrafficContext,
+            Self::ClContext => PqMeasurementCounters::GeneratedClContext,
+            Self::ObjectPublished => PqMeasurementCounters::GeneratedObjectPublished,
+            Self::ObjectReceived => PqMeasurementCounters::GeneratedObjectReceived,
+            Self::ObjectProcessed => PqMeasurementCounters::GeneratedObjectProcessed,
+            Self::ObjectStage => PqMeasurementCounters::GeneratedObjectStage,
         }
     }
 
@@ -119,6 +146,11 @@ impl Event {
             Self::DutyScheduled => PqMeasurementCounters::DroppedDutyScheduled,
             Self::DutyCompleted => PqMeasurementCounters::DroppedDutyCompleted,
             Self::TrafficContext => PqMeasurementCounters::DroppedTrafficContext,
+            Self::ClContext => PqMeasurementCounters::DroppedClContext,
+            Self::ObjectPublished => PqMeasurementCounters::DroppedObjectPublished,
+            Self::ObjectReceived => PqMeasurementCounters::DroppedObjectReceived,
+            Self::ObjectProcessed => PqMeasurementCounters::DroppedObjectProcessed,
+            Self::ObjectStage => PqMeasurementCounters::DroppedObjectStage,
         }
     }
 }
@@ -139,6 +171,18 @@ impl Batch {
     fn count_dropped(&self) {
         for (event, &records) in Event::ALL.iter().zip(&self.per_event) {
             event.dropped().add(records.into());
+        }
+    }
+
+    /// An acknowledgement counts the rejected records without naming them.
+    /// Their events are still known when the batch holds one event, or when
+    /// all of it was rejected.
+    fn count_rejected(&self, rejected: u32) {
+        let mut held = Event::ALL.iter().zip(&self.per_event).filter(|(_, records)| **records > 0);
+        match (held.next(), held.next()) {
+            (Some((event, _)), None) => event.dropped().add(rejected.into()),
+            _ if rejected == self.len() => self.count_dropped(),
+            _ => PqMeasurementCounters::DroppedUnknown.add(rejected.into()),
         }
     }
 
@@ -253,6 +297,7 @@ pub(crate) struct Telemetry {
     outbox: Outbox,
     sent: Option<Sent>,
     pq: Option<PqEvents>,
+    cl: Option<ClEvents>,
     bandwidth: Option<Bandwidth>,
 }
 
@@ -319,21 +364,36 @@ impl Telemetry {
             })
             .transpose()?;
         let mut outbox = Outbox::default();
+        let cl = selected(TelemetryEvents::Cl).then(|| {
+            let context = ClContext {
+                genesis_validators_root,
+                genesis,
+                slot_duration,
+                client_commit: client_commit.to_owned(),
+            };
+            ClEvents::new(process.clone(), &context, &mut outbox)
+        });
         let pq = selected(TelemetryEvents::Pq).then(|| {
             let pq = PqEvents::new(process, state, genesis, slot_duration);
             pq.context(&network, client_commit, prover_threads, &mut outbox);
             pq
         });
-        Ok(Self { client, resource, scope, outbox, sent: None, pq, bandwidth })
+        Ok(Self { client, resource, scope, outbox, sent: None, pq, cl, bandwidth })
     }
 
     pub(crate) fn on_measurement(&mut self, measurement: PqMeasurement) {
         if let Some(pq) = &mut self.pq {
             pq.on_measurement(measurement, &mut self.outbox);
         }
+        if let Some(cl) = &mut self.cl {
+            cl.on_measurement(measurement, &mut self.outbox);
+        }
     }
 
     pub(crate) fn spin(&mut self, events: &Events, registry: &Registry) {
+        if let Some(cl) = &mut self.cl {
+            cl.spin(&mut self.outbox);
+        }
         if let Some(bandwidth) = &mut self.bandwidth {
             bandwidth.spin(events, registry, &self.resource, &self.scope, &mut self.outbox);
         }
@@ -367,8 +427,7 @@ impl Telemetry {
         let retryable = match outcome {
             Ok(Ok(rejected)) if (0..=i64::from(records)).contains(&rejected) => {
                 if rejected > 0 {
-                    // The acknowledgement does not name the rejected records.
-                    PqMeasurementCounters::DroppedUnknown.add(rejected as u64);
+                    sent.batch.count_rejected(rejected as u32);
                     silver_log::warn!(rejected, records, "telemetry receiver rejected records");
                 }
                 return;

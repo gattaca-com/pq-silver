@@ -2,11 +2,16 @@
 //! measurements. Events that span tiles are joined here, so no tile holds
 //! measurement state.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    mem,
+};
 
 use silver_beacon_state_data::BeaconStateReader;
 use silver_common::{
-    GossipTopic, IngestionTime, Nanos, PqAggregateSample, PqAggregateVerdict, PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, ssz_view::MAX_COMMITTEES_PER_SLOT_PQ,
+    ClObjectKind, GossipTopic, IngestionTime, MessageId, Nanos, PqAggregateSample,
+    PqAggregateVerdict, PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget,
+    PqVoteSlots,
 };
 
 use super::{Event, Outbox, otlp::KeyValues};
@@ -16,15 +21,18 @@ const DUTY_SLOTS: u64 = 64;
 /// The aggregator has one merge in flight.
 const MERGES_MAX: usize = 4;
 const UNSENT_MAX: usize = 16;
+/// A proposer submits one block a slot.
+const SUBMITTED_BLOCKS_MAX: usize = 4;
 
-const NOT_REACHED: &str = "not_reached";
-const NOT_EXPOSED: &str = "not_exposed";
+pub(super) const NOT_REACHED: &str = "not_reached";
+pub(super) const NOT_EXPOSED: &str = "not_exposed";
 
 /// The per-start UUID that names this process in references and times.
+#[derive(Clone)]
 pub(super) struct ProcessId(pub(super) String);
 
 impl ProcessId {
-    fn time(&self, to: &mut KeyValues, key: &str, at: IngestionTime) {
+    pub(super) fn time(&self, to: &mut KeyValues, key: &str, at: IngestionTime) {
         to.map(key, |time| {
             time.str("process_id", &self.0);
             time.decimal("unix_ns", at.real().0);
@@ -32,14 +40,20 @@ impl ProcessId {
         });
     }
 
-    fn point(&self, to: &mut KeyValues, key: &str, at: Option<IngestionTime>, gap: &str) {
+    pub(super) fn point(
+        &self,
+        to: &mut KeyValues,
+        key: &str,
+        at: Option<IngestionTime>,
+        gap: &str,
+    ) {
         match at {
             Some(at) => self.time(to, key, at),
             None => missing(to, key, gap),
         }
     }
 
-    fn reference(&self, to: &mut KeyValues, key: &str, id: &str) {
+    pub(super) fn reference(&self, to: &mut KeyValues, key: &str, id: &str) {
         to.map(key, |reference| {
             reference.str("process_id", &self.0);
             reference.str("id", id);
@@ -47,16 +61,61 @@ impl ProcessId {
     }
 }
 
-fn missing(to: &mut KeyValues, key: &str, gap: &str) {
+pub(super) fn missing(to: &mut KeyValues, key: &str, gap: &str) {
     to.map(key, |missing| missing.str("missing", gap));
 }
 
-fn duty_id(target: PqTarget) -> String {
+/// A committee duty has one proof target for each vote data.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DutyKey {
+    Committee { slot: u64, committee: u16 },
+    Proposal { slot: u64 },
+}
+
+impl DutyKey {
+    fn of(target: PqTarget) -> Self {
+        match target {
+            PqTarget::Aggregate { slot, committee, .. } => Self::Committee { slot, committee },
+            PqTarget::Block { slot } => Self::Proposal { slot },
+        }
+    }
+
+    fn slot(self) -> u64 {
+        match self {
+            Self::Committee { slot, .. } | Self::Proposal { slot } => slot,
+        }
+    }
+
+    fn id(self) -> String {
+        match self {
+            Self::Committee { slot, committee } => format!("committee-{slot}-{committee}"),
+            Self::Proposal { slot } => format!("proposal-{slot}"),
+        }
+    }
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Committee { .. } => "committee",
+            Self::Proposal { .. } => "proposal",
+        }
+    }
+}
+
+/// A scheduled duty.
+#[derive(Default)]
+struct Duty {
+    completed: bool,
+    /// The reason of the last refused publication.
+    refused: Option<&'static str>,
+}
+
+/// The merges that extend one proof.
+fn sequence_id(target: PqTarget) -> String {
     match target {
         PqTarget::Aggregate { slot, committee, data } => {
-            format!("committee-{slot}-{committee}-{data:08x}")
+            format!("sequence-committee-{slot}-{committee}-{data:08x}")
         }
-        PqTarget::Block { slot } => format!("proposal-{slot}"),
+        PqTarget::Block { slot } => format!("sequence-proposal-{slot}"),
     }
 }
 
@@ -65,15 +124,15 @@ fn operation_id(request_id: u64) -> String {
 }
 
 #[derive(Default)]
-struct Duty {
+struct ProofTarget {
     /// Zero for a block proof.
     committee_len: u16,
+    committees_per_slot: u8,
     /// Merges admitted for the target, the last one's `attempt_index`.
     merges: u32,
     /// The request whose proof the target holds.
     proved_by: Option<u64>,
     read: Option<ProofRead>,
-    published: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -92,9 +151,15 @@ struct Merge {
     data: u16,
     vote_slots: PqVoteSlots,
     committee_len: u16,
+    committees_per_slot: u8,
     /// Zero for a committee proof from signatures alone.
     attempt_index: u32,
     baseline: Option<u64>,
+}
+
+struct SubmittedBlock {
+    message: MessageId,
+    slot: u64,
 }
 
 struct Proved {
@@ -155,12 +220,15 @@ pub(super) struct PqEvents {
     /// On the UTC clock.
     genesis: Nanos,
     slot_duration: Nanos,
-    duties: BTreeMap<PqTarget, Duty>,
+    duties: BTreeMap<DutyKey, Duty>,
+    targets: BTreeMap<PqTarget, ProofTarget>,
     merges: Vec<Merge>,
     /// Prover calls whose merge has not settled.
     proved: Vec<Proved>,
     /// Accepted local aggregates the peer manager has not fanned out.
     unsent: VecDeque<PqAggregateSample>,
+    /// Local blocks the peer manager has not fanned out.
+    submitted_blocks: VecDeque<SubmittedBlock>,
     attempts: u64,
     publications: u64,
 }
@@ -178,9 +246,11 @@ impl PqEvents {
             genesis,
             slot_duration,
             duties: BTreeMap::new(),
+            targets: BTreeMap::new(),
             merges: Vec::new(),
             proved: Vec::new(),
             unsent: VecDeque::new(),
+            submitted_blocks: VecDeque::new(),
             attempts: 0,
             publications: 0,
         }
@@ -197,54 +267,93 @@ impl PqEvents {
                 self.unsent.push_back(sample);
             }
             PqMeasurement::Aggregate(sample) => self.on_published(&sample, None, out),
-            PqMeasurement::AggregateSent { message, requested, returned } => {
-                let Some(at) = self.unsent.iter().position(|sample| sample.message == message)
-                else {
-                    return;
-                };
-                let sample = self.unsent.remove(at).expect("position is in range");
-                self.on_published(&sample, Some(Sent { requested, returned }), out);
+            PqMeasurement::LocalSent { message, requested, returned } => {
+                let sent = Sent { requested, returned };
+                let submitted = |block: &&SubmittedBlock| block.message == message;
+                if let Some(at) = self.unsent.iter().position(|sample| sample.message == message) {
+                    let sample = self.unsent.remove(at).expect("position is in range");
+                    self.on_published(&sample, Some(sent), out);
+                } else if let Some(block) = self.submitted_blocks.iter().find(submitted) {
+                    self.on_block_published(block.slot, sent, out);
+                }
+            }
+            PqMeasurement::LocalSubmitted {
+                kind: ClObjectKind::BeaconBlock,
+                message,
+                slot,
+                ..
+            } => {
+                if self.submitted_blocks.len() == SUBMITTED_BLOCKS_MAX {
+                    self.submitted_blocks.pop_front();
+                }
+                self.submitted_blocks.push_back(SubmittedBlock { message, slot });
+            }
+            PqMeasurement::LocalRefused { message, .. } => {
+                let submitted = |block: &&SubmittedBlock| block.message == message;
+                let Some(block) = self.submitted_blocks.iter().find(submitted) else { return };
+                if let Some(duty) = self.duties.get_mut(&DutyKey::Proposal { slot: block.slot }) {
+                    duty.refused = Some("other");
+                }
             }
             PqMeasurement::AggregateDuty {
                 slot,
                 committee,
-                data,
                 known,
                 due,
                 collect_until,
                 committee_len,
+                committees_per_slot,
             } => {
-                let target = PqTarget::Aggregate { slot, committee, data };
-                self.open_duty(target, committee_len);
-                let committees_per_slot = MAX_COMMITTEES_PER_SLOT_PQ;
+                let duty = DutyKey::Committee { slot, committee };
+                self.schedule(duty);
                 let Self { process, genesis, .. } = self;
                 out.record(Event::DutyScheduled, known.real(), None, |data| {
-                    process.reference(data, "pq.duty", &duty_id(target));
+                    process.reference(data, "pq.duty", &duty.id());
                     data.int("pq.revision", 0);
-                    data.str("pq.kind", "committee");
+                    data.str("pq.kind", duty.kind());
                     data.int("pq.slot", slot);
                     process.time(data, "pq.known", known);
                     data.decimal("pq.collection_unix_ns", genesis.0 + collect_until.0);
                     data.int("pq.committee_index", committee.into());
                     data.int("pq.committee_members", committee_len.into());
-                    data.int("pq.committees_per_slot", committees_per_slot as u64);
+                    data.int("pq.committees_per_slot", committees_per_slot.into());
                     data.decimal("pq.scheduled_publish_unix_ns", genesis.0 + due.0);
                 });
             }
+            PqMeasurement::AggregateTarget {
+                slot,
+                committee,
+                data,
+                committee_len,
+                committees_per_slot,
+            } => {
+                let target = PqTarget::Aggregate { slot, committee, data };
+                self.open_target(target, committee_len, committees_per_slot);
+            }
             PqMeasurement::BlockDuty { block_slot, known } => {
-                let target = PqTarget::Block { slot: block_slot };
-                self.open_duty(target, 0);
+                let duty = DutyKey::Proposal { slot: block_slot };
+                self.schedule(duty);
+                self.open_target(PqTarget::Block { slot: block_slot }, 0, 0);
                 let Self { process, genesis, slot_duration, .. } = self;
                 out.record(Event::DutyScheduled, known.real(), None, |data| {
-                    process.reference(data, "pq.duty", &duty_id(target));
+                    process.reference(data, "pq.duty", &duty.id());
                     data.int("pq.revision", 0);
-                    data.str("pq.kind", "proposal");
+                    data.str("pq.kind", duty.kind());
                     data.int("pq.slot", block_slot);
                     process.time(data, "pq.known", known);
                     let slot_start = genesis.0 + block_slot * slot_duration.0;
                     data.decimal("pq.scheduled_publish_unix_ns", slot_start);
                 });
             }
+            PqMeasurement::AggregateDutyExpired { slot, committee, at, cutoff } => {
+                self.on_expired(DutyKey::Committee { slot, committee }, at, cutoff, out)
+            }
+            PqMeasurement::BlockDutyExpired { block_slot, at, cutoff } => {
+                self.on_expired(DutyKey::Proposal { slot: block_slot }, at, cutoff, out)
+            }
+            PqMeasurement::LocalSubmitted { .. } |
+            PqMeasurement::Object(_) |
+            PqMeasurement::ObjectStage(_) => {}
             PqMeasurement::MergeSent {
                 request_id,
                 target,
@@ -255,13 +364,13 @@ impl PqEvents {
                 vote_slots,
                 extends,
             } => {
-                let Some(duty) = self.duties.get_mut(&target) else {
+                let Some(proof) = self.targets.get_mut(&target) else {
                     PqMeasurementCounters::SummaryEvictions.inc();
                     return;
                 };
                 let from_signatures = matches!(target, PqTarget::Aggregate { .. }) && proofs == 0;
                 if !from_signatures {
-                    duty.merges += 1;
+                    proof.merges += 1;
                 }
                 let merge = Merge {
                     request_id,
@@ -271,9 +380,10 @@ impl PqEvents {
                     signatures,
                     data,
                     vote_slots,
-                    committee_len: duty.committee_len,
-                    attempt_index: if from_signatures { 0 } else { duty.merges },
-                    baseline: duty.proved_by.filter(|_| extends),
+                    committee_len: proof.committee_len,
+                    committees_per_slot: proof.committees_per_slot,
+                    attempt_index: if from_signatures { 0 } else { proof.merges },
+                    baseline: proof.proved_by.filter(|_| extends),
                 };
                 out.record(Event::OperationAdmitted, queued.real(), None, |data| {
                     self.admission(data, &merge)
@@ -294,8 +404,8 @@ impl PqEvents {
                 self.on_settled(request_id, settled, claims, proof_len, failure, out)
             }
             PqMeasurement::ProofRead { target, at } => {
-                if let Some(duty) = self.duties.get_mut(&target) {
-                    duty.read = Some(ProofRead { at, proved_by: duty.proved_by });
+                if let Some(proof) = self.targets.get_mut(&target) {
+                    proof.read = Some(ProofRead { at, proved_by: proof.proved_by });
                 }
             }
         }
@@ -371,10 +481,101 @@ impl PqEvents {
         });
     }
 
-    fn open_duty(&mut self, target: PqTarget, committee_len: u16) {
+    fn schedule(&mut self, duty: DutyKey) {
+        self.duties.retain(|known, _| known.slot() + DUTY_SLOTS > duty.slot());
+        self.duties.insert(duty, Duty::default());
+    }
+
+    fn open_target(&mut self, target: PqTarget, committee_len: u16, committees_per_slot: u8) {
         let slot = slot_of(target);
-        self.duties.retain(|&known, _| slot_of(known) + DUTY_SLOTS > slot);
-        self.duties.insert(target, Duty { committee_len, ..Duty::default() });
+        self.targets.retain(|&known, _| slot_of(known) + DUTY_SLOTS > slot);
+        let proof = ProofTarget { committee_len, committees_per_slot, ..ProofTarget::default() };
+        self.targets.insert(target, proof);
+    }
+
+    /// The fields every completion carries. `read` is the proof read the
+    /// duty's result came from, `gap` why there is none.
+    #[allow(clippy::too_many_arguments)]
+    fn completion(
+        process: &ProcessId,
+        data: &mut KeyValues,
+        duty: DutyKey,
+        terminal: IngestionTime,
+        outcome: &str,
+        reason: &str,
+        read: Option<ProofRead>,
+        gap: &str,
+    ) {
+        process.reference(data, "pq.duty", &duty.id());
+        data.int("pq.revision", 0);
+        data.str("pq.kind", duty.kind());
+        data.int("pq.slot", duty.slot());
+        process.time(data, "pq.terminal", terminal);
+        data.str("pq.outcome", outcome);
+        data.str("pq.reason", reason);
+        let read_at = read.map(|read| read.at);
+        match duty {
+            DutyKey::Committee { .. } => process.point(data, "pq.collection_closed", read_at, gap),
+            DutyKey::Proposal { .. } => {
+                process.point(data, "pq.selection_time", read_at, gap);
+                data.list("pq.selected_operations", |operations| {
+                    if let Some(request_id) = read.and_then(|read| read.proved_by) {
+                        operations.map(|operation| {
+                            operation.str("process_id", &process.0);
+                            operation.str("id", &operation_id(request_id));
+                        });
+                    }
+                });
+                data.list("pq.reused_messages", |_| {});
+            }
+        }
+    }
+
+    fn on_block_published(&mut self, slot: u64, sent: Sent, out: &mut Outbox) {
+        let key = DutyKey::Proposal { slot };
+        let Some(duty) = self.duties.get_mut(&key) else { return };
+        if mem::replace(&mut duty.completed, true) {
+            return;
+        }
+        let read = self.targets.get(&PqTarget::Block { slot }).and_then(|proof| proof.read);
+        let process = &self.process;
+        out.record(Event::DutyCompleted, sent.returned.real(), None, |data| {
+            let terminal = sent.returned;
+            Self::completion(process, data, key, terminal, "published", "none", read, NOT_REACHED);
+            process.time(data, "pq.published_at", sent.requested);
+        });
+    }
+
+    /// The aggregator dropped the duty's proofs at `cutoff`, since genesis.
+    /// A proof that left the node may be published through another node, so
+    /// its duty stays open.
+    fn on_expired(&mut self, key: DutyKey, at: IngestionTime, cutoff: Nanos, out: &mut Outbox) {
+        let Some(duty) = self.duties.get_mut(&key) else { return };
+        if duty.completed {
+            return;
+        }
+        let mut proofs = self.targets.iter().filter(|(target, _)| DutyKey::of(**target) == key);
+        let opened = proofs.clone().next().is_some();
+        let read = proofs.find_map(|(_, proof)| proof.read);
+        let left_the_node = read.is_some_and(|read| match key {
+            DutyKey::Committee { .. } => read.proved_by.is_some(),
+            DutyKey::Proposal { .. } => true,
+        });
+        let (outcome, reason) = match duty.refused {
+            Some(reason) => ("failed", reason),
+            None if left_the_node => return,
+            None if !opened => ("no_inputs", "no_inputs"),
+            None => ("missed_deadline", "deadline"),
+        };
+        duty.completed = true;
+        let error = (outcome != "no_inputs").then_some(reason);
+        let Self { process, genesis, .. } = self;
+        out.record(Event::DutyCompleted, at.real(), error, |data| {
+            Self::completion(process, data, key, at, outcome, reason, read, NOT_REACHED);
+            if outcome == "missed_deadline" {
+                data.decimal("pq.deadline_unix_ns", genesis.0 + cutoff.0);
+            }
+        });
     }
 
     fn on_received(&mut self, sample: &PqAggregateSample, out: &mut Outbox) {
@@ -425,8 +626,9 @@ impl PqEvents {
             let data = u32::from_le_bytes(*vote.data_root.first_chunk().expect("32 bytes"));
             Some(PqTarget::Aggregate { slot: vote.slot, committee: vote.committee?, data })
         });
-        let duty = target.and_then(|target| Some((target, self.duties.get_mut(&target)?)));
-        let read = duty.as_ref().and_then(|(_, duty)| duty.read);
+        let read = target.and_then(|target| self.targets.get(&target)?.read);
+        let duty = target.map(DutyKey::of);
+        let duty = duty.and_then(|key| Some((key, self.duties.get_mut(&key)?)));
         let reason = match (sent, sample.verdict) {
             (Some(_), _) => "none",
             (None, _) if sample.vote.is_none() => "decode_error",
@@ -454,8 +656,8 @@ impl PqEvents {
                 if let Some(request_id) = read.and_then(|read| read.proved_by) {
                     process.reference(data, "pq.operation", &operation_id(request_id));
                 }
-                if let Some((target, _)) = &duty {
-                    process.reference(data, "pq.duty", &duty_id(*target));
+                if let Some((key, _)) = &duty {
+                    process.reference(data, "pq.duty", &key.id());
                     data.int("pq.duty_revision", 0);
                 }
                 metadata(data, sample);
@@ -465,20 +667,21 @@ impl PqEvents {
             },
         );
 
-        let (Some(sent), Some((target, duty))) = (sent, duty) else { return };
-        if std::mem::replace(&mut duty.published, true) {
+        let Some((key, duty)) = duty else { return };
+        let Some(sent) = sent else {
+            // A duplicate is already on the network.
+            if reason != "duplicate_suppressed" {
+                duty.refused = Some(reason);
+            }
+            return;
+        };
+        if mem::replace(&mut duty.completed, true) {
             return;
         }
         let signers = sample.vote.as_ref().and_then(|vote| vote.signers());
         out.record(Event::DutyCompleted, sent.returned.real(), None, |data| {
-            process.reference(data, "pq.duty", &duty_id(target));
-            data.int("pq.revision", 0);
-            data.str("pq.kind", "committee");
-            data.int("pq.slot", slot_of(target));
-            process.time(data, "pq.terminal", sent.returned);
-            data.str("pq.outcome", "published");
-            data.str("pq.reason", "none");
-            process.point(data, "pq.collection_closed", read.map(|read| read.at), NOT_EXPOSED);
+            let terminal = sent.returned;
+            Self::completion(process, data, key, terminal, "published", "none", read, NOT_EXPOSED);
             if let Some(signers) = signers {
                 data.int("pq.selected_signers", signers.into());
             }
@@ -510,9 +713,9 @@ impl PqEvents {
             Some(_) => ("failed", "backend_error"),
         };
         if failure.is_none() &&
-            let Some(duty) = self.duties.get_mut(&merge.target)
+            let Some(proof) = self.targets.get_mut(&merge.target)
         {
-            duty.proved_by = Some(request_id);
+            proof.proved_by = Some(request_id);
         }
         let process = &self.process;
         let error = failure.map(|_| reason);
@@ -543,7 +746,7 @@ impl PqEvents {
     fn admission(&self, data: &mut KeyValues, merge: &Merge) {
         let process = &self.process;
         process.reference(data, "pq.operation", &operation_id(merge.request_id));
-        process.reference(data, "pq.duty", &duty_id(merge.target));
+        process.reference(data, "pq.duty", &DutyKey::of(merge.target).id());
         data.int("pq.duty_revision", 0);
         data.map("pq.workload", |workload| match merge.target {
             PqTarget::Aggregate { slot, committee, .. } if merge.attempt_index == 0 => {
@@ -551,7 +754,7 @@ impl PqEvents {
                 workload.str("purpose", "committee_duty");
                 workload.int("vote_slot", slot);
                 workload.int("committee_index", committee.into());
-                workload.int("committees_per_slot", MAX_COMMITTEES_PER_SLOT_PQ as u64);
+                workload.int("committees_per_slot", merge.committees_per_slot.into());
                 workload.int("committee_members", merge.committee_len.into());
                 workload.int("signatures", merge.signatures.into());
             }
@@ -569,7 +772,7 @@ impl PqEvents {
                 workload.int("input_proofs", merge.proofs.into());
                 workload.int("raw_signatures", merge.signatures.into());
                 workload.int("input_messages", merge.data.max(1).into());
-                process.reference(workload, "sequence", &format!("sequence-{}", duty_id(target)));
+                process.reference(workload, "sequence", &sequence_id(target));
                 workload.int("attempt_index", merge.attempt_index.into());
                 if let Some(baseline) = merge.baseline {
                     process.reference(workload, "baseline", &operation_id(baseline));

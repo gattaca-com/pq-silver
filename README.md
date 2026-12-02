@@ -170,18 +170,19 @@ For example, `histogram_quantile(0.99, sum by (le, source) (rate(silver_timer_du
 
 ## PQ measurement events
 
-Silver exports two families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.4`) over OTLP gRPC:
+Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.4`) over OTLP gRPC:
 
 | Selector | Exported |
 | --- | --- |
 | `pq` | The `pq.*` events, as logs. |
+| `cl` | The `eth.cl.context` and `eth.cl.object_*` events for signed blocks and execution payload envelopes, as logs. |
 | `bandwidth` | `eth.cl.traffic_context` as a log, and the `eth.cl.gossip.io` and `eth.cl.gossip.messages` counters as metrics. |
 
-Enable the export with `--telemetry-events=pq,bandwidth`, or in the node configuration:
+Enable the export with `--telemetry-events=pq,cl,bandwidth`, or in the node configuration:
 
 ```toml
 [telemetry]
-events = ["pq", "bandwidth"]
+events = ["pq", "cl", "bandwidth"]
 endpoint = "http://xatu-sentry:4317"
 ```
 
@@ -189,6 +190,30 @@ endpoint = "http://xatu-sentry:4317"
 `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`, for example `OTEL_RESOURCE_ATTRIBUTES=eth.node.id=node-1`. It can also set `service.name`, which defaults to `silver`.
 `OTEL_METRIC_EXPORT_INTERVAL` sets the metric interval in milliseconds. The default is 60000.
 The exporter-health counters are served as `silver_events_total{group="pq_measurement"}` on the Prometheus listener.
+
+A duty ends with `pq.duty_completed` at its publication, or when the aggregator drops its proofs:
+
+| Duty | Dropped at | Outcome when dropped |
+| --- | --- | --- |
+| Committee, slot `S` | Start of slot `S + 2` | `failed` after a refused publication, `no_inputs` without a stored vote, else `missed_deadline`. |
+| Proposal, slot `S` | Start of slot `S + 1` | `failed` after a refused block, else `missed_deadline`. |
+
+`pq.deadline_unix_ns` is the drop time.
+A duty whose proof the validator client read has no outcome when dropped: another node may publish it.
+
+The `cl` family covers these hooks, which `eth.cl.context` describes:
+
+| Event | Blocks | Envelopes |
+| --- | --- | --- |
+| `eth.cl.object_published` | Local submissions, from handoff to peer fan-out. | Same. |
+| `eth.cl.object_received`, `eth.cl.object_processed` | The first validation of a gossiped or locally submitted object. | Same. |
+| `eth.cl.object_stage` | `import`, for every imported block. | `data_availability`, then `execution` (the `engine_newPayload` status), then `import`. |
+
+Silver has no decode step: validation reads the SSZ in place. Both decode points equal the validation start.
+An envelope's `import` follows its EL answer, so the two stages are nanoseconds apart.
+Blocks and envelopes replayed from disk have no stage.
+The later validation of a parked object, and objects fetched by RPC, have no `eth.cl.object_processed`.
+The stages of such objects carry no receipt or attempt reference.
 
 ## Docker and Kubernetes
 

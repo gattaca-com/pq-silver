@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+pub use cl_measurement::*;
 pub use cluster_admin::*;
 use flux::{
     communication::ShmemData,
@@ -21,6 +22,7 @@ pub use tcache::*;
 
 use crate::cell_store::{CellStoreEvent, RetentionEvent};
 
+mod cl_measurement;
 mod cluster_admin;
 pub mod leanvm;
 mod messages;

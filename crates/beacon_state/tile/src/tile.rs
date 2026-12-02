@@ -14,12 +14,12 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, LeanVmReady,
-    LeanVmResp, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus,
-    ProduceBlockFailure, PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse,
-    RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError,
-    TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
-    hex32,
+    ClObjectKind, ClStageResult, DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange,
+    HeadRoots, LeanVmReady, LeanVmResp, NewGossipMsg, Origin, PayloadResolution,
+    PayloadValidationStatus, PqMeasurement, ProduceBlockFailure, PtcObservation, ReplayBlock,
+    RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine,
+    SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader,
+    TCacheTable, TProducer, TReadMode, TileId, compute_subnet_for_attestation, hex32,
     leanvm::MAX_REQUEST_LEN,
     ssz_view::{MAX_VALIDATORS_PER_COMMITTEE, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
@@ -55,7 +55,7 @@ use crate::{
         seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
         seen_validators::{SeenIndices, SeenValidators},
-        shuffling_cache::ShufflingCache,
+        shuffling_cache::{ShufflingCache, ShufflingRequest},
         sync_contribution_pool::SyncContributionPool,
     },
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
@@ -809,7 +809,11 @@ impl BeaconStateTile {
         self.refresh_payload_attributes(producers);
     }
 
-    fn record_committee_subscriptions(&mut self, subscriptions: TCacheRead) {
+    fn record_committee_subscriptions(
+        &mut self,
+        subscriptions: TCacheRead,
+        producers: &mut Producers,
+    ) {
         let acquired = self.reader.acquire(subscriptions);
         let Ok((encoded, _)) = acquired.buffer() else {
             silver_log::error!(
@@ -819,6 +823,58 @@ impl BeaconStateTile {
             return;
         };
         self.aggregator_subnets.record(encoded);
+        drop(acquired);
+        self.schedule_aggregator_duties(self.ticker.current_slot(), producers);
+    }
+
+    /// Schedules the subscribed aggregator duties of slots up to `slot`. A
+    /// later slot waits for its start, when attestations read its shuffling
+    /// too. A duty whose committee cannot be read is not scheduled.
+    fn schedule_aggregator_duties(&mut self, slot: Slot, producers: &mut Producers) {
+        for duty in self.aggregator_subnets.take_unscheduled(slot) {
+            if self.sync_target.is_syncing() || !self.spec.is_pq_at_slot(duty.slot) {
+                continue;
+            }
+            let canonical = self.epoch_start_state(self.canonical_state_id(), duty.slot);
+            let view = self.state.read_view(canonical);
+            let Some(request) = ShufflingRequest::new(&view, duty.slot / SLOTS_PER_EPOCH) else {
+                continue;
+            };
+            let shuffling = self.shuffling_cache.get(request);
+            let committees_per_slot = shuffling.committees_per_slot;
+            let format = self.spec.fork_at_slot(duty.slot);
+            let on_subnet = |&committee: &usize| {
+                let subnet = compute_subnet_for_attestation(
+                    format,
+                    committees_per_slot as u64,
+                    duty.slot,
+                    committee as u64,
+                );
+                subnet == duty.subnet
+            };
+            let Some(committee) = (0..committees_per_slot).find(on_subnet) else { continue };
+            let Some(last_position) = self.aggregator_subnets.last_position(duty.slot, duty.subnet)
+            else {
+                continue;
+            };
+
+            let due = self.ticker.pq_aggregate_due(duty.slot, last_position);
+            let committee = committee as u16;
+            producers.produce(PqMeasurement::AggregateDuty {
+                slot: duty.slot,
+                committee,
+                known: duty.known,
+                due,
+                collect_until: self.pq_aggregator.open_aggregator_duty(
+                    duty.slot,
+                    committee,
+                    due,
+                    last_position,
+                ),
+                committee_len: shuffling.committee(duty.slot, committee.into()).len() as u16,
+                committees_per_slot: committees_per_slot as u8,
+            });
+        }
     }
 
     fn post_shufflings(&mut self, emit: impl FnMut(BeaconStateEvent)) {
@@ -966,12 +1022,13 @@ impl BeaconStateTile {
         self.attestation_pool.collapse_before(floor);
         self.unknown_root_votes.on_slot(slot);
         self.unknown_root_pq_votes.on_slot(slot);
+        self.schedule_aggregator_duties(slot, producers);
         self.aggregator_subnets.prune_before(floor);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
         self.seen_aggregates.prune_before(floor);
         self.attestation_root_memo.prune_before(floor);
-        self.pq_aggregator.prune_before(floor);
+        self.pq_aggregator.prune_before(floor, &self.ticker, producers);
         self.set_pq_local_proposals(producers);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
@@ -999,6 +1056,12 @@ impl BeaconStateTile {
                     StagedVerdict::Kept => {}
                     StagedVerdict::NotStaged => {
                         let envelope = self.pending_envelopes.take_verdict(&r.block_root);
+                        if let Some(envelope) = &envelope &&
+                            ClObjectKind::measuring()
+                        {
+                            let answered = ClStageResult::Execution(r.status);
+                            Self::measure_envelope_stage(&envelope.read, answered, producers);
+                        }
                         if let Some(envelope) = &envelope &&
                             r.rejects_body()
                         {
@@ -1131,7 +1194,7 @@ impl BeaconStateTile {
                 self.record_proposer_preparations(preparations, producers)
             }
             BeaconApiRequest::BeaconCommitteeSubscriptions { subscriptions } => {
-                self.record_committee_subscriptions(subscriptions)
+                self.record_committee_subscriptions(subscriptions, producers)
             }
             BeaconApiRequest::PayloadAttributesWanted(wanted) => {
                 self.set_payload_attributes_wanted(wanted, producers)

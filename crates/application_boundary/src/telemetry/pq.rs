@@ -4,10 +4,9 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use silver_beacon_state_data::{BeaconStateReader, CommitteeCount};
+use silver_beacon_state_data::BeaconStateReader;
 use silver_common::{
-    GossipTopic, IngestionTime, Nanos, PqAggregateSample, PqAggregateVerdict, PqMeasurement,
-    PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, SLOTS_PER_EPOCH,
+    GossipTopic, IngestionTime, Nanos, PqAggregateSample, PqAggregateVerdict, PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, ssz_view::MAX_COMMITTEES_PER_SLOT_PQ,
 };
 
 use super::{Event, Outbox, otlp::KeyValues};
@@ -217,7 +216,7 @@ impl PqEvents {
             } => {
                 let target = PqTarget::Aggregate { slot, committee, data };
                 self.open_duty(target, committee_len);
-                let committees_per_slot = self.committees_per_slot(slot);
+                let committees_per_slot = MAX_COMMITTEES_PER_SLOT_PQ;
                 let Self { process, genesis, .. } = self;
                 out.record(Event::DutyScheduled, known.real(), None, |data| {
                     process.reference(data, "pq.duty", &duty_id(target));
@@ -228,7 +227,7 @@ impl PqEvents {
                     data.decimal("pq.collection_unix_ns", genesis.0 + collect_until.0);
                     data.int("pq.committee_index", committee.into());
                     data.int("pq.committee_members", committee_len.into());
-                    data.int("pq.committees_per_slot", committees_per_slot);
+                    data.int("pq.committees_per_slot", committees_per_slot as u64);
                     data.decimal("pq.scheduled_publish_unix_ns", genesis.0 + due.0);
                 });
             }
@@ -376,16 +375,6 @@ impl PqEvents {
         let slot = slot_of(target);
         self.duties.retain(|&known, _| slot_of(known) + DUTY_SLOTS > slot);
         self.duties.insert(target, Duty { committee_len, ..Duty::default() });
-    }
-
-    /// A capped count reports its cap: the exporter does not read the active
-    /// set.
-    fn committees_per_slot(&self, slot: u64) -> u64 {
-        let epoch = slot / SLOTS_PER_EPOCH;
-        let count = self.state.read(|view| view.imm.committee_count(epoch));
-        match count.expect("the anchor state is published") {
-            CommitteeCount::Capped(count) | CommitteeCount::Exact(count) => count,
-        }
     }
 
     fn on_received(&mut self, sample: &PqAggregateSample, out: &mut Outbox) {
@@ -562,7 +551,7 @@ impl PqEvents {
                 workload.str("purpose", "committee_duty");
                 workload.int("vote_slot", slot);
                 workload.int("committee_index", committee.into());
-                workload.int("committees_per_slot", self.committees_per_slot(slot));
+                workload.int("committees_per_slot", MAX_COMMITTEES_PER_SLOT_PQ as u64);
                 workload.int("committee_members", merge.committee_len.into());
                 workload.int("signatures", merge.signatures.into());
             }

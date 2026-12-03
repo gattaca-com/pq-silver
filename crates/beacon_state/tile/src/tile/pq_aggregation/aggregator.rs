@@ -215,14 +215,10 @@ impl PqAggregator {
         if slot.saturating_add(1) < ticker.current_slot() || !self.served.insert((slot, root)) {
             return;
         }
-        let keys: Vec<_> = self
-            .waiting
-            .keys()
-            .filter(|key| key.slot == slot && key.data_root == root)
-            .copied()
-            .collect();
-        for key in keys {
-            let waiting = self.waiting.remove(&key).unwrap();
+        let mut candidates = mem::take(&mut self.waiting);
+        for (key, waiting) in
+            candidates.extract_if(|key, _| key.slot == slot && key.data_root == root)
+        {
             let deadline = self
                 .stats
                 .aggregate_proof_deadline(waiting.candidate.due, waiting.candidate.position);
@@ -233,6 +229,7 @@ impl PqAggregator {
                 self.notify(Trigger::Event);
             }
         }
+        self.waiting = candidates;
     }
 
     fn open_duty(

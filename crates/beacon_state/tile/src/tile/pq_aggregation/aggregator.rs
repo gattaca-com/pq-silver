@@ -150,36 +150,28 @@ impl PqAggregator {
         ticker: &SlotTicker,
         producers: &mut Producers,
     ) {
-        let key = LeafKey::new(vote);
+        let slot = vote.slot();
         if vote.committee_position >= vote.committee_len.min(MAX_VALIDATORS_PER_COMMITTEE) {
             let (committee_position, committee_len) = (vote.committee_position, vote.committee_len);
-            silver_log::error!(
-                slot = key.slot,
-                committee_position,
-                committee_len,
-                "vote outside committee"
-            );
+            silver_log::error!(slot, committee_position, committee_len, "vote outside committee");
             return;
         }
-        if key.slot > ticker.current_slot().saturating_add(1) {
-            silver_log::debug!(slot = key.slot, "vote ahead of the PQ source window");
+        if slot > ticker.current_slot().saturating_add(1) {
+            silver_log::debug!(slot, "vote ahead of the PQ source window");
             return;
         }
-        let block = self.targets.block_wants_votes(key.slot);
+        let block = self.targets.block_wants_votes(slot);
         if block && !self.store_vote(vote) {
             return;
         }
-        let Some(candidate) = last_position
-            .and_then(|position| Candidate::for_vote(vote, position, ticker, &self.stats))
-        else {
+        let Some(candidate) = Candidate::for_vote(vote, last_position, ticker, &self.stats) else {
             return
         };
-        let root =
-            self.roots.entry((key.slot, key.data_root)).or_insert_with(AttestationRoot::waiting);
+        let root = self.roots.entry((slot, vote.data_root)).or_default();
         if let Some(duty) = root.on_vote(vote, candidate, block) &&
             (block || self.store_vote(vote))
         {
-            self.open_duty(key.data_root, duty, ticker, producers);
+            self.open_duty(vote.data_root, duty, ticker, producers);
         }
     }
 
@@ -202,20 +194,16 @@ impl PqAggregator {
         if slot.saturating_add(1) < ticker.current_slot() {
             return;
         }
-        let previous = self.roots.insert((slot, root), AttestationRoot::Served);
-        if matches!(previous, Some(AttestationRoot::Served)) {
+        let Some(committees) = self.roots.entry((slot, root)).or_default().serve() else {
             return;
-        }
+        };
         producers.produce(PqEvent::DataServed { slot, data: PqEvent::data_id(&root) });
-        let Some(AttestationRoot::Waiting(committees)) = previous else { return };
         for waiting in committees.into_values() {
-            if let Some(candidate) = waiting.promote(
-                root,
-                ticker.since_genesis(),
-                &self.stats,
-                &mut self.sources,
-                &mut self.proofs,
-            ) {
+            if let Some(candidate) =
+                waiting.promote(root, ticker.since_genesis(), &self.stats, |vote| {
+                    self.sources.add_vote(vote, &mut self.proofs).is_ok()
+                })
+            {
                 self.open_duty(root, candidate, ticker, producers);
                 self.notify(Trigger::Event);
             }
@@ -233,17 +221,18 @@ impl PqAggregator {
         let key =
             LeafKey { slot: committee.slot(), committee_index: committee.index as u64, data_root };
         if self.targets.open_aggregate_proof(key, committee, due, last_position) {
+            let data = PqEvent::data_id(&data_root);
             producers.produce(PqEvent::AggregateDuty {
                 slot: key.slot,
                 committee: key.committee_index as u16,
-                data: PqEvent::data_id(&key.data_root),
+                data,
                 position: last_position as u8,
                 due: due.saturating_sub(ticker.slot_start(key.slot)),
             });
             producers.produce(PqMeasurement::AggregateDuty {
                 slot: key.slot,
                 committee: key.committee_index as u16,
-                data: PqEvent::data_id(&key.data_root),
+                data,
                 known: IngestionTime::now(),
                 due,
                 collect_until: self.stats.aggregate_proof_deadline(due, last_position),

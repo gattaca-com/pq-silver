@@ -1,11 +1,11 @@
+use std::mem;
+
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::B256;
 use silver_common::{Nanos, ssz_view::SINGLE_ATT_PQ_SIZE, ticker::SlotTicker};
 
 use super::{
     claims::{Committee, VerifiedVote},
-    proof_sources::ProofSources,
-    proof_store::ProofStore,
     stats::Stats,
 };
 
@@ -14,9 +14,18 @@ pub(super) enum AttestationRoot {
     Served,
 }
 
-impl AttestationRoot {
-    pub(super) fn waiting() -> Self {
+impl Default for AttestationRoot {
+    fn default() -> Self {
         Self::Waiting(FxHashMap::default())
+    }
+}
+
+impl AttestationRoot {
+    pub(super) fn serve(&mut self) -> Option<FxHashMap<usize, WaitingVotes>> {
+        match mem::replace(self, Self::Served) {
+            Self::Waiting(committees) => Some(committees),
+            Self::Served => None,
+        }
     }
 
     pub(super) fn on_vote(
@@ -62,10 +71,11 @@ pub(super) struct Candidate {
 impl Candidate {
     pub(super) fn for_vote(
         vote: &VerifiedVote,
-        position: u64,
+        last_position: Option<u64>,
         ticker: &SlotTicker,
         stats: &Stats,
     ) -> Option<Self> {
+        let position = last_position?;
         let slot = vote.slot();
         let due = ticker.pq_aggregate_due(slot, position);
         if ticker.since_genesis() >= stats.aggregate_proof_deadline(due, position) {
@@ -100,8 +110,7 @@ impl WaitingVotes {
         root: B256,
         now: Nanos,
         stats: &Stats,
-        sources: &mut ProofSources,
-        proofs: &mut ProofStore,
+        mut store: impl FnMut(&VerifiedVote) -> bool,
     ) -> Option<Candidate> {
         if now >= stats.aggregate_proof_deadline(self.candidate.due, self.candidate.position) {
             return None;
@@ -117,7 +126,7 @@ impl WaitingVotes {
                 data_root: root,
                 committee_len: self.candidate.committee_len,
             };
-            stored |= sources.add_vote(&verified, proofs).is_ok();
+            stored |= store(&verified);
         }
         stored.then_some(self.candidate)
     }

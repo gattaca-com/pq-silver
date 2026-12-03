@@ -1,7 +1,7 @@
 use std::{mem, ops::RangeInclusive};
 
 use flux::{Timer, spine::SpineProducers};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 use silver_common::{
     IngestionTime, LeanVmResp, Nanos, PqEvent, PqMeasurement, PqMergeFailure, PqTarget,
@@ -14,6 +14,7 @@ use silver_common::{
 
 use super::{
     Claim, VerifiedVote,
+    attestation_root::{AttestationRoot, Candidate},
     claims::ClaimCheck,
     cost_model::MergeShape,
     merge_planner::{Merge, MergePlanner, MergeStart, Scratch, Sent},
@@ -24,7 +25,6 @@ use super::{
     running_proof::ProvedAggregate,
     slot_aggregates::AggregateRefused,
     stats::Stats,
-    waiting_votes::{Candidate, WaitingVotes},
 };
 use crate::{counters::BeaconStateCounters, tile::Producers};
 
@@ -92,8 +92,7 @@ enum Trigger {
 pub struct PqAggregator {
     /// The newest slot whose block imported.
     block_imported: Slot,
-    served: FxHashSet<(Slot, B256)>,
-    waiting: FxHashMap<LeafKey, WaitingVotes>,
+    roots: FxHashMap<(Slot, B256), AttestationRoot>,
     sources: ProofSources,
     proofs: ProofStore,
     targets: ProofTargets,
@@ -115,8 +114,7 @@ impl Default for PqAggregator {
     fn default() -> Self {
         Self {
             block_imported: 0,
-            served: Default::default(),
-            waiting: Default::default(),
+            roots: Default::default(),
             sources: ProofSources::default(),
             proofs: ProofStore::default(),
             targets: ProofTargets::default(),
@@ -167,42 +165,31 @@ impl PqAggregator {
             silver_log::debug!(slot = key.slot, "vote ahead of the PQ source window");
             return;
         }
-        let now = ticker.since_genesis();
-        let due =
-            last_position.map(|position| (position, ticker.pq_aggregate_due(key.slot, position)));
-        let aggregate_proof_due =
-            due.filter(|&(position, due)| now < self.stats.aggregate_proof_deadline(due, position));
-        if due.is_some() && aggregate_proof_due.is_none() {
-            silver_log::debug!(slot = key.slot, "vote after its aggregate proof's deadline");
-        }
         let block = self.targets.block_wants_votes(key.slot);
-        let candidate = aggregate_proof_due.map(|(position, due)| Candidate {
-            committee: vote.committee(),
-            committee_len: vote.committee_len,
-            position,
-            due,
-        });
-        let served = candidate.is_some() && self.served.contains(&(key.slot, key.data_root));
-        if block || served {
-            if let Err(refused) = self.sources.add_vote(vote, &mut self.proofs) {
-                silver_log::debug!(slot = key.slot, ?refused, "vote not stored");
-                return;
-            }
-        }
-        if let Some(candidate) = candidate {
-            if served {
-                self.open_duty(key, candidate, ticker, producers);
-            } else {
-                self.waiting
-                    .entry(key)
-                    .or_insert_with(|| WaitingVotes::new(candidate))
-                    .record(vote, block);
-            }
-        }
-        if !block && !served {
+        if block && !self.store_vote(vote) {
             return;
         }
+        let Some(candidate) = last_position
+            .and_then(|position| Candidate::for_vote(vote, position, ticker, &self.stats))
+        else {
+            return
+        };
+        let root =
+            self.roots.entry((key.slot, key.data_root)).or_insert_with(AttestationRoot::waiting);
+        if let Some(duty) = root.on_vote(vote, candidate, block) &&
+            (block || self.store_vote(vote))
+        {
+            self.open_duty(key.data_root, duty, ticker, producers);
+        }
+    }
+
+    fn store_vote(&mut self, vote: &VerifiedVote) -> bool {
+        if let Err(refused) = self.sources.add_vote(vote, &mut self.proofs) {
+            silver_log::debug!(slot = vote.slot(), ?refused, "vote not stored");
+            return false;
+        }
         self.notify(Trigger::Event);
+        true
     }
 
     pub fn data_served(
@@ -212,34 +199,38 @@ impl PqAggregator {
         ticker: &SlotTicker,
         producers: &mut Producers,
     ) {
-        if slot.saturating_add(1) < ticker.current_slot() || !self.served.insert((slot, root)) {
+        if slot.saturating_add(1) < ticker.current_slot() {
             return;
         }
-        let mut candidates = mem::take(&mut self.waiting);
-        for (key, waiting) in
-            candidates.extract_if(|key, _| key.slot == slot && key.data_root == root)
-        {
-            let deadline = self
-                .stats
-                .aggregate_proof_deadline(waiting.candidate.due, waiting.candidate.position);
-            if ticker.since_genesis() < deadline &&
-                let Some(candidate) = waiting.promote(root, &mut self.sources, &mut self.proofs)
-            {
-                self.open_duty(key, candidate, ticker, producers);
+        let Some(AttestationRoot::Waiting(committees)) =
+            self.roots.insert((slot, root), AttestationRoot::Served)
+        else {
+            return;
+        };
+        for waiting in committees.into_values() {
+            if let Some(candidate) = waiting.promote(
+                root,
+                ticker.since_genesis(),
+                &self.stats,
+                &mut self.sources,
+                &mut self.proofs,
+            ) {
+                self.open_duty(root, candidate, ticker, producers);
                 self.notify(Trigger::Event);
             }
         }
-        self.waiting = candidates;
     }
 
     fn open_duty(
         &mut self,
-        key: LeafKey,
+        data_root: B256,
         candidate: Candidate,
         ticker: &SlotTicker,
         producers: &mut Producers,
     ) {
         let Candidate { committee, committee_len, position: last_position, due } = candidate;
+        let key =
+            LeafKey { slot: committee.slot(), committee_index: committee.index as u64, data_root };
         if self.targets.open_aggregate_proof(key, committee, due, last_position) {
             producers.produce(PqEvent::AggregateDuty {
                 slot: key.slot,
@@ -398,8 +389,7 @@ impl PqAggregator {
     /// and aggregates of `POOL_SLOTS` slots before `floor`.
     /// The in-flight request keeps the prover busy if its target is pruned.
     pub fn prune_before(&mut self, floor: Slot) {
-        self.served.retain(|(slot, _)| *slot >= floor);
-        self.waiting.retain(|key, _| key.slot >= floor);
+        self.roots.retain(|(slot, _), _| *slot >= floor);
         self.targets.prune_before(floor, &mut self.proofs);
         self.sources.prune_before(floor.saturating_sub(POOL_SLOTS), &mut self.proofs);
         self.notify(Trigger::Event);

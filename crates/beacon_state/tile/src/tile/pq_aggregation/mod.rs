@@ -7,6 +7,7 @@
 //! [`PqAggregator`] keeps one leanVM request in flight.
 
 mod aggregator;
+mod attestation_root;
 mod bits;
 mod claims;
 mod cost_model;
@@ -23,8 +24,6 @@ mod slot_votes;
 mod stats;
 #[cfg(test)]
 pub(super) mod test_util;
-
-mod waiting_votes;
 
 pub use aggregator::PqAggregator;
 pub use claims::{Claim, VerifiedVote, claim};

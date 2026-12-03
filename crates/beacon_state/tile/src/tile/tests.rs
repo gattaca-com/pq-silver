@@ -8004,6 +8004,29 @@ mod pq_aggregator {
     }
 
     #[test]
+    fn serving_a_root_promotes_each_waiting_committee_once() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.store_vote_as(SLOT, DATA_ROOT, 1, Some(0), 0, 1);
+        rig.store_vote_as(SLOT, DATA_ROOT, 2, Some(0), 1, 2);
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.send_next();
+
+        let mut promoted = Vec::new();
+        for _ in 0..2 {
+            let request = rig.request();
+            let tags = rig.tags(&request);
+            assert_eq!(tags.len(), 1);
+            promoted.push(tags[0]);
+            rig.respond(request.request_id, &[[tags[0]; 64]]);
+        }
+        promoted.sort_unstable();
+        assert_eq!(promoted, [1, 2]);
+        assert!(rig.requests().is_empty());
+    }
+
+    #[test]
     fn an_unserved_root_supplies_only_votes_a_block_wanted() {
         let mut rig = Rig::new();
         rig.ready();

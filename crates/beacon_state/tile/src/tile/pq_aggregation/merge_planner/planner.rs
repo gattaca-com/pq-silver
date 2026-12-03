@@ -50,13 +50,13 @@ impl Planner {
         let mut after = None;
         while let Some(slot) = storage.next_bare_block_proof(after) {
             after = Some(slot);
-            let view = storage.view(stats, self.policy, now);
+            let view = storage.view(stats, now);
             let Some(best) = view.best_aggregate(slot) else { continue };
             let (id, group, arrival) = (best.proof, best.group, best.arrival);
             storage.take_best_aggregate(slot, id, group);
             producers.produce(PqEvent::AggregateTaken { block_slot: slot, arrival });
         }
-        if let Some(gate) = storage.view(stats, self.policy, now).best_aggregate_gate() {
+        if let Some(gate) = storage.view(stats, now).best_aggregate_gate() {
             self.wake = Some(self.wake.map_or(gate, |held| held.min(gate)));
         }
     }
@@ -69,8 +69,8 @@ impl Planner {
         now: Nanos,
         draft: Draft<'_>,
     ) -> Option<Sent> {
-        let view = storage.view(stats, self.policy, now);
-        let pass = view.plan_next_merge(draft.idle, &mut self.scratch, draft.merge);
+        let view = storage.view(stats, now);
+        let pass = view.plan_next_merge(self.policy, draft.idle, &mut self.scratch, draft.merge);
         self.wake = pass.wake;
         pass.sent
     }

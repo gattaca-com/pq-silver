@@ -5,7 +5,7 @@ use silver_common::Nanos;
 pub use self::policy::{MergePolicy, MergeStart, RateSchedule, Sizing};
 use self::{
     budget::Budget,
-    live_targets::{Live, LiveTargets, MAX_LIVE, Window},
+    live_targets::{Live, LiveTargets, MAX_LIVE},
     pick::NamedData,
     queue::PickQueue,
 };
@@ -67,7 +67,6 @@ pub(super) struct MergePlanner<'a> {
     /// The newest slot whose block imported.
     pub imported: Slot,
     pub now: Nanos,
-    pub policy: MergePolicy,
 }
 
 impl MergePlanner<'_> {
@@ -111,6 +110,7 @@ impl MergePlanner<'_> {
     /// the wake.
     pub(super) fn plan_next_merge(
         &self,
+        policy: MergePolicy,
         idle: bool,
         scratch: &mut Scratch,
         merge: &mut Merge,
@@ -121,7 +121,7 @@ impl MergePlanner<'_> {
             Self::wake(&mut wake, gate);
         }
         for window in live.windows(self.now) {
-            let budget = self.budget(window, idle);
+            let budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
             self.pick(&budget, queue, merge);
             if merge.is_empty() {
                 if window.horizon < window.deadline {
@@ -136,11 +136,6 @@ impl MergePlanner<'_> {
             return Pass { sent: Some(budget.sent(merge)), wake };
         }
         Pass { sent: None, wake }
-    }
-
-    /// The only reader of the policy.
-    fn budget(&self, window: Window, idle: bool) -> Budget<'_> {
-        Budget::new(window, idle, self.now, self.stats.cost(), self.policy)
     }
 
     /// A block proof is live from its first aggregate of the newest slot

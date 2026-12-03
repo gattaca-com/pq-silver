@@ -8,7 +8,7 @@ use super::{
     Claim, VerifiedVote,
     attestation_root::{AttestationRoot, Candidate, WaitingVotes},
     claims::{ClaimCheck, Committee},
-    merge_planner::{Merge, MergePlanner, MergePolicy},
+    merge_planner::{Merge, MergePlanner},
     proof_sources::ProofSources,
     proof_store::{ProofId, ProofStore},
     proof_targets::{AggregateTarget, LeafKey, ProofTargets, TargetKey},
@@ -32,12 +32,7 @@ pub(super) struct PqStorage {
 }
 
 impl PqStorage {
-    pub(super) fn view<'a>(
-        &'a self,
-        stats: &'a Stats,
-        policy: MergePolicy,
-        now: Nanos,
-    ) -> MergePlanner<'a> {
+    pub(super) fn view<'a>(&'a self, stats: &'a Stats, now: Nanos) -> MergePlanner<'a> {
         MergePlanner {
             sources: &self.sources,
             proofs: &self.proofs,
@@ -45,7 +40,6 @@ impl PqStorage {
             stats,
             imported: self.block_imported,
             now,
-            policy,
         }
     }
 

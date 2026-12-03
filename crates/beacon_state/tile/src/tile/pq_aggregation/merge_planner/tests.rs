@@ -129,7 +129,8 @@ fn a_slice_longer_than_the_request_is_a_bug() {
     lane.votes(0..1);
     let planner = lane.planner();
     let mut merge = Merge::default();
-    let pass = planner.plan_next_merge(true, &mut Scratch::default(), &mut merge);
+    let pass =
+        planner.plan_next_merge(MergePolicy::default(), true, &mut Scratch::default(), &mut merge);
     assert!(pass.sent.is_some());
     let mut body = vec![0; merge.shape().request_bytes + 1];
     merge.write(&mut body, planner.proofs, planner.sources);

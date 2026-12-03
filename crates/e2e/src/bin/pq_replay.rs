@@ -2,17 +2,7 @@
 //! mocked controller and API tile. The last `--slots` fixture slots each get
 //! `--votes` votes, timed by the `--arrivals` curve. All but the last warm up;
 //! the last is measured. The replay ends once its reads are answered and no
-//! merge is in flight.
-//!
-//! ```text
-//! pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--votes 1548] [--slots 2]
-//!           [--positions 3] [--reads 7200,9000]
-//!           [--policy devnet|greedy|latest:N|at:MS[,start=..,growth=..,fit=..,rate=..]]
-//!           [--leanvm-cores 7] [--node-core 0] [--mock-core 8]
-//!           [--leanvm-version TAG@REV] [--base-dir DIR] [--out pq_replay.log]
-//! ```
-//!
-//! `--merge-start` is an alias of `--policy`. Build the fixture with
+//! merge is in flight. `--help` lists the flags. Build the fixture with
 //! `pq_fixtures synth`; it sets the committee size.
 
 use std::{
@@ -64,6 +54,42 @@ const BEACON_STATE_TCACHE_SIZE: usize = 1 << 25;
 const LEANVM_TCACHE_SIZE: usize = 1 << 24;
 /// Two mainnet slots of votes, so the ring never laps a vote in a batch.
 const GOSSIP_TCACHE_SIZE: usize = 1 << 26;
+const USAGE: &str = "\
+pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--flag value]..
+
+  --fixture DIR         fixture from `pq_fixtures synth`
+  --arrivals CURVE      ms into the slot : percent of votes arrived, e.g. 2838:0,..,9365:100
+  --votes N             votes per slot                                  [1548]
+  --slots N             fixture slots to replay, 1 to the fixture's     [2]
+  --positions P,..      local aggregator positions in the committee     [3]
+  --reads MS,..         when the API reads the proof, ms into the slot  [7200,9000]
+  --policy POLICY       merge policy, below; alias --merge-start        [devnet]
+  --leanvm-cores N      cores the prover uses                           [7]
+  --node-core N         beacon tile's CPU; leanVM takes the next ones   [0]
+  --mock-core N         replay tile's CPU                               [8]
+  --leanvm-version TEXT leanVM tag for the report's header
+  --base-dir DIR        spine directory                                 [a temporary one]
+  --out FILE            event log                                       [pq_replay.log]
+
+POLICY is PRESET[,key=value].. :
+  devnet                split:100,fit=105,close=50,size=per-second
+  greedy                merge from the first vote, every vote that fits
+  split:P               hold the first merge until it and a top-up of P% of its votes just fit
+  latest:N              start as late as leaves room for N one-input top-ups
+  at:MS                 start MS before the deadline
+  start=vote|split:P|latest:N|at:MS
+  fit=P                 a merge must end by the read with its plan scaled to P%
+  size=fill|per-second  per-second stops a merge under a trace step when that proves more votes per second
+  rate=C@MU             rate C for consumed merges from 2^MU trace words; the last merge is always rate 2
+  close=P               rate 1 only while a rate-2 top-up of P% of its votes fits after it
+  growth=P|none|PxN/Q   a multi-input merge's plan at most P% of the longest round trip;
+                        PxN/Q: P% for a target's first N merges, Q% after
+
+Environment: LEANVM_TIER picks leanVM's CPU build (x86v4 has no GFNI); RUST_LOG sets logging.
+`just pq-aggregator` passes --fixture, --arrivals, --positions 0, --reads 7200,
+--leanvm-cores 1 and --out target/pq_replay.log; flags after them win.
+";
+
 /// Lets the tiles start before the first replayed slot does.
 const START_MARGIN: Duration = Duration::from_millis(500);
 
@@ -119,6 +145,9 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<String, String> {
+    if env::args().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(USAGE.to_owned());
+    }
     let args = Args::parse()?;
     let fixture = PqFixture::load(&args.get::<PathBuf>("fixture", None)?)?;
     let curve: ArrivalCurve = (args.flags.get("arrivals").ok_or("--arrivals is required")?)

@@ -247,10 +247,9 @@ impl PqAggregator {
         producers.produce(settled.event());
         producers.produce(settled.measurement());
         let q = self.stats.cost().margin();
-        let (shape, predicted) = (&settled.shape, settled.sent.predicted);
         let proved = settled.finished.is_ok();
-        let ratio = self.stats.record_answer(shape, predicted, settled.round_trip, proved);
-        settled.log(now, q, ratio);
+        self.stats.record_answer(&settled.shape, settled.round_trip, proved);
+        settled.log(now, q);
         self.planner.mark();
     }
 

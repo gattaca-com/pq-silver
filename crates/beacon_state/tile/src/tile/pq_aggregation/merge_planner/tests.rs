@@ -980,7 +980,7 @@ mod picking {
         let sample = (0..MAX_PROOFS)
             .fold(signature_batch(MAX_SIGNATURES), |shape, _| shape.with_proof(child));
         let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, predicted, true);
+        stats.record_answer(&sample, predicted, true);
         stats
     }
 
@@ -989,8 +989,7 @@ mod picking {
         let mut stats = Stats::default();
         let sample = signature_batch(1);
         let round_trip = Nanos::from_millis(1);
-        let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, round_trip, true);
+        stats.record_answer(&sample, round_trip, true);
         stats.overdue(round_trip, round_trip * 3u64);
         stats
     }
@@ -1215,8 +1214,7 @@ mod picking {
         let round_trip = Nanos::from_secs(1);
         let mut stats = Stats::default();
         let sample = signature_batch(128);
-        let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, round_trip, true);
+        stats.record_answer(&sample, round_trip, true);
         let mut setup = Setup::new(stats);
         setup.votes(SLOT, 0, 1, 0..300);
         let merge = setup.pick().unwrap();

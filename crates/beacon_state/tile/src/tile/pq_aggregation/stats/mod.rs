@@ -57,21 +57,11 @@ impl Stats {
         self.cost.overdue(predicted, elapsed)
     }
 
-    /// Returns the round trip over the prediction.
     /// An answer feeds the cost model only when it produced a proof.
-    pub(super) fn record_answer(
-        &mut self,
-        shape: &MergeShape,
-        predicted: Nanos,
-        round_trip: Nanos,
-        proved: bool,
-    ) -> f64 {
-        let predicted_secs = predicted.as_secs();
-        let ratio = if predicted_secs > 0.0 { round_trip.as_secs() / predicted_secs } else { 0.0 };
+    pub(super) fn record_answer(&mut self, shape: &MergeShape, round_trip: Nanos, proved: bool) {
         if proved {
             self.cost.record(shape, round_trip);
         }
-        ratio
     }
 }
 

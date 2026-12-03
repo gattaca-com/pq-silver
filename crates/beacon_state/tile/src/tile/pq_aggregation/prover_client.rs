@@ -255,7 +255,7 @@ impl Settled {
     }
 
     /// The line allows reconstructing each request's cost.
-    pub(super) fn log(&self, now: Nanos, q: f64, ratio: f64) {
+    pub(super) fn log(&self, now: Nanos, q: f64) {
         let Self { sent, shape, round_trip, finished, .. } = self;
         let late = finished.is_ok() && now > sent.deadline;
         let MergeShape { idle, proofs, signatures, claims_in, request_bytes, log_inv_rate, .. } =
@@ -263,6 +263,8 @@ impl Settled {
         let mu = shape.mu();
         let claims_out = *finished.as_ref().unwrap_or(&0);
         let (round_trip_ms, predicted_ms) = (round_trip.as_millis(), sent.predicted.as_millis());
+        let predicted_secs = sent.predicted.as_secs();
+        let ratio = if predicted_secs > 0.0 { round_trip.as_secs() / predicted_secs } else { 0.0 };
         let outcome = if late { "late" } else { finished.err().unwrap_or("ok") };
         let target = sent.key.name();
         let slot = Some(sent.key.slot());

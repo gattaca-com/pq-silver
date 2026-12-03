@@ -283,7 +283,7 @@ impl Lane {
         let mut stats = Stats::default();
         let sample = signature_batch(MAX_SIGNATURES);
         let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, predicted / speed, true);
+        stats.record_answer(&sample, predicted / speed, true);
         Self::with_stats(stats, speed)
     }
 
@@ -445,7 +445,6 @@ impl Lane {
     pub(super) fn answer(&mut self, sent: Sent, answer: Answer) -> Result<usize, &'static str> {
         let shape = sent.shape;
         let round_trip = CostModel::default().predict(&shape) * self.slowdown / self.speed;
-        let predicted = self.stats.cost().predict(&shape);
         self.at(self.now() + round_trip);
         let claims = sent.claims();
         let body = match answer {
@@ -471,7 +470,7 @@ impl Lane {
         for id in sent.picked.proof_ids() {
             self.proofs.release(id);
         }
-        self.stats.record_answer(&shape, predicted, round_trip, settled.is_ok());
+        self.stats.record_answer(&shape, round_trip, settled.is_ok());
         settled
     }
 

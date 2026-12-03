@@ -214,7 +214,7 @@ fn an_aggregate_that_would_pass_max_request_len_is_left_out() {
     let sample = signature_batch(0).with_child(ChildProof::fresh(MAX_PROOF_CLAIMS));
     let mut stats = Stats::default();
     let predicted = stats.cost().predict(&sample);
-    stats.record_answer(&sample, predicted, predicted, true);
+    stats.record_answer(&sample, predicted, true);
     let mut lane = Lane::with_stats(stats, 1);
     let block = SLOT + 4;
     lane.propose(&[block]);

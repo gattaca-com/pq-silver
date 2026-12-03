@@ -202,11 +202,12 @@ impl PqAggregator {
         if slot.saturating_add(1) < ticker.current_slot() {
             return;
         }
-        let Some(AttestationRoot::Waiting(committees)) =
-            self.roots.insert((slot, root), AttestationRoot::Served)
-        else {
+        let previous = self.roots.insert((slot, root), AttestationRoot::Served);
+        if matches!(previous, Some(AttestationRoot::Served)) {
             return;
-        };
+        }
+        producers.produce(PqEvent::DataServed { slot, data: PqEvent::data_id(&root) });
+        let Some(AttestationRoot::Waiting(committees)) = previous else { return };
         for waiting in committees.into_values() {
             if let Some(candidate) = waiting.promote(
                 root,
@@ -235,14 +236,14 @@ impl PqAggregator {
             producers.produce(PqEvent::AggregateDuty {
                 slot: key.slot,
                 committee: key.committee_index as u16,
-                data: key.data_id(),
+                data: PqEvent::data_id(&key.data_root),
                 position: last_position as u8,
                 due: due.saturating_sub(ticker.slot_start(key.slot)),
             });
             producers.produce(PqMeasurement::AggregateDuty {
                 slot: key.slot,
                 committee: key.committee_index as u16,
-                data: key.data_id(),
+                data: PqEvent::data_id(&key.data_root),
                 known: IngestionTime::now(),
                 due,
                 collect_until: self.stats.aggregate_proof_deadline(due, last_position),
@@ -292,7 +293,7 @@ impl PqAggregator {
         producers.produce(PqEvent::Vote {
             slot: key.slot,
             committee: key.committee_index as u16,
-            data: key.data_id(),
+            data: PqEvent::data_id(&key.data_root),
             position: vote.committee_position as u16,
             committee_len: vote.committee_len as u16,
             validator: vote.validator,

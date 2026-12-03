@@ -9,7 +9,7 @@ use super::{
     AttestationsPane, Item,
     chart::{
         self, BLOCK_JOB_COLOR, FAILED_COLOR, JOB_COLOR, PROVING_COLOR, REJECTED_COLOR,
-        committee_color, dim, exact, fg, sender_columns, swatch, target_name,
+        committee_color, dim, exact, fg, sender_columns, swatch,
     },
     strip::{Axis, Guide, Strip, aligned},
 };
@@ -272,7 +272,7 @@ impl<'a> Page<'a> {
         let groups = [
             (
                 "votes → aggregate proof",
-                "committee",
+                "committee / root",
                 "in proof / committee",
                 "no aggregation duty in this slot",
             ),
@@ -390,7 +390,15 @@ impl<'a> Page<'a> {
                 TargetKey::Block { .. } => Style::default(),
             }),
         ];
-        let left = columns(name, requested, None);
+        let served = match held.key {
+            TargetKey::Aggregate { data, .. } => pane
+                .data()
+                .slot(held.slot)
+                .served(data)
+                .map(|served| Span::styled(if served { "served" } else { "unserved" }, dim())),
+            TargetKey::Block { .. } => None,
+        };
+        let left = columns(name, requested, served);
         self.timed(left, strip, right, Some(item));
 
         if pane.expanded.contains(&item) && !jobs.is_empty() {
@@ -860,20 +868,19 @@ fn own_slot_time(pane: &AttestationsPane, slot: u64, ms: f64) -> (f64, String) {
     (pane.rel(ms), label)
 }
 
-/// A block is named by its slot; another slot's aggregate proof is tagged,
-/// and so is a committee's proof of a later attestation data.
 fn target_label(pane: &AttestationsPane, target: usize) -> String {
     let held = &pane.data().targets[target];
-    let mut label = match held.key {
-        TargetKey::Aggregate { .. } if held.slot != pane.slot => {
-            format!("{} {}", target_name(held.key), slot_offset(pane, held.slot))
+    match held.key {
+        TargetKey::Aggregate { committee, data } => {
+            let root = u32::from_be_bytes(data.to_le_bytes());
+            let mut label = format!("c{committee} {root:08x}");
+            if held.slot != pane.slot {
+                label.push_str(&format!(" {}", slot_offset(pane, held.slot)));
+            }
+            label
         }
-        key => target_name(key),
-    };
-    if let Some(rank @ 1..) = pane.data().data_rank(target) {
-        label.push_str(&format!(" · data {}", rank + 1));
+        TargetKey::Block { block_slot } => format!("proposal {block_slot}"),
     }
-    label
 }
 
 /// First arrival among `votes` into `slot`, and how long until the last;

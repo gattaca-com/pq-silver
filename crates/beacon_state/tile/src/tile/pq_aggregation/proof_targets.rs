@@ -8,7 +8,7 @@ use silver_beacon_state_data::{
     AGGREGATORS_PER_COMMITTEE, B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
 };
 use silver_common::{
-    Nanos, PqTarget,
+    Nanos, PqEvent, PqTarget,
     leanvm::ProofBody,
     ssz_view::SingleAttestationPqView,
     ticker::{BASIS_POINTS, SlotTicker, attestation_due_bps},
@@ -44,12 +44,8 @@ impl LeafKey {
         PqTarget::Aggregate {
             slot: self.slot,
             committee: self.committee_index as u16,
-            data: self.data_id(),
+            data: PqEvent::data_id(&self.data_root),
         }
-    }
-
-    pub(super) fn data_id(&self) -> u32 {
-        u32::from_le_bytes(*self.data_root.first_chunk().expect("a root has 32 bytes"))
     }
 }
 

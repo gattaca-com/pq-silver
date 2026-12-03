@@ -7707,7 +7707,7 @@ mod pq_aggregator {
 
     use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
     use silver_common::{
-        LeanVmReq, LeanVmResp, RefusalCode, TReservation,
+        LeanVmReq, LeanVmResp, PqEvent, RefusalCode, TReservation,
         leanvm::{MAX_STARK_PROOF_SIZE, ProofLen},
         ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
     };
@@ -7977,6 +7977,28 @@ mod pq_aggregator {
             });
             Some(self.tile.events_producer.read_buffer(served?).unwrap().to_vec())
         }
+    }
+
+    #[test]
+    fn data_served_is_emitted_once_per_slot_and_root() {
+        let mut rig = Rig::new();
+        rig.sink.consume(|_: PqEvent, _| {});
+        let mut other = DATA_ROOT;
+        other[..4].copy_from_slice(&[1, 2, 3, 4]);
+        rig.store_vote_as(SLOT, DATA_ROOT, 1, Some(0), 0, 1);
+        for _ in 0..2 {
+            rig.serve_data(SLOT, DATA_ROOT);
+            rig.serve_data(SLOT, other);
+            rig.serve_data(SLOT + 1, other);
+        }
+
+        let mut served = Vec::new();
+        rig.sink.consume(|event: PqEvent, _| {
+            if let PqEvent::DataServed { slot, data } = event {
+                served.push((slot, data));
+            }
+        });
+        assert_eq!(served, [(SLOT, 0xdddddddd), (SLOT, 0x04030201), (SLOT + 1, 0x04030201)]);
     }
 
     #[test]

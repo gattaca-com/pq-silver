@@ -18,19 +18,7 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
     let info = pane.data().slot(pane.slot);
     let all = chart::vote_times(pane, None);
     let bold = Style::default().add_modifier(Modifier::BOLD);
-    let mut fixed: Vec<Row> = Vec::new();
-    let filter = pane
-        .committee_filter
-        .map_or_else(|| "all committees".into(), |committee| format!("committee {committee}"));
-    fixed.push(rule(&filter, area.width));
-    fixed.push((
-        Line::styled(
-            format!("  {:<9}{:<10}{:<9} {}", "received", "committee", "validator", "in proof"),
-            bold,
-        ),
-        None,
-    ));
-
+    let mut has_unserved = false;
     let mut list: Vec<Row> = Vec::new();
     for &index in &info.votes {
         let vote = &pane.data().votes[index];
@@ -39,10 +27,19 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
         {
             continue;
         }
-        let proof = (vote.proved_by.or(vote.block_job))
-            .and_then(|job| pane.data().jobs.get(job))
-            .filter(|job| pane.seen(job.answered))
-            .map_or_else(|| Span::styled("—", dim()), |job| Span::raw(format!("#{}", job.id)));
+        let unserved = info.served(vote.data) == Some(false);
+        has_unserved |= unserved;
+        let job = vote
+            .proved_by
+            .or(vote.block_job)
+            .and_then(|id| pane.data().jobs.get(id))
+            .filter(|job| pane.seen(job.answered));
+        let proof = match (unserved, job) {
+            (true, Some(job)) => Span::raw(format!("∅ #{}", job.id)),
+            (true, None) => Span::styled("∅", dim()),
+            (false, Some(job)) => Span::raw(format!("#{}", job.id)),
+            (false, None) => Span::styled("—", dim()),
+        };
         let line = Line::from(vec![
             Span::raw(format!("  {:<9}", exact(pane.rel(vote.received)))),
             Span::styled(
@@ -54,6 +51,22 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
         ]);
         list.push((line, Some(Item::Vote(index))));
     }
+
+    let mut fixed: Vec<Row> = Vec::new();
+    let mut filter = pane
+        .committee_filter
+        .map_or_else(|| "all committees".into(), |committee| format!("committee {committee}"));
+    if has_unserved {
+        filter.push_str(" · ∅ root not served");
+    }
+    fixed.push(rule(&filter, area.width));
+    fixed.push((
+        Line::styled(
+            format!("  {:<9}{:<10}{:<9} {}", "received", "committee", "validator", "in proof"),
+            bold,
+        ),
+        None,
+    ));
 
     let panel = Panel {
         title: "votes received",

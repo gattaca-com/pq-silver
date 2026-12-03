@@ -7,7 +7,7 @@ use super::{
     AttestationsPane,
     strip::{Axis, Guide, Strip},
 };
-use crate::sources::pq::{Sender, TargetKey, TimeBase};
+use crate::sources::pq::{Sender, TimeBase};
 
 /// Cycles past eight committees; the PQ mainnet preset allows sixteen.
 pub const COMMITTEE_COLOURS: u8 = 8;
@@ -49,13 +49,6 @@ pub fn fg(color: Color) -> Style {
 
 pub fn committee_color(committee: u8) -> Color {
     COMMITTEE_COLORS[usize::from(committee) % COMMITTEE_COLORS.len()]
-}
-
-pub fn target_name(key: TargetKey) -> String {
-    match key {
-        TargetKey::Aggregate { committee, .. } => format!("committee {committee}"),
-        TargetKey::Block { block_slot } => format!("proposal {block_slot}"),
-    }
 }
 
 /// The position and aggregator columns of an aggregate row.

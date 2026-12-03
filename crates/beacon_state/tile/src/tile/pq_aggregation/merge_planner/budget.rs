@@ -72,10 +72,10 @@ impl<'a> Budget<'a> {
             return taken;
         }
         let full = shape(taken);
-        if self.ends_the_target(&full) {
+        if self.is_last(&full) {
             let Some(under) = Self::under_step(&shape, taken) else { return taken };
             let cut = shape(under);
-            if self.ends_the_target(&cut) {
+            if self.is_last(&cut) {
                 return taken;
             }
             let follow_up = self.follow_up(&cut, waiting - under);
@@ -102,37 +102,16 @@ impl<'a> Budget<'a> {
         if count <= 1 || shape(1).steps() == steps {
             return None;
         }
-        let (mut under, mut at) = (1, count);
-        while at - under > 1 {
-            let middle = under + (at - under) / 2;
-            if shape(middle).steps() == steps {
-                at = middle;
-            } else {
-                under = middle;
-            }
-        }
-        Some(under)
-    }
-
-    fn ends_the_target(&self, shape: &MergeShape) -> bool {
-        self.is_last(shape, shape.claims_in + shape.signatures)
+        Some(last_passing(1, count, |votes| shape(votes).steps() != steps))
     }
 
     /// The most of `waiting` votes a last merge into the proof of `shape`
     /// takes in the time `shape` leaves.
     fn follow_up(&self, shape: &MergeShape, waiting: usize) -> usize {
         let (claims, spare) = (shape.claims_in + shape.signatures, self.spare(shape));
-        let fits = |votes| self.policy.fit.of(self.top_up(shape, claims, votes)) <= spare;
-        let (mut fit, mut over) = (0, waiting + 1);
-        while over - fit > 1 {
-            let middle = fit + (over - fit) / 2;
-            if fits(middle) {
-                fit = middle;
-            } else {
-                over = middle;
-            }
-        }
-        fit
+        last_passing(0, waiting + 1, |votes| {
+            self.policy.fit.of(self.top_up(shape, claims, votes)) <= spare
+        })
     }
 
     /// In an idle pass a merge may wait: a bare target as its start says,
@@ -174,8 +153,7 @@ impl<'a> Budget<'a> {
             return last;
         }
         let consumed = MergeShape { log_inv_rate: schedule.consumed_at(shape.mu()).get(), ..shape };
-        let claims = shape.claims_in + shape.signatures;
-        if consumed.log_inv_rate == last.log_inv_rate || self.is_last(&consumed, claims) {
+        if consumed.log_inv_rate == last.log_inv_rate || self.is_last(&consumed) {
             return last;
         }
         consumed
@@ -217,8 +195,8 @@ impl<'a> Budget<'a> {
         self.policy.fit.of(top_ups)
     }
 
-    fn is_last(&self, shape: &MergeShape, claims: usize) -> bool {
-        self.after(shape, claims) > self.spare(shape)
+    fn is_last(&self, shape: &MergeShape) -> bool {
+        self.after(shape, shape.claims_in + shape.signatures) > self.spare(shape)
     }
 
     fn hold(&self, merge: &Merge) -> Option<Nanos> {
@@ -233,4 +211,18 @@ impl<'a> Budget<'a> {
         };
         (wait > WAKE_SLACK).then(|| self.now + wait - WAKE_SLACK)
     }
+}
+
+/// The largest value in `passing..failing` that passes, for a `test` that
+/// passes up to some value and fails above it.
+fn last_passing(mut passing: usize, mut failing: usize, test: impl Fn(usize) -> bool) -> usize {
+    while failing - passing > 1 {
+        let middle = passing + (failing - passing) / 2;
+        if test(middle) {
+            passing = middle;
+        } else {
+            failing = middle;
+        }
+    }
+    passing
 }

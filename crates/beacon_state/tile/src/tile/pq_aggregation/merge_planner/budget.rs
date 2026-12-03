@@ -2,10 +2,10 @@ use silver_common::Nanos;
 
 use super::{
     super::{
-        cost_model::{CostModel, MergeShape},
+        cost_model::{CostModel, DEFAULT_LOG_INV_RATE, MergeShape},
         proof_targets::TargetKey,
     },
-    Merge, MergePolicy, MergeStart, RateSchedule, Sent, Sizing, WAKE_SLACK,
+    Merge, MergePolicy, MergeStart, Sent, Sizing, WAKE_SLACK,
     live_targets::Window,
 };
 
@@ -103,7 +103,7 @@ impl<'a> Budget<'a> {
     /// proof goes into a block.
     pub(super) fn rated(&self, shape: MergeShape) -> MergeShape {
         let schedule = self.policy.rate;
-        let last = MergeShape { log_inv_rate: RateSchedule::LAST.get(), ..shape };
+        let last = MergeShape { log_inv_rate: DEFAULT_LOG_INV_RATE, ..shape };
         if matches!(self.window.key, TargetKey::BlockProof(_)) {
             return last;
         }
@@ -128,8 +128,7 @@ impl<'a> Budget<'a> {
     /// The plan of a last merge of `votes` new votes into the proof of
     /// `shape`, which holds `claims`.
     fn top_up(&self, shape: &MergeShape, claims: usize, votes: usize) -> Nanos {
-        let log_inv_rate = RateSchedule::LAST.get();
-        let top_up = MergeShape { signatures: votes, log_inv_rate, ..MergeShape::default() };
+        let top_up = MergeShape { signatures: votes, ..MergeShape::default() };
         self.model.planned(&top_up.with_child(shape.output(claims)))
     }
 

@@ -19,7 +19,7 @@ const PRIOR_WEIGHT: f64 = 0.01;
 /// The online fit scales each term to the box.
 const DEFAULT_SECONDS: [f64; TERMS] = [0.049_4, 2.278e-6, 3.171e-8, 1.264e-7, 1.824e-5, 6.754e-9];
 /// leanVM's rate until the planner picks one.
-const DEFAULT_LOG_INV_RATE: u8 = 2;
+pub(super) const DEFAULT_LOG_INV_RATE: u8 = 2;
 /// A fresh merge's Keccak table holds `2^15` rows from 88 votes to 175.
 const KECCAK_2_15_VOTES: (usize, usize) = (88, 175);
 

@@ -2,6 +2,8 @@ use std::str::FromStr;
 
 use silver_common::Nanos;
 
+use super::super::cost_model::DEFAULT_LOG_INV_RATE;
+
 /// Integer, so 100 and 200 reproduce the unscaled and the doubled value
 /// exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,7 +100,6 @@ pub struct Rate(u8);
 
 impl Rate {
     pub const ONE: Self = Self(1);
-    pub const TWO: Self = Self(2);
 
     pub fn get(self) -> u8 {
         self.0
@@ -127,7 +128,7 @@ pub struct RateSchedule {
 }
 
 impl RateSchedule {
-    pub const LAST: Rate = Rate::TWO;
+    pub const LAST: Rate = Rate(DEFAULT_LOG_INV_RATE);
 
     pub(super) fn consumed_at(self, mu: u8) -> Rate {
         if mu >= self.consumed_from_mu { self.consumed } else { Self::LAST }

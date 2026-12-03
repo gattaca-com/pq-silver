@@ -2,6 +2,8 @@ use std::array;
 
 use silver_common::leanvm::ProofLen;
 
+use super::DEFAULT_LOG_INV_RATE;
+
 /// The rows leanVM's guest fills, measured with leanVM's bench at tag
 /// `bindings-v0.19.2`: VM cycles, the six tables, and memory cells.
 const CYCLES: usize = 0;
@@ -59,7 +61,7 @@ impl ChildProof {
     /// `2^23` words in fewer bytes than a fresh proof of `2^20`.
     pub(in super::super) fn of(len: ProofLen) -> Self {
         let kib = f64::from(len.proof) / 1024.0;
-        let log_inv_rate = if kib >= RATE_1_FROM_KIB { 1 } else { 2 };
+        let log_inv_rate = if kib >= RATE_1_FROM_KIB { 1 } else { DEFAULT_LOG_INV_RATE };
         let above = (kib - PROOF_KIB_AT_MU_20[usize::from(log_inv_rate) - 1]) / PROOF_KIB_PER_MU;
         let mu = (f64::from(CHILD_BASE_MU) + above.round()).clamp(20.0, 32.0) as u8;
         Self { mu, log_inv_rate, claims: len.claims as usize }
@@ -68,7 +70,7 @@ impl ChildProof {
     /// A proof made from `claims` votes alone.
     pub(in super::super) fn fresh(claims: usize) -> Self {
         let mu = TableRows::default().trace(claims, 0).mu;
-        Self { mu, log_inv_rate: 2, claims }
+        Self { mu, log_inv_rate: DEFAULT_LOG_INV_RATE, claims }
     }
 
     fn rows(&self) -> TableRows {

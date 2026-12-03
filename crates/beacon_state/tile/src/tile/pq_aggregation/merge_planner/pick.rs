@@ -116,6 +116,7 @@ impl MergePlanner<'_> {
     ) {
         let (running, _) = self.target(key);
         let model = self.stats.cost();
+        let guarded = running.id.is_some() || !self.start.holds_a_bare_target();
         let refused_in_time = |shape: &MergeShape, inputs| {
             let planned = model.planned(shape);
             if (running.id.is_some() || inputs > 1) && planned > time_left {
@@ -123,7 +124,7 @@ impl MergePlanner<'_> {
             }
             let longest = model.longest_round_trip();
             let grows = longest.is_none_or(|longest| planned > Nanos(longest.0.saturating_mul(2)));
-            inputs > 1 && grows
+            guarded && inputs > 1 && grows
         };
         let running_len = running.id.map_or_else(ProofLen::default, |id| self.proofs.len(id));
         merge.start(running, running_len, idle);

@@ -1460,3 +1460,39 @@ mod picking {
         }
     }
 }
+
+const PROVE_ONCE: MergeStart = MergeStart::Latest { top_ups: 0 };
+
+/// A cold model refuses every multi-input first merge by its growth guard.
+fn cold_lane(start: MergeStart) -> Lane {
+    let mut lane = Lane::with_stats(Stats::default(), NORMAL);
+    lane.start = start;
+    lane.votes(0..50);
+    lane
+}
+
+#[test]
+fn prove_once_lifts_the_growth_guard_of_the_first_merge() {
+    assert_eq!(cold_lane(MergeStart::AtFirstVote).send_when_due().shape.signatures, 1);
+    assert_eq!(cold_lane(PROVE_ONCE).send_when_due().shape.signatures, 50);
+}
+
+#[test]
+fn prove_once_holds_a_bare_target_and_ends_by_its_deadline() {
+    let mut lane = cold_lane(PROVE_ONCE);
+    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+    let sent = lane.send_when_due();
+    let ends = lane.now() + lane.stats.cost().planned(&sent.shape);
+    assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
+    assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
+}
+
+#[test]
+fn top_ups_start_the_first_merge_earlier() {
+    let held_until = |top_ups| {
+        let mut lane = cold_lane(MergeStart::Latest { top_ups });
+        assert!(lane.send(IDLE).is_none());
+        lane.wake.unwrap()
+    };
+    assert!(held_until(2) < held_until(0));
+}

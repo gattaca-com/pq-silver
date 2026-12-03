@@ -8,6 +8,10 @@ const PROOF: usize = 2;
 const SIGNATURE: usize = 3;
 const CLAIM: usize = 4;
 const WINDOW: usize = 32;
+/// The pull towards the scaled defaults, against one sample's relative error.
+/// Strong enough to pin a term the window never exercises, weak enough that
+/// a few samples of one merge shape outweigh it.
+const PRIOR_WEIGHT: f64 = 0.01;
 /// Seconds per term, from the devnet boxes. Once a request is answered only
 /// their ratios matter: the fit scales them to the box.
 const DEFAULT_SECONDS: [f64; TERMS] = [0.25, 0.45, 0.2, 0.004, 0.000_2];
@@ -33,24 +37,26 @@ impl MergeShape {
 struct Sample {
     features: [f64; TERMS],
     seconds: f64,
-    /// The round trip over the prediction made before the request went out.
-    ratio: f64,
 }
 
 /// Fits up to `WINDOW` proof-producing requests with measurable round trips.
 ///
-/// The fit minimises relative errors, pulled towards the defaults scaled to
-/// the box, with the weight of one sample per term. So a term the window
-/// never exercises stays at its scaled default.
+/// The fit minimises relative errors, pulled weakly towards the defaults
+/// scaled to the box. So a term the window never exercises stays at its
+/// scaled default.
 pub(super) struct CostModel {
     /// Every term is positive, so the prior and the scale are defined.
     defaults: [f64; TERMS],
     window: VecDeque<Sample>,
     /// Seconds per term, at least zero.
     coefficients: [f64; TERMS],
-    /// The median round trip over what the defaults predict.
+    /// The geometric mean of round trip over what the defaults predict. A
+    /// median flips between merge shapes that cost the defaults' ratios apart.
     scale: f64,
-    /// The largest round trip over its prediction in the window, at least 1.
+    /// The largest round trip over the current fit's prediction in the
+    /// window, or the newest over its prediction at send time, at least 1.
+    /// Older send-time ratios judge models already refitted: one cold-start
+    /// misprediction would inflate every plan for a whole window.
     margin: f64,
     /// A floor under `margin`, from a request seen past its plan. It holds
     /// until the next sample, so it outlives a slow request that ends
@@ -120,27 +126,24 @@ impl CostModel {
         if self.window.len() == WINDOW {
             self.window.pop_front();
         }
-        let ratio = seconds / predicted.as_secs();
-        self.window.push_back(Sample { features: shape.features(), seconds, ratio });
+        self.window.push_back(Sample { features: shape.features(), seconds });
         self.overdue = 1.0;
-        self.refit();
+        self.refit(seconds / predicted.as_secs());
     }
 
-    fn refit(&mut self) {
-        let mut ratios: Vec<f64> = (self.window.iter())
-            .map(|sample| sample.seconds / dot(&self.defaults, &sample.features))
-            .collect();
-        let middle = ratios.len() / 2;
-        self.scale = *ratios.select_nth_unstable_by(middle, f64::total_cmp).1;
+    fn refit(&mut self, newest_ratio: f64) {
+        let log_ratios = (self.window.iter())
+            .map(|sample| (sample.seconds / dot(&self.defaults, &sample.features)).ln());
+        self.scale = (log_ratios.sum::<f64>() / self.window.len() as f64).exp();
         let prior = self.defaults.map(|seconds| self.scale * seconds);
         let fitted = self.fit(&prior);
         if fitted.iter().all(|seconds| seconds.is_finite()) {
             self.coefficients = fitted;
         }
-        self.margin = (self.window.iter())
-            .map(|sample| sample.ratio)
-            .filter(|ratio| ratio.is_finite())
-            .fold(1.0, f64::max);
+        let residuals = (self.window.iter())
+            .map(|sample| sample.seconds / dot(&self.coefficients, &sample.features));
+        self.margin =
+            (residuals.chain([newest_ratio])).filter(|ratio| ratio.is_finite()).fold(1.0, f64::max);
     }
 
     /// Solves with every coefficient free, then fixes the most negative one
@@ -161,8 +164,9 @@ impl CostModel {
 }
 
 /// `matrix · a = rhs` for the coefficients `a` minimising
-/// `Σ ((a · x − t) / t)² + Σ_k ((a_k − p_k) / p_k)²` over the samples `(x, t)`
-/// and the prior `p`, with the clamped coefficients fixed at zero.
+/// `Σ ((a · x − t) / t)² + PRIOR_WEIGHT · Σ_k ((a_k − p_k) / p_k)²` over the
+/// samples `(x, t)` and the prior `p`, with the clamped coefficients fixed at
+/// zero.
 struct NormalEquations {
     matrix: [[f64; TERMS]; TERMS],
     rhs: [f64; TERMS],
@@ -182,8 +186,8 @@ impl NormalEquations {
             }
         }
         for term in 0..TERMS {
-            matrix[term][term] += 1.0 / (prior[term] * prior[term]);
-            rhs[term] += 1.0 / prior[term];
+            matrix[term][term] += PRIOR_WEIGHT / (prior[term] * prior[term]);
+            rhs[term] += PRIOR_WEIGHT / prior[term];
             if clamped[term] {
                 matrix[term] = [0.0; TERMS];
                 matrix.iter_mut().for_each(|row| row[term] = 0.0);

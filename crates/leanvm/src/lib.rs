@@ -6,29 +6,31 @@
 //! proofs. The response tcache holds the proven claims and proof bytes.
 //! `LeanVmReady` announces the prover before its first answer.
 //!
-//! The tile's thread proves. leanVM's pool runs the thread that calls
-//! `aggregate` as its worker 0, so the tile's core is a prover core, and the
-//! pool's other workers run on the rest of the prover cores. A proof blocks
-//! the tile for its duration: requests arriving during it are taken once it
-//! ends.
+//! The tile thread runs as worker 0 during a proof. Requests that arrive
+//! while it proves wait for the next tile loop.
+//!
+//! On Linux, pool workers inherit the prover's CPU mask, which includes
+//! the tile's core. For each proof the shim requests that mask for the
+//! tile thread, then attempts to restore its previous mask.
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashSet, VecDeque};
 
-use flux::{spine::SpineAdapter, tile::Tile, utils::try_thread_boot};
+use flux::{spine::SpineAdapter, tile::Tile};
 use flux_profiler::timed;
-use lean_vm::{
-    AggregateClaims, AggregateError, AggregateProof, OutputClaims,
+pub use shimvm::Config as ProverConfig;
+use shimvm::{
+    AggregateClaims, AggregateProof, Limits, Node, ProveError,
     lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
 };
 use silver_common::{
     IngestionTime, LeanVmReady, LeanVmReq, LeanVmResp, PqMeasurement, RefusalCode, SilverSpine,
     TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TProducer, TReadMode,
     leanvm::{
-        Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, ProofBody, ProofLen,
-        RequestBody, SIGNED_CLAIM_SIZE, XMSS_SIGNATURE_SIZE,
+        Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_SIGNATURES, MAX_STARK_PROOF_SIZE, ProofBody,
+        ProofLen, RequestBody, SIGNED_CLAIM_SIZE, XMSS_SIGNATURE_SIZE,
     },
 };
 
@@ -43,7 +45,7 @@ const _: () = {
         SIGNED_CLAIM_SIZE == lean_xmss::PUB_KEY_SIZE + lean_xmss::MESSAGE_LEN + lean_xmss::SIG_SIZE
     );
     assert!(XMSS_SIGNATURE_SIZE == lean_xmss::SIG_SIZE);
-    assert!(MAX_PROOFS <= lean_vm::MAX_RECURSIONS);
+    assert!(MAX_PROOFS <= shimvm::MAX_RECURSIONS);
 };
 
 pub struct LeanVmTile {
@@ -58,8 +60,23 @@ enum Prover {
     /// No cores: every request is answered with `NoAnswer`.
     Off,
     /// The tile's core first. Starts in `try_init`, on the tile's thread.
-    Cold(Vec<usize>),
-    Warm,
+    Cold(Vec<usize>, ProverConfig),
+    Warm(shimvm::Prover),
+    /// Exercises request intake without starting the process-wide prover.
+    /// Queued requests get `NoAnswer`.
+    #[cfg(test)]
+    WarmWithoutHandle,
+}
+
+impl Prover {
+    fn is_warm(&self) -> bool {
+        match self {
+            Self::Off | Self::Cold(..) => false,
+            Self::Warm(_) => true,
+            #[cfg(test)]
+            Self::WarmWithoutHandle => true,
+        }
+    }
 }
 
 impl Tile<SilverSpine> for LeanVmTile {
@@ -72,9 +89,9 @@ impl Tile<SilverSpine> for LeanVmTile {
     /// before its first answer.
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        if let Prover::Cold(cores) = &self.prover {
-            start_prover(cores);
-            self.prover = Prover::Warm;
+        if let Prover::Cold(cores, config) = &mut self.prover {
+            let prover = start_prover(std::mem::take(config), cores);
+            self.prover = Prover::Warm(prover);
             silver_log::info!("leanvm prover ready");
             adapter.set_ingestion_time(IngestionTime::now());
             adapter.produce(LeanVmReady);
@@ -86,13 +103,21 @@ impl Tile<SilverSpine> for LeanVmTile {
         self.producer.loop_start();
         self.intake(adapter);
         if let Some((request_id, aggregation)) = self.aggregates.pop_front() {
-            let started = IngestionTime::now();
-            let proved = aggregation.prove(request_id);
-            let finished = IngestionTime::now();
-            adapter.produce(PqMeasurement::Proved { request_id, started, finished });
-            let response = match proved {
+            let proven = match &mut self.prover {
+                Prover::Warm(prover) => {
+                    let started = IngestionTime::now();
+                    let proved = aggregation.prove(prover, request_id);
+                    let finished = IngestionTime::now();
+                    adapter.produce(PqMeasurement::Proved { request_id, started, finished });
+                    proved.map_err(|reason| LeanVmResp::Refused { request_id, reason })
+                }
+                Prover::Off | Prover::Cold(..) => Err(unproven(request_id)),
+                #[cfg(test)]
+                Prover::WarmWithoutHandle => Err(unproven(request_id)),
+            };
+            let response = match proven {
                 Ok((claims, proof)) => self.write_proven(request_id, &claims, &proof),
-                Err(reason) => LeanVmResp::Refused { request_id, reason },
+                Err(response) => response,
             };
             self.answers.push(response);
             adapter.mark_work();
@@ -104,9 +129,14 @@ impl Tile<SilverSpine> for LeanVmTile {
 impl LeanVmTile {
     /// `cores`: the tile's own core first, which the caller pins the tile
     /// to, then the prover's other cores. Empty for no prover.
-    pub fn new(cores: Vec<usize>, tcaches: TCacheTable, producer: TProducer) -> Self {
+    pub fn new(
+        cores: Vec<usize>,
+        prover_config: ProverConfig,
+        tcaches: TCacheTable,
+        producer: TProducer,
+    ) -> Self {
         Self {
-            prover: if cores.is_empty() { Prover::Off } else { Prover::Cold(cores) },
+            prover: if cores.is_empty() { Prover::Off } else { Prover::Cold(cores, prover_config) },
             reader: TCacheReader::new(tcaches),
             producer,
             aggregates: VecDeque::with_capacity(MAX_QUEUED_AGGREGATES),
@@ -128,13 +158,13 @@ impl LeanVmTile {
         let Self { prover, reader, aggregates, answers, .. } = self;
         adapter.consume(|req: LeanVmReq, _| {
             let request_id = req.request_id;
-            let result = match prover {
-                Prover::Off | Prover::Cold(_) => Err(LeanVmResp::NoAnswer { request_id }),
-                Prover::Warm if aggregates.len() == MAX_QUEUED_AGGREGATES => {
-                    silver_log::warn!(request_id, "leanvm aggregate queue full");
-                    Err(LeanVmResp::NoAnswer { request_id })
-                }
-                Prover::Warm => read_request(reader, req),
+            let result = if !prover.is_warm() {
+                Err(LeanVmResp::NoAnswer { request_id })
+            } else if aggregates.len() == MAX_QUEUED_AGGREGATES {
+                silver_log::warn!(request_id, "leanvm aggregate queue full");
+                Err(LeanVmResp::NoAnswer { request_id })
+            } else {
+                read_request(reader, req)
             };
             match result {
                 Ok(aggregation) => aggregates.push_back((request_id, aggregation)),
@@ -253,33 +283,52 @@ fn read_request(reader: &mut TCacheReader, req: LeanVmReq) -> Result<Aggregation
     aggregation
 }
 
-/// Starts leanVM's pool on `cores`, then pins the calling thread back to
-/// `cores[0]` and warms the prover up.
-///
-/// The pool's workers inherit the calling thread's CPU set, so it spans
-/// every prover core while they start.
+/// Every aggregate needs `LOG_INV_RATE`. Smaller size limits still allow
+/// the tile to prove requests that fit.
 #[timed]
-fn start_prover(cores: &[usize]) {
-    try_thread_boot(cores, None).expect("pin to the leanvm cores");
-    lean_vm::setup(cores.len());
-    try_thread_boot(&cores[..1], None).expect("pin to the leanvm tile core");
-    warm_up();
-    silver_log::info!(?cores, "leanvm prover started");
+fn start_prover(config: ProverConfig, cores: &[usize]) -> shimvm::Prover {
+    let prover = shimvm::Prover::new(config, cores)
+        .unwrap_or_else(|error| panic!("the leanvm prover did not start: {error}"));
+    let implementation = prover.implementation();
+    let limits = prover.limits();
+    silver_log::info!(
+        ?cores,
+        prover = implementation.prover,
+        tier = %implementation.tier,
+        cpu_features = ?implementation.cpu_features,
+        build_features = ?implementation.build_features,
+        version = implementation.version,
+        leanvm = implementation.leanvm,
+        ?limits,
+        "leanvm prover started"
+    );
+    if let Err(reason) = check_limits(limits) {
+        panic!("{reason}");
+    }
+    if limits.fan_in < MAX_PROOFS {
+        silver_log::warn!(fan_in = limits.fan_in, MAX_PROOFS, "leanvm fan-in below MAX_PROOFS");
+    }
+    if limits.leaf_cap.is_some_and(|cap| cap < MAX_SIGNATURES) {
+        silver_log::warn!(
+            leaf_cap = ?limits.leaf_cap,
+            MAX_SIGNATURES,
+            "leanvm leaf cap below MAX_SIGNATURES"
+        );
+    }
+    prover
 }
 
-/// A fresh process's first proofs are slower, touching memory the allocator
-/// then keeps. This pays for it before the first request: a discarded leaf
-/// over one blob, the one input that needs no key, and a full recursion over
-/// it, at the rate used in practice.
-fn warm_up() {
-    let blobs = lean_vm::lean_da::BlobMatrix::build(&[[0; lean_vm::lean_da::BLOB_SYMBOLS]])
-        .expect("one blob");
-    let leaf =
-        lean_vm::aggregate(&[], vec![], vec![], Some(&blobs), OutputClaims::All, LOG_INV_RATE)
-            .expect("the warm-up's leaf proves");
-    let children = vec![leaf; lean_vm::MAX_RECURSIONS];
-    lean_vm::aggregate(&children, vec![], vec![], None, OutputClaims::All, LOG_INV_RATE)
-        .expect("the warm-up's recursion proves");
+fn check_limits(limits: &Limits) -> Result<(), String> {
+    if limits.rates.contains(&LOG_INV_RATE) {
+        Ok(())
+    } else {
+        Err(format!("the leanvm prover allows rates {:?}, not {LOG_INV_RATE}", limits.rates))
+    }
+}
+
+fn unproven(request_id: u64) -> LeanVmResp {
+    silver_log::error!(request_id, "leanvm aggregate queued without a prover");
+    LeanVmResp::NoAnswer { request_id }
 }
 
 struct Aggregation {
@@ -319,16 +368,19 @@ impl Aggregation {
     }
 
     #[timed]
-    fn prove(self, request_id: u64) -> Result<(AggregateClaims, Vec<u8>), RefusalCode> {
+    fn prove(
+        self,
+        prover: &mut shimvm::Prover,
+        request_id: u64,
+    ) -> Result<(AggregateClaims, Vec<u8>), RefusalCode> {
         let (children, signatures) = (self.children.len(), self.signatures.len());
-        match lean_vm::aggregate(
-            &self.children,
-            self.signatures,
-            vec![],
-            None,
-            OutputClaims::All,
-            LOG_INV_RATE,
-        ) {
+        let node =
+            Node { lean_xmss: self.signatures, lean_sphincs: vec![], children: self.children };
+        let Some(result) = prover.prove(vec![node], LOG_INV_RATE).into_iter().next() else {
+            silver_log::error!(request_id, "leanvm returned no result for the node");
+            return Err(RefusalCode::ProvingFailed);
+        };
+        match result {
             Ok((claims, proof)) => {
                 silver_log::info!(
                     request_id,
@@ -354,11 +406,13 @@ fn decode_claim(claim: &Claim) -> (LeanXmssPublicKey, lean_xmss::Message) {
     (LeanXmssPublicKey::from_bytes(key), *message.as_array().unwrap())
 }
 
-fn refusal_code(error: AggregateError) -> RefusalCode {
+fn refusal_code(error: ProveError) -> RefusalCode {
     match error {
-        AggregateError::InvalidInput(_) => RefusalCode::InvalidInput,
-        AggregateError::InvalidSignature => RefusalCode::InvalidSignature,
-        AggregateError::InvalidChild => RefusalCode::InvalidChild,
-        AggregateError::ProvingFailed => RefusalCode::ProvingFailed,
+        ProveError::InvalidInput(_) |
+        ProveError::RateNotAllowed { .. } |
+        ProveError::NodeTooLarge { .. } => RefusalCode::InvalidInput,
+        ProveError::InvalidSignature => RefusalCode::InvalidSignature,
+        ProveError::InvalidChild => RefusalCode::InvalidChild,
+        ProveError::ProvingFailed | ProveError::OutOfMemory => RefusalCode::ProvingFailed,
     }
 }

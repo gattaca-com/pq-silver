@@ -7687,14 +7687,14 @@ fn gloas_head_on_a_pending_full_parent_payload_is_optimistic_until_that_verdict(
 }
 
 mod leanvm_verifier {
-    use lean_vm::{OutputClaims, lean_xmss};
+    use shimvm::{Config, Node, Prover, lean_xmss};
 
     use crate::tile::leanvm_verifier::LeanVmVerifier;
 
     /// Claims in silver's form, `pubkey | message` in any order, judge a real
     /// proof as leanVM's own claims do.
     #[test]
-    #[ignore = "proves with the real prover"]
+    #[ignore = "proves with the real prover: set LEANVM_TEST_CORES"]
     fn a_real_proof_verifies_against_its_claims_only() {
         let message = [7; lean_xmss::MESSAGE_LEN];
         let signed: Vec<_> = (0..3u8)
@@ -7714,9 +7714,11 @@ mod leanvm_verifier {
                 claim
             })
             .collect();
-        lean_vm::setup(2);
-        let (proven, proof) =
-            lean_vm::aggregate(&[], signed, vec![], None, OutputClaims::All, 2).unwrap();
+        let cores = std::env::var("LEANVM_TEST_CORES").expect("LEANVM_TEST_CORES, e.g. 0,1,2,3");
+        let cores: Vec<_> = cores.split(',').map(|core| core.trim().parse().unwrap()).collect();
+        let mut prover = Prover::new(Config::default(), &cores).unwrap();
+        let node = Node { lean_xmss: signed, ..Node::default() };
+        let (proven, proof) = prover.prove(vec![node], 2).pop().unwrap().unwrap();
         assert_eq!(proven.lean_xmss.len(), 3);
         let proof = proof.to_bytes();
 

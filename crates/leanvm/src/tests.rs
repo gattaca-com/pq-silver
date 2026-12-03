@@ -1,6 +1,5 @@
-//! The tile on the spine. The real-prover tests are ignored: they start
-//! leanVM's pool on the cores in `LEANVM_TEST_CORES` (e.g. `0,1,2,3`), pin
-//! the test thread to the first, and prove for a while.
+//! The ignored proof and merge test takes its prover cores from
+//! `LEANVM_TEST_CORES`, a comma-separated list of CPU IDs such as `0,1,2,3`.
 
 use std::{
     collections::HashSet,
@@ -8,8 +7,8 @@ use std::{
 };
 
 use flux::{spine::SpineAdapter, tile::Tile};
-use lean_vm::{
-    AggregateClaims, AggregateProof,
+use shimvm::{
+    AggregateClaims, AggregateProof, Limits, ProveError,
     lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
 };
 use silver_common::{
@@ -22,7 +21,10 @@ use silver_common::{
     test_util::ShmemDir,
 };
 
-use super::{LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, decode_claim, read_request};
+use super::{
+    LOG_INV_RATE, LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, ProverConfig, check_limits,
+    decode_claim, read_request, refusal_code,
+};
 
 struct Injector;
 impl Tile<SilverSpine> for Injector {
@@ -56,7 +58,7 @@ impl Rig {
         let out = TCache::producer(TCacheId::LeanVmProcessing, 1 << 24);
         let out_ref = out.cache_ref();
         let tcaches = TCacheTable::from_iter([handoff.cache_ref(), out_ref]);
-        let mut tile = LeanVmTile::new(cores, tcaches, out);
+        let mut tile = LeanVmTile::new(cores, ProverConfig::default(), tcaches, out);
         let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
         tile.on_attach(&mut adapter);
         let mut injector = SpineAdapter::connect_tile(&Injector, &mut *spine);
@@ -79,7 +81,7 @@ impl Rig {
 
     fn warm_without_proving() -> Self {
         let mut rig = Self::new(Vec::new());
-        rig.tile.prover = Prover::Warm;
+        rig.tile.prover = Prover::WarmWithoutHandle;
         rig
     }
 
@@ -166,8 +168,12 @@ fn without_a_prover_every_request_is_answered_none() {
         let request = rig.prepare(request_id, &[[0; SIGNED_CLAIM_SIZE]], &[]);
         rig.injector.produce(request);
     }
+    // If this request reaches the decoder, it gets `InvalidInput`.
+    let empty = rig.prepare(3, &[], &[]);
+    rig.injector.produce(empty);
     assert_eq!(rig.answer(1), Answer::NoAnswer);
     assert_eq!(rig.answer(2), Answer::NoAnswer);
+    assert_eq!(rig.answer(3), Answer::NoAnswer);
     assert_eq!(rig.ready_events, 0);
 }
 
@@ -299,7 +305,7 @@ fn the_response_body_carries_only_claims_and_proof() {
 
 #[test]
 fn output_outside_the_response_format_is_refused() {
-    use lean_vm::lean_sphincs::LeanSphincsPublicKey;
+    use shimvm::lean_sphincs::LeanSphincsPublicKey;
     use silver_common::leanvm::{MAX_PROOF_CLAIMS, MAX_STARK_PROOF_SIZE};
 
     let mut rig = Rig::new(Vec::new());
@@ -321,6 +327,31 @@ fn output_outside_the_response_format_is_refused() {
     refused(rig.tile.write_proven(7, &claims, b"proof"));
     claims.lean_xmss.truncate(1);
     refused(rig.tile.write_proven(7, &claims, &vec![0; MAX_STARK_PROOF_SIZE + 1]));
+}
+
+#[test]
+fn limits_must_allow_the_rate_in_use() {
+    let limits = |rates| Limits { leaf_cap: None, fan_in: MAX_PROOFS, rates };
+    assert!(check_limits(&limits(LOG_INV_RATE..=LOG_INV_RATE)).is_ok());
+    assert!(check_limits(&limits(1..=4)).is_ok());
+    assert!(check_limits(&limits(1..=LOG_INV_RATE - 1)).is_err());
+    assert!(check_limits(&limits(LOG_INV_RATE + 1..=4)).is_err());
+}
+
+#[test]
+fn prover_errors_map_to_refusal_codes() {
+    let cases = [
+        (ProveError::InvalidInput("reason".into()), RefusalCode::InvalidInput),
+        (ProveError::InvalidSignature, RefusalCode::InvalidSignature),
+        (ProveError::InvalidChild, RefusalCode::InvalidChild),
+        (ProveError::ProvingFailed, RefusalCode::ProvingFailed),
+        (ProveError::OutOfMemory, RefusalCode::ProvingFailed),
+        (ProveError::RateNotAllowed { rate: 3, allowed: 1..=2 }, RefusalCode::InvalidInput),
+        (ProveError::NodeTooLarge { signatures: 9, children: 0 }, RefusalCode::InvalidInput),
+    ];
+    for (error, code) in cases {
+        assert_eq!(refusal_code(error.clone()), code, "{error}");
+    }
 }
 
 /// Whatever the machine, one CPU per physical core, none below `first`.

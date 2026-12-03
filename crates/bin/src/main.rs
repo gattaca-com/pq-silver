@@ -39,7 +39,7 @@ use silver_control::{Controller, sync_engine::SyncEngine};
 use silver_discovery::{DiscV5, Discovery};
 use silver_gossip::GossipHandler;
 use silver_httpcore::Bind;
-use silver_leanvm::LeanVmTile;
+use silver_leanvm::{LeanVmTile, ProverConfig};
 use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
 use silver_peer::PeerManager;
 use silver_storage::tile::StorageTile;
@@ -116,7 +116,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Before tracing, which pins the logger to a configured core.
-    let config = args.config()?;
+    let mut config = args.config()?;
+    let prover_config = prover_config(config.take_prover())?;
     let cores = config.tile_cores;
     silver_log::set_log_core(cores.log);
 
@@ -471,7 +472,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             beacon_state_tile.reader(),
         )?;
     }
-    let leanvm_tile = LeanVmTile::new(leanvm_cores, tcaches, leanvm_producer);
+    let leanvm_tile = LeanVmTile::new(leanvm_cores, prover_config, tcaches, leanvm_producer);
 
     // Spine
     let spine = SilverSpine::new(None);
@@ -507,4 +508,26 @@ fn attached<'a, T: Tile<SilverSpine> + 'a>(
     let name = tile.name();
     let config = TileConfig::new(core, Some(ThreadNiceness::Highest));
     (name, Box::new(tile_runner(tile, spine, config)))
+}
+
+fn prover_config(table: toml::Table) -> Result<ProverConfig, String> {
+    table.try_into().map_err(|error: toml::de::Error| {
+        format!("[prover] config: {}", error.to_string().trim_end())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prover_config;
+
+    #[test]
+    fn prover_table_parses_or_names_itself() {
+        assert!(prover_config(toml::Table::new()).is_ok());
+        let Err(error) = prover_config("unknown = 1".parse().unwrap()) else {
+            panic!("an unknown field was accepted");
+        };
+        assert!(error.starts_with("[prover] config: "), "{error}");
+        assert!(error.contains("unknown"), "{error}");
+        assert!(!error.ends_with('\n'), "{error:?}");
+    }
 }

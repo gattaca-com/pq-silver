@@ -237,6 +237,22 @@ fn a_slow_request_without_a_proof_holds_the_margin_until_the_next_sample() {
     assert!(model.margin() < 1.5, "{}", model.margin());
 }
 
+#[test]
+fn a_window_of_six_samples_or_fewer_keeps_a_margin_of_1_2() {
+    let mut model = CostModel::default();
+    assert_eq!(model.margin(), 1.0, "no sample");
+    let shape = votes(100);
+    let round_trip = model.predict(&shape);
+    for samples in 1..=COLD_SAMPLES {
+        model.record(&shape, round_trip);
+        let margin = model.margin();
+        assert!((margin - COLD_MARGIN).abs() < 1e-6, "{samples} samples, {margin}");
+    }
+    model.record(&shape, round_trip);
+    let margin = model.margin();
+    assert!((margin - 1.0).abs() < 1e-6, "the fit's own margin, {margin}");
+}
+
 /// A box whose padded words cost 40× the defaults: the defaults underrate
 /// the first request 10×. The refit scales to the box, so that ratio adds
 /// nothing to a plan.

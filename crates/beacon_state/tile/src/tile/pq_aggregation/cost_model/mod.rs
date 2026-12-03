@@ -14,6 +14,11 @@ pub(super) const WINDOW: usize = 32;
 /// Strong enough to pin a term the window never exercises, weak enough that
 /// a few samples of one merge shape outweigh it.
 const PRIOR_WEIGHT: f64 = 0.01;
+/// A window this short fits its few samples almost exactly, so its residuals
+/// say nothing about the next shape: on one core, a top-up ran 22% over a fit
+/// that held one smaller top-up.
+const COLD_SAMPLES: usize = 6;
+const COLD_MARGIN: f64 = 1.2;
 /// Seconds per term on the devnet stand-in: one core of an EPYC 4585PX at
 /// leanVM's `x86v4` tier, fitted on 105 bench shapes and 190 replay merges.
 /// The online fit scales each term to the box.
@@ -201,7 +206,9 @@ impl CostModel {
 
     /// The window's margin, raised by a request in flight past its plan.
     pub(super) fn margin(&self) -> f64 {
-        self.margin.max(self.overdue)
+        let cold = (1..=COLD_SAMPLES).contains(&self.window.len());
+        let floor = if cold { COLD_MARGIN } else { 1.0 };
+        self.margin.max(self.overdue).max(floor)
     }
 
     /// Raises the margin to `elapsed / predicted` for a request still in

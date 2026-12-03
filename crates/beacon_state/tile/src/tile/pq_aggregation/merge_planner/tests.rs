@@ -1693,7 +1693,7 @@ mod budget {
     fn the_devnet_preset_splits_the_time_between_two_merges_and_sizes_them_per_second() {
         let devnet = "devnet".parse::<MergePolicy>().unwrap();
         assert_eq!(devnet, MergePolicy::devnet());
-        assert_eq!(devnet, "split:100,fit=105,close=50,size=per-second".parse().unwrap());
+        assert_eq!(devnet, "split:100,fit=105,size=per-second".parse().unwrap());
         assert_eq!(devnet.rate.to_string(), "1@24/2");
     }
 

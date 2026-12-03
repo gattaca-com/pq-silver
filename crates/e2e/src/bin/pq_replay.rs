@@ -72,7 +72,7 @@ pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--flag value]..
   --out FILE            event log                                       [pq_replay.log]
 
 POLICY is PRESET[,key=value].. :
-  devnet                split:100,fit=105,close=50,size=per-second
+  devnet                split:100,fit=105,size=per-second
   greedy                merge from the first vote, every vote that fits
   split:P               hold the first merge until it and a top-up of P% of its votes just fit
   latest:N              start as late as leaves room for N one-input top-ups

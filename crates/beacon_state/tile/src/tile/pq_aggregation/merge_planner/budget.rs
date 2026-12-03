@@ -100,19 +100,17 @@ impl<'a> Budget<'a> {
     }
 
     /// `shape` at the rate the policy gives it. A merge is consumed while the
-    /// policy's closing merge fits after it at the consumed rate. A block
-    /// proof goes into a block.
+    /// policy's closing merge fits after it at rate 1. A block proof goes
+    /// into a block.
     pub(super) fn rated(&self, shape: MergeShape) -> MergeShape {
-        let schedule = self.policy.rate;
         let last = MergeShape { log_inv_rate: DEFAULT_LOG_INV_RATE, ..shape };
-        if matches!(self.window.key, TargetKey::BlockProof(_)) {
+        if matches!(self.window.key, TargetKey::BlockProof(_)) ||
+            self.policy.rate_1_from_mu.is_none_or(|from_mu| shape.mu() < from_mu)
+        {
             return last;
         }
-        let consumed = MergeShape { log_inv_rate: schedule.consumed_at(shape.mu()).get(), ..shape };
-        if consumed.log_inv_rate == last.log_inv_rate || !self.closes(&consumed) {
-            return last;
-        }
-        consumed
+        let consumed = MergeShape { log_inv_rate: 1, ..shape };
+        if self.closes(&consumed) { consumed } else { last }
     }
 
     /// How long a merge of `shape` may wait and still end by the horizon.

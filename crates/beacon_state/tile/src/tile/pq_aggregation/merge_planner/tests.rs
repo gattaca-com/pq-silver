@@ -1583,8 +1583,6 @@ fn a_late_start_lifts_the_growth_cap_of_the_first_merge_only() {
 }
 
 mod budget {
-    use std::str::FromStr;
-
     use super::{
         super::{
             super::{
@@ -1593,7 +1591,7 @@ mod budget {
             },
             budget::Budget,
             live_targets::Window,
-            policy::{Rate, RateSchedule, Sizing},
+            policy::Sizing,
         },
         *,
     };
@@ -1720,18 +1718,13 @@ mod budget {
     }
 
     #[test]
-    fn a_rate_schedule_parses_and_prints_its_text() {
-        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.rate);
-        let schedule = |consumed, consumed_from_mu| RateSchedule {
-            consumed: Rate::from_str(consumed).unwrap(),
-            consumed_from_mu,
-        };
-        assert_eq!(parse("greedy,rate=1@24/2"), Ok(schedule("1", 24)));
-        assert_eq!(parse("greedy,rate=1@24"), Ok(schedule("1", 24)));
-        assert_eq!(parse("greedy,rate=1/2"), Ok(schedule("1", 0)));
-        assert_eq!(parse("greedy,rate=3"), Ok(schedule("3", 0)));
-        assert_eq!(parse("greedy"), Ok(RateSchedule::default()));
-        for wrong in ["rate=0", "rate=5/2", "rate=1@x/2", "rate=1@24/"] {
+    fn a_rate_parses_as_2_or_as_1_from_a_mu() {
+        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.rate_1_from_mu);
+        assert_eq!(parse("greedy"), Ok(Some(24)));
+        assert_eq!(parse("greedy,rate=1@24"), Ok(Some(24)));
+        assert_eq!(parse("greedy,rate=1@0"), Ok(Some(0)));
+        assert_eq!(parse("greedy,rate=2"), Ok(None));
+        for wrong in ["rate=1", "rate=3", "rate=1@x", "rate=1@24/2"] {
             assert!(parse(&format!("greedy,{wrong}")).is_err(), "{wrong}");
         }
     }
@@ -1768,9 +1761,8 @@ mod budget {
         let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
         let horizon = NOW + model.planned(&at_rate_1) + Nanos::from_millis(10);
         let far = NOW + Nanos::from_secs(100);
-        for consumed in 1..=4 {
-            let rate = format!("{consumed}").parse().unwrap();
-            let policy = MergePolicy { rate, ..MergePolicy::default() };
+        for (rate_1_from_mu, consumed) in [(Some(0), 1), (None, 2)] {
+            let policy = MergePolicy { rate_1_from_mu, ..MergePolicy::default() };
             let rated = |window| Budget::new(window, true, NOW, &model, policy).rated(shape);
             assert_eq!(rated(window(true, far)).log_inv_rate, consumed, "a consumed merge");
             assert_eq!(rated(window(true, horizon)).log_inv_rate, 2, "the last, rate {consumed}");

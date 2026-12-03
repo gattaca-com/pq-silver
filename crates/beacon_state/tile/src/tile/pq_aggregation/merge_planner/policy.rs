@@ -2,8 +2,6 @@ use std::str::FromStr;
 
 use silver_common::Nanos;
 
-use super::super::cost_model::DEFAULT_LOG_INV_RATE;
-
 /// Integer, so 100 and 200 reproduce the unscaled and the doubled value
 /// exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,81 +86,19 @@ impl FromStr for Sizing {
     }
 }
 
-/// leanVM's `log_inv_rate`: the proof's code rate is `2^-rate`. Every rate
-/// gives 125-bit security. A lower rate proves faster and makes a larger
-/// proof, which costs the merge that consumes it more.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Rate(u8);
-
-impl Rate {
-    pub const ONE: Self = Self(1);
-
-    pub fn get(self) -> u8 {
-        self.0
-    }
-}
-
-impl FromStr for Rate {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        match text.parse() {
-            Ok(rate @ 1..=4) => Ok(Self(rate)),
-            _ => Err(format!("rate: 1 to 4, got {text}")),
-        }
-    }
-}
-
-/// The rate of a merge a later merge consumes, from a trace of
-/// `2^consumed_from_mu` words. Every other merge proves at `LAST`: the last
-/// before a read, a smaller one, and a block proof's. So what readers and
-/// blocks take is always the small rate-2 proof.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RateSchedule {
-    pub consumed: Rate,
-    pub consumed_from_mu: u8,
-}
-
-impl RateSchedule {
-    pub const LAST: Rate = Rate(DEFAULT_LOG_INV_RATE);
-
-    pub(super) fn consumed_at(self, mu: u8) -> Rate {
-        if mu >= self.consumed_from_mu { self.consumed } else { Self::LAST }
-    }
-}
-
-/// On one core rate 1 saves more on a merge of `2^24` words or more than it
-/// costs the merge that consumes it.
-impl Default for RateSchedule {
-    fn default() -> Self {
-        Self { consumed: Rate::ONE, consumed_from_mu: 24 }
-    }
-}
-
-/// `C@MU` or `C`, optionally followed by `/2`, the last rate.
-impl FromStr for RateSchedule {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        let (consumed, last) = text.split_once('/').unwrap_or((text, "2"));
-        if last.parse::<Rate>()? != Self::LAST {
-            return Err(format!("rate: the last merge before a read proves at rate 2, got {text}"));
-        }
-        let (consumed, consumed_from_mu) = match consumed.split_once('@') {
-            Some((rate, mu)) => (rate, mu.parse().map_err(|_| format!("rate: mu {mu}"))?),
-            None => (consumed, 0),
-        };
-        Ok(Self { consumed: consumed.parse()?, consumed_from_mu })
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergePolicy {
     pub start: MergeStart,
     pub growth: Growth,
     /// A merge must end with its plan scaled by this inside the horizon.
     pub fit: Percent,
-    pub rate: RateSchedule,
+    /// leanVM's `log_inv_rate`: the proof's code rate is `2^-rate`. Every
+    /// rate gives 125-bit security. Rate 1 proves faster and makes a larger
+    /// proof, which costs the merge that consumes it more. A consumed merge
+    /// of a trace of `2^rate_1_from_mu` words or more proves at rate 1.
+    /// Every other merge proves at rate 2: the last before a read, a smaller
+    /// one, and a block proof's. So readers and blocks take the small proof.
+    pub rate_1_from_mu: Option<u8>,
     /// A consumed merge takes the consumed rate only while a last merge of
     /// this share of its votes fits after it. Room for one vote is not
     /// enough when the consumed merge runs long.
@@ -170,11 +106,13 @@ pub struct MergePolicy {
     pub sizing: Sizing,
 }
 
+/// On one core rate 1 saves more on a merge of `2^24` words or more than it
+/// costs the merge that consumes it.
 impl Default for MergePolicy {
     fn default() -> Self {
         let growth = Growth { early: None, early_merges: 0, then: Some(Percent(200)) };
-        let (start, fit, rate) = (MergeStart::AtFirstVote, Percent(100), RateSchedule::default());
-        Self { start, growth, fit, rate, close: Percent(0), sizing: Sizing::Fill }
+        let (start, fit, rate_1_from_mu) = (MergeStart::AtFirstVote, Percent(100), Some(24));
+        Self { start, growth, fit, rate_1_from_mu, close: Percent(0), sizing: Sizing::Fill }
     }
 }
 
@@ -200,7 +138,7 @@ impl From<MergeStart> for MergePolicy {
 
 /// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `split:P`,
 /// `at:MS`. Keys: `start` (`vote`, `latest:N`, `split:P`, `at:MS`), `growth`
-/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`), `close` (`P`),
+/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`2`, `1@MU`), `close` (`P`),
 /// `size` (`fill`, `per-second`). Percentages are integers.
 impl FromStr for MergePolicy {
     type Err = String;
@@ -229,7 +167,7 @@ impl FromStr for MergePolicy {
                     None => policy.growth.then = limit(value)?,
                 },
                 "fit" => policy.fit = Percent(value.parse().map_err(|_| value.to_owned())?),
-                "rate" => policy.rate = value.parse()?,
+                "rate" => policy.rate_1_from_mu = rate_1_from_mu(value)?,
                 "close" => policy.close = Percent(value.parse().map_err(|_| value.to_owned())?),
                 "size" => policy.sizing = value.parse()?,
                 _ => return Err(format!("unknown policy key {key}")),
@@ -260,6 +198,14 @@ impl FromStr for MergeStart {
             _ => Err(error()),
         }
     }
+}
+
+fn rate_1_from_mu(text: &str) -> Result<Option<u8>, String> {
+    if text == "2" {
+        return Ok(None);
+    }
+    let mu = text.strip_prefix("1@").ok_or(format!("rate: 2 or 1@MU, got {text}"))?;
+    mu.parse().map(Some).map_err(|_| format!("rate: mu {mu}"))
 }
 
 fn limit(text: &str) -> Result<Option<Percent>, String> {

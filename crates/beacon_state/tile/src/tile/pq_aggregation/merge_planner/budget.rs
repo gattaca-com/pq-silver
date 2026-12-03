@@ -184,7 +184,11 @@ impl<'a> Budget<'a> {
 
 /// The largest value in `passing..failing` that passes, for a `test` that
 /// passes up to some value and fails above it.
-fn last_passing(mut passing: usize, mut failing: usize, test: impl Fn(usize) -> bool) -> usize {
+pub(super) fn last_passing(
+    mut passing: usize,
+    mut failing: usize,
+    test: impl Fn(usize) -> bool,
+) -> usize {
     while failing - passing > 1 {
         let middle = passing + (failing - passing) / 2;
         if test(middle) {

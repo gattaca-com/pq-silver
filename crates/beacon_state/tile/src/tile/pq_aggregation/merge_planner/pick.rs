@@ -22,7 +22,7 @@ use super::{
         slot_votes::{StoredVote, VoteGroup},
     },
     MergePlanner, TargetKey,
-    budget::Budget,
+    budget::{Budget, last_passing},
     queue::{PickQueue, Source, Touched},
 };
 use crate::tile::Producers;
@@ -361,15 +361,7 @@ impl Merge {
             return;
         }
 
-        let (mut taken, mut over) = (1, limit + 1);
-        while over - taken > 1 {
-            let middle = taken + (over - taken) / 2;
-            if refused(middle) {
-                over = middle;
-            } else {
-                taken = middle;
-            }
-        }
+        let taken = last_passing(1, limit + 1, |count| !refused(count));
         let taken =
             budget.sized(self.new_votes, taken, |count| self.with_signatures(count, budget));
         self.cut |= taken < limit;

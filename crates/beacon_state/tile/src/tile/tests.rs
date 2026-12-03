@@ -8239,7 +8239,7 @@ mod pq_aggregator {
         rig.vote(1);
         let first = rig.request();
         // The round trip makes the later block merge hold across the read.
-        rig.tile.ticker.set_since_genesis_ms(start + 1_472);
+        rig.tile.ticker.set_since_genesis_ms(start + 2_800);
         rig.respond(first.request_id, &[[1; 64]]);
 
         let earlier = SLOT + 1;
@@ -8262,7 +8262,7 @@ mod pq_aggregator {
         rig.send_next();
         assert!(rig.requests().is_empty(), "the shorter hold is still ahead");
 
-        rig.tile.ticker.set_since_genesis_ms(start + 7_161);
+        rig.tile.ticker.set_since_genesis_ms(start + 8_078);
         rig.send_next();
         let merge = rig.request();
         assert_eq!(rig.tags(&merge), [2, 3]);

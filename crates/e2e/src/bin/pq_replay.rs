@@ -63,7 +63,7 @@ pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--flag value]..
   --slots N             fixture slots to replay, 1 to the fixture's     [2]
   --positions P,..      local aggregator positions in the committee     [3]
   --reads MS,..         when the API reads the proof, ms into the slot  [7200,9000]
-  --policy POLICY       merge policy, below; alias --merge-start        [devnet]
+  --policy POLICY       merge policy, below                             [devnet]
   --leanvm-cores N      cores the prover uses                           [7]
   --node-core N         beacon tile's CPU; leanVM takes the next ones   [0]
   --mock-core N         replay tile's CPU                               [8]
@@ -120,9 +120,8 @@ impl Args {
     }
 
     fn policy(&self) -> Result<MergePolicy, String> {
-        let flag = if self.flags.contains_key("policy") { "policy" } else { "merge-start" };
-        let Some(value) = self.flags.get(flag) else { return Ok(MergePolicy::devnet()) };
-        value.parse().map_err(|error| format!("--{flag}: {error}"))
+        let Some(value) = self.flags.get("policy") else { return Ok(MergePolicy::devnet()) };
+        value.parse().map_err(|error| format!("--policy: {error}"))
     }
 }
 

@@ -1669,7 +1669,6 @@ mod budget {
     fn a_policy_parses_from_a_preset_and_overrides() {
         let parse = |text: &str| text.parse::<MergePolicy>().unwrap();
         assert_eq!(parse("greedy"), MergePolicy::default());
-        assert_eq!(parse("first-vote"), MergePolicy::default());
         assert_eq!(parse("latest:0"), MergePolicy::from(PROVE_ONCE));
         let before_deadline = Nanos::from_millis(3_200);
         assert_eq!(parse("at:3200"), MergePolicy::from(MergeStart::At { before_deadline }));

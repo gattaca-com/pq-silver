@@ -211,7 +211,7 @@ impl FromStr for MergePolicy {
     fn from_str(text: &str) -> Result<Self, String> {
         let mut parts = text.split(',');
         let mut policy = match parts.next().unwrap_or_default() {
-            "greedy" | "first-vote" => Self::default(),
+            "greedy" => Self::default(),
             "devnet" => Self::devnet(),
             start => Self::from(start.parse::<MergeStart>()?),
         };
@@ -259,7 +259,7 @@ impl FromStr for MergeStart {
             return Ok(Self::At { before_deadline });
         }
         match text {
-            "vote" | "first-vote" => Ok(Self::AtFirstVote),
+            "vote" => Ok(Self::AtFirstVote),
             _ => Err(error()),
         }
     }

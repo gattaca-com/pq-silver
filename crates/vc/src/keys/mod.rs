@@ -1,14 +1,24 @@
+mod account_seed;
 mod json;
 mod keystore;
+mod mnemonic;
 
 use std::{
     fs,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
+use hmac::{Mac, digest::KeyInit};
 use silver_common::{Error, ssz_view::XMSSPubkey};
 use zeroize::Zeroize;
 
+pub use self::account_seed::HARDENED_OFFSET;
+
+/// NFKD lengthens UTF-8 text at most 11-fold: U+FDFA's 3 bytes become 33.
+/// A secret normalised into this much room is never reallocated, which would
+/// free a copy without zeroing it.
+const NFKD_MAX_GROWTH: usize = 33 / 3;
 use crate::config::SignerConfig;
 
 /// One validator's secrets, named as `specs/_features/pq/validator.md` names
@@ -42,6 +52,10 @@ impl Shard {
     #[cfg(test)]
     pub const WHOLE: Self = Self { index: 0, count: 1 };
 
+    fn accounts(self, accounts: Range<u32>) -> impl Iterator<Item = u32> {
+        accounts.skip(self.index).step_by(self.count)
+    }
+
     /// The entries of `dir` this shard reads, in name order.
     fn entries(self, dir: &Path) -> Result<impl Iterator<Item = PathBuf>, Error> {
         let mut paths = fs::read_dir(dir)?
@@ -52,8 +66,8 @@ impl Shard {
     }
 }
 
-/// This shard's keys of the configured sources: JSON key files, EIP-2335
-/// keystores, or both.
+/// This shard's keys of the configured sources: JSON key files, ERC-8519
+/// keystores, a mnemonic's accounts, or any of them together.
 pub fn load_keys(config: &SignerConfig, shard: Shard) -> Result<Vec<ValidatorKey>, Error> {
     let mut keys = Vec::new();
     if let Some(dir) = &config.keys_dir {
@@ -61,9 +75,35 @@ pub fn load_keys(config: &SignerConfig, shard: Shard) -> Result<Vec<ValidatorKey
     }
     if let Some(dir) = &config.keystores_dir {
         let secrets = config.secrets_dir.as_deref().expect("clap requires it with keystores");
-        keys.extend(keystore::load(shard.entries(dir)?, secrets)?);
+        keys.extend(keystore::load(shard.entries(dir)?, secrets, config.deposit_chain_id)?);
+    }
+    if let Some(file) = &config.mnemonic_file {
+        let accounts = shard.accounts(config.accounts.clone());
+        keys.extend(mnemonic::load(file, config.deposit_chain_id, accounts)?);
     }
     Ok(keys)
+}
+
+/// RFC 8018 PBKDF2 with the HMAC `M`, filling `out`.
+fn pbkdf2<M: Mac + KeyInit + Clone>(password: &[u8], salt: &[u8], rounds: u32, out: &mut [u8]) {
+    assert!(rounds > 0, "PBKDF2 with no rounds");
+    let prf = <M as KeyInit>::new_from_slice(password).expect("HMAC takes any key length");
+    for (block, chunk) in (1u32..).zip(out.chunks_mut(M::output_size())) {
+        let mut u = prf
+            .clone()
+            .chain_update(salt)
+            .chain_update(block.to_be_bytes())
+            .finalize()
+            .into_bytes();
+        let mut sum = u.clone();
+        for _ in 1..rounds {
+            u = prf.clone().chain_update(&u).finalize().into_bytes();
+            sum.iter_mut().zip(&u).for_each(|(sum, u)| *sum ^= u);
+        }
+        chunk.copy_from_slice(&sum[..chunk.len()]);
+        u.as_mut_slice().zeroize();
+        sum.as_mut_slice().zeroize();
+    }
 }
 
 #[cfg(test)]

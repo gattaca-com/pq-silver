@@ -5,31 +5,34 @@ use std::{
 };
 
 use aes::{
-    Aes128,
+    Aes256,
     cipher::{KeyIvInit, StreamCipher},
 };
-use hmac::{Hmac, Mac};
+use hmac::Hmac;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use silver_common::Error;
+use silver_common::{Error, ssz_view::XMSSPubkey};
 use unicode_normalization::UnicodeNormalization;
 use zeroize::Zeroizing;
 
-use crate::keys::ValidatorKey;
+use crate::keys::{
+    NFKD_MAX_GROWTH, ValidatorKey,
+    account_seed::{AccountSeed, check_validator_path},
+    pbkdf2,
+};
 
-/// The genesis tool's domains (`eth-beacon-genesis`, `validators/`): each
-/// seed hashes its domain with the validator's BLS secret key.
-const XMSS_SEED_DOMAIN: &[u8] = b"leanxmss-seed";
-const VRF_SEED_DOMAIN: &[u8] = b"vrf-seed";
 const LIGHTHOUSE_KEYSTORE: &str = "voting-keystore.json";
+const VERSION: u32 = 5;
+const SCHEME: &str = "leanxmss";
 
-/// Every EIP-2335 keystore of `entries`, either `*.json` or the Lighthouse
+/// Every ERC-8519 keystore of `entries`, either `*.json` or the Lighthouse
 /// layout `<0xpubkey>/voting-keystore.json`, each opened with the password in
-/// `secrets/<0xpubkey>`. Both seeds derive from the BLS secret key, as the
-/// devnet genesis derives them.
+/// `secrets/<0xpubkey>`. A keystore whose path is not a validator account on
+/// `chain_id` is refused; an empty path is unknown, and accepted.
 pub fn load(
     entries: impl Iterator<Item = PathBuf>,
     secrets: &Path,
+    chain_id: u64,
 ) -> Result<Vec<ValidatorKey>, Error> {
     let mut keys = Vec::new();
     let mut readable_passwords = 0;
@@ -42,10 +45,10 @@ pub fn load(
         if !keystore.is_file() {
             continue;
         }
-        let (bls_secret, readable) = open(&keystore, secrets)
+        let (key, readable) = open(&keystore, secrets, chain_id)
             .map_err(|why| Error::ConfigError(format!("keystore {}: {why}", keystore.display())))?;
         readable_passwords += usize::from(readable);
-        keys.push(derive(&bls_secret, keystore));
+        keys.push(key);
     }
     if readable_passwords > 0 {
         silver_log::warn!(
@@ -57,26 +60,12 @@ pub fn load(
     Ok(keys)
 }
 
-/// The seeds are hashed straight into the key, so no copy of them is left.
-fn derive(bls_secret: &[u8; 32], source: PathBuf) -> ValidatorKey {
-    let mut key = ValidatorKey {
-        privkey: Box::new([0; 32]),
-        vrf_seed: Box::new([0; 32]),
-        pubkey: None,
-        source,
-    };
-    for (domain, seed) in
-        [(XMSS_SEED_DOMAIN, &mut *key.privkey), (VRF_SEED_DOMAIN, &mut *key.vrf_seed)]
-    {
-        Sha256::new().chain_update(domain).chain_update(bls_secret).finalize_into(seed.into());
-    }
-    key
-}
-
 #[derive(Deserialize)]
 struct Keystore {
     crypto: Crypto,
+    scheme: String,
     pubkey: String,
+    path: String,
     version: u32,
 }
 
@@ -109,29 +98,46 @@ struct CipherParams {
     iv: String,
 }
 
-/// The BLS secret key, and whether others can read its password file.
-fn open(keystore: &Path, secrets: &Path) -> Result<(Zeroizing<[u8; 32]>, bool), String> {
-    let text = fs::read(keystore).map_err(|e| e.to_string())?;
+/// The key, and whether others can read its password file.
+fn open(
+    keystore_path: &Path,
+    secrets: &Path,
+    chain_id: u64,
+) -> Result<(ValidatorKey, bool), String> {
+    let text = fs::read(keystore_path).map_err(|e| e.to_string())?;
     let keystore: Keystore = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-    if keystore.version != 4 {
-        return Err(format!("version {}, expected 4", keystore.version));
+    match keystore.version {
+        VERSION => {}
+        4 => return Err("version 4 is a BLS keystore; leanXMSS keys need ERC-8519's 5".into()),
+        version => return Err(format!("version {version}, expected {VERSION}")),
     }
-    let pubkey = keystore.pubkey.trim_start_matches("0x");
-    let candidates = [secrets.join(format!("0x{pubkey}")), secrets.join(pubkey)];
-    let path = candidates
+    if keystore.scheme != SCHEME {
+        return Err(format!("scheme {:?}, expected {SCHEME:?}", keystore.scheme));
+    }
+    if !keystore.path.is_empty() {
+        check_validator_path(&keystore.path, chain_id)?;
+    }
+    let pubkey_hex = keystore.pubkey.trim_start_matches("0x");
+    let mut pubkey: XMSSPubkey = [0; 32];
+    hex::decode_to_slice(pubkey_hex, &mut pubkey).map_err(|_| "pubkey is not 32 bytes of hex")?;
+
+    let candidates = [secrets.join(format!("0x{pubkey_hex}")), secrets.join(pubkey_hex)];
+    let password_path = candidates
         .iter()
         .find(|path| path.is_file())
-        .ok_or_else(|| format!("no password for 0x{pubkey} in {}", secrets.display()))?;
-    let password = Zeroizing::new(fs::read_to_string(path).map_err(|e| e.to_string())?);
-    let readable = fs::metadata(path).map_err(|e| e.to_string())?.permissions().mode() & 0o077 != 0;
-    Ok((decrypt(&keystore.crypto, &normalised(&password))?, readable))
+        .ok_or_else(|| format!("no password for 0x{pubkey_hex} in {}", secrets.display()))?;
+    let password = Zeroizing::new(fs::read_to_string(password_path).map_err(|e| e.to_string())?);
+    let mode = fs::metadata(password_path).map_err(|e| e.to_string())?.permissions().mode();
+    let account_seed = decrypt(&keystore.crypto, &normalised(&password))?;
+    let key = AccountSeed::new(account_seed).into_key(Some(pubkey), keystore_path.to_owned());
+    Ok((key, mode & 0o077 != 0))
 }
 
 /// EIP-2335's password processing: NFKD, then without the C0, C1 and Delete
 /// control codes.
 fn normalised(password: &str) -> Zeroizing<Vec<u8>> {
     let control = |c: &char| matches!(*c as u32, 0x00..=0x1f | 0x7f..=0x9f);
-    let mut bytes = Zeroizing::new(Vec::with_capacity(password.len()));
+    let mut bytes = Zeroizing::new(Vec::with_capacity(password.len() * NFKD_MAX_GROWTH));
     let mut utf8 = [0; 4];
     for c in password.nfkd().filter(|c| !control(c)) {
         bytes.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
@@ -139,17 +145,19 @@ fn normalised(password: &str) -> Zeroizing<Vec<u8>> {
     bytes
 }
 
+/// ERC-8519: a 64-byte decryption key whose first half is the AES-256 key
+/// and whose second half verifies the password.
 fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<[u8; 32]>, String> {
     let Crypto { kdf, checksum, cipher } = crypto;
-    if kdf.function != "pbkdf2" || kdf.params.prf != "hmac-sha256" || kdf.params.dklen != 32 {
-        return Err(format!("kdf {} is not pbkdf2 with hmac-sha256 to 32 bytes", kdf.function));
+    if kdf.function != "pbkdf2" || kdf.params.prf != "hmac-sha256" || kdf.params.dklen != 64 {
+        return Err(format!("kdf {} is not pbkdf2 with hmac-sha256 to 64 bytes", kdf.function));
     }
     if kdf.params.c == 0 {
         return Err("pbkdf2 with no rounds".into());
     }
-    if checksum.function != "sha256" || cipher.function != "aes-128-ctr" {
+    if checksum.function != "sha256" || cipher.function != "aes-256-ctr" {
         return Err(format!(
-            "{} and {} are not sha256 and aes-128-ctr",
+            "{} and {} are not sha256 and aes-256-ctr",
             checksum.function, cipher.function
         ));
     }
@@ -165,33 +173,15 @@ fn decrypt(crypto: &Crypto, password: &[u8]) -> Result<Zeroizing<[u8; 32]>, Stri
             .map_err(|_| "secret is not 32 bytes")?,
     );
 
-    let key = pbkdf2_sha256(password, &salt, kdf.params.c);
-    let sum = Sha256::new().chain_update(&key[16..]).chain_update(*secret).finalize();
+    let mut key = Zeroizing::new([0; 64]);
+    pbkdf2::<Hmac<Sha256>>(password, &salt, kdf.params.c, &mut *key);
+    let sum = Sha256::new().chain_update(&key[32..]).chain_update(*secret).finalize();
     if sum[..] != expected[..] {
         return Err("wrong password: checksum mismatch".into());
     }
-    let key: &[u8; 16] = key[..16].try_into().expect("16 bytes");
-    ctr::Ctr128BE::<Aes128>::new(key.into(), &iv.into()).apply_keystream(&mut *secret);
+    let key: &[u8; 32] = key[..32].try_into().expect("32 bytes");
+    ctr::Ctr128BE::<Aes256>::new(key.into(), &iv.into()).apply_keystream(&mut *secret);
     Ok(secret)
-}
-
-/// PBKDF2 for a 32-byte key: exactly one HMAC-SHA256 block.
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> Zeroizing<[u8; 32]> {
-    let prf = Hmac::<Sha256>::new_from_slice(password).expect("HMAC takes any key length");
-    let mut u: [u8; 32] = prf
-        .clone()
-        .chain_update(salt)
-        .chain_update(1u32.to_be_bytes())
-        .finalize()
-        .into_bytes()
-        .into();
-    let mut key = Zeroizing::new(u);
-    for _ in 1..rounds {
-        u = prf.clone().chain_update(u).finalize().into_bytes().into();
-        key.iter_mut().zip(u).for_each(|(k, u)| *k ^= u);
-    }
-    u.fill(0);
-    key
 }
 
 #[cfg(test)]
@@ -199,30 +189,37 @@ mod tests {
     use super::*;
     use crate::keys::Shard;
 
-    /// The EIP-2335 PBKDF2 test vector. Its password, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, is
-    /// `testpassword🔑` once NFKD-normalised.
+    /// ERC-8519's PBKDF2 test vector: the account seed of ERC-8517's test
+    /// case 0. Its password, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, is `testpassword🔑` once
+    /// NFKD-normalised.
     const VECTOR: &str = r#"{
         "crypto": {
-            "kdf": {"function": "pbkdf2", "params": {"dklen": 32, "c": 262144, "prf": "hmac-sha256",
+            "kdf": {"function": "pbkdf2", "params": {"dklen": 64, "c": 262144, "prf": "hmac-sha256",
                 "salt": "d4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"}, "message": ""},
             "checksum": {"function": "sha256", "params": {},
-                "message": "8a9f5d9912ed7e75ea794bc5a89bca5f193721d30868ade6f73043c6ea6febf1"},
-            "cipher": {"function": "aes-128-ctr", "params": {"iv": "264daa3f303d7259501c93d997d84fe6"},
-                "message": "cee03fde2af33149775b7223e7845e4fb2c8ae1792e5f99fe9ecf474cc8c16ad"}
+                "message": "a205b2c54f55e442302f1b9757abdb17e218c19ec0c507c15bcaea08022c0168"},
+            "cipher": {"function": "aes-256-ctr", "params": {"iv": "264daa3f303d7259501c93d997d84fe6"},
+                "message": "8e4864769eed6c16d233a8f0a3ae8b273d0369f9acc79a562d171ab1b132e1b8"}
         },
-        "pubkey": "9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07",
-        "path": "m/12381/60/0/0",
-        "version": 4
+        "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
+        "scheme": "leanxmss",
+        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "path": "m/5326/3600/1/0/0",
+        "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
+        "version": 5
     }"#;
-    const SECRET: &str = "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f";
+    const ACCOUNT_SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
+    const XMSS_SEED: &str = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e";
+    const PUBKEY: &str = "0x9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+    const MAINNET: u64 = 1;
 
     #[test]
-    fn decrypts_the_eip_2335_pbkdf2_vector() {
+    fn decrypts_the_erc_8519_pbkdf2_vector() {
         let keystore: Keystore = serde_json::from_str(VECTOR).unwrap();
         let secret = decrypt(&keystore.crypto, "testpassword🔑".as_bytes()).unwrap();
-        assert_eq!(hex::encode(*secret), SECRET);
+        assert_eq!(hex::encode(*secret), ACCOUNT_SEED);
         let as_written = normalised("𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑");
-        assert_eq!(hex::encode(*decrypt(&keystore.crypto, &as_written).unwrap()), SECRET);
+        assert_eq!(hex::encode(*decrypt(&keystore.crypto, &as_written).unwrap()), ACCOUNT_SEED);
         assert!(decrypt(&keystore.crypto, b"wrong").unwrap_err().contains("checksum"));
 
         let no_rounds: Keystore =
@@ -240,29 +237,54 @@ mod tests {
         assert_eq!(*normalised("\u{fb01}"), b"fi", "and folds compatibility forms");
     }
 
-    #[test]
-    fn loads_the_lighthouse_layout_and_derives_both_seeds() {
-        let dir = tempfile::tempdir().unwrap();
-        let (keys, secrets) = (dir.path().join("keys"), dir.path().join("secrets"));
-        let pubkey = "0x9612d7a727c9d0a22e185a1c768478dfe919cada9266988cb32359c11f2b7b27f4ae4040902382ae2910c15e2b420d07";
-        fs::create_dir_all(keys.join(pubkey)).unwrap();
+    struct Dirs {
+        _root: tempfile::TempDir,
+        keys: PathBuf,
+        secrets: PathBuf,
+    }
+
+    /// The vector, edited by `edit`, in the Lighthouse layout.
+    fn keystore_dirs(edit: impl FnOnce(String) -> String) -> Dirs {
+        let root = tempfile::tempdir().unwrap();
+        let (keys, secrets) = (root.path().join("keys"), root.path().join("secrets"));
+        fs::create_dir_all(keys.join(PUBKEY)).unwrap();
         fs::create_dir_all(&secrets).unwrap();
-        fs::write(keys.join(pubkey).join(LIGHTHOUSE_KEYSTORE), VECTOR).unwrap();
-        fs::write(secrets.join(pubkey), "testpassword🔑\n").unwrap();
+        fs::write(keys.join(PUBKEY).join(LIGHTHOUSE_KEYSTORE), edit(VECTOR.into())).unwrap();
+        fs::write(secrets.join(PUBKEY), "testpassword🔑\n").unwrap();
+        Dirs { _root: root, keys, secrets }
+    }
 
-        let loaded = load(Shard::WHOLE.entries(&keys).unwrap(), &secrets).unwrap();
+    fn load_dirs(dirs: &Dirs, chain_id: u64) -> Result<Vec<ValidatorKey>, Error> {
+        load(Shard::WHOLE.entries(&dirs.keys).unwrap(), &dirs.secrets, chain_id)
+    }
+
+    #[test]
+    fn loads_the_lighthouse_layout_and_expands_the_account_seed() {
+        let dirs = keystore_dirs(|text| text);
+        let loaded = load_dirs(&dirs, MAINNET).unwrap();
         assert_eq!(loaded.len(), 1);
-        let bls_secret: [u8; 32] = hex::decode(SECRET).unwrap().try_into().unwrap();
-        let expect =
-            |domain: &[u8]| -> [u8; 32] { Sha256::digest([domain, &bls_secret].concat()).into() };
-        assert_eq!(*loaded[0].privkey, expect(b"leanxmss-seed"));
-        assert_eq!(*loaded[0].vrf_seed, expect(b"vrf-seed"));
-        assert_eq!(loaded[0].pubkey, None);
+        assert_eq!(hex::encode(*loaded[0].privkey), XMSS_SEED);
+        assert_eq!(loaded[0].pubkey.map(hex::encode), Some(PUBKEY[2..].to_owned()));
 
-        fs::write(secrets.join(pubkey), "wrong").unwrap();
-        assert!(matches!(
-            load(Shard::WHOLE.entries(&keys).unwrap(), &secrets),
-            Err(Error::ConfigError(_))
-        ));
+        fs::write(dirs.secrets.join(PUBKEY), "wrong").unwrap();
+        assert!(matches!(load_dirs(&dirs, MAINNET), Err(Error::ConfigError(_))));
+    }
+
+    #[test]
+    fn refuses_another_network_role_or_format() {
+        let refusal = |dirs: Dirs, chain_id| match load_dirs(&dirs, chain_id) {
+            Err(Error::ConfigError(why)) => why,
+            _ => panic!("loaded"),
+        };
+        assert!(refusal(keystore_dirs(|text| text), 560048).contains("not a validator account"));
+        let builder = keystore_dirs(|text| text.replace("m/5326/3600/1/0/0", "m/5326/3600/1/1/0"));
+        assert!(refusal(builder, MAINNET).contains("not a validator account"));
+        let bls = keystore_dirs(|text| text.replace(r#""version": 5"#, r#""version": 4"#));
+        assert!(refusal(bls, MAINNET).contains("BLS keystore"));
+        let scheme = keystore_dirs(|text| text.replace(r#""leanxmss""#, r#""sphincs""#));
+        assert!(refusal(scheme, MAINNET).contains("scheme"));
+
+        let unknown_path = keystore_dirs(|text| text.replace("m/5326/3600/1/0/0", ""));
+        assert_eq!(load_dirs(&unknown_path, 560048).unwrap().len(), 1, "an empty path is unknown");
     }
 }

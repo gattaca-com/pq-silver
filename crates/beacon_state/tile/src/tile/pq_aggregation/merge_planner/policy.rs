@@ -185,10 +185,13 @@ impl Default for MergePolicy {
 }
 
 impl MergePolicy {
-    /// The plan for one leanVM core: one merge held to leave room for one
-    /// top-up, its size stopping at a Keccak step, rate 1 where it pays.
+    /// The plan for a devnet box, between one and three local leanVM cores:
+    /// the first merge held to leave room for a top-up of as many votes,
+    /// later merges stopping under a trace step where that pays, rate 1
+    /// where it pays, and 5% of each plan kept in hand.
     pub fn devnet() -> Self {
-        Self::from(MergeStart::Latest { top_ups: 1 })
+        let held = Self::from(MergeStart::Split { top_up: Percent(100) });
+        Self { fit: Percent(105), sizing: Sizing::PerSecond, ..held }
     }
 }
 

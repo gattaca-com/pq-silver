@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Index,
 };
 
@@ -107,6 +107,7 @@ impl<T> Index<usize> for Arena<T> {
 
 #[derive(Default)]
 pub struct SlotInfo {
+    served_roots: BTreeSet<u32>,
     /// Size by committee index; 0 until a vote or aggregate names it.
     pub committees: Vec<u16>,
     pub votes: Vec<usize>,
@@ -114,6 +115,10 @@ pub struct SlotInfo {
 }
 
 impl SlotInfo {
+    pub fn unserved(&self, data: u32) -> bool {
+        !self.served_roots.is_empty() && !self.served_roots.contains(&data)
+    }
+
     pub fn members(&self) -> usize {
         self.committees.iter().map(|&size| usize::from(size)).sum()
     }
@@ -270,8 +275,12 @@ impl PqData {
     }
 
     pub fn slot(&self, slot: u64) -> &SlotInfo {
-        static EMPTY: SlotInfo =
-            SlotInfo { committees: Vec::new(), votes: Vec::new(), aggregates: Vec::new() };
+        static EMPTY: SlotInfo = SlotInfo {
+            served_roots: BTreeSet::new(),
+            committees: Vec::new(),
+            votes: Vec::new(),
+            aggregates: Vec::new(),
+        };
         self.slots.get(&slot).unwrap_or(&EMPTY)
     }
 
@@ -286,6 +295,9 @@ impl PqData {
     pub fn apply(&mut self, at: Nanos, event: PqEvent) {
         let now = self.time.ms(at);
         match event {
+            PqEvent::DataServed { slot, data } => {
+                self.slots.entry(slot).or_default().served_roots.insert(data);
+            }
             PqEvent::Vote { slot, committee, data, position, committee_len, validator } => {
                 let committee = committee as u8;
                 let id = self.votes.push(Vote {
@@ -568,19 +580,6 @@ impl PqData {
             .map(|job| job.claims_out)
             .max()
             .unwrap_or(taken)
-    }
-
-    /// Which of its committee's attestation data an aggregate proof proves,
-    /// counted in the order surfer first saw them.
-    pub fn data_rank(&self, target: usize) -> Option<usize> {
-        let held = &self.targets[target];
-        let TargetKey::Aggregate { committee, .. } = held.key else { return None };
-        let same_committee = |other: usize| {
-            let other = &self.targets[other];
-            other.slot == held.slot &&
-                matches!(other.key, TargetKey::Aggregate { committee: c, .. } if c == committee)
-        };
-        Some((self.targets.ids()).filter(|&other| other < target && same_committee(other)).count())
     }
 
     /// Members of the committee an aggregate proof covers, once a vote or

@@ -7707,7 +7707,7 @@ mod pq_aggregator {
 
     use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
     use silver_common::{
-        LeanVmReq, LeanVmResp, RefusalCode, TReservation,
+        LeanVmReq, LeanVmResp, PqEvent, RefusalCode, TReservation,
         leanvm::{MAX_STARK_PROOF_SIZE, ProofLen},
         ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
     };
@@ -7808,6 +7808,7 @@ mod pq_aggregator {
         }
 
         fn store_vote(&mut self, slot: Slot, data_root: B256, tag: u8, last_position: Option<u64>) {
+            self.serve_data(slot, data_root);
             self.store_vote_for(slot, data_root, tag, last_position, 0);
         }
 
@@ -7822,6 +7823,15 @@ mod pq_aggregator {
             self.store_vote_as(slot, data_root, tag, last_position, committee, tag.into());
         }
 
+        fn serve_data(&mut self, slot: Slot, root: B256) {
+            self.tile.pq_aggregator.data_served(
+                slot,
+                root,
+                &self.tile.ticker,
+                &mut self.adapter.producers,
+            );
+        }
+
         fn store_vote_as(
             &mut self,
             slot: Slot,
@@ -7834,6 +7844,9 @@ mod pq_aggregator {
             let mut single = [0u8; SINGLE_ATT_PQ_SIZE];
             single[..8].copy_from_slice(&committee.to_le_bytes());
             single[16..24].copy_from_slice(&slot.to_le_bytes());
+            if data_root != DATA_ROOT {
+                single[32..64].copy_from_slice(&data_root);
+            }
             let vote = VerifiedVote {
                 single: &single,
                 data_root,
@@ -7966,6 +7979,71 @@ mod pq_aggregator {
     }
 
     #[test]
+    fn data_served_is_emitted_once_per_slot_and_root() {
+        let mut rig = Rig::new();
+        rig.sink.consume(|_: PqEvent, _| {});
+        let mut other = DATA_ROOT;
+        other[..4].copy_from_slice(&[1, 2, 3, 4]);
+        for _ in 0..2 {
+            rig.serve_data(SLOT, DATA_ROOT);
+            rig.serve_data(SLOT, other);
+            rig.serve_data(SLOT + 1, other);
+        }
+
+        let mut served = Vec::new();
+        rig.sink.consume(|event: PqEvent, _| {
+            if let PqEvent::DataServed { slot, data } = event {
+                served.push((slot, data));
+            }
+        });
+        assert_eq!(served, [(SLOT, 0xdddddddd), (SLOT, 0x04030201), (SLOT + 1, 0x04030201)]);
+    }
+
+    #[test]
+    fn only_served_roots_get_aggregate_proofs() {
+        let mut rig = Rig::new();
+        let minority = [42; 32];
+        rig.ready();
+        rig.serve_data(SLOT, minority);
+        rig.store_vote_for(SLOT, DATA_ROOT, 1, Some(0), 0);
+        rig.store_vote_for(SLOT, DATA_ROOT, 2, Some(0), 0);
+        rig.store_vote_for(SLOT, minority, 3, Some(0), 0);
+        rig.send_next();
+        let first = rig.request();
+        assert_eq!(rig.tags(&first), [3]);
+        rig.respond(first.request_id, &[[3; 64]]);
+        assert!(rig.requests().is_empty());
+
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.send_next();
+        let mut request = rig.request();
+        if let [tag] = rig.tags(&request)[..] {
+            rig.respond(request.request_id, &[[tag; 64]]);
+            request = rig.request();
+        }
+        assert_eq!(rig.tags(&request), [1, 2]);
+    }
+
+    #[test]
+    fn serving_a_root_promotes_each_waiting_committee_once() {
+        let mut rig = Rig::new();
+        rig.sink.consume(|_: PqEvent, _| {});
+        rig.store_vote_for(SLOT, DATA_ROOT, 1, Some(0), 0);
+        rig.store_vote_for(SLOT, DATA_ROOT, 2, Some(0), 1);
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.serve_data(SLOT, DATA_ROOT);
+
+        let mut duties = Vec::new();
+        rig.sink.consume(|event: PqEvent, _| {
+            if let PqEvent::AggregateDuty { committee, .. } = event {
+                duties.push(committee);
+            }
+        });
+        duties.sort_unstable();
+        assert_eq!(duties, [0, 1]);
+    }
+
+    #[test]
     fn an_unanswered_merge_fails_once() {
         let mut rig = Rig::new();
         rig.ready();
@@ -8035,6 +8113,7 @@ mod pq_aggregator {
         let due = rig.tile.ticker.pq_aggregate_due(SLOT, 0);
         let disparity: Nanos =
             u64::try_from(MAXIMUM_GOSSIP_CLOCK_DISPARITY.as_nanos()).unwrap().into();
+        rig.store_vote_for(SLOT, DATA_ROOT, 3, Some(0), 0);
         rig.at(due - disparity);
         rig.vote(1);
         assert!(rig.requests().is_empty());
@@ -8072,24 +8151,27 @@ mod pq_aggregator {
 
     #[test]
     fn a_vote_without_a_duty_is_only_sent_for_a_block_that_wants_its_slot() {
-        let mut rig = Rig::new();
-        let block = SLOT + 2;
-        rig.ready();
-        rig.store_vote(SLOT, DATA_ROOT, 1, None);
-        rig.propose(&[block + 4]);
-        rig.store_vote(SLOT, DATA_ROOT, 2, None);
-        rig.propose(&[block]);
-        rig.store_vote(SLOT, DATA_ROOT, 3, None);
-        rig.send_next();
-        assert!(rig.requests().is_empty());
-        assert!(rig.served().is_none());
+        for (position, served_root) in [(None, DATA_ROOT), (Some(0), [42; 32])] {
+            let mut rig = Rig::new();
+            let block = SLOT + 2;
+            rig.ready();
+            rig.serve_data(SLOT, served_root);
+            rig.store_vote_for(SLOT, DATA_ROOT, 1, position, 0);
+            rig.propose(&[block + 4]);
+            rig.store_vote_for(SLOT, DATA_ROOT, 2, position, 0);
+            rig.propose(&[block]);
+            rig.store_vote_for(SLOT, DATA_ROOT, 3, position, 0);
+            rig.send_next();
+            assert!(rig.requests().is_empty());
+            assert!(rig.served().is_none());
 
-        rig.open_vote_gate();
-        let request = rig.request();
-        assert_eq!(rig.tags(&request), [3]);
-        rig.respond(request.request_id, &[[3; 64]]);
-        assert!(rig.served().is_none());
-        assert_eq!(rig.tile.pq_aggregator.block_proof(block).unwrap().1, b"proof");
+            rig.open_vote_gate();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), [3]);
+            rig.respond(request.request_id, &[[3; 64]]);
+            assert!(rig.served().is_none());
+            assert_eq!(rig.tile.pq_aggregator.block_proof(block).unwrap().1, b"proof");
+        }
     }
 
     #[test]

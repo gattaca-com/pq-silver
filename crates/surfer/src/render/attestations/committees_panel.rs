@@ -28,6 +28,14 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
     );
     let fixed = vec![(Line::styled(header, Style::default().add_modifier(Modifier::BOLD)), None)];
 
+    let mut unserved = vec![0usize; info.committees.len()];
+    for &id in &info.votes {
+        let vote = &pane.data().votes[id];
+        if pane.seen(vote.received) && info.unserved(vote.data) {
+            unserved[usize::from(vote.committee)] += 1;
+        }
+    }
+
     let mut list: Vec<Row> = Vec::new();
     for committee in 0..info.committees.len() as u8 {
         let size = usize::from(info.committees[usize::from(committee)]);
@@ -36,12 +44,10 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
         }
         let marker = if pane.committee_filter == Some(committee) { "● " } else { "  " };
         let mut spans = vec![Span::styled(marker, fg(Color::Cyan))];
-        spans.extend(spread(
-            &format!("c{committee}"),
-            &chart::vote_times(pane, Some(committee)),
-            size,
-            time,
-        ));
+        let count = unserved[usize::from(committee)];
+        let label =
+            if count > 0 { format!("c{committee} ∅{count}") } else { format!("c{committee}") };
+        spans.extend(spread(&label, &chart::vote_times(pane, Some(committee)), size, time));
         spans[1] = spans[1].clone().style(fg(committee_color(committee)));
         spans.push(Span::styled(" │ ", dim()));
         spans.extend(aggregates(pane, Some(committee), size));

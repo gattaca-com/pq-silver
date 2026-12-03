@@ -3,7 +3,8 @@ use std::{sync::mpsc::Sender, time::Duration};
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    BeaconApiResponse, Nanos, SilverSpine, SyncUpdate, ticker::SlotTicker, wake_within,
+    BeaconApiRequest, BeaconApiResponse, Nanos, SilverSpine, SyncUpdate, ticker::SlotTicker,
+    wake_within,
 };
 
 use super::{
@@ -68,6 +69,12 @@ impl MockedPqTile {
         let report = self.report.as_mut().expect("report until teardown");
         while let Some(due) = self.votes.get(self.next_vote).filter(|due| due.at <= now) {
             let (slot, position) = (due.slot, due.position);
+            if position == 0 {
+                adapter.produce(BeaconApiRequest::AttestationDataServed {
+                    slot,
+                    data_root: self.builder.data_root(slot),
+                });
+            }
             let validator = self.builder.validator(slot, position);
             let builder = &self.builder;
             let written = self.writer.send(

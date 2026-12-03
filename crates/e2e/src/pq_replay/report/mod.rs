@@ -120,6 +120,7 @@ impl Report {
             PqEvent::ProofRead { target, claims } => {
                 self.target(target).reads.push(Read { at, claims })
             }
+            PqEvent::DataServed { .. } |
             PqEvent::Aggregate { .. } |
             PqEvent::MergeProof { .. } |
             PqEvent::AggregateTaken { .. } => {}

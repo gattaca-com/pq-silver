@@ -9,6 +9,8 @@ use silver_common::{
     ticker::SlotTicker,
 };
 
+#[cfg(test)]
+use super::merge_planner::NextMerge;
 use super::{
     Claim, VerifiedVote,
     attestation_root::Candidate,
@@ -38,6 +40,11 @@ impl PqAggregator {
     pub fn with_merge_policy(mut self, policy: MergePolicy) -> Self {
         self.planner = Planner::new(policy);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_merge(&self, ticker: &SlotTicker) -> Option<NextMerge> {
+        self.planner.next_merge(&self.storage, &self.stats, ticker.since_genesis())
     }
 
     /// `last_position` is the last place a local aggregator holds in the

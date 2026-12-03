@@ -9,7 +9,7 @@ mod trace_shape;
 /// Per request, padded Keccak row, other padded word, VM cycle, Keccak row,
 /// and committed codeword word.
 const TERMS: usize = 6;
-const WINDOW: usize = 32;
+pub(super) const WINDOW: usize = 32;
 /// The pull towards the scaled defaults, against one sample's relative error.
 /// Strong enough to pin a term the window never exercises, weak enough that
 /// a few samples of one merge shape outweigh it.

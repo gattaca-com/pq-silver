@@ -12,7 +12,7 @@ use silver_common::{
 
 use super::{
     claims::{Claim, ClaimCheck, Committee, VerifiedVote},
-    cost_model::{CostModel, MergeShape},
+    cost_model::{CostModel, MergeShape, WINDOW},
     merge_planner::{Merge, MergePlanner, MergePolicy, Scratch, Sent as Plan},
     proof_sources::ProofSources,
     proof_store::ProofStore,
@@ -284,6 +284,17 @@ impl Lane {
         let sample = signature_batch(MAX_SIGNATURES);
         let predicted = stats.cost().predict(&sample);
         stats.record_answer(&sample, predicted / speed, true);
+        Self::with_stats(stats, speed)
+    }
+
+    /// A full cost window, so the fit's own margin rules.
+    pub(super) fn warm(speed: u64) -> Self {
+        let mut stats = Stats::default();
+        let sample = signature_batch(MAX_SIGNATURES);
+        let round_trip = stats.cost().predict(&sample) / speed;
+        for _ in 0..WINDOW {
+            stats.record_answer(&sample, round_trip, true);
+        }
         Self::with_stats(stats, speed)
     }
 

@@ -2,6 +2,8 @@ use flux::utils::ArrayVec;
 use silver_beacon_state_data::Slot;
 use silver_common::Nanos;
 
+#[cfg(test)]
+pub(super) use self::planner::NextMerge;
 pub use self::policy::{MergePolicy, Sizing};
 use self::{
     budget::Budget,

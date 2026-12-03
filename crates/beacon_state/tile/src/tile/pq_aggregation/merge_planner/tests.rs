@@ -358,7 +358,7 @@ fn votes_on_chain_are_not_merged() {
 #[test]
 fn a_lost_overdue_merge_shrinks_the_next_merge_until_it_is_answered() {
     let after_a_lost_merge = |overdue: bool| {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = Lane::warm(NORMAL);
         lane.vote_of(0, 0, 0);
         let lost = lane.send(IDLE).unwrap();
         if overdue {

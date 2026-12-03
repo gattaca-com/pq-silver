@@ -3,11 +3,20 @@ use std::mem;
 use flux::spine::SpineProducers;
 use silver_common::{Nanos, PqEvent};
 
+#[cfg(test)]
+use super::Merge;
 use super::{
     super::{pq_storage::PqStorage, prover_client::Draft, stats::Stats},
     MergePolicy, Scratch, Sent,
 };
 use crate::tile::Producers;
+
+/// The merge a pass that may not hold would send.
+#[cfg(test)]
+pub(crate) struct NextMerge {
+    pub planned: Nanos,
+    pub latest_start: Nanos,
+}
 
 #[derive(Default)]
 pub(in super::super) struct Planner {
@@ -59,6 +68,21 @@ impl Planner {
         if let Some(gate) = storage.view(stats, now).best_aggregate_gate() {
             self.wake = Some(self.wake.map_or(gate, |held| held.min(gate)));
         }
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn next_merge(
+        &self,
+        storage: &PqStorage,
+        stats: &Stats,
+        now: Nanos,
+    ) -> Option<NextMerge> {
+        let mut merge = Merge::default();
+        let view = storage.view(stats, now);
+        let pass = view.plan_next_merge(self.policy, false, &mut Box::default(), &mut merge);
+        let planned = stats.cost().planned(merge.shape());
+        let latest_start = pass.sent?.horizon.saturating_sub(self.policy.fit.of(planned));
+        Some(NextMerge { planned, latest_start })
     }
 
     /// One pass. Its wake replaces the held one.

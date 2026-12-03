@@ -113,7 +113,7 @@ impl ProverClient {
             signatures: shape.signatures as u16,
             claims_in: shape.claims_in as u32,
             predicted: sent.predicted,
-            idle: shape.idle,
+            idle: sent.idle,
         });
         storage.report(&self.merge, request_id, producers);
         producers.produce(PqMeasurement::MergeSent {
@@ -258,8 +258,7 @@ impl Settled {
     pub(super) fn log(&self, now: Nanos, q: f64) {
         let Self { sent, shape, round_trip, finished, .. } = self;
         let late = finished.is_ok() && now > sent.deadline;
-        let MergeShape { idle, proofs, signatures, claims_in, request_bytes, log_inv_rate, .. } =
-            *shape;
+        let MergeShape { proofs, signatures, claims_in, request_bytes, log_inv_rate, .. } = *shape;
         let mu = shape.mu();
         let claims_out = *finished.as_ref().unwrap_or(&0);
         let (round_trip_ms, predicted_ms) = (round_trip.as_millis(), sent.predicted.as_millis());
@@ -268,7 +267,7 @@ impl Settled {
         let outcome = if late { "late" } else { finished.err().unwrap_or("ok") };
         let target = sent.key.name();
         let slot = Some(sent.key.slot());
-        let (groups, new_votes) = (sent.groups, sent.new_votes);
+        let (groups, new_votes, idle) = (sent.groups, sent.new_votes, sent.idle);
         let slack_ms = sent.horizon.as_millis() - now.as_millis();
         silver_log::debug!(
             target,

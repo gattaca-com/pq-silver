@@ -19,8 +19,7 @@ impl Noise {
     }
 
     fn shape(&mut self) -> MergeShape {
-        let idle = self.next() < 0.3;
-        let mut shape = MergeShape { idle, signatures: self.below(1_500), ..MergeShape::default() };
+        let mut shape = MergeShape { signatures: self.below(1_500), ..MergeShape::default() };
         for _ in 0..self.below(4) {
             let mu = 20 + self.below(8) as u8;
             shape = shape.with_child(ChildProof { mu, log_inv_rate: 2, claims: self.below(2_000) });
@@ -64,12 +63,7 @@ fn child(claims: usize) -> ChildProof {
 fn probes() -> [MergeShape; 4] {
     let proofs =
         |count| (0..count).fold(MergeShape::default(), |shape, _| shape.with_child(child(600)));
-    [
-        MergeShape { idle: true, ..votes(40) },
-        votes(120).with_child(child(300)),
-        proofs(9),
-        proofs(2),
-    ]
+    [votes(40), votes(120).with_child(child(300)), proofs(9), proofs(2)]
 }
 
 fn seconds(model: &CostModel) -> [f64; 4] {

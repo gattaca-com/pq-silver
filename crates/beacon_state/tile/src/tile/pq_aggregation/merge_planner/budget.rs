@@ -12,8 +12,7 @@ use super::{
 /// What the next merge of one target may cost in this pass.
 pub(super) struct Budget<'a> {
     pub window: Window,
-    /// The merge does not go out straight after an answer.
-    pub idle: bool,
+    idle: bool,
     now: Nanos,
     model: &'a CostModel,
     policy: MergePolicy,
@@ -91,6 +90,7 @@ impl<'a> Budget<'a> {
             horizon,
             deadline,
             predicted: self.model.predict(merge.shape()),
+            idle: self.idle,
         }
     }
 

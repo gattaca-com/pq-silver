@@ -25,8 +25,6 @@ const KECCAK_2_15_VOTES: (usize, usize) = (88, 175);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MergeShape {
-    /// The request did not go out straight after a response.
-    pub idle: bool,
     pub proofs: usize,
     pub signatures: usize,
     /// Summed over the input proofs.
@@ -39,7 +37,6 @@ pub(super) struct MergeShape {
 impl Default for MergeShape {
     fn default() -> Self {
         Self {
-            idle: false,
             proofs: 0,
             signatures: 0,
             claims_in: 0,

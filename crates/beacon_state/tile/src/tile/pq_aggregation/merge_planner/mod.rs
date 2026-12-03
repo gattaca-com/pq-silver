@@ -43,6 +43,8 @@ pub(super) struct Sent {
     pub horizon: Nanos,
     pub deadline: Nanos,
     pub predicted: Nanos,
+    /// The request does not go out straight after an answer.
+    pub idle: bool,
 }
 
 pub(super) struct Pass {

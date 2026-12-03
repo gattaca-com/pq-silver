@@ -203,7 +203,6 @@ fn run() -> Result<String, String> {
         leanvm_cores.clone(),
         node_core,
         mock_core,
-        &policy.rate,
         &policy,
     );
     let leanvm_config = TileConfig::new(leanvm_cores[0], Some(ThreadNiceness::Highest));

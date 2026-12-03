@@ -1,4 +1,4 @@
-use std::{fmt, str::FromStr};
+use std::str::FromStr;
 
 use silver_common::Nanos;
 
@@ -156,13 +156,6 @@ impl FromStr for RateSchedule {
             None => (consumed, 0),
         };
         Ok(Self { consumed: consumed.parse()?, consumed_from_mu })
-    }
-}
-
-impl fmt::Display for RateSchedule {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { consumed, consumed_from_mu } = self;
-        write!(out, "{}@{consumed_from_mu}/{}", consumed.get(), Self::LAST.get())
     }
 }
 

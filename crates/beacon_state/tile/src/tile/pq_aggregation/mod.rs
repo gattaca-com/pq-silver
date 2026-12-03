@@ -29,4 +29,4 @@ pub(super) mod test_util;
 
 pub use aggregator::PqAggregator;
 pub use claims::{Claim, VerifiedVote, claim};
-pub use merge_planner::{Growth, MergePolicy, MergeStart, Percent, Rate, RateSchedule, Sizing};
+pub use merge_planner::MergePolicy;

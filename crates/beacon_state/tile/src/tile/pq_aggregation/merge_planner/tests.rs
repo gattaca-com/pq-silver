@@ -18,6 +18,7 @@ use super::{
             Answer, Lane, SLOT, SLOT_MS, Single, aggregate_of, answer, group_of, visit_groups,
         },
     },
+    policy::{Growth, Percent},
     queue::Source,
     *,
 };
@@ -1694,7 +1695,6 @@ mod budget {
         let devnet = "devnet".parse::<MergePolicy>().unwrap();
         assert_eq!(devnet, MergePolicy::devnet());
         assert_eq!(devnet, "split:100,fit=105,size=per-second".parse().unwrap());
-        assert_eq!(devnet.rate.to_string(), "1@24/2");
     }
 
     /// Room for a one-vote merge after a rate-1 merge of 200 votes, not for
@@ -1731,7 +1731,6 @@ mod budget {
         assert_eq!(parse("greedy,rate=1/2"), Ok(schedule("1", 0)));
         assert_eq!(parse("greedy,rate=3"), Ok(schedule("3", 0)));
         assert_eq!(parse("greedy"), Ok(RateSchedule::default()));
-        assert_eq!(RateSchedule::default().to_string(), "1@24/2");
         for wrong in ["rate=0", "rate=5/2", "rate=1@x/2", "rate=1@24/"] {
             assert!(parse(&format!("greedy,{wrong}")).is_err(), "{wrong}");
         }

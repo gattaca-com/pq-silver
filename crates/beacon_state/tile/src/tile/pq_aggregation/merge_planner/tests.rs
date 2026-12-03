@@ -1784,6 +1784,19 @@ mod budget {
         assert_eq!(sized(horizon, Sizing::PerSecond, 360, 360), 360, "no votes left to take");
     }
 
+    /// The sixth vote doubles a fresh Keccak table, and the next votes pay
+    /// for it.
+    #[test]
+    fn a_held_first_merge_is_not_cut_at_a_step_while_it_gathers_votes() {
+        let model = CostModel::default();
+        let policy = MergePolicy {
+            sizing: Sizing::PerSecond,
+            ..MergePolicy::from(MergeStart::Split { top_up: Percent(100) })
+        };
+        let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), true, NOW, &model, policy);
+        assert_eq!(bare.sized(0, 6, 6, |votes| bare.rated(signature_batch(votes))), 6);
+    }
+
     #[test]
     fn a_sizing_parses_from_its_name() {
         let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.sizing);

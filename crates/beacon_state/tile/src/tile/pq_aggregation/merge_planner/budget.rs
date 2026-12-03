@@ -58,7 +58,9 @@ impl<'a> Budget<'a> {
     /// trace step `taken` crosses while that pays. A merge a later merge
     /// consumes stops where it proves the most votes per predicted second.
     /// The last merge stops only when the later merge it leaves room for
-    /// takes more of the waiting votes than it gives up.
+    /// takes more of the waiting votes than it gives up. A bare target's
+    /// first merge is sized by its start: a held merge is still gathering
+    /// votes.
     pub(super) fn sized(
         &self,
         before: usize,
@@ -66,7 +68,7 @@ impl<'a> Budget<'a> {
         waiting: usize,
         shape: impl Fn(usize) -> MergeShape,
     ) -> usize {
-        if self.policy.sizing == Sizing::Fill {
+        if self.policy.sizing == Sizing::Fill || !self.window.has_proof {
             return taken;
         }
         let full = shape(taken);

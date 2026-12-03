@@ -390,15 +390,7 @@ impl<'a> Page<'a> {
                 TargetKey::Block { .. } => Style::default(),
             }),
         ];
-        let served = match held.key {
-            TargetKey::Aggregate { data, .. } => pane
-                .data()
-                .slot(held.slot)
-                .served(data)
-                .map(|served| Span::styled(if served { "served" } else { "unserved" }, dim())),
-            TargetKey::Block { .. } => None,
-        };
-        let left = columns(name, requested, served);
+        let left = columns(name, requested, None);
         self.timed(left, strip, right, Some(item));
 
         if pane.expanded.contains(&item) && !jobs.is_empty() {

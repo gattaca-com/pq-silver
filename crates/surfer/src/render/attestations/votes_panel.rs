@@ -27,7 +27,7 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
         {
             continue;
         }
-        let unserved = info.served(vote.data) == Some(false);
+        let unserved = info.unserved(vote.data);
         has_unserved |= unserved;
         let job = vote
             .proved_by

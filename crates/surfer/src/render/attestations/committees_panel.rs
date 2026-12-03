@@ -31,7 +31,7 @@ pub fn draw(f: &mut Frame, area: Rect, pane: &mut AttestationsPane) {
     let mut unserved = vec![0usize; info.committees.len()];
     for &id in &info.votes {
         let vote = &pane.data().votes[id];
-        if pane.seen(vote.received) && info.served(vote.data) == Some(false) {
+        if pane.seen(vote.received) && info.unserved(vote.data) {
             unserved[usize::from(vote.committee)] += 1;
         }
     }

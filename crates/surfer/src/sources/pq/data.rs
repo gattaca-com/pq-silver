@@ -115,8 +115,8 @@ pub struct SlotInfo {
 }
 
 impl SlotInfo {
-    pub fn served(&self, data: u32) -> Option<bool> {
-        (!self.served_roots.is_empty()).then(|| self.served_roots.contains(&data))
+    pub fn unserved(&self, data: u32) -> bool {
+        !self.served_roots.is_empty() && !self.served_roots.contains(&data)
     }
 
     pub fn members(&self) -> usize {
@@ -778,14 +778,10 @@ mod tests {
     }
 
     fn vote(position: u16) -> PqEvent {
-        vote_for(position, 0)
-    }
-
-    fn vote_for(position: u16, data: u32) -> PqEvent {
         PqEvent::Vote {
             slot: SLOT,
             committee: 0,
-            data,
+            data: 0,
             position,
             committee_len: 8,
             validator: 100 + u32::from(position),
@@ -815,41 +811,6 @@ mod tests {
     }
 
     const AGGREGATE_PROOF: PqTarget = PqTarget::Aggregate { slot: SLOT, committee: 0, data: 0 };
-
-    fn vote_statuses(data: &PqData) -> Vec<Option<bool>> {
-        let slot = data.slot(SLOT);
-        slot.votes.iter().map(|&id| slot.served(data.votes[id].data)).collect()
-    }
-
-    #[test]
-    fn only_votes_for_a_served_root_match() {
-        let mut data = data();
-        data.apply(at(SLOT, 0), PqEvent::DataServed { slot: SLOT, data: 42 });
-        data.apply(at(SLOT, 1), vote_for(0, 42));
-        data.apply(at(SLOT, 2), vote_for(1, 7));
-        assert_eq!(vote_statuses(&data), [Some(true), Some(false)]);
-        assert_eq!(data.targets_of(SLOT).count(), 0);
-    }
-
-    #[test]
-    fn a_late_serve_updates_votes_already_received() {
-        let mut data = data();
-        data.apply(at(SLOT, 0), vote_for(0, 1));
-        data.apply(at(SLOT, 1), vote_for(1, 2));
-        data.apply(at(SLOT, 2), PqEvent::DataServed { slot: SLOT, data: 2 });
-        assert_eq!(vote_statuses(&data), [Some(false), Some(true)]);
-        data.apply(at(SLOT, 3), PqEvent::DataServed { slot: SLOT, data: 1 });
-        assert_eq!(vote_statuses(&data), [Some(true), Some(true)]);
-    }
-
-    #[test]
-    fn votes_have_unknown_status_until_a_serve_in_their_slot() {
-        let mut data = data();
-        data.apply(at(SLOT, 1), vote(0));
-        assert_eq!(vote_statuses(&data), [None]);
-        data.apply(at(SLOT + 1, 0), PqEvent::DataServed { slot: SLOT + 1, data: 0 });
-        assert_eq!(vote_statuses(&data), [None]);
-    }
 
     #[test]
     fn a_merge_answered_before_the_request_proves_its_votes() {

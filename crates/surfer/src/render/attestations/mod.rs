@@ -451,36 +451,37 @@ mod tests {
         let mut render = || {
             pane.sample(now);
             terminal.draw(|frame| pane.draw(frame, frame.area())).unwrap();
-            terminal.backend().to_string()
+            terminal.backend().to_string().split_whitespace().collect::<Vec<_>>().join(" ")
         };
         let mut send = |event| {
             producer.produce(&InternalMessage::new(Default::default(), event));
         };
         let first = u32::from_le_bytes([0x01, 0x23, 0x45, 0x67]);
         let second = u32::from_le_bytes([0x89, 0xab, 0xcd, 0xef]);
-        for (position, data) in [(0, first), (1, second)] {
-            send(PqEvent::Vote {
-                slot: 0,
-                committee: 0,
-                data,
-                position,
-                committee_len: 8,
-                validator: 110 + u32::from(position),
-            });
-        }
-        let screen = render();
-        assert!(!screen.contains('∅'));
-
-        send(PqEvent::DataServed { slot: 0, data: first });
+        let vote = |position, data| PqEvent::Vote {
+            slot: 0,
+            committee: 0,
+            data,
+            position,
+            committee_len: 8,
+            validator: 110 + u32::from(position),
+        };
         let duty =
             |data| PqEvent::AggregateDuty { slot: 0, committee: 0, data, position: 0, due: now };
+
+        send(vote(1, second));
+        send(PqEvent::DataServed { slot: 1, data: first });
+        assert!(!render().contains('∅'));
+
+        send(PqEvent::DataServed { slot: 0, data: first });
+        send(vote(0, first));
+        assert!(render().contains("no aggregation duty in this slot"));
         send(duty(first));
         let screen = render();
         assert!(screen.contains("c0 ∅1"));
         assert!(screen.contains("∅ root not served"));
-        assert!(screen.lines().any(|line| line.contains("c0 01234567") && line.contains("served")));
-        assert!(screen.contains("110       —"));
-        assert!(screen.contains("111       ∅"));
+        assert!(screen.contains("110 —"));
+        assert!(screen.contains("111 ∅"));
 
         send(PqEvent::DataServed { slot: 0, data: second });
         send(duty(second));

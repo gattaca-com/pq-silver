@@ -137,7 +137,7 @@ pq-aggregator *args='':
   # leanVM's tag and git rev, for the report's setup header.
   leanvm=$(sed -n '/^name = "lean_vm"$/,/^source/ s/^source = ".*tag=\(.*\)"$/\1/p' Cargo.lock)
   rev=${leanvm#*#}
-  RUSTFLAGS="-C target-cpu=x86-64" RUSTC_WRAPPER="$wrapper" cargo build --profile release-prod --locked \
+  RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+avx2,+pclmulqdq" RUSTC_WRAPPER="$wrapper" cargo build --profile release-prod --locked \
     -p silver_e2e --features silver_e2e/pq-replay,silver_e2e/leanvm_cpu_tiers --bin pq_replay
   # Mainnet slot 15560256's vote arrivals, as teku saw them.
   arrivals=2838:0,3036:5,3122:10,3524:20,3572:30,4025:40,4272:50,4670:60,5005:70,5236:80,5804:90,6326:95,7610:99,9365:100

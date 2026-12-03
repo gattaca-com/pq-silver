@@ -17,6 +17,7 @@
 use std::{
     collections::HashMap,
     env,
+    ffi::{c_int, c_long},
     fs::File,
     path::PathBuf,
     process::ExitCode,
@@ -45,6 +46,18 @@ use silver_leanvm::{LOG_INV_RATE, LeanVmTile};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
+
+/// As silver's `main`: mimalloc would return memory idle for 10 ms to the OS,
+/// and each leanVM proof would fault its working set back in.
+fn keep_freed_memory() {
+    // `mi_option_purge_delay` in mimalloc v2; libmimalloc-sys has no constant.
+    const PURGE_DELAY: c_int = 15;
+    unsafe extern "C" {
+        fn mi_option_set(option: c_int, value: c_long);
+    }
+    // SAFETY: mimalloc is linked as the global allocator, and the option exists.
+    unsafe { mi_option_set(PURGE_DELAY, -1) };
+}
 
 const BEACON_STATE_TCACHE_SIZE: usize = 1 << 25;
 const LEANVM_TCACHE_SIZE: usize = 1 << 24;
@@ -92,6 +105,7 @@ impl Args {
 }
 
 fn main() -> ExitCode {
+    keep_freed_memory();
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()

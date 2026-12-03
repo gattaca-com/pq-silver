@@ -53,41 +53,29 @@ impl<'a> Budget<'a> {
         late || (inputs > 1 && planned > self.growth_cap)
     }
 
-    /// Of the first `taken` of `waiting` votes, how many a merge with
-    /// `before` other new votes takes. Per-second sizing stops under the
-    /// trace step `taken` crosses while that pays. A merge a later merge
-    /// consumes stops where it proves the most votes per predicted second.
-    /// The last merge stops only when the later merge it leaves room for
-    /// takes more of the waiting votes than it gives up. A bare target's
-    /// first merge is sized by its start: a held merge is still gathering
-    /// votes.
+    /// Of the first `taken` waiting votes, how many a merge with `before`
+    /// other new votes takes. Per-second sizing stops under each trace step
+    /// `taken` crosses while the merge left under it proves more votes per
+    /// predicted second, and a later merge still fits after it. A bare
+    /// target's first merge is sized by its start: a held merge is still
+    /// gathering votes.
     pub(super) fn sized(
         &self,
         before: usize,
         taken: usize,
-        waiting: usize,
         shape: impl Fn(usize) -> MergeShape,
     ) -> usize {
         if self.policy.sizing == Sizing::Fill || !self.window.has_proof {
             return taken;
         }
-        let full = shape(taken);
-        if self.is_last(&full) {
-            let Some(under) = Self::under_step(&shape, taken) else { return taken };
-            let cut = shape(under);
-            if self.is_last(&cut) {
-                return taken;
-            }
-            let follow_up = self.follow_up(&cut, waiting - under);
-            return if under + follow_up > taken { under } else { taken };
-        }
         let per_second = |votes: usize, shape: &MergeShape| {
             (before + votes) as f64 / self.model.planned(shape).as_secs()
         };
-        let (mut best, mut best_rate) = (taken, per_second(taken, &full));
+        let (mut best, mut best_rate) = (taken, per_second(taken, &shape(taken)));
         while let Some(under) = Self::under_step(&shape, best) {
-            let rate = per_second(under, &shape(under));
-            if rate <= best_rate {
+            let cut = shape(under);
+            let rate = per_second(under, &cut);
+            if rate <= best_rate || self.is_last(&cut) {
                 break;
             }
             (best, best_rate) = (under, rate);
@@ -103,15 +91,6 @@ impl<'a> Budget<'a> {
             return None;
         }
         Some(last_passing(1, count, |votes| shape(votes).steps() != steps))
-    }
-
-    /// The most of `waiting` votes a last merge into the proof of `shape`
-    /// takes in the time `shape` leaves.
-    fn follow_up(&self, shape: &MergeShape, waiting: usize) -> usize {
-        let (claims, spare) = (shape.claims_in + shape.signatures, self.spare(shape));
-        last_passing(0, waiting + 1, |votes| {
-            self.policy.fit.of(self.top_up(shape, claims, votes)) <= spare
-        })
     }
 
     /// In an idle pass a merge may wait: a bare target as its start says,

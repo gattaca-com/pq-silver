@@ -1758,30 +1758,32 @@ mod budget {
         }
     }
 
-    fn sized(horizon: Nanos, sizing: Sizing, taken: usize, waiting: usize) -> usize {
+    fn sized(horizon: Nanos, sizing: Sizing, taken: usize) -> usize {
         let model = CostModel::default();
         let policy = MergePolicy { sizing, ..MergePolicy::default() };
         let budget = Budget::new(window(true, horizon), true, NOW, &model, policy);
-        budget.sized(0, taken, waiting, |votes| budget.rated(signature_batch(votes)))
+        budget.sized(0, taken, |votes| budget.rated(signature_batch(votes)))
     }
 
     /// From 176 votes a fresh trace commits `2^24` words.
     #[test]
     fn a_consumed_merge_stops_under_a_step_its_votes_do_not_pay_for() {
         let far = NOW + Nanos::from_secs(100);
-        assert_eq!(sized(far, Sizing::PerSecond, 180, 400), 175);
-        assert_eq!(sized(far, Sizing::PerSecond, 340, 400), 340, "past the step, it pays");
-        assert_eq!(sized(far, Sizing::Fill, 180, 400), 180);
+        assert_eq!(sized(far, Sizing::PerSecond, 180), 175);
+        assert_eq!(sized(far, Sizing::PerSecond, 340), 340, "past the step, it pays");
+        assert_eq!(sized(far, Sizing::Fill, 180), 180);
     }
 
     /// The 352nd vote doubles the Keccak table and lifts the trace to
-    /// `2^25` words.
+    /// `2^25` words; the 176th lifts it to `2^24`.
     #[test]
-    fn the_last_merge_stops_under_a_step_only_for_a_later_merge_that_takes_more() {
-        let last = signature_batch(360);
-        let horizon = NOW + CostModel::default().planned(&last) + Nanos::from_millis(1);
-        assert_eq!(sized(horizon, Sizing::PerSecond, 360, 500), 351);
-        assert_eq!(sized(horizon, Sizing::PerSecond, 360, 360), 360, "no votes left to take");
+    fn the_last_merge_stops_under_a_step_only_if_a_later_merge_still_fits() {
+        let ending = |votes| {
+            let last = signature_batch(votes);
+            NOW + CostModel::default().planned(&last) + Nanos::from_millis(1)
+        };
+        assert_eq!(sized(ending(360), Sizing::PerSecond, 360), 351);
+        assert_eq!(sized(ending(180), Sizing::PerSecond, 180), 180, "175 votes end it too");
     }
 
     /// The sixth vote doubles a fresh Keccak table, and the next votes pay
@@ -1794,7 +1796,7 @@ mod budget {
             ..MergePolicy::from(MergeStart::Split { top_up: Percent(100) })
         };
         let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), true, NOW, &model, policy);
-        assert_eq!(bare.sized(0, 6, 6, |votes| bare.rated(signature_batch(votes))), 6);
+        assert_eq!(bare.sized(0, 6, |votes| bare.rated(signature_batch(votes))), 6);
     }
 
     #[test]

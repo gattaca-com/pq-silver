@@ -1,4 +1,13 @@
-use std::{error::Error, io, net::IpAddr, path::Path, sync::Arc, thread, time::Instant};
+use std::{
+    error::Error,
+    ffi::{c_int, c_long},
+    io,
+    net::IpAddr,
+    path::Path,
+    sync::Arc,
+    thread,
+    time::Instant,
+};
 
 use clap::Parser;
 use flux::{
@@ -50,6 +59,19 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[global_allocator]
 static GLOBAL: CountingAllocator<MiMalloc> = CountingAllocator(MiMalloc);
 
+/// By default mimalloc returns memory idle for 10 ms to the OS. Each leanVM
+/// proof then faults its working set back in, which dominated merge time.
+/// leanVM's own bindings keep freed memory the same way, through jemalloc.
+fn keep_freed_memory() {
+    // `mi_option_purge_delay` in mimalloc v2; libmimalloc-sys has no constant.
+    const PURGE_DELAY: c_int = 15;
+    unsafe extern "C" {
+        fn mi_option_set(option: c_int, value: c_long);
+    }
+    // SAFETY: mimalloc is linked as the global allocator, and the option exists.
+    unsafe { mi_option_set(PURGE_DELAY, -1) };
+}
+
 /// Normal Raft protocol messages only.
 const CLUSTER_MESSAGE_TCACHE_SIZE: usize = 1 << 22;
 
@@ -83,6 +105,7 @@ fn publish_build_info() -> io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    keep_freed_memory();
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {
         if let Err(error) = command.run() {

@@ -1,7 +1,10 @@
 #!/bin/sh
-# Builds silver to run on any x86-64 machine at the full speed of its CPU.
+# Builds silver to run on any x86-64 machine with AVX2 and PCLMULQDQ, at the
+# full speed of its CPU.
 #
-# The code is built for the portable x86-64 baseline. leanVM's experimental
+# The code is built for the x86-64 baseline plus AVX2 and PCLMULQDQ, as
+# leanVM's own bindings are. leanVM picks its binary-field kernels outside the
+# tiers at compile time, and every tier runs them. leanVM's experimental
 # prover is built once more per CPU tier (AVX2 up to AVX-512 with GFNI), and
 # the fastest tier the CPU runs is picked at run time. leanVM's
 # `scripts/tier-rustc`, Cargo's rustc wrapper, compiles each tier with its CPU
@@ -31,7 +34,7 @@ wrapper=$PWD/target/leanvm-tier-rustc
 cmp -s "$leanvm/scripts/tier-rustc" "$wrapper" || cp "$leanvm/scripts/tier-rustc" "$wrapper"
 chmod +x "$wrapper"
 
-RUSTFLAGS="-C target-cpu=x86-64" RUSTC_WRAPPER="$wrapper" \
+RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+avx2,+pclmulqdq" RUSTC_WRAPPER="$wrapper" \
     cargo build --profile "$profile" --locked --features silver/leanvm_cpu_tiers "$@"
 
 # GFNI instructions exist only in the tiers' code.

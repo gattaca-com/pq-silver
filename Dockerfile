@@ -19,7 +19,8 @@ ARG SILVER_BUILD_COMMIT
 
 # `--locked` inside: the committed Cargo.lock is under a publish-age cooldown
 # (see the justfile), so resolution must not drift in the image. The script
-# builds for any x86-64 CPU, with leanVM's prover tiers picked at run time.
+# builds for any x86-64 CPU with AVX2 and PCLMULQDQ, with leanVM's prover
+# tiers picked at run time.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/silver/target \

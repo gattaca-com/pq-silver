@@ -7,6 +7,7 @@ use super::{
     },
     Merge, MergePolicy, MergeStart, Sent, Sizing, WAKE_SLACK,
     live_targets::Window,
+    policy::Percent,
 };
 
 /// What the next merge of one target may cost in this pass.
@@ -125,11 +126,13 @@ impl<'a> Budget<'a> {
         self.model.planned(&self.window.key.one_input_merge(Some(shape.output(claims))))
     }
 
-    /// The plan of a last merge of `votes` new votes into the proof of
-    /// `shape`, which holds `claims`.
-    fn top_up(&self, shape: &MergeShape, claims: usize, votes: usize) -> Nanos {
+    /// The plan, scaled by `fit`, of a last merge into the proof of `shape`
+    /// of `share` of its new votes, at least one.
+    fn follow_up(&self, shape: &MergeShape, share: Percent) -> Nanos {
+        let votes = (shape.signatures * share.0 as usize / 100).max(1);
         let top_up = MergeShape { signatures: votes, ..MergeShape::default() };
-        self.model.planned(&top_up.with_child(shape.output(claims)))
+        let claims = shape.claims_in + shape.signatures;
+        self.policy.fit.of(self.model.planned(&top_up.with_child(shape.output(claims))))
     }
 
     /// The room a bare target's merge of `shape` leaves for the top-ups its
@@ -138,21 +141,18 @@ impl<'a> Budget<'a> {
         if self.window.has_proof {
             return Nanos(0);
         }
-        let claims = shape.claims_in + shape.signatures;
-        let top_ups = match self.policy.start {
-            MergeStart::Latest { top_ups } => self.after(shape, claims) * top_ups,
-            MergeStart::Split { top_up } => {
-                self.top_up(shape, claims, top_up.of_votes(shape.signatures).max(1))
+        match self.policy.start {
+            MergeStart::Latest { top_ups } => {
+                let claims = shape.claims_in + shape.signatures;
+                self.policy.fit.of(self.after(shape, claims) * top_ups)
             }
+            MergeStart::Split { top_up } => self.follow_up(shape, top_up),
             MergeStart::AtFirstVote | MergeStart::At { .. } => Nanos(0),
-        };
-        self.policy.fit.of(top_ups)
+        }
     }
 
     fn closes(&self, shape: &MergeShape) -> bool {
-        let claims = shape.claims_in + shape.signatures;
-        let votes = self.policy.close.of_votes(shape.signatures).max(1);
-        self.policy.fit.of(self.top_up(shape, claims, votes)) <= self.spare(shape)
+        self.follow_up(shape, self.policy.close) <= self.spare(shape)
     }
 
     fn is_last(&self, shape: &MergeShape) -> bool {

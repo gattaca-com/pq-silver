@@ -13,10 +13,6 @@ impl Percent {
     pub(super) fn of(self, time: Nanos) -> Nanos {
         Nanos(time.0.saturating_mul(u64::from(self.0)) / 100)
     }
-
-    pub(super) fn of_votes(self, votes: usize) -> usize {
-        votes * self.0 as usize / 100
-    }
 }
 
 /// How long a multi-input merge may be planned, against the longest round

@@ -64,3 +64,17 @@ fn a_proof_size_gives_its_rate_and_mu_to_within_one() {
         assert_eq!(proof.claims, 5);
     }
 }
+
+/// Replayed top-ups ran a `mu` step over plan: 21 votes on rate-1 proofs of
+/// `2^25` words and 380 to 493 claims, and 60 votes on a rate-2 proof of
+/// `2^24` words and 321 claims.
+#[test]
+fn a_top_up_crosses_its_mu_step_no_later_than_replays_measured() {
+    let step = |child: ChildProof| (1..200).find(|&votes| on(child, votes).mu > on(child, 1).mu);
+    for claims in [380, 450, 493] {
+        let child = ChildProof { mu: 25, log_inv_rate: 1, claims };
+        assert!(step(child).is_some_and(|step| step <= 21), "{claims} claims: {:?}", step(child));
+    }
+    let child = ChildProof { mu: 24, log_inv_rate: 2, claims: 321 };
+    assert!(step(child).is_some_and(|step| step <= 60), "{:?}", step(child));
+}

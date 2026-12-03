@@ -1473,40 +1473,18 @@ mod picking {
     }
 }
 
-const PROVE_ONCE: MergeStart = MergeStart::Latest { top_ups: 0 };
-
 /// A cold model refuses every multi-input first merge by its growth guard.
-fn cold_lane(start: MergeStart) -> Lane {
+fn cold_lane(split: Option<Percent>) -> Lane {
     let mut lane = Lane::with_stats(Stats::default(), NORMAL);
-    lane.start = start;
+    lane.policy.split = split;
     lane.votes(0..50);
     lane
 }
 
 #[test]
-fn prove_once_lifts_the_growth_guard_of_the_first_merge() {
-    assert_eq!(cold_lane(MergeStart::AtFirstVote).send_when_due().shape.signatures, 1);
-    assert_eq!(cold_lane(PROVE_ONCE).send_when_due().shape.signatures, 50);
-}
-
-#[test]
-fn prove_once_holds_a_bare_target_and_ends_by_its_deadline() {
-    let mut lane = cold_lane(PROVE_ONCE);
-    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
-    let sent = lane.send_when_due();
-    let ends = lane.now() + lane.stats.cost().planned(&sent.shape);
-    assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
-    assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
-}
-
-#[test]
-fn top_ups_start_the_first_merge_earlier() {
-    let held_until = |top_ups| {
-        let mut lane = cold_lane(MergeStart::Latest { top_ups });
-        assert!(lane.send(IDLE).is_none());
-        lane.wake.unwrap()
-    };
-    assert!(held_until(2) < held_until(0));
+fn a_held_start_lifts_the_growth_guard_of_the_first_merge() {
+    assert_eq!(cold_lane(None).send_when_due().shape.signatures, 1);
+    assert_eq!(cold_lane(Some(Percent(100))).send_when_due().shape.signatures, 50);
 }
 
 /// A burst of 300 votes arrives with room for 175 and a top-up. The 176th
@@ -1514,7 +1492,7 @@ fn top_ups_start_the_first_merge_earlier() {
 #[test]
 fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
     let mut lane = Lane::with_stats(Stats::default(), NORMAL);
-    lane.start = MergeStart::Latest { top_ups: 1 };
+    lane.policy.split = Some(Percent(0));
     lane.votes(0..300);
     let plans = |lane: &Lane, signatures, log_inv_rate| {
         let merge = MergeShape { signatures, log_inv_rate, ..MergeShape::default() };
@@ -1533,7 +1511,7 @@ fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
 
 #[test]
 fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
-    let mut lane = cold_lane(MergeStart::Split { top_up: Percent(100) });
+    let mut lane = cold_lane(Some(Percent(100)));
     assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
     let sent = lane.send_when_due();
     assert_eq!(sent.shape.signatures, 50);
@@ -1548,15 +1526,9 @@ fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
 /// `split:0` reserves a one-input merge, as `latest:1` did.
 #[test]
 fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {
-    let held = |start| {
-        let mut lane = cold_lane(start);
-        assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
-        let sent = lane.send_when_due();
-        (lane, sent)
-    };
-    let (lane, sent) = held(MergeStart::Split { top_up: Percent(0) });
-    let (latest, latest_sent) = held(MergeStart::Latest { top_ups: 1 });
-    assert_eq!((lane.now(), sent.shape), (latest.now(), latest_sent.shape), "as latest:1");
+    let mut lane = cold_lane(Some(Percent(0)));
+    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+    let sent = lane.send_when_due();
     assert_eq!(sent.shape.signatures, 50);
     let model = lane.stats.cost();
     let top_up = TargetKey::AggregateProof(key(0)).one_input_merge(Some(sent.shape.output(50)));
@@ -1568,7 +1540,7 @@ fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {
 #[test]
 fn a_larger_split_top_up_starts_the_first_merge_earlier() {
     let held_until = |percent| {
-        let mut lane = cold_lane(MergeStart::Split { top_up: Percent(percent) });
+        let mut lane = cold_lane(Some(Percent(percent)));
         assert!(lane.send(IDLE).is_none());
         lane.wake.unwrap()
     };
@@ -1596,7 +1568,7 @@ fn the_default_growth_cap_is_twice_the_longest_round_trip() {
 
 #[test]
 fn a_late_start_lifts_the_growth_cap_of_the_first_merge_only() {
-    let policy = MergePolicy::from(PROVE_ONCE);
+    let policy = MergePolicy { split: Some(Percent(0)), ..MergePolicy::default() };
     let longest = Some(Nanos::from_millis(1_500));
     assert_eq!(policy.growth_cap(0, None), Nanos(u64::MAX));
     assert_eq!(policy.growth_cap(1, longest), Nanos::from_millis(3_000));
@@ -1673,25 +1645,11 @@ mod budget {
     }
 
     #[test]
-    fn a_fixed_start_holds_the_first_merge_until_then() {
-        let before_deadline = Nanos::from_secs(3);
-        let mut lane = cold_lane(MergeStart::At { before_deadline });
-        assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
-        let wake = lane.wake.unwrap();
-        let start = deadline() - before_deadline;
-        assert!(wake <= start && wake + WAKE_SLACK >= start, "{wake:?} vs {start:?}");
-        assert_eq!(lane.send_when_due().shape.signatures, 50, "one merge takes every vote");
-    }
-
-    #[test]
     fn a_policy_parses_from_a_preset_and_overrides() {
         let parse = |text: &str| text.parse::<MergePolicy>().unwrap();
         assert_eq!(parse("greedy"), MergePolicy::default());
-        assert_eq!(parse("latest:0"), MergePolicy::from(PROVE_ONCE));
-        let before_deadline = Nanos::from_millis(3_200);
-        assert_eq!(parse("at:3200"), MergePolicy::from(MergeStart::At { before_deadline }));
-        let custom = parse("greedy,start=latest:1,fit=125");
-        assert_eq!(custom.start, MergeStart::Latest { top_ups: 1 });
+        let custom = parse("greedy,start=split:0,fit=125");
+        assert_eq!(custom.split, Some(Percent(0)));
         assert_eq!(custom.fit, Percent(125));
         assert_eq!(parse("greedy,growth=none").growth, None);
         assert!("greedy,speed=2".parse::<MergePolicy>().is_err());
@@ -1718,9 +1676,9 @@ mod budget {
     #[test]
     fn a_split_start_parses_as_a_preset_and_a_start() {
         let parse = |text: &str| text.parse::<MergePolicy>();
-        let split = MergeStart::Split { top_up: Percent(100) };
-        assert_eq!(parse("split:100"), Ok(MergePolicy::from(split)));
-        assert_eq!(parse("greedy,start=split:100").map(|policy| policy.start), Ok(split));
+        let split = Some(Percent(100));
+        assert_eq!(parse("split:100"), Ok(MergePolicy { split, ..MergePolicy::default() }));
+        assert_eq!(parse("greedy,start=split:100").map(|policy| policy.split), Ok(split));
         assert!(parse("split:half").is_err());
     }
 
@@ -1842,7 +1800,8 @@ mod budget {
         let model = CostModel::default();
         let policy = MergePolicy {
             sizing: Sizing::PerSecond,
-            ..MergePolicy::from(MergeStart::Split { top_up: Percent(100) })
+            split: Some(Percent(100)),
+            ..MergePolicy::default()
         };
         let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), true, NOW, &model, policy);
         assert_eq!(bare.sized(0, 6, |votes| bare.rated(signature_batch(votes))), 6);

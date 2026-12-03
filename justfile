@@ -124,7 +124,7 @@ da-local *args='':
 # cold: the cost model starts from its defaults. leanVM builds per CPU tier as
 # in scripts/build-prod.sh. Pins cores 0-8. Defaults to the devnet stand-in:
 # leanVM on one core at the x86v4 tier (override with LEANVM_TIER). Extra args
-# pass through and win, e.g. `--leanvm-cores 7` or `--policy latest:0`.
+# pass through and win, e.g. `--leanvm-cores 7` or `--policy greedy`.
 pq-aggregator *args='':
   #!/usr/bin/env bash
   set -euo pipefail

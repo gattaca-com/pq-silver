@@ -13,37 +13,6 @@ impl Percent {
     }
 }
 
-/// When a target without a proof sends its first merge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MergeStart {
-    #[default]
-    AtFirstVote,
-    /// As late as leaves room for `top_ups` one-input merges before its
-    /// horizon, in one merge. `top_ups: 0` proves once.
-    Latest { top_ups: u32 },
-    /// At this long before its deadline, or as late as still ends by its
-    /// horizon if that is earlier.
-    At { before_deadline: Nanos },
-    /// As late as leaves room before its horizon for one top-up of `top_up`
-    /// of its own votes. `100` splits the time left between two merges of
-    /// equal votes, whatever the prover's speed.
-    Split { top_up: Percent },
-}
-
-impl MergeStart {
-    /// How long a bare target's merge with `spare` time waits, keeping
-    /// `reserve` for its top-ups. `None` sends now.
-    pub(super) fn wait(self, spare: Nanos, reserve: Nanos, to_deadline: Nanos) -> Option<Nanos> {
-        match self {
-            Self::AtFirstVote => None,
-            Self::Latest { .. } | Self::Split { .. } => Some(spare.saturating_sub(reserve)),
-            Self::At { before_deadline } => {
-                Some(to_deadline.saturating_sub(before_deadline).min(spare))
-            }
-        }
-    }
-}
-
 /// How many waiting votes a merge takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Sizing {
@@ -69,7 +38,11 @@ impl FromStr for Sizing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergePolicy {
-    pub start: MergeStart,
+    /// A bare target holds its first merge until it and one top-up of this
+    /// share of its votes just fit before its horizon. `100` splits the
+    /// time left between two merges of equal votes, whatever the prover's
+    /// speed. `None` sends at the first vote.
+    pub split: Option<Percent>,
     /// How long a multi-input merge may be planned, against the longest
     /// round trip in the cost window. `None` sets no limit.
     pub growth: Option<Percent>,
@@ -93,9 +66,8 @@ pub struct MergePolicy {
 /// costs the merge that consumes it.
 impl Default for MergePolicy {
     fn default() -> Self {
-        let (start, growth) = (MergeStart::AtFirstVote, Some(Percent(200)));
-        let (fit, rate_1_from_mu) = (Percent(100), Some(24));
-        Self { start, growth, fit, rate_1_from_mu, close: Percent(0), sizing: Sizing::Fill }
+        let (growth, fit, rate_1_from_mu) = (Some(Percent(200)), Percent(100), Some(24));
+        Self { split: None, growth, fit, rate_1_from_mu, close: Percent(0), sizing: Sizing::Fill }
     }
 }
 
@@ -105,15 +77,15 @@ impl MergePolicy {
     /// later merges stopping under a trace step where that pays, rate 1
     /// where it pays, and 5% of each plan kept in hand.
     pub fn devnet() -> Self {
-        let held = Self::from(MergeStart::Split { top_up: Percent(100) });
-        Self { fit: Percent(105), sizing: Sizing::PerSecond, ..held }
+        let split = Some(Percent(100));
+        Self { split, fit: Percent(105), sizing: Sizing::PerSecond, ..Self::default() }
     }
 
     /// The longest plan of a multi-input merge into a proof of `merges`
     /// merges. A held start does not limit the merge it holds. With no
     /// round trip seen, a limited merge takes one input.
     pub(super) fn growth_cap(self, merges: u32, longest: Option<Nanos>) -> Nanos {
-        let held = merges == 0 && self.start != MergeStart::AtFirstVote;
+        let held = merges == 0 && self.split.is_some();
         match self.growth {
             Some(limit) if !held => longest.map_or(Nanos(0), |longest| limit.of(longest)),
             _ => Nanos(u64::MAX),
@@ -121,16 +93,10 @@ impl MergePolicy {
     }
 }
 
-impl From<MergeStart> for MergePolicy {
-    fn from(start: MergeStart) -> Self {
-        Self { start, ..Self::default() }
-    }
-}
-
-/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `split:P`,
-/// `at:MS`. Keys: `start` (`vote`, `latest:N`, `split:P`, `at:MS`), `growth`
-/// (`P`, `none`), `fit` (`P`), `rate` (`2`, `1@MU`), `close` (`P`),
-/// `size` (`fill`, `per-second`). Percentages are integers.
+/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `split:P`. Keys:
+/// `start` (`vote`, `split:P`), `growth` (`P`, `none`), `fit` (`P`), `rate`
+/// (`2`, `1@MU`), `close` (`P`), `size` (`fill`, `per-second`). Percentages
+/// are integers.
 impl FromStr for MergePolicy {
     type Err = String;
 
@@ -139,12 +105,12 @@ impl FromStr for MergePolicy {
         let mut policy = match parts.next().unwrap_or_default() {
             "greedy" => Self::default(),
             "devnet" => Self::devnet(),
-            start => Self::from(start.parse::<MergeStart>()?),
+            start => Self { split: split(start)?, ..Self::default() },
         };
         for part in parts {
             let (key, value) = part.split_once('=').ok_or(format!("expected key=value: {part}"))?;
             match key {
-                "start" => policy.start = value.parse()?,
+                "start" => policy.split = split(value)?,
                 "growth" => policy.growth = limit(value)?,
                 "fit" => policy.fit = Percent(value.parse().map_err(|_| value.to_owned())?),
                 "rate" => policy.rate_1_from_mu = rate_1_from_mu(value)?,
@@ -157,27 +123,14 @@ impl FromStr for MergePolicy {
     }
 }
 
-impl FromStr for MergeStart {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        let error = || format!("start: vote, latest:N, split:P or at:MS, got {text}");
-        if let Some(top_ups) = text.strip_prefix("latest:") {
-            return top_ups.parse().map(|top_ups| Self::Latest { top_ups }).map_err(|_| error());
-        }
-        if let Some(percent) = text.strip_prefix("split:") {
-            let top_up = percent.parse().map(Percent).map_err(|_| error())?;
-            return Ok(Self::Split { top_up });
-        }
-        if let Some(ms) = text.strip_prefix("at:") {
-            let before_deadline = ms.parse().map(Nanos::from_millis).map_err(|_| error())?;
-            return Ok(Self::At { before_deadline });
-        }
-        match text {
-            "vote" => Ok(Self::AtFirstVote),
-            _ => Err(error()),
-        }
+fn split(text: &str) -> Result<Option<Percent>, String> {
+    if text == "vote" {
+        return Ok(None);
     }
+    let percent = text.strip_prefix("split:").and_then(|percent| percent.parse().ok());
+    percent
+        .map(|percent| Some(Percent(percent)))
+        .ok_or(format!("start: vote or split:P, got {text}"))
 }
 
 fn rate_1_from_mu(text: &str) -> Result<Option<u8>, String> {

@@ -75,9 +75,7 @@ POLICY is PRESET[,key=value].. :
   devnet                split:100,fit=105,size=per-second
   greedy                merge from the first vote, every vote that fits
   split:P               hold the first merge until it and a top-up of P% of its votes just fit
-  latest:N              start as late as leaves room for N one-input top-ups
-  at:MS                 start MS before the deadline
-  start=vote|split:P|latest:N|at:MS
+  start=vote|split:P
   fit=P                 a merge must end by the read with its plan scaled to P%
   size=fill|per-second  per-second stops a merge under a trace step when that proves more votes per second
   rate=1@MU|2           rate 1 for consumed merges from 2^MU trace words, or none; the last merge is always rate 2

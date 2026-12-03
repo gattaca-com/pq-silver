@@ -13,7 +13,7 @@ use silver_common::{
 use super::{
     claims::{Claim, ClaimCheck, Committee, VerifiedVote},
     cost_model::{CostModel, MergeShape},
-    merge_planner::{Merge, MergePlanner, MergeStart, Scratch, Sent as Plan},
+    merge_planner::{Merge, MergePlanner, MergePolicy, Scratch, Sent as Plan},
     proof_sources::ProofSources,
     proof_store::ProofStore,
     proof_targets::{LeafKey, ProofTargets, TargetKey},
@@ -275,7 +275,7 @@ pub(super) struct Lane {
     speed: u64,
     pub(super) slowdown: u64,
     pub(super) wake: Option<Nanos>,
-    pub(super) start: MergeStart,
+    pub(super) policy: MergePolicy,
 }
 
 impl Lane {
@@ -301,7 +301,7 @@ impl Lane {
             speed,
             slowdown: 1,
             wake: None,
-            start: MergeStart::default(),
+            policy: MergePolicy::default(),
         }
     }
 
@@ -366,7 +366,7 @@ impl Lane {
             now: self.now(),
         };
         let mut merge = Merge::default();
-        let pass = planner.plan_next_merge(self.start.into(), idle, &mut self.scratch, &mut merge);
+        let pass = planner.plan_next_merge(self.policy, idle, &mut self.scratch, &mut merge);
         self.wake = pass.wake;
         let plan = pass.sent?;
         let mut written = vec![0xAA; merge.shape().request_bytes];

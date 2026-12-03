@@ -5,7 +5,7 @@ use super::{
         cost_model::{CostModel, DEFAULT_LOG_INV_RATE, MergeShape},
         proof_targets::TargetKey,
     },
-    Merge, MergePolicy, MergeStart, Sent, Sizing, WAKE_SLACK,
+    Merge, MergePolicy, Sent, Sizing, WAKE_SLACK,
     live_targets::Window,
     policy::Percent,
 };
@@ -133,19 +133,12 @@ impl<'a> Budget<'a> {
         self.policy.fit.of(self.model.planned(&top_up.with_child(shape.output(claims))))
     }
 
-    /// The room a bare target's merge of `shape` leaves for the top-ups its
-    /// start holds it for.
+    /// The room a bare target's merge of `shape` leaves for the top-up its
+    /// split holds it for.
     fn reserve(&self, shape: &MergeShape) -> Nanos {
-        if self.window.has_proof {
-            return Nanos(0);
-        }
-        match self.policy.start {
-            MergeStart::Latest { top_ups } => {
-                let claims = shape.claims_in + shape.signatures;
-                self.policy.fit.of(self.after(shape, claims) * top_ups)
-            }
-            MergeStart::Split { top_up } => self.follow_up(shape, top_up),
-            MergeStart::AtFirstVote | MergeStart::At { .. } => Nanos(0),
+        match self.policy.split {
+            Some(share) if !self.window.has_proof => self.follow_up(shape, share),
+            _ => Nanos(0),
         }
     }
 
@@ -158,7 +151,7 @@ impl<'a> Budget<'a> {
     }
 
     /// Until when a merge waits, keeping the prover. Only an idle pass
-    /// waits: a bare target as its start says, a target with a proof while
+    /// waits: a bare target as its split says, a target with a proof while
     /// no further merge would fit after it. A held merge would start idle
     /// after an answer and exceed its plan. A bare merge the budget cut goes
     /// out at once: waiting only shrinks its room.
@@ -169,11 +162,10 @@ impl<'a> Budget<'a> {
         let spare = self.spare(merge.shape());
         let wait = if self.window.has_proof {
             (self.after(merge.shape(), merge.claims()) > spare).then_some(spare)?
-        } else if merge.is_cut() {
+        } else if merge.is_cut() || self.policy.split.is_none() {
             return None;
         } else {
-            let to_deadline = self.window.deadline.saturating_sub(self.now);
-            self.policy.start.wait(spare, self.reserve(merge.shape()), to_deadline)?
+            spare.saturating_sub(self.reserve(merge.shape()))
         };
         (wait > WAKE_SLACK).then(|| self.now + wait - WAKE_SLACK)
     }

@@ -193,6 +193,9 @@ serde_yml = "0.0.12"
 # `scripts/build-prod.sh` builds the prover for each CPU tier. By default,
 # the prover selects the fastest tier the host supports.
 shimvm = { git = "https://github.com/gattaca-com/shimvm", tag = "v0.1.0" }
+# Only for the tier leanVM dispatched to. The source is `shimvm`'s own, so
+# both read one dispatch.
+experimental_dispatch = { git = "https://github.com/gattaca-com/leanVM", tag = "bindings-v0.19.2-gattaca.1" }
 simd-json = "0.17.0"
 toml = "0.8"
 webpki-roots = "1"

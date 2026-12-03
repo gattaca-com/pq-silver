@@ -243,3 +243,53 @@ fn a_slow_request_without_a_proof_holds_the_margin_until_the_next_sample() {
     model.record(&shape, next, next);
     assert!(model.margin() < 1.5, "{}", model.margin());
 }
+
+/// Round trips of a cold start on one leanVM core: the defaults overrate the
+/// first request 6×, and the model scaled from it underrates the second 7×.
+#[test]
+fn a_misjudged_cold_start_inflates_only_the_next_plan() {
+    let shape = |idle, proofs, signatures, claims_in| MergeShape {
+        idle,
+        proofs,
+        signatures,
+        claims_in,
+        request_bytes: 0,
+    };
+    let mut model = CostModel::default();
+    let mut answer = |shape: MergeShape, round_trip_ms| {
+        let predicted = model.predict(&shape);
+        model.record(&shape, predicted, Nanos::from_millis(round_trip_ms));
+        model.margin()
+    };
+    answer(shape(true, 0, 1, 0), 111);
+    assert!(answer(shape(false, 1, 42, 1), 698) > 5.0);
+    let margin = answer(shape(false, 1, 1, 43), 543);
+    assert!(margin < 1.5, "{margin}");
+
+    let next = shape(false, 1, 50, 44);
+    let twice_the_longest = Nanos::from_millis(2 * 698);
+    assert!(model.planned(&next) < twice_the_longest, "{:?}", model.planned(&next));
+}
+
+/// Round trips from one leanVM core: each slot proves one vote fresh, then
+/// adds about 50 votes to that proof. The two shapes cost the defaults'
+/// ratios 10× apart, so a median scale flipped with every fresh sample.
+#[test]
+fn alternating_fresh_and_added_merges_keep_the_added_cost() {
+    let fresh = MergeShape { idle: true, proofs: 0, signatures: 1, claims_in: 0, request_bytes: 0 };
+    let added =
+        |signatures| MergeShape { idle: false, proofs: 1, signatures, claims_in: 1, ..fresh };
+    let answer = |model: &mut CostModel, shape: MergeShape, round_trip_ms| {
+        let predicted = model.predict(&shape);
+        model.record(&shape, predicted, Nanos::from_millis(round_trip_ms));
+    };
+    let mut model = CostModel::default();
+    for (signatures, added_ms, fresh_ms) in [(43, 1_201, 134), (52, 1_072, 127), (49, 1_153, 147)] {
+        answer(&mut model, fresh, 110);
+        answer(&mut model, added(signatures), added_ms);
+        answer(&mut model, fresh, fresh_ms);
+        let next = model.predict(&added(50));
+        assert!(next > Nanos::from_millis(600), "{next:?} after a fresh merge");
+        assert!(model.margin() < 2.0, "{}", model.margin());
+    }
+}

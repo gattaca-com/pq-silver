@@ -29,6 +29,24 @@ const TICK: Nanos = Nanos::from_millis(1);
 /// A held merge starts early to allow for the park and clock rounding.
 const WAKE_SLACK: Nanos = Nanos(IDLE_WAKE.as_nanos() as u64 + TICK.0);
 
+/// When a target without a proof sends its first merge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeStart {
+    /// At its first vote, with no merge planned above twice the longest
+    /// round trip seen.
+    #[default]
+    AtFirstVote,
+    /// As late as leaves room for `top_ups` one-input merges before its
+    /// horizon, in one merge of any size. `top_ups: 0` proves once.
+    Latest { top_ups: u32 },
+}
+
+impl MergeStart {
+    fn holds_a_bare_target(self) -> bool {
+        matches!(self, Self::Latest { .. })
+    }
+}
+
 pub(super) struct Sent {
     pub key: TargetKey,
     pub new_votes: usize,
@@ -69,6 +87,7 @@ pub(super) struct MergePlanner<'a> {
     /// The newest slot whose block imported.
     pub imported: Slot,
     pub now: Nanos,
+    pub start: MergeStart,
 }
 
 impl MergePlanner<'_> {
@@ -153,10 +172,16 @@ impl MergePlanner<'_> {
     fn hold_until(&self, merge: &Merge, key: &TargetKey, horizon: Nanos) -> Option<Nanos> {
         let model = self.stats.cost();
         let send_at = horizon.saturating_sub(model.planned(merge.shape()));
-        let wait = send_at.saturating_sub(self.now);
         let after = model.planned(&key.one_input_merge(Some(merge.claims())));
         let (running, _) = self.target(key);
-        (running.id.is_some() && wait > WAKE_SLACK && after > wait).then(|| send_at - WAKE_SLACK)
+        if running.id.is_none() {
+            let MergeStart::Latest { top_ups } = self.start else { return None };
+            let send_at = send_at.saturating_sub(after * top_ups);
+            let wait = send_at.saturating_sub(self.now);
+            return (wait > WAKE_SLACK).then(|| send_at - WAKE_SLACK);
+        }
+        let wait = send_at.saturating_sub(self.now);
+        (wait > WAKE_SLACK && after > wait).then(|| send_at - WAKE_SLACK)
     }
 
     /// The earliest deadline comes first, with ties favoring more waiting

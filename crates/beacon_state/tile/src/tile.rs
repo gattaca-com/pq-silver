@@ -49,7 +49,7 @@ use crate::{
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
-        pq_aggregation::{Claim, PqAggregator},
+        pq_aggregation::{Claim, MergeStart, PqAggregator},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
@@ -401,6 +401,11 @@ impl BeaconStateTile {
         tile.seed_anchor(anchor, anchor_header, val_cap);
         silver_log::info!("created BeaconStateTile: head_state_slot is {}", tile.head_state_slot());
         tile
+    }
+
+    pub fn with_merge_start(mut self, start: MergeStart) -> Self {
+        self.pq_aggregator = self.pq_aggregator.with_merge_start(start);
+        self
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {

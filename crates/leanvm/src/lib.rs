@@ -38,7 +38,7 @@ use silver_common::{
 /// keeps one in flight, so a full queue means it lost track; past it each
 /// request is answered with `NoAnswer`.
 const MAX_QUEUED_AGGREGATES: usize = 16;
-const LOG_INV_RATE: usize = 2;
+pub const LOG_INV_RATE: usize = 2;
 
 const _: () = {
     assert!(
@@ -59,7 +59,7 @@ pub struct LeanVmTile {
 enum Prover {
     /// No cores: every request is answered with `NoAnswer`.
     Off,
-    /// The tile's core first. Starts in `try_init`, on the tile's thread.
+    /// The tile's core first.
     Cold(Vec<usize>, ProverConfig),
     Warm(shimvm::Prover),
     /// Exercises request intake without starting the process-wide prover.
@@ -89,10 +89,8 @@ impl Tile<SilverSpine> for LeanVmTile {
     /// before its first answer.
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        if let Prover::Cold(cores, config) = &mut self.prover {
-            let prover = start_prover(std::mem::take(config), cores);
-            self.prover = Prover::Warm(prover);
-            silver_log::info!("leanvm prover ready");
+        self.start_prover();
+        if let Prover::Warm(_) = self.prover {
             adapter.set_ingestion_time(IngestionTime::now());
             adapter.produce(LeanVmReady);
         }
@@ -141,6 +139,16 @@ impl LeanVmTile {
             producer,
             aggregates: VecDeque::with_capacity(MAX_QUEUED_AGGREGATES),
             answers: Vec::new(),
+        }
+    }
+
+    /// Pins the calling thread to the tile's core, so call it on the thread
+    /// that runs the tile; `try_init` does unless it ran before.
+    pub fn start_prover(&mut self) {
+        if let Prover::Cold(cores, config) = &mut self.prover {
+            let prover = start_prover(std::mem::take(config), cores);
+            self.prover = Prover::Warm(prover);
+            silver_log::info!("leanvm prover ready");
         }
     }
 

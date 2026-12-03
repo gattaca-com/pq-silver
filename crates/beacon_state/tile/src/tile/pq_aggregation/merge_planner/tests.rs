@@ -1593,7 +1593,7 @@ mod budget {
             },
             budget::{Budget, Outcome},
             live_targets::Window,
-            policy::{Rate, RateSchedule},
+            policy::{Rate, RateSchedule, Sizing},
         },
         *,
     };
@@ -1756,6 +1756,40 @@ mod budget {
             let block = Window { key: TargetKey::BlockProof(BLOCK), ..window(true, far) };
             assert_eq!(rated(block).log_inv_rate, 2, "a block proof, rate {consumed}");
         }
+    }
+
+    fn sized(horizon: Nanos, sizing: Sizing, taken: usize, waiting: usize) -> usize {
+        let model = CostModel::default();
+        let policy = MergePolicy { sizing, ..MergePolicy::default() };
+        let budget = Budget::new(window(true, horizon), true, NOW, &model, policy);
+        budget.sized(0, taken, waiting, |votes| budget.rated(signature_batch(votes)))
+    }
+
+    /// From 176 votes a fresh trace commits `2^24` words.
+    #[test]
+    fn a_consumed_merge_stops_under_a_step_its_votes_do_not_pay_for() {
+        let far = NOW + Nanos::from_secs(100);
+        assert_eq!(sized(far, Sizing::PerSecond, 180, 400), 175);
+        assert_eq!(sized(far, Sizing::PerSecond, 340, 400), 340, "past the step, it pays");
+        assert_eq!(sized(far, Sizing::Fill, 180, 400), 180);
+    }
+
+    /// The 352nd vote doubles the Keccak table and lifts the trace to
+    /// `2^25` words.
+    #[test]
+    fn the_last_merge_stops_under_a_step_only_for_a_later_merge_that_takes_more() {
+        let last = signature_batch(360);
+        let horizon = NOW + CostModel::default().planned(&last) + Nanos::from_millis(1);
+        assert_eq!(sized(horizon, Sizing::PerSecond, 360, 500), 351);
+        assert_eq!(sized(horizon, Sizing::PerSecond, 360, 360), 360, "no votes left to take");
+    }
+
+    #[test]
+    fn a_sizing_parses_from_its_name() {
+        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.sizing);
+        assert_eq!(parse("greedy"), Ok(Sizing::Fill));
+        assert_eq!(parse("greedy,size=per-second"), Ok(Sizing::PerSecond));
+        assert!(parse("greedy,size=half").is_err());
     }
 
     #[test]

@@ -67,6 +67,29 @@ impl MergeStart {
     }
 }
 
+/// How many waiting votes a merge takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sizing {
+    /// All that end by the horizon.
+    #[default]
+    Fill,
+    /// A merge stops under a trace step when that proves more votes per
+    /// predicted second.
+    PerSecond,
+}
+
+impl FromStr for Sizing {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "fill" => Ok(Self::Fill),
+            "per-second" => Ok(Self::PerSecond),
+            _ => Err(format!("size: fill or per-second, got {text}")),
+        }
+    }
+}
+
 /// leanVM's `log_inv_rate`: the proof's code rate is `2^-rate`. Every rate
 /// gives 125-bit security. A lower rate proves faster and makes a larger
 /// proof, which costs the merge that consumes it more.
@@ -150,13 +173,14 @@ pub struct MergePolicy {
     /// A merge must end with its plan scaled by this inside the horizon.
     pub fit: Percent,
     pub rate: RateSchedule,
+    pub sizing: Sizing,
 }
 
 impl Default for MergePolicy {
     fn default() -> Self {
         let growth = Growth { early: None, early_merges: 0, then: Some(Percent(200)) };
         let (start, fit, rate) = (MergeStart::AtFirstVote, Percent(100), RateSchedule::default());
-        Self { start, growth, fit, rate }
+        Self { start, growth, fit, rate, sizing: Sizing::Fill }
     }
 }
 
@@ -179,8 +203,8 @@ impl From<MergeStart> for MergePolicy {
 
 /// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `split:P`,
 /// `at:MS`. Keys: `start` (`vote`, `latest:N`, `split:P`, `at:MS`), `growth`
-/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`). Percentages are
-/// integers.
+/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`), `size` (`fill`,
+/// `per-second`). Percentages are integers.
 impl FromStr for MergePolicy {
     type Err = String;
 
@@ -209,6 +233,7 @@ impl FromStr for MergePolicy {
                 },
                 "fit" => policy.fit = Percent(value.parse().map_err(|_| value.to_owned())?),
                 "rate" => policy.rate = value.parse()?,
+                "size" => policy.sizing = value.parse()?,
                 _ => return Err(format!("unknown policy key {key}")),
             }
         }

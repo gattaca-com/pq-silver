@@ -370,6 +370,8 @@ impl Merge {
                 taken = middle;
             }
         }
+        let taken =
+            budget.sized(self.new_votes, taken, limit, |count| self.with_signatures(count, budget));
         self.cut |= taken < limit;
 
         let positions = group

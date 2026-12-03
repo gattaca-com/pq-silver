@@ -78,6 +78,13 @@ impl MergeShape {
         self.children.trace(self.signatures, self.proofs).mu
     }
 
+    /// The trace sizes whose steps cost most: the committed `2^mu` words and
+    /// the padded Keccak table.
+    pub(super) fn steps(&self) -> (u8, u64) {
+        let trace = self.children.trace(self.signatures, self.proofs);
+        (trace.mu, trace.keccak_padded as u64)
+    }
+
     fn features(&self) -> [f64; TERMS] {
         let trace = self.children.trace(self.signatures, self.proofs);
         let codeword = 2f64.powi(i32::from(trace.mu + self.log_inv_rate));

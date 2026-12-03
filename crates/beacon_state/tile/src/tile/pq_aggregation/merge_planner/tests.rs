@@ -1592,7 +1592,7 @@ mod budget {
                 cost_model::{CostModel, MergeShape},
                 test_util::{group, running_of, signature_batch},
             },
-            budget::{Budget, Outcome},
+            budget::Budget,
             live_targets::Window,
             policy::{Rate, RateSchedule, Sizing},
         },
@@ -1621,17 +1621,19 @@ mod budget {
 
     #[test]
     fn an_empty_merge_retries_at_an_earlier_horizon() {
-        let model = CostModel::default();
-        let retry = |horizon| {
-            let budget = Budget::new(window(true, horizon), true, NOW, &model, Default::default());
-            let Outcome::Skip { retry } = budget.outcome(&Merge::default()) else {
-                panic!("an empty merge is skipped")
-            };
-            retry
-        };
-        let earlier = NOW + Nanos::from_millis(5);
-        assert_eq!(retry(earlier), Some(earlier));
-        assert_eq!(retry(NOW + Nanos::from_millis(10)), None, "the horizon is the deadline");
+        let mut lane = Lane::two_proved_aggregate_proofs();
+        let earlier = lane.latest_start(0);
+        lane.at(earlier - Nanos::from_millis(100));
+        lane.vote_of(2, 2, 1);
+        assert!(lane.send(IDLE).is_none(), "an empty merge is skipped");
+        let retry = lane.wake.unwrap();
+        assert!(retry >= earlier && retry - earlier < TICK, "{retry:?} vs {earlier:?}");
+
+        let mut lane = Lane::with_proved_vote();
+        lane.at(deadline() - Nanos::from_millis(1));
+        lane.votes(1..2);
+        assert!(lane.send(IDLE).is_none(), "an empty merge is skipped");
+        assert_eq!(lane.wake, None, "the horizon is the deadline");
     }
 
     #[test]

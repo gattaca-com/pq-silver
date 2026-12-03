@@ -4,7 +4,7 @@ use silver_common::Nanos;
 
 pub use self::policy::{MergePolicy, MergeStart, RateSchedule, Sizing};
 use self::{
-    budget::{Budget, Outcome},
+    budget::Budget,
     live_targets::{Live, LiveTargets, MAX_LIVE, Window},
     pick::NamedData,
     queue::PickQueue,
@@ -123,18 +123,17 @@ impl MergePlanner<'_> {
         for window in live.windows(self.now) {
             let budget = self.budget(window, idle);
             self.pick(&budget, queue, merge);
-            match budget.outcome(merge) {
-                Outcome::Skip { retry } => {
-                    if let Some(at) = retry {
-                        Self::wake(&mut wake, at);
-                    }
+            if merge.is_empty() {
+                if window.horizon < window.deadline {
+                    Self::wake(&mut wake, window.horizon);
                 }
-                Outcome::Wait(at) => {
-                    Self::wake(&mut wake, at);
-                    return Pass { sent: None, wake };
-                }
-                Outcome::Send(sent) => return Pass { sent: Some(sent), wake },
+                continue;
             }
+            if let Some(at) = budget.hold(merge) {
+                Self::wake(&mut wake, at);
+                return Pass { sent: None, wake };
+            }
+            return Pass { sent: Some(budget.sent(merge)), wake };
         }
         Pass { sent: None, wake }
     }

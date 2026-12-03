@@ -9,17 +9,6 @@ use super::{
     live_targets::Window,
 };
 
-pub(super) enum Outcome {
-    /// Nothing fits. `retry` is the horizon when it is earlier than the
-    /// deadline.
-    Skip {
-        retry: Option<Nanos>,
-    },
-    /// The merge is held until then, and keeps the prover.
-    Wait(Nanos),
-    Send(Sent),
-}
-
 /// What the next merge of one target may cost in this pass.
 pub(super) struct Budget<'a> {
     pub window: Window,
@@ -93,29 +82,16 @@ impl<'a> Budget<'a> {
         Some(last_passing(1, count, |votes| shape(votes).steps() != steps))
     }
 
-    /// In an idle pass a merge may wait: a bare target as its start says,
-    /// a target with a proof while a further merge would still fit after it.
-    /// A held merge would start idle after an answer and exceed its plan. A
-    /// bare merge the budget cut goes out at once: waiting only shrinks its
-    /// room.
-    pub(super) fn outcome(&self, merge: &Merge) -> Outcome {
+    pub(super) fn sent(&self, merge: &Merge) -> Sent {
         let Window { key, deadline, horizon, .. } = self.window;
-        if merge.is_empty() {
-            return Outcome::Skip { retry: (horizon < deadline).then_some(horizon) };
-        }
-        if self.idle &&
-            let Some(at) = self.hold(merge)
-        {
-            return Outcome::Wait(at);
-        }
-        Outcome::Send(Sent {
+        Sent {
             key,
             new_votes: merge.new_votes(),
             groups: merge.groups_len(),
             horizon,
             deadline,
             predicted: self.model.predict(merge.shape()),
-        })
+        }
     }
 
     fn time_left(&self) -> Nanos {
@@ -184,7 +160,15 @@ impl<'a> Budget<'a> {
         self.after(shape, shape.claims_in + shape.signatures) > self.spare(shape)
     }
 
-    fn hold(&self, merge: &Merge) -> Option<Nanos> {
+    /// Until when a merge waits, keeping the prover. Only an idle pass
+    /// waits: a bare target as its start says, a target with a proof while
+    /// no further merge would fit after it. A held merge would start idle
+    /// after an answer and exceed its plan. A bare merge the budget cut goes
+    /// out at once: waiting only shrinks its room.
+    pub(super) fn hold(&self, merge: &Merge) -> Option<Nanos> {
+        if !self.idle {
+            return None;
+        }
         let spare = self.spare(merge.shape());
         let wait = if self.window.has_proof {
             (self.after(merge.shape(), merge.claims()) > spare).then_some(spare)?

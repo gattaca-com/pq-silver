@@ -1532,6 +1532,30 @@ fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
 }
 
 #[test]
+fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
+    let mut lane = cold_lane(MergeStart::Split { top_up: Percent(100) });
+    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+    let sent = lane.send_when_due();
+    assert_eq!(sent.shape.signatures, 50);
+    let top_up = MergeShape { signatures: 50, log_inv_rate: 2, ..MergeShape::default() };
+    let top_up = top_up.with_child(sent.shape.output(50));
+    let model = lane.stats.cost();
+    let ends = lane.now() + model.planned(&sent.shape) + model.planned(&top_up);
+    assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
+    assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
+}
+
+#[test]
+fn a_larger_split_top_up_starts_the_first_merge_earlier() {
+    let held_until = |percent| {
+        let mut lane = cold_lane(MergeStart::Split { top_up: Percent(percent) });
+        assert!(lane.send(IDLE).is_none());
+        lane.wake.unwrap()
+    };
+    assert!(held_until(200) < held_until(50));
+}
+
+#[test]
 fn a_mark_runs_one_pass() {
     let mut planner = Planner::default();
     assert!(!planner.take_due(Nanos(0)), "quiet");
@@ -1654,6 +1678,15 @@ mod budget {
         assert_eq!(custom.fit, Percent(125));
         assert_eq!(parse("greedy,growth=none").growth.then, None);
         assert!("greedy,speed=2".parse::<MergePolicy>().is_err());
+    }
+
+    #[test]
+    fn a_split_start_parses_as_a_preset_and_a_start() {
+        let parse = |text: &str| text.parse::<MergePolicy>();
+        let split = MergeStart::Split { top_up: Percent(100) };
+        assert_eq!(parse("split:100"), Ok(MergePolicy::from(split)));
+        assert_eq!(parse("greedy,start=split:100").map(|policy| policy.start), Ok(split));
+        assert!(parse("split:half").is_err());
     }
 
     #[test]

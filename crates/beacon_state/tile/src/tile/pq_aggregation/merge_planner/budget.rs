@@ -110,6 +110,14 @@ impl<'a> Budget<'a> {
         self.model.planned(&self.window.key.one_input_merge(Some(shape.output(claims))))
     }
 
+    /// The plan of a last merge of `votes` new votes into the proof of
+    /// `shape`, which holds `claims`.
+    fn top_up(&self, shape: &MergeShape, claims: usize, votes: usize) -> Nanos {
+        let log_inv_rate = RateSchedule::LAST.get();
+        let top_up = MergeShape { signatures: votes, log_inv_rate, ..MergeShape::default() };
+        self.model.planned(&top_up.with_child(shape.output(claims)))
+    }
+
     /// The room a bare target's merge of `shape` leaves for the top-ups its
     /// start holds it for.
     fn reserve(&self, shape: &MergeShape) -> Nanos {
@@ -119,6 +127,9 @@ impl<'a> Budget<'a> {
         let claims = shape.claims_in + shape.signatures;
         let top_ups = match self.policy.start {
             MergeStart::Latest { top_ups } => self.after(shape, claims) * top_ups,
+            MergeStart::Split { top_up } => {
+                self.top_up(shape, claims, top_up.of_votes(shape.signatures).max(1))
+            }
             MergeStart::AtFirstVote | MergeStart::At { .. } => Nanos(0),
         };
         self.policy.fit.of(top_ups)

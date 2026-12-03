@@ -11,6 +11,10 @@ impl Percent {
     pub(super) fn of(self, time: Nanos) -> Nanos {
         Nanos(time.0.saturating_mul(u64::from(self.0)) / 100)
     }
+
+    pub(super) fn of_votes(self, votes: usize) -> usize {
+        votes * self.0 as usize / 100
+    }
 }
 
 /// How long a multi-input merge may be planned, against the longest round
@@ -43,6 +47,10 @@ pub enum MergeStart {
     /// At this long before its deadline, or as late as still ends by its
     /// horizon if that is earlier.
     At { before_deadline: Nanos },
+    /// As late as leaves room before its horizon for one top-up of `top_up`
+    /// of its own votes. `100` splits the time left between two merges of
+    /// equal votes, whatever the prover's speed.
+    Split { top_up: Percent },
 }
 
 impl MergeStart {
@@ -51,7 +59,7 @@ impl MergeStart {
     pub(super) fn wait(self, spare: Nanos, reserve: Nanos, to_deadline: Nanos) -> Option<Nanos> {
         match self {
             Self::AtFirstVote => None,
-            Self::Latest { .. } => Some(spare.saturating_sub(reserve)),
+            Self::Latest { .. } | Self::Split { .. } => Some(spare.saturating_sub(reserve)),
             Self::At { before_deadline } => {
                 Some(to_deadline.saturating_sub(before_deadline).min(spare))
             }
@@ -169,9 +177,10 @@ impl From<MergeStart> for MergePolicy {
     }
 }
 
-/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `at:MS`.
-/// Keys: `start` (`vote`, `latest:N`, `at:MS`), `growth` (`P`, `none`,
-/// `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`). Percentages are integers.
+/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `split:P`,
+/// `at:MS`. Keys: `start` (`vote`, `latest:N`, `split:P`, `at:MS`), `growth`
+/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`). Percentages are
+/// integers.
 impl FromStr for MergePolicy {
     type Err = String;
 
@@ -211,9 +220,13 @@ impl FromStr for MergeStart {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let error = || format!("start: vote, latest:N or at:MS, got {text}");
+        let error = || format!("start: vote, latest:N, split:P or at:MS, got {text}");
         if let Some(top_ups) = text.strip_prefix("latest:") {
             return top_ups.parse().map(|top_ups| Self::Latest { top_ups }).map_err(|_| error());
+        }
+        if let Some(percent) = text.strip_prefix("split:") {
+            let top_up = percent.parse().map(Percent).map_err(|_| error())?;
+            return Ok(Self::Split { top_up });
         }
         if let Some(ms) = text.strip_prefix("at:") {
             let before_deadline = ms.parse().map(Nanos::from_millis).map_err(|_| error())?;

@@ -4,9 +4,10 @@ use std::{
 };
 
 use flux_profiler::timed;
+use fxhash::FxHashMap;
 use silver_beacon_state_data::{BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    GossipDomain, IngestionTime, P2pStreamId, SignedBlockLayout, SszCache, TRead, Wheel,
+    GossipDomain, IngestionTime, P2pStreamId, SignedBlockLayout, SszCache, TRead,
     column_util as util,
     ssz_view::{
         BYTES_PER_CELL, BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF,
@@ -17,9 +18,6 @@ use silver_common::{
 };
 
 use crate::{BlockRoot, availability::ColumnTracker, sync::SyncStatus};
-
-const COMMITMENT_EPOCHS: usize = 4;
-const MAX_COMMITMENT_ROOTS: usize = 2 * COMMITMENT_EPOCHS * SLOTS_PER_EPOCH as usize;
 
 mod fulu_header;
 mod partial;
@@ -97,11 +95,14 @@ pub(crate) struct ColumnValidator {
     spec: Arc<SpecConfig>,
     ticker: SlotTicker,
     // Gloas sidecars carry no commitments, so column KZG verifies against these.
-    gloas_commitments: Wheel<BlockRoot, GloasBlockCommitments, COMMITMENT_EPOCHS>,
+    // Both maps outlive any stall: a block is persisted once, and losing its
+    // entry leaves its columns unverifiable for good.
+    gloas_commitments: FxHashMap<BlockRoot, GloasBlockCommitments>,
     // Blocks past validation (imported, or staged on their columns) and the
     // slot each sits at — parent-seen and parent-slot checks beyond the head
     // fork.
-    validated_block_roots: Wheel<BlockRoot, u64, 16>,
+    validated_block_roots: FxHashMap<BlockRoot, u64>,
+    pruned_below_slot: u64,
     partial_parents: partial::PartialParents,
     max_gloas_sidecar_size: usize,
 }
@@ -116,8 +117,9 @@ impl ColumnValidator {
         Self {
             beacon_state,
             ticker,
-            gloas_commitments: Wheel::new(epoch_duration),
-            validated_block_roots: Wheel::new(epoch_duration),
+            gloas_commitments: FxHashMap::default(),
+            validated_block_roots: FxHashMap::default(),
+            pruned_below_slot: 0,
             partial_parents: partial::PartialParents::new(epoch_duration * 2),
             max_gloas_sidecar_size: max_gloas_sidecar_size(&spec),
             spec,
@@ -130,9 +132,7 @@ impl ColumnValidator {
     }
 
     pub fn note_validated(&mut self, block_root: BlockRoot, slot: u64) {
-        if !self.validated_block_roots.contains(&block_root) {
-            self.validated_block_roots.insert(block_root, slot);
-        }
+        self.validated_block_roots.entry(block_root).or_insert(slot);
     }
 
     /// A block the beacon state dropped no longer vouches for its children.
@@ -148,11 +148,11 @@ impl ColumnValidator {
     }
 
     pub fn is_validated(&self, block_root: &BlockRoot) -> bool {
-        self.validated_block_roots.contains(block_root)
+        self.validated_block_roots.contains_key(block_root)
     }
 
     pub fn gloas_commitments(&self, block_root: &BlockRoot) -> Option<&[u8]> {
-        if !self.validated_block_roots.contains(block_root) {
+        if !self.validated_block_roots.contains_key(block_root) {
             return None;
         }
         self.gloas_commitments.get(block_root).map(|c| c.commitments.as_ref())
@@ -168,9 +168,7 @@ impl ColumnValidator {
     }
 
     pub fn cache_gloas_commitments(&mut self, block_root: BlockRoot, buffer: &[u8]) {
-        if self.gloas_commitments.contains(&block_root) ||
-            self.gloas_commitments.len() >= MAX_COMMITMENT_ROOTS
-        {
+        if self.gloas_commitments.contains_key(&block_root) {
             return;
         }
         let Some(layout) = SignedBlockLayout::of(&self.spec, buffer) else { return };
@@ -200,8 +198,17 @@ impl ColumnValidator {
 
     pub fn rotate(&mut self, now: Instant) {
         self.partial_parents.prune(now);
-        self.gloas_commitments.maybe_rotate(now);
-        self.validated_block_roots.maybe_rotate(now);
+    }
+
+    /// The finalized block itself stays: its children's sidecars name it as
+    /// their parent.
+    pub fn prune_finalized(&mut self, finalized_slot: u64) {
+        if finalized_slot <= self.pruned_below_slot {
+            return;
+        }
+        self.pruned_below_slot = finalized_slot;
+        self.gloas_commitments.retain(|_, block| block.slot >= finalized_slot);
+        self.validated_block_roots.retain(|_, slot| *slot >= finalized_slot);
     }
 
     pub fn validate(
@@ -465,7 +472,7 @@ impl ColumnValidator {
         let Some(block) = self
             .gloas_commitments
             .get(&block_root)
-            .filter(|_| self.validated_block_roots.contains(&block_root))
+            .filter(|_| self.validated_block_roots.contains_key(&block_root))
         else {
             return ColumnOutcome::Buffer { block_root, column_index };
         };

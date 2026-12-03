@@ -988,6 +988,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
         adapter.consume(|beacon_event: BeaconStateEvent, producers| {
             if let Some(ssz) = self.handle_beacon_state_event(beacon_event, producers) {
                 self.sync_state.update(ssz);
+                self.validator.prune_finalized(self.sync_state.finalized_slot());
             }
         });
 

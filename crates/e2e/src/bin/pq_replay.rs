@@ -82,8 +82,8 @@ POLICY is PRESET[,key=value].. :
   size=fill|per-second  per-second stops a merge under a trace step when that proves more votes per second
   rate=1@MU|2           rate 1 for consumed merges from 2^MU trace words, or none; the last merge is always rate 2
   close=P               rate 1 only while a rate-2 top-up of P% of its votes fits after it
-  growth=P|none|PxN/Q   a multi-input merge's plan at most P% of the longest round trip;
-                        PxN/Q: P% for a target's first N merges, Q% after
+  growth=P|none         a multi-input merge's plan at most P% of the longest round trip;
+                        a held start's merge is not limited
 
 Environment: LEANVM_TIER picks leanVM's CPU build (x86v4 has no GFNI); RUST_LOG sets logging.
 `just pq-aggregator` passes --fixture, --arrivals, --positions 0, --reads 7200,

@@ -13,25 +13,6 @@ impl Percent {
     }
 }
 
-/// How long a multi-input merge may be planned, against the longest round
-/// trip in the cost window. `None` sets no limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Growth {
-    pub early: Option<Percent>,
-    /// Merges of a target that `early` covers.
-    pub early_merges: u32,
-    pub then: Option<Percent>,
-}
-
-impl Growth {
-    /// With no round trip seen, a limited merge takes one input.
-    pub(super) fn cap(self, merged: u32, longest: Option<Nanos>) -> Nanos {
-        let limit = if merged < self.early_merges { self.early } else { self.then };
-        let Some(limit) = limit else { return Nanos(u64::MAX) };
-        longest.map_or(Nanos(0), |longest| limit.of(longest))
-    }
-}
-
 /// When a target without a proof sends its first merge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MergeStart {
@@ -89,7 +70,9 @@ impl FromStr for Sizing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergePolicy {
     pub start: MergeStart,
-    pub growth: Growth,
+    /// How long a multi-input merge may be planned, against the longest
+    /// round trip in the cost window. `None` sets no limit.
+    pub growth: Option<Percent>,
     /// A merge must end with its plan scaled by this inside the horizon.
     pub fit: Percent,
     /// leanVM's `log_inv_rate`: the proof's code rate is `2^-rate`. Every
@@ -110,8 +93,8 @@ pub struct MergePolicy {
 /// costs the merge that consumes it.
 impl Default for MergePolicy {
     fn default() -> Self {
-        let growth = Growth { early: None, early_merges: 0, then: Some(Percent(200)) };
-        let (start, fit, rate_1_from_mu) = (MergeStart::AtFirstVote, Percent(100), Some(24));
+        let (start, growth) = (MergeStart::AtFirstVote, Some(Percent(200)));
+        let (fit, rate_1_from_mu) = (Percent(100), Some(24));
         Self { start, growth, fit, rate_1_from_mu, close: Percent(0), sizing: Sizing::Fill }
     }
 }
@@ -125,20 +108,28 @@ impl MergePolicy {
         let held = Self::from(MergeStart::Split { top_up: Percent(100) });
         Self { fit: Percent(105), sizing: Sizing::PerSecond, ..held }
     }
+
+    /// The longest plan of a multi-input merge into a proof of `merges`
+    /// merges. A held start does not limit the merge it holds. With no
+    /// round trip seen, a limited merge takes one input.
+    pub(super) fn growth_cap(self, merges: u32, longest: Option<Nanos>) -> Nanos {
+        let held = merges == 0 && self.start != MergeStart::AtFirstVote;
+        match self.growth {
+            Some(limit) if !held => longest.map_or(Nanos(0), |longest| limit.of(longest)),
+            _ => Nanos(u64::MAX),
+        }
+    }
 }
 
-/// A held start also lifts the growth limit of the merge it holds.
 impl From<MergeStart> for MergePolicy {
     fn from(start: MergeStart) -> Self {
-        let early_merges = u32::from(start != MergeStart::AtFirstVote);
-        let growth = Growth { early_merges, ..Self::default().growth };
-        Self { start, growth, ..Self::default() }
+        Self { start, ..Self::default() }
     }
 }
 
 /// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `split:P`,
 /// `at:MS`. Keys: `start` (`vote`, `latest:N`, `split:P`, `at:MS`), `growth`
-/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`2`, `1@MU`), `close` (`P`),
+/// (`P`, `none`), `fit` (`P`), `rate` (`2`, `1@MU`), `close` (`P`),
 /// `size` (`fill`, `per-second`). Percentages are integers.
 impl FromStr for MergePolicy {
     type Err = String;
@@ -154,18 +145,7 @@ impl FromStr for MergePolicy {
             let (key, value) = part.split_once('=').ok_or(format!("expected key=value: {part}"))?;
             match key {
                 "start" => policy.start = value.parse()?,
-                "growth" => match value.split_once('x') {
-                    Some((early, rest)) => {
-                        let (early_merges, then) =
-                            rest.split_once('/').ok_or(format!("growth=PxN/Q: {value}"))?;
-                        policy.growth = Growth {
-                            early: limit(early)?,
-                            early_merges: early_merges.parse().map_err(|_| value.to_owned())?,
-                            then: limit(then)?,
-                        };
-                    }
-                    None => policy.growth.then = limit(value)?,
-                },
+                "growth" => policy.growth = limit(value)?,
                 "fit" => policy.fit = Percent(value.parse().map_err(|_| value.to_owned())?),
                 "rate" => policy.rate_1_from_mu = rate_1_from_mu(value)?,
                 "close" => policy.close = Percent(value.parse().map_err(|_| value.to_owned())?),

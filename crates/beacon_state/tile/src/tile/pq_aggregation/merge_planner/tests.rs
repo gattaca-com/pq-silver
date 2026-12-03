@@ -18,7 +18,7 @@ use super::{
             Answer, Lane, SLOT, SLOT_MS, Single, aggregate_of, answer, group_of, visit_groups,
         },
     },
-    policy::{Growth, Percent},
+    policy::Percent,
     queue::Source,
     *,
 };
@@ -1567,19 +1567,19 @@ fn a_mark_runs_one_pass() {
 
 #[test]
 fn the_default_growth_cap_is_twice_the_longest_round_trip() {
-    let growth = MergePolicy::default().growth;
+    let policy = MergePolicy::default();
     let longest = Some(Nanos::from_millis(1_500));
-    assert_eq!(growth.cap(0, longest), Nanos::from_millis(3_000));
-    assert_eq!(growth.cap(5, longest), Nanos::from_millis(3_000));
-    assert_eq!(growth.cap(0, None), Nanos(0), "a cold window takes one input");
+    assert_eq!(policy.growth_cap(0, longest), Nanos::from_millis(3_000));
+    assert_eq!(policy.growth_cap(5, longest), Nanos::from_millis(3_000));
+    assert_eq!(policy.growth_cap(0, None), Nanos(0), "a cold window takes one input");
 }
 
 #[test]
 fn a_late_start_lifts_the_growth_cap_of_the_first_merge_only() {
-    let growth = MergePolicy::from(PROVE_ONCE).growth;
+    let policy = MergePolicy::from(PROVE_ONCE);
     let longest = Some(Nanos::from_millis(1_500));
-    assert_eq!(growth.cap(0, None), Nanos(u64::MAX));
-    assert_eq!(growth.cap(1, longest), Nanos::from_millis(3_000));
+    assert_eq!(policy.growth_cap(0, None), Nanos(u64::MAX));
+    assert_eq!(policy.growth_cap(1, longest), Nanos::from_millis(3_000));
 }
 
 mod budget {
@@ -1670,13 +1670,29 @@ mod budget {
         assert_eq!(parse("latest:0"), MergePolicy::from(PROVE_ONCE));
         let before_deadline = Nanos::from_millis(3_200);
         assert_eq!(parse("at:3200"), MergePolicy::from(MergeStart::At { before_deadline }));
-        let custom = parse("greedy,start=latest:1,growth=100x3/200,fit=125");
+        let custom = parse("greedy,start=latest:1,fit=125");
         assert_eq!(custom.start, MergeStart::Latest { top_ups: 1 });
-        let early = Some(Percent(100));
-        assert_eq!(custom.growth, Growth { early, early_merges: 3, then: Some(Percent(200)) });
         assert_eq!(custom.fit, Percent(125));
-        assert_eq!(parse("greedy,growth=none").growth.then, None);
+        assert_eq!(parse("greedy,growth=none").growth, None);
         assert!("greedy,speed=2".parse::<MergePolicy>().is_err());
+    }
+
+    #[test]
+    fn a_growth_limit_parses_as_a_percent_or_none() {
+        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.growth);
+        assert_eq!(parse("greedy"), Ok(Some(Percent(200))));
+        assert_eq!(parse("greedy,growth=150"), Ok(Some(Percent(150))));
+        assert_eq!(parse("devnet,growth=none"), Ok(None));
+        assert!(parse("greedy,growth=100x3/200").is_err());
+    }
+
+    /// `split:100` and `greedy,start=split:100` both lift the limit of the
+    /// held merge.
+    #[test]
+    fn a_held_start_lifts_the_growth_cap_whichever_way_it_is_set() {
+        let policy = "greedy,start=split:100".parse::<MergePolicy>().unwrap();
+        assert_eq!(policy.growth_cap(0, None), Nanos(u64::MAX));
+        assert_eq!(policy, "split:100".parse().unwrap());
     }
 
     #[test]

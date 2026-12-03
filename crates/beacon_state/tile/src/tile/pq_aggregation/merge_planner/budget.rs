@@ -28,7 +28,7 @@ impl<'a> Budget<'a> {
         model: &'a CostModel,
         policy: MergePolicy,
     ) -> Self {
-        let growth_cap = policy.growth.cap(window.merges, model.longest_round_trip());
+        let growth_cap = policy.growth_cap(window.merges, model.longest_round_trip());
         Self { window, idle, now, model, policy, growth_cap }
     }
 

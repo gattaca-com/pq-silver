@@ -173,6 +173,10 @@ pub struct MergePolicy {
     /// A merge must end with its plan scaled by this inside the horizon.
     pub fit: Percent,
     pub rate: RateSchedule,
+    /// A consumed merge takes the consumed rate only while a last merge of
+    /// this share of its votes fits after it. Room for one vote is not
+    /// enough when the consumed merge runs long.
+    pub close: Percent,
     pub sizing: Sizing,
 }
 
@@ -180,7 +184,7 @@ impl Default for MergePolicy {
     fn default() -> Self {
         let growth = Growth { early: None, early_merges: 0, then: Some(Percent(200)) };
         let (start, fit, rate) = (MergeStart::AtFirstVote, Percent(100), RateSchedule::default());
-        Self { start, growth, fit, rate, sizing: Sizing::Fill }
+        Self { start, growth, fit, rate, close: Percent(0), sizing: Sizing::Fill }
     }
 }
 
@@ -188,10 +192,11 @@ impl MergePolicy {
     /// The plan for a devnet box, between one and three local leanVM cores:
     /// the first merge held to leave room for a top-up of as many votes,
     /// later merges stopping under a trace step where that pays, rate 1
-    /// where it pays, and 5% of each plan kept in hand.
+    /// where it pays and a top-up of half its votes fits after it, and 5% of
+    /// each plan kept in hand.
     pub fn devnet() -> Self {
         let held = Self::from(MergeStart::Split { top_up: Percent(100) });
-        Self { fit: Percent(105), sizing: Sizing::PerSecond, ..held }
+        Self { fit: Percent(105), close: Percent(50), sizing: Sizing::PerSecond, ..held }
     }
 }
 
@@ -206,8 +211,8 @@ impl From<MergeStart> for MergePolicy {
 
 /// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `split:P`,
 /// `at:MS`. Keys: `start` (`vote`, `latest:N`, `split:P`, `at:MS`), `growth`
-/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`), `size` (`fill`,
-/// `per-second`). Percentages are integers.
+/// (`P`, `none`, `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`), `close` (`P`),
+/// `size` (`fill`, `per-second`). Percentages are integers.
 impl FromStr for MergePolicy {
     type Err = String;
 
@@ -236,6 +241,7 @@ impl FromStr for MergePolicy {
                 },
                 "fit" => policy.fit = Percent(value.parse().map_err(|_| value.to_owned())?),
                 "rate" => policy.rate = value.parse()?,
+                "close" => policy.close = Percent(value.parse().map_err(|_| value.to_owned())?),
                 "size" => policy.sizing = value.parse()?,
                 _ => return Err(format!("unknown policy key {key}")),
             }

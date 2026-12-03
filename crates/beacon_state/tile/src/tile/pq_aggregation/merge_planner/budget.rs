@@ -122,9 +122,9 @@ impl<'a> Budget<'a> {
         self.window.horizon.saturating_sub(self.now)
     }
 
-    /// `shape` at the rate the policy gives it. A merge is consumed unless
-    /// no one-input merge fits after it, which the consumed rate decides. A
-    /// block proof goes into a block.
+    /// `shape` at the rate the policy gives it. A merge is consumed while the
+    /// policy's closing merge fits after it at the consumed rate. A block
+    /// proof goes into a block.
     pub(super) fn rated(&self, shape: MergeShape) -> MergeShape {
         let schedule = self.policy.rate;
         let last = MergeShape { log_inv_rate: RateSchedule::LAST.get(), ..shape };
@@ -132,7 +132,7 @@ impl<'a> Budget<'a> {
             return last;
         }
         let consumed = MergeShape { log_inv_rate: schedule.consumed_at(shape.mu()).get(), ..shape };
-        if consumed.log_inv_rate == last.log_inv_rate || self.is_last(&consumed) {
+        if consumed.log_inv_rate == last.log_inv_rate || !self.closes(&consumed) {
             return last;
         }
         consumed
@@ -172,6 +172,12 @@ impl<'a> Budget<'a> {
             MergeStart::AtFirstVote | MergeStart::At { .. } => Nanos(0),
         };
         self.policy.fit.of(top_ups)
+    }
+
+    fn closes(&self, shape: &MergeShape) -> bool {
+        let claims = shape.claims_in + shape.signatures;
+        let votes = self.policy.close.of_votes(shape.signatures).max(1);
+        self.policy.fit.of(self.top_up(shape, claims, votes)) <= self.spare(shape)
     }
 
     fn is_last(&self, shape: &MergeShape) -> bool {

@@ -1693,8 +1693,30 @@ mod budget {
     fn the_devnet_preset_splits_the_time_between_two_merges_and_sizes_them_per_second() {
         let devnet = "devnet".parse::<MergePolicy>().unwrap();
         assert_eq!(devnet, MergePolicy::devnet());
-        assert_eq!(devnet, "split:100,fit=105,size=per-second".parse().unwrap());
+        assert_eq!(devnet, "split:100,fit=105,close=50,size=per-second".parse().unwrap());
         assert_eq!(devnet.rate.to_string(), "1@24/2");
+    }
+
+    /// Room for a one-vote merge after a rate-1 merge of 200 votes, not for
+    /// one of 100.
+    #[test]
+    fn a_consumed_merge_keeps_rate_1_only_with_room_for_its_closing_merge() {
+        let model = CostModel::default();
+        let shape = signature_batch(200);
+        let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
+        let closing = |votes| {
+            let top_up = MergeShape { signatures: votes, log_inv_rate: 2, ..MergeShape::default() };
+            model.planned(&top_up.with_child(at_rate_1.output(200)))
+        };
+        assert!(closing(100) > closing(1) + Nanos::from_millis(20));
+        let room = model.planned(&at_rate_1) + closing(1) + Nanos::from_millis(10);
+        let horizon = window(true, NOW + room);
+        for (close, rate) in [(0, 1), (50, 2)] {
+            let policy = format!("greedy,close={close}").parse::<MergePolicy>().unwrap();
+            let budget = Budget::new(horizon, true, NOW, &model, policy);
+            assert_eq!(budget.rated(shape).log_inv_rate, rate, "close={close}");
+        }
+        assert!("greedy,close=half".parse::<MergePolicy>().is_err());
     }
 
     #[test]

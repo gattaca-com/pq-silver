@@ -5,7 +5,7 @@ use super::{
         cost_model::{CostModel, MergeShape},
         proof_targets::TargetKey,
     },
-    Merge, MergePolicy, Sent, WAKE_SLACK,
+    Merge, MergePolicy, RateSchedule, Sent, WAKE_SLACK,
     live_targets::Window,
 };
 
@@ -83,7 +83,7 @@ impl<'a> Budget<'a> {
     /// block proof goes into a block.
     pub(super) fn rated(&self, shape: MergeShape) -> MergeShape {
         let schedule = self.policy.rate;
-        let last = MergeShape { log_inv_rate: schedule.last.get(), ..shape };
+        let last = MergeShape { log_inv_rate: RateSchedule::LAST.get(), ..shape };
         if matches!(self.window.key, TargetKey::BlockProof(_)) {
             return last;
         }

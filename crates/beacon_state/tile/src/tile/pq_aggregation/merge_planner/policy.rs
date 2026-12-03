@@ -86,47 +86,52 @@ impl FromStr for Rate {
 }
 
 /// The rate of a merge a later merge consumes, from a trace of
-/// `2^consumed_from_mu` words, and of every other merge: the last before a
-/// read, a smaller one, and a block proof's.
+/// `2^consumed_from_mu` words. Every other merge proves at `LAST`: the last
+/// before a read, a smaller one, and a block proof's. So what readers and
+/// blocks take is always the small rate-2 proof.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RateSchedule {
     pub consumed: Rate,
     pub consumed_from_mu: u8,
-    pub last: Rate,
 }
 
 impl RateSchedule {
+    pub const LAST: Rate = Rate::TWO;
+
     pub(super) fn consumed_at(self, mu: u8) -> Rate {
-        if mu >= self.consumed_from_mu { self.consumed } else { self.last }
+        if mu >= self.consumed_from_mu { self.consumed } else { Self::LAST }
     }
 }
 
 /// On one core rate 1 saves more on a merge of `2^24` words or more than it
-/// costs the merge that consumes it; a reader takes the smaller rate-2 proof.
+/// costs the merge that consumes it.
 impl Default for RateSchedule {
     fn default() -> Self {
-        Self { consumed: Rate::ONE, consumed_from_mu: 24, last: Rate::TWO }
+        Self { consumed: Rate::ONE, consumed_from_mu: 24 }
     }
 }
 
-/// `C@MU/L`, `C/L` or `R`.
+/// `C@MU` or `C`, optionally followed by `/2`, the last rate.
 impl FromStr for RateSchedule {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let (consumed, last) = text.split_once('/').unwrap_or((text, text));
+        let (consumed, last) = text.split_once('/').unwrap_or((text, "2"));
+        if last.parse::<Rate>()? != Self::LAST {
+            return Err(format!("rate: the last merge before a read proves at rate 2, got {text}"));
+        }
         let (consumed, consumed_from_mu) = match consumed.split_once('@') {
             Some((rate, mu)) => (rate, mu.parse().map_err(|_| format!("rate: mu {mu}"))?),
             None => (consumed, 0),
         };
-        Ok(Self { consumed: consumed.parse()?, consumed_from_mu, last: last.parse()? })
+        Ok(Self { consumed: consumed.parse()?, consumed_from_mu })
     }
 }
 
 impl fmt::Display for RateSchedule {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { consumed, consumed_from_mu, last } = self;
-        write!(out, "{}@{consumed_from_mu}/{}", consumed.get(), last.get())
+        let Self { consumed, consumed_from_mu } = self;
+        write!(out, "{}@{consumed_from_mu}/{}", consumed.get(), Self::LAST.get())
     }
 }
 
@@ -166,8 +171,7 @@ impl From<MergeStart> for MergePolicy {
 
 /// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `latest:N`, `at:MS`.
 /// Keys: `start` (`vote`, `latest:N`, `at:MS`), `growth` (`P`, `none`,
-/// `PxN/Q`), `fit` (`P`), `rate` (`C@MU/L`, `C/L`, `R`). Percentages are
-/// integers.
+/// `PxN/Q`), `fit` (`P`), `rate` (`C@MU`, `C`). Percentages are integers.
 impl FromStr for MergePolicy {
     type Err = String;
 

@@ -1644,14 +1644,14 @@ mod budget {
     #[test]
     fn a_rate_schedule_parses_and_prints_its_text() {
         let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.rate);
-        let schedule = |consumed, consumed_from_mu, last| RateSchedule {
+        let schedule = |consumed, consumed_from_mu| RateSchedule {
             consumed: Rate::from_str(consumed).unwrap(),
             consumed_from_mu,
-            last: Rate::from_str(last).unwrap(),
         };
-        assert_eq!(parse("greedy,rate=1@24/2"), Ok(schedule("1", 24, "2")));
-        assert_eq!(parse("greedy,rate=1/2"), Ok(schedule("1", 0, "2")));
-        assert_eq!(parse("greedy,rate=3"), Ok(schedule("3", 0, "3")));
+        assert_eq!(parse("greedy,rate=1@24/2"), Ok(schedule("1", 24)));
+        assert_eq!(parse("greedy,rate=1@24"), Ok(schedule("1", 24)));
+        assert_eq!(parse("greedy,rate=1/2"), Ok(schedule("1", 0)));
+        assert_eq!(parse("greedy,rate=3"), Ok(schedule("3", 0)));
         assert_eq!(parse("greedy"), Ok(RateSchedule::default()));
         assert_eq!(RateSchedule::default().to_string(), "1@24/2");
         for wrong in ["rate=0", "rate=5/2", "rate=1@x/2", "rate=1@24/"] {
@@ -1679,6 +1679,27 @@ mod budget {
         let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
         let horizon = NOW + CostModel::default().planned(&at_rate_1) + Nanos::from_millis(10);
         assert_eq!(rated(window(true, horizon), shape), 2, "no merge fits after it");
+    }
+
+    #[test]
+    fn no_rate_schedule_proves_the_last_merge_below_rate_2() {
+        for wrong in ["rate=1/1", "rate=1@24/1", "rate=2/3"] {
+            assert!(format!("greedy,{wrong}").parse::<MergePolicy>().is_err(), "{wrong}");
+        }
+        let model = CostModel::default();
+        let shape = signature_batch(200);
+        let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
+        let horizon = NOW + model.planned(&at_rate_1) + Nanos::from_millis(10);
+        let far = NOW + Nanos::from_secs(100);
+        for consumed in 1..=4 {
+            let rate = format!("{consumed}").parse().unwrap();
+            let policy = MergePolicy { rate, ..MergePolicy::default() };
+            let rated = |window| Budget::new(window, true, NOW, &model, policy).rated(shape);
+            assert_eq!(rated(window(true, far)).log_inv_rate, consumed, "a consumed merge");
+            assert_eq!(rated(window(true, horizon)).log_inv_rate, 2, "the last, rate {consumed}");
+            let block = Window { key: TargetKey::BlockProof(BLOCK), ..window(true, far) };
+            assert_eq!(rated(block).log_inv_rate, 2, "a block proof, rate {consumed}");
+        }
     }
 
     #[test]

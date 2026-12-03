@@ -1,10 +1,13 @@
-use std::{num::NonZeroUsize, path::PathBuf, thread};
+use std::{num::NonZeroUsize, ops::Range, path::PathBuf, thread};
 
 use clap::{ArgGroup, Parser};
 use silver_common::Error;
 use silver_config::{BootSource, Network};
 
-use crate::config::{Config, ProposalConfig, SignerConfig};
+use crate::{
+    config::{Config, ProposalConfig, SignerConfig},
+    keys::HARDENED_OFFSET,
+};
 
 /// Silver validator client.
 #[derive(Debug, Parser)]
@@ -20,14 +23,22 @@ pub struct Args {
     /// 0x-prefixed hex of 32 bytes. Files must be readable by their owner only.
     #[arg(long, group = "keys")]
     keys_dir: Option<PathBuf>,
-    /// EIP-2335 BLS keystores, `*.json` or `<0xpubkey>/voting-keystore.json`.
-    /// Each validator's XMSS and VRF seeds derive from its BLS secret key, as
-    /// the devnet genesis derives them.
+    /// ERC-8519 leanXMSS keystores, `*.json` or
+    /// `<0xpubkey>/voting-keystore.json`, each holding an ERC-8517 account
+    /// seed.
     #[arg(long, group = "keys", requires = "secrets_dir")]
     keystores_dir: Option<PathBuf>,
-    /// The keystores' passwords, one file per `0x`-prefixed BLS pubkey.
+    /// The keystores' passwords, one file per `0x`-prefixed leanXMSS pubkey.
     #[arg(long, requires = "keystores_dir")]
     secrets_dir: Option<PathBuf>,
+    /// A BIP-39 mnemonic, with no passphrase, whose ERC-8517 validator
+    /// accounts on the network's `DEPOSIT_CHAIN_ID` are the keys. Readable by
+    /// its owner only.
+    #[arg(long, group = "keys", requires = "accounts")]
+    mnemonic_file: Option<PathBuf>,
+    /// The mnemonic's accounts to sign for, `START..END`, END excluded.
+    #[arg(long, requires = "mnemonic_file", value_parser = parse_accounts)]
+    accounts: Option<Range<u32>>,
     /// Holds each key's leaf record and expanded-key cache.
     #[arg(long)]
     data_dir: PathBuf,
@@ -71,14 +82,17 @@ impl Args {
             graffiti: self.graffiti.unwrap_or_default(),
             gas_limit: self.gas_limit,
         });
+        let spec = self.network.spec()?;
         Ok(Config {
-            spec: self.network.spec()?,
             genesis_validators_root: self.network.genesis_validators_root()?,
             beacon_node: self.beacon_node,
             signer: SignerConfig {
                 keys_dir: self.keys_dir,
                 keystores_dir: self.keystores_dir,
                 secrets_dir: self.secrets_dir,
+                mnemonic_file: self.mnemonic_file,
+                accounts: self.accounts.unwrap_or_default(),
+                deposit_chain_id: spec.deposit_chain_id,
                 data_dir: self.data_dir,
                 init_leaf_records: self.init_leaf_records,
                 genesis_state: match self.network.boot_source()? {
@@ -90,6 +104,7 @@ impl Args {
             },
             signer_tiles: self.signer_tiles.map_or_else(default_signer_tiles, NonZeroUsize::get),
             proposals,
+            spec,
         })
     }
 }
@@ -105,6 +120,16 @@ fn parse_fee_recipient(text: &str) -> Result<[u8; 20], String> {
     let hex = text.strip_prefix("0x").ok_or("not 0x-prefixed")?;
     hex::decode_to_slice(hex, &mut address).map_err(|_| "not a 20-byte hex address")?;
     Ok(address)
+}
+
+fn parse_accounts(text: &str) -> Result<Range<u32>, String> {
+    let (start, end) = text.split_once("..").ok_or("not START..END")?;
+    let bound = |text: &str| text.parse::<u32>().map_err(|_| format!("{text} is not an account"));
+    let accounts = bound(start)?..bound(end)?;
+    if accounts.is_empty() || accounts.end > HARDENED_OFFSET {
+        return Err(format!("{text} is empty or reaches past account 2^31 - 1"));
+    }
+    Ok(accounts)
 }
 
 fn parse_graffiti(text: &str) -> Result<[u8; 32], String> {
@@ -178,5 +203,20 @@ mod tests {
             .unwrap();
         assert_eq!(config.signer.keys_dir, None);
         assert_eq!(config.signer.secrets_dir.as_deref(), Some(std::path::Path::new("/s")));
+    }
+
+    #[test]
+    fn mnemonic_needs_its_accounts_on_the_networks_chain() {
+        let mnemonic = [REQUIRED[0], REQUIRED[1], REQUIRED[3], "--mnemonic-file=/m"];
+        assert!(Args::try_parse_from(mnemonic).is_err(), "no accounts");
+        let parse = |accounts: &str| {
+            Args::try_parse_from([&mnemonic[..], &[&format!("--accounts={accounts}")]].concat())
+        };
+        let signer = parse("4..8").unwrap().config().unwrap().signer;
+        assert_eq!((signer.accounts, signer.deposit_chain_id), (4..8, 1));
+        for refused in ["8..4", "4..4", "4", "0..2147483649", "a..b"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        assert!(parse("0..2147483648").is_ok());
     }
 }

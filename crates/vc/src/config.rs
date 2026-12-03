@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::{ops::Range, path::PathBuf};
 
 use silver_chain_spec::SpecConfig;
 
@@ -18,6 +18,11 @@ pub struct SignerConfig {
     pub keys_dir: Option<PathBuf>,
     pub keystores_dir: Option<PathBuf>,
     pub secrets_dir: Option<PathBuf>,
+    pub mnemonic_file: Option<PathBuf>,
+    /// The mnemonic's validator accounts this client signs for.
+    pub accounts: Range<u32>,
+    /// The ERC-8517 network of the keys.
+    pub deposit_chain_id: u64,
     pub data_dir: PathBuf,
     pub init_leaf_records: bool,
     /// A devnet's `genesis.ssz`, whose registry authenticates remote keys.

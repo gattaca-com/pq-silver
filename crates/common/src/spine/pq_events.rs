@@ -74,6 +74,16 @@ pub enum PqEvent {
         target: PqTarget,
         claims: u32,
     },
+    DataServed {
+        slot: u64,
+        data: u32,
+    },
+}
+
+impl PqEvent {
+    pub fn data_id(root: &[u8; 32]) -> u32 {
+        u32::from_le_bytes(*root.first_chunk().expect("a root has 32 bytes"))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, TypeHash)]

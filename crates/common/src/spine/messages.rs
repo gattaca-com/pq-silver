@@ -93,6 +93,10 @@ pub enum BeaconApiRequest {
         /// State need not hash it again.
         hashed_body: Option<HashedBody>,
     },
+    AttestationDataServed {
+        slot: u64,
+        data_root: [u8; 32],
+    },
     AggregateAttestation {
         request_id: u64,
         slot: u64,

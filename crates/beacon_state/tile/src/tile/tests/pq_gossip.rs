@@ -414,6 +414,8 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
 
     tile.fork_choice
         .on_block(BlockImport { slot: wall_slot, ..anchor_child(late, tile.last_applied) });
+    let data_root = hash_attestation_data(SingleAttestationPqView::data(&bytes).as_bytes());
+    tile.pq_aggregator.data_served(wall_slot, data_root, &tile.ticker, &mut adapter.producers);
     tile.promote_unknown_root_votes(&mut adapter.producers);
     tile.pq_aggregator.send_next(&tile.ticker, &mut tile.events_producer, &mut adapter.producers);
     let validator_count = tile.head_validator_count();

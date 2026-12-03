@@ -150,6 +150,10 @@ impl<'a> Response<'a> {
         self.outcome = Outcome::Download(registry);
     }
 
+    pub(crate) fn notify(&mut self, request: BeaconApiRequest) {
+        self.outcome = Outcome::Response(Some(request));
+    }
+
     pub(crate) fn defer(&mut self, outcome: Outcome) {
         debug_assert!(self.out.is_empty(), "a deferred answer follows no other response");
         self.outcome = outcome;
@@ -162,7 +166,7 @@ impl<'a> Response<'a> {
         request: impl FnOnce(TCacheRead) -> BeaconApiRequest,
     ) {
         match self.submissions.write_with(len, encode) {
-            Some(read) => self.outcome = Outcome::Response(Some(request(read))),
+            Some(read) => self.notify(request(read)),
             None => {
                 self.out.clear();
                 self.error(500, "api submissions cache full");

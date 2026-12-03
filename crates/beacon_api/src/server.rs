@@ -3573,6 +3573,7 @@ mod tests {
             BeaconApiRequest::BeaconCommitteeSubscriptions { .. } |
             BeaconApiRequest::SyncCommitteeSubscriptions { .. } |
             BeaconApiRequest::ProposerPreparations { .. } |
+            BeaconApiRequest::AttestationDataServed { .. } |
             BeaconApiRequest::PayloadAttributesWanted(_) => unreachable!("never answered"),
         }
     }

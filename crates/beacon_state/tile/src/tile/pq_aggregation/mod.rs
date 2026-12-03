@@ -7,6 +7,7 @@
 //! [`PqAggregator`] keeps one leanVM request in flight.
 
 mod aggregator;
+mod attestation_root;
 mod bits;
 mod claims;
 mod cost_model;

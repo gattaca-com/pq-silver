@@ -1187,6 +1187,9 @@ impl BeaconStateTile {
             BeaconApiRequest::LocalGossip { ssz, hashed_body: Some(body), .. } => {
                 self.hold_submitted_body(ssz, body)
             }
+            BeaconApiRequest::AttestationDataServed { slot, data_root } => {
+                self.pq_aggregator.data_served(slot, data_root, &self.ticker, producers)
+            }
             BeaconApiRequest::AggregateAttestation {
                 request_id,
                 slot,

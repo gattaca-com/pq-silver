@@ -1545,6 +1545,26 @@ fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
     assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
 }
 
+/// `split:0` reserves a one-input merge, as `latest:1` did.
+#[test]
+fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {
+    let held = |start| {
+        let mut lane = cold_lane(start);
+        assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+        let sent = lane.send_when_due();
+        (lane, sent)
+    };
+    let (lane, sent) = held(MergeStart::Split { top_up: Percent(0) });
+    let (latest, latest_sent) = held(MergeStart::Latest { top_ups: 1 });
+    assert_eq!((lane.now(), sent.shape), (latest.now(), latest_sent.shape), "as latest:1");
+    assert_eq!(sent.shape.signatures, 50);
+    let model = lane.stats.cost();
+    let top_up = TargetKey::AggregateProof(key(0)).one_input_merge(Some(sent.shape.output(50)));
+    let ends = lane.now() + model.planned(&sent.shape) + model.planned(&top_up);
+    assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
+    assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
+}
+
 #[test]
 fn a_larger_split_top_up_starts_the_first_merge_earlier() {
     let held_until = |percent| {

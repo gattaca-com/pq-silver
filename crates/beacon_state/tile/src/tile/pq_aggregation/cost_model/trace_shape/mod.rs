@@ -37,12 +37,6 @@ const CHILD_PER_MU_AT_RATE_2: [f64; COLUMNS] =
     [3_352.0, 283.0, 899.0, 681.0, 355.0, 1_023.0, 130.0, 4_603.0];
 const CHILD_PER_CLAIM: [f64; COLUMNS] = [25.5, 1.1, 8.5, 11.0, 0.3, 4.5, 0.1, 42.1];
 const CHILD_BASE_MU: u8 = 20;
-/// The row model misses an input proof's rows, so padding counts each input
-/// proof as this many signatures more, per column. Top-ups on rate-1 proofs
-/// of `2^25` words crossed a step 3 to 16 votes before the model put it, and
-/// ran 21 to 30% over plan. The Keccak table is modelled to a few rows.
-const CHILD_ROW_ERROR_IN_SIGNATURES: [f64; COLUMNS] =
-    [0.0, 2.0, 16.0, 16.0, 16.0, 16.0, 16.0, 16.0];
 
 /// A proof's size is `PROOF_KIB_AT_MU_20[rate - 1] + 7 KiB` per `mu` above 20.
 const PROOF_KIB_AT_MU_20: [f64; 4] = [233.0, 163.0, 136.0, 122.0];
@@ -108,18 +102,15 @@ impl TableRows {
         let rows: [f64; COLUMNS] = array::from_fn(|column| {
             MERGE[column] + SIGNATURE[column] * signatures as f64 + self.0[column]
         });
-        let padded = |column: usize, min_log: i32| {
-            let error = CHILD_ROW_ERROR_IN_SIGNATURES[column] * SIGNATURE[column] * proofs as f64;
-            2f64.powi(log2_ceil(rows[column] + error).max(min_log))
-        };
-        let keccak_padded = padded(KECCAK, MIN_KECCAK_LOG);
+        let padded = |rows: f64, min_log: i32| 2f64.powi(log2_ceil(rows).max(min_log));
+        let keccak_padded = padded(rows[KECCAK], MIN_KECCAK_LOG);
         let tables: f64 = (TABLE_WIDTHS.iter())
             .map(|&(column, width)| {
                 let min_log = if column == KECCAK { MIN_KECCAK_LOG } else { 0 };
-                width * padded(column, min_log)
+                width * padded(rows[column], min_log)
             })
             .sum();
-        let words = MEMORY_WIDTH * padded(MEMORY, 0) + BYTECODE_WORDS + tables;
+        let words = MEMORY_WIDTH * padded(rows[MEMORY], 0) + BYTECODE_WORDS + tables;
         TraceShape {
             keccak_padded,
             other_words: words - TABLE_WIDTHS[0].1 * keccak_padded,

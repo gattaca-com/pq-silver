@@ -97,12 +97,41 @@ struct Sample {
     /// Each term's seconds at the defaults.
     terms: [f64; TERMS],
     seconds: f64,
+    with_input: bool,
+}
+
+/// The geometric mean of round trip over what the defaults predict, for
+/// merges without an input proof and for merges with one. A box can run one
+/// class on the defaults and the other 1.4× over them, and no non-negative
+/// `scales` fit both. A median flips between merge shapes that cost the
+/// defaults' ratios apart.
+#[derive(Clone, Copy)]
+struct ClassScale([f64; 2]);
+
+impl ClassScale {
+    /// A class without a sample takes the other's scale.
+    fn of(window: &VecDeque<Sample>) -> Self {
+        let mean = |with_input: bool| {
+            let log_ratios = (window.iter())
+                .filter(|sample| sample.with_input == with_input)
+                .map(|sample| (sample.seconds / sample.terms.iter().sum::<f64>()).ln());
+            let (sum, count) =
+                log_ratios.fold((0.0, 0), |(sum, count), log| (sum + log, count + 1));
+            (count > 0).then(|| (sum / f64::from(count)).exp())
+        };
+        let (fresh, with_input) = (mean(false), mean(true));
+        Self([fresh.or(with_input).unwrap_or(1.0), with_input.or(fresh).unwrap_or(1.0)])
+    }
+
+    fn at(self, with_input: bool) -> f64 {
+        self.0[usize::from(with_input)]
+    }
 }
 
 /// Fits up to `WINDOW` proof-producing requests with measurable round trips.
 ///
-/// The fit scales each term of the defaults. It minimises relative errors,
-/// pulled weakly towards the defaults scaled to the box. So a term the
+/// The fit scales each term of the defaults, after the class's scale. It
+/// minimises relative errors, pulled weakly towards one. So a term the
 /// window never exercises stays at its scaled default. Fitting scales rather
 /// than seconds keeps the equations well conditioned: the terms' units differ
 /// by eight orders of magnitude.
@@ -110,15 +139,13 @@ pub(super) struct CostModel {
     /// Every term is positive, so the prior and the scale are defined.
     defaults: [f64; TERMS],
     window: VecDeque<Sample>,
-    /// Of each default, at least zero.
+    /// Of each default scaled to its class, at least zero.
     scales: [f64; TERMS],
-    /// The geometric mean of round trip over what the defaults predict. A
-    /// median flips between merge shapes that cost the defaults' ratios apart.
-    scale: f64,
+    scale: ClassScale,
     /// The largest round trip over the current fit's prediction in the
-    /// window, or the newest over its prediction at send time, at least 1.
-    /// Older send-time ratios judge models already refitted: one cold-start
-    /// misprediction would inflate every plan for a whole window.
+    /// window, at least 1. A send-time ratio judges a model already refitted:
+    /// the refit took the error into the scales, and the ratio would add it
+    /// again.
     margin: f64,
     /// A floor under `margin`, from a request seen past its plan. It holds
     /// until the next sample, so it outlives a slow request that ends
@@ -136,7 +163,8 @@ impl CostModel {
     fn new(defaults: [f64; TERMS]) -> Self {
         debug_assert!(defaults.iter().all(|&seconds| seconds > 0.0));
         let window = VecDeque::with_capacity(WINDOW);
-        Self { defaults, window, scales: [1.0; TERMS], scale: 1.0, margin: 1.0, overdue: 1.0 }
+        let scale = ClassScale([1.0; 2]);
+        Self { defaults, window, scales: [1.0; TERMS], scale, margin: 1.0, overdue: 1.0 }
     }
 
     pub(super) fn predict(&self, shape: &MergeShape) -> Nanos {
@@ -161,7 +189,7 @@ impl CostModel {
     }
 
     fn seconds(&self, shape: &MergeShape) -> f64 {
-        dot(&self.scales, &self.terms(shape))
+        self.scale.at(shape.proofs > 0) * dot(&self.scales, &self.terms(shape))
     }
 
     fn terms(&self, shape: &MergeShape) -> [f64; TERMS] {
@@ -193,7 +221,7 @@ impl CostModel {
 
     /// A zero round trip is below the clock's resolution and has no relative
     /// error, so it is not recorded.
-    pub(super) fn record(&mut self, shape: &MergeShape, predicted: Nanos, round_trip: Nanos) {
+    pub(super) fn record(&mut self, shape: &MergeShape, round_trip: Nanos) {
         let seconds = round_trip.as_secs();
         if seconds <= 0.0 {
             return;
@@ -202,32 +230,29 @@ impl CostModel {
             self.window.pop_front();
         }
         let terms = self.terms(shape);
-        self.window.push_back(Sample { terms, seconds });
+        self.window.push_back(Sample { terms, seconds, with_input: shape.proofs > 0 });
         self.overdue = 1.0;
-        self.refit(seconds / predicted.as_secs());
+        self.refit();
     }
 
-    fn refit(&mut self, newest_ratio: f64) {
-        let log_ratios = (self.window.iter())
-            .map(|sample| (sample.seconds / sample.terms.iter().sum::<f64>()).ln());
-        self.scale = (log_ratios.sum::<f64>() / self.window.len() as f64).exp();
-        let prior = [self.scale; TERMS];
-        let fitted = self.fit(&prior);
+    fn refit(&mut self) {
+        self.scale = ClassScale::of(&self.window);
+        let fitted = self.fit();
         if fitted.iter().all(|seconds| seconds.is_finite()) {
             self.scales = fitted;
         }
-        let residuals =
-            (self.window.iter()).map(|sample| sample.seconds / dot(&self.scales, &sample.terms));
-        self.margin =
-            (residuals.chain([newest_ratio])).filter(|ratio| ratio.is_finite()).fold(1.0, f64::max);
+        let residuals = (self.window.iter()).map(|sample| {
+            sample.seconds / (self.scale.at(sample.with_input) * dot(&self.scales, &sample.terms))
+        });
+        self.margin = residuals.filter(|ratio| ratio.is_finite()).fold(1.0, f64::max);
     }
 
     /// Solves with every coefficient free, then fixes the most negative one
     /// at zero and solves again, until none is negative.
-    fn fit(&self, prior: &[f64; TERMS]) -> [f64; TERMS] {
+    fn fit(&self) -> [f64; TERMS] {
         let mut clamped = [false; TERMS];
         loop {
-            let solution = NormalEquations::new(&self.window, prior, &clamped).solve();
+            let solution = NormalEquations::new(&self.window, self.scale, &clamped).solve();
             let most_negative = (0..TERMS)
                 .filter(|&term| solution[term] < 0.0)
                 .min_by(|&left, &right| solution[left].total_cmp(&solution[right]));
@@ -240,20 +265,20 @@ impl CostModel {
 }
 
 /// `matrix · a = rhs` for the coefficients `a` minimising
-/// `Σ ((a · x − t) / t)² + PRIOR_WEIGHT · Σ_k ((a_k − p_k) / p_k)²` over the
-/// samples `(x, t)` and the prior `p`, with the clamped coefficients fixed at
-/// zero.
+/// `Σ ((s · a · x − t) / t)² + PRIOR_WEIGHT · Σ_k (a_k − 1)²` over the samples
+/// `(x, t)` of class scale `s`, with the clamped coefficients fixed at zero.
 struct NormalEquations {
     matrix: [[f64; TERMS]; TERMS],
     rhs: [f64; TERMS],
 }
 
 impl NormalEquations {
-    fn new(window: &VecDeque<Sample>, prior: &[f64; TERMS], clamped: &[bool; TERMS]) -> Self {
+    fn new(window: &VecDeque<Sample>, scale: ClassScale, clamped: &[bool; TERMS]) -> Self {
         let mut matrix = [[0.0; TERMS]; TERMS];
         let mut rhs = [0.0; TERMS];
         for sample in window {
-            let weighted = sample.terms.map(|term| term / sample.seconds);
+            let scaled = scale.at(sample.with_input) / sample.seconds;
+            let weighted = sample.terms.map(|term| scaled * term);
             for ((row, value), &left) in matrix.iter_mut().zip(&mut rhs).zip(&weighted) {
                 for (cell, &right) in row.iter_mut().zip(&weighted) {
                     *cell += left * right;
@@ -262,8 +287,8 @@ impl NormalEquations {
             }
         }
         for term in 0..TERMS {
-            matrix[term][term] += PRIOR_WEIGHT / (prior[term] * prior[term]);
-            rhs[term] += PRIOR_WEIGHT / prior[term];
+            matrix[term][term] += PRIOR_WEIGHT;
+            rhs[term] += PRIOR_WEIGHT;
             if clamped[term] {
                 matrix[term] = [0.0; TERMS];
                 matrix.iter_mut().for_each(|row| row[term] = 0.0);

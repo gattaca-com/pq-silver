@@ -69,7 +69,7 @@ impl Stats {
         let predicted_secs = predicted.as_secs();
         let ratio = if predicted_secs > 0.0 { round_trip.as_secs() / predicted_secs } else { 0.0 };
         if proved {
-            self.cost.record(shape, predicted, round_trip);
+            self.cost.record(shape, round_trip);
         }
         ratio
     }

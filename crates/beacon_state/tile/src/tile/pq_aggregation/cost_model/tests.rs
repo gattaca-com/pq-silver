@@ -47,9 +47,8 @@ fn feed_shapes(
 ) {
     for _ in 0..count {
         let shape = shape(noise);
-        let predicted = model.predict(&shape);
         let round_trip = noise.round_trip(truth, &shape);
-        model.record(&shape, predicted, round_trip);
+        model.record(&shape, round_trip);
     }
 }
 
@@ -133,13 +132,14 @@ fn predictions_follow_a_change_of_speed_within_one_window() {
 }
 
 #[test]
-fn one_slow_request_raises_the_margin_until_it_leaves_the_window() {
+fn one_slow_request_stays_covered_until_it_leaves_the_window() {
     let (mut model, mut noise) = (CostModel::default(), Noise(13));
     feed(&mut model, &TRUTH, WINDOW, &mut noise);
     let shape = noise.shape();
     let predicted = model.predict(&shape);
-    model.record(&shape, predicted, predicted * 3u64);
-    assert!(model.margin() > 3.0 - 1e-9, "{}", model.margin());
+    model.record(&shape, predicted * 3u64);
+    let covered = model.planned(&shape).as_secs() / predicted.as_secs();
+    assert!(covered > 3.0 - 1e-6, "{covered}");
 
     feed(&mut model, &TRUTH, WINDOW, &mut noise);
     assert!(model.margin() < 1.5, "{}", model.margin());
@@ -173,10 +173,9 @@ fn collinear_samples_keep_the_total_right() {
 fn degenerate_samples_never_give_a_non_finite_prediction() {
     let mut model = CostModel::default();
     let empty = MergeShape::default();
-    model.record(&empty, model.predict(&empty), Nanos::ZERO);
+    model.record(&empty, Nanos::ZERO);
 
-    model.record(&empty, Nanos::ZERO, Nanos::from_millis(300));
-    model.record(&empty, model.predict(&empty), Nanos::from_millis(300));
+    model.record(&empty, Nanos::from_millis(300));
     assert!(seconds(&model).into_iter().all(f64::is_finite));
     assert!(model.predict(&empty) > Nanos::ZERO);
     assert!(model.margin().is_finite());
@@ -185,7 +184,7 @@ fn degenerate_samples_never_give_a_non_finite_prediction() {
     tiny[TERMS - 1] = 1e-300;
     let mut model = CostModel::new(tiny);
     let shape = votes(10).with_child(child(100));
-    model.record(&shape, model.predict(&shape), Nanos::from_millis(500));
+    model.record(&shape, Nanos::from_millis(500));
     let after = model.predict(&shape).as_secs();
     assert!(after.is_finite() && after > 0.0, "{after}");
 }
@@ -225,11 +224,12 @@ fn a_request_within_its_plan_leaves_the_margin() {
 }
 
 #[test]
-fn the_answer_of_an_overdue_request_keeps_its_margin_as_a_sample() {
+fn the_answer_of_an_overdue_request_keeps_its_plan_covered() {
     let (mut model, shape, predicted) = in_flight();
     assert!(model.overdue(predicted, predicted * 3u64));
-    model.record(&shape, predicted, predicted * 4u64);
-    assert!(model.margin() >= 4.0 - 1e-9, "{}", model.margin());
+    model.record(&shape, predicted * 4u64);
+    let covered = model.planned(&shape).as_secs() / predicted.as_secs();
+    assert!(covered > 4.0 - 1e-6, "{covered}");
 }
 
 #[test]
@@ -239,15 +239,15 @@ fn a_slow_request_without_a_proof_holds_the_margin_until_the_next_sample() {
     let shape = probes()[0];
     let next = model.predict(&shape);
     assert!((model.margin() - 3.0).abs() < 1e-9, "the request gave no sample");
-    model.record(&shape, next, next);
+    model.record(&shape, next);
     assert!(model.margin() < 1.5, "{}", model.margin());
 }
 
 /// A box whose padded words cost 40× the defaults: the defaults underrate
-/// the first request 10×. Once the fit scales to the box, that ratio says
-/// nothing about later plans.
+/// the first request 10×. The refit scales to the box, so that ratio adds
+/// nothing to a plan.
 #[test]
-fn a_misjudged_cold_start_inflates_only_the_next_plan() {
+fn a_misjudged_cold_start_inflates_no_plan() {
     let truth = {
         let mut truth = DEFAULT_SECONDS;
         truth[2] *= 40.0;
@@ -255,11 +255,10 @@ fn a_misjudged_cold_start_inflates_only_the_next_plan() {
     };
     let mut model = CostModel::default();
     let mut answer = |shape: MergeShape| {
-        let predicted = model.predict(&shape);
-        model.record(&shape, predicted, Nanos::from_secs_f64(dot(&truth, &shape.features())));
+        model.record(&shape, Nanos::from_secs_f64(dot(&truth, &shape.features())));
         model.margin()
     };
-    assert!(answer(votes(1)) > 5.0);
+    assert!(answer(votes(1)) < 1.5);
     let margin = answer(votes(42).with_child(child(1)));
     assert!(margin < 1.5, "{margin}");
 
@@ -335,8 +334,7 @@ fn alternating_fresh_and_added_merges_keep_the_added_cost() {
     let fresh = votes(1);
     let added = |signatures| votes(signatures).with_child(child(1));
     let answer = |model: &mut CostModel, shape: MergeShape, round_trip_ms| {
-        let predicted = model.predict(&shape);
-        model.record(&shape, predicted, Nanos::from_millis(round_trip_ms));
+        model.record(&shape, Nanos::from_millis(round_trip_ms));
     };
     let mut model = CostModel::default();
     for (signatures, added_ms, fresh_ms) in [(43, 1_201, 134), (52, 1_072, 127), (49, 1_153, 147)] {
@@ -346,5 +344,31 @@ fn alternating_fresh_and_added_merges_keep_the_added_cost() {
         let next = model.predict(&added(50));
         assert!(next > Nanos::from_millis(600), "{next:?} after a fresh merge");
         assert!(model.margin() < 2.0, "{}", model.margin());
+    }
+}
+
+/// Replay `head-p2`, one leanVM core: merges with an input proof ran 1.3× to
+/// 1.4× the defaults, merges without one ran on them.
+#[test]
+fn a_slow_class_of_merges_leaves_the_other_class_its_cost() {
+    let fresh = |signatures, log_inv_rate| MergeShape { log_inv_rate, ..votes(signatures) };
+    let on = |mu, log_inv_rate, claims, signatures| {
+        votes(signatures).with_child(ChildProof { mu, log_inv_rate, claims })
+    };
+    let slots = [
+        [(fresh(220, 1), 1_449), (on(24, 1, 220, 159), 2_142)],
+        [(fresh(158, 2), 1_002), (on(23, 2, 158, 324), 3_011)],
+        [(fresh(156, 2), 961), (on(23, 2, 156, 310), 2_752)],
+        [(fresh(175, 2), 1_042), (on(23, 2, 175, 266), 2_863)],
+        [(fresh(173, 2), 1_033), (on(23, 2, 173, 261), 2_832)],
+    ];
+    let mut model = CostModel::default();
+    for (slot, merges) in slots.into_iter().enumerate() {
+        for (shape, round_trip_ms) in merges {
+            let predicted = model.predict(&shape);
+            let ratio = round_trip_ms as f64 / 1e3 / predicted.as_secs();
+            assert!(slot == 0 || (0.9..1.1).contains(&ratio), "slot {slot}: {ratio} of {shape:?}");
+            model.record(&shape, Nanos::from_millis(round_trip_ms));
+        }
     }
 }

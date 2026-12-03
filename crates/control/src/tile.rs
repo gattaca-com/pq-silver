@@ -771,6 +771,7 @@ impl Tile<SilverSpine> for Controller {
                     self.subnet_duties.add_sync(until_epochs, wall_slot);
                 }
             }
+            BeaconApiRequest::AttestationDataServed { .. } |
             BeaconApiRequest::AggregateAttestation { .. } |
             BeaconApiRequest::SyncCommitteeContribution { .. } |
             BeaconApiRequest::Block { .. } |

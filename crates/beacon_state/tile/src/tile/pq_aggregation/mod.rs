@@ -24,6 +24,8 @@ mod stats;
 #[cfg(test)]
 pub(super) mod test_util;
 
+mod waiting_votes;
+
 pub use aggregator::PqAggregator;
 pub use claims::{Claim, VerifiedVote, claim};
 pub use merge_planner::MergeStart;

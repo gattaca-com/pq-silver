@@ -1,6 +1,7 @@
 use std::{mem, ops::RangeInclusive};
 
 use flux::{Timer, spine::SpineProducers};
+use rustc_hash::{FxHashMap, FxHashSet};
 use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 use silver_common::{
     IngestionTime, LeanVmResp, Nanos, PqEvent, PqMeasurement, PqMergeFailure, PqTarget,
@@ -23,6 +24,7 @@ use super::{
     running_proof::ProvedAggregate,
     slot_aggregates::AggregateRefused,
     stats::Stats,
+    waiting_votes::{Candidate, WaitingVotes},
 };
 use crate::{counters::BeaconStateCounters, tile::Producers};
 
@@ -90,6 +92,8 @@ enum Trigger {
 pub struct PqAggregator {
     /// The newest slot whose block imported.
     block_imported: Slot,
+    served: FxHashSet<(Slot, B256)>,
+    waiting: FxHashMap<LeafKey, WaitingVotes>,
     sources: ProofSources,
     proofs: ProofStore,
     targets: ProofTargets,
@@ -111,6 +115,8 @@ impl Default for PqAggregator {
     fn default() -> Self {
         Self {
             block_imported: 0,
+            served: Default::default(),
+            waiting: Default::default(),
             sources: ProofSources::default(),
             proofs: ProofStore::default(),
             targets: ProofTargets::default(),
@@ -137,7 +143,8 @@ impl PqAggregator {
     /// `last_position` is the last place a local aggregator holds in the
     /// vote's aggregation committee. It determines the aggregate proof
     /// deadline. Votes without a duty can still serve a local block proof.
-    /// The first eligible vote opens its aggregate-proof target.
+    /// A served root and its first eligible vote open the target in either
+    /// arrival order.
     pub fn add_vote(
         &mut self,
         vote: &VerifiedVote,
@@ -168,16 +175,75 @@ impl PqAggregator {
         if due.is_some() && aggregate_proof_due.is_none() {
             silver_log::debug!(slot = key.slot, "vote after its aggregate proof's deadline");
         }
-        if aggregate_proof_due.is_none() && !self.targets.block_wants_votes(key.slot) {
+        let block = self.targets.block_wants_votes(key.slot);
+        let candidate = aggregate_proof_due.map(|(position, due)| Candidate {
+            committee: vote.committee(),
+            committee_len: vote.committee_len,
+            position,
+            due,
+        });
+        let served = candidate.is_some() && self.served.contains(&(key.slot, key.data_root));
+        if block || served {
+            if let Err(refused) = self.sources.add_vote(vote, &mut self.proofs) {
+                silver_log::debug!(slot = key.slot, ?refused, "vote not stored");
+                return;
+            }
+        }
+        if let Some(candidate) = candidate {
+            if served {
+                self.open_duty(key, candidate, ticker, producers);
+            } else {
+                self.waiting
+                    .entry(key)
+                    .or_insert_with(|| WaitingVotes::new(candidate))
+                    .record(vote, block);
+            }
+        }
+        if !block && !served {
             return;
         }
-        if let Err(refused) = self.sources.add_vote(vote, &mut self.proofs) {
-            silver_log::debug!(slot = key.slot, ?refused, "vote not stored");
+        self.notify(Trigger::Event);
+    }
+
+    pub fn data_served(
+        &mut self,
+        slot: Slot,
+        root: B256,
+        ticker: &SlotTicker,
+        producers: &mut Producers,
+    ) {
+        if slot.saturating_add(1) < ticker.current_slot() || !self.served.insert((slot, root)) {
             return;
         }
-        if let Some((last_position, due)) = aggregate_proof_due &&
-            self.targets.open_aggregate_proof(key, vote.committee(), due, last_position)
-        {
+        let keys: Vec<_> = self
+            .waiting
+            .keys()
+            .filter(|key| key.slot == slot && key.data_root == root)
+            .copied()
+            .collect();
+        for key in keys {
+            let waiting = self.waiting.remove(&key).unwrap();
+            let deadline = self
+                .stats
+                .aggregate_proof_deadline(waiting.candidate.due, waiting.candidate.position);
+            if ticker.since_genesis() < deadline &&
+                let Some(candidate) = waiting.promote(root, &mut self.sources, &mut self.proofs)
+            {
+                self.open_duty(key, candidate, ticker, producers);
+                self.notify(Trigger::Event);
+            }
+        }
+    }
+
+    fn open_duty(
+        &mut self,
+        key: LeafKey,
+        candidate: Candidate,
+        ticker: &SlotTicker,
+        producers: &mut Producers,
+    ) {
+        let Candidate { committee, committee_len, position: last_position, due } = candidate;
+        if self.targets.open_aggregate_proof(key, committee, due, last_position) {
             producers.produce(PqEvent::AggregateDuty {
                 slot: key.slot,
                 committee: key.committee_index as u16,
@@ -192,10 +258,9 @@ impl PqAggregator {
                 known: IngestionTime::now(),
                 due,
                 collect_until: self.stats.aggregate_proof_deadline(due, last_position),
-                committee_len: vote.committee_len as u16,
+                committee_len: committee_len as u16,
             });
         }
-        self.notify(Trigger::Event);
     }
 
     /// Only a newly stored aggregate triggers a pass. Returns the stored
@@ -336,6 +401,8 @@ impl PqAggregator {
     /// and aggregates of `POOL_SLOTS` slots before `floor`.
     /// The in-flight request keeps the prover busy if its target is pruned.
     pub fn prune_before(&mut self, floor: Slot) {
+        self.served.retain(|(slot, _)| *slot >= floor);
+        self.waiting.retain(|key, _| key.slot >= floor);
         self.targets.prune_before(floor, &mut self.proofs);
         self.sources.prune_before(floor.saturating_sub(POOL_SLOTS), &mut self.proofs);
         self.notify(Trigger::Event);

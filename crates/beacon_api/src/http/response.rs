@@ -150,6 +150,10 @@ impl<'a> Response<'a> {
         self.outcome = Outcome::Download(registry);
     }
 
+    pub(crate) fn notify(&mut self, request: BeaconApiRequest) {
+        self.outcome = Outcome::Response(Some(request));
+    }
+
     pub(crate) fn defer(&mut self, outcome: Outcome) {
         debug_assert!(self.out.is_empty(), "a deferred answer follows no other response");
         self.outcome = outcome;

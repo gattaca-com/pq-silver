@@ -7819,7 +7819,17 @@ mod pq_aggregator {
             last_position: Option<u64>,
             committee: u64,
         ) {
+            self.serve_data(slot, data_root);
             self.store_vote_as(slot, data_root, tag, last_position, committee, tag.into());
+        }
+
+        fn serve_data(&mut self, slot: Slot, root: B256) {
+            self.tile.pq_aggregator.data_served(
+                slot,
+                root,
+                &self.tile.ticker,
+                &mut self.adapter.producers,
+            );
         }
 
         fn store_vote_as(
@@ -7834,6 +7844,9 @@ mod pq_aggregator {
             let mut single = [0u8; SINGLE_ATT_PQ_SIZE];
             single[..8].copy_from_slice(&committee.to_le_bytes());
             single[16..24].copy_from_slice(&slot.to_le_bytes());
+            if data_root != DATA_ROOT {
+                single[32..64].copy_from_slice(&data_root);
+            }
             let vote = VerifiedVote {
                 single: &single,
                 data_root,
@@ -7844,6 +7857,7 @@ mod pq_aggregator {
                 committee_len: COMMITTEE_LEN,
             };
             let producers = &mut self.adapter.producers;
+
             self.tile.pq_aggregator.add_vote(&vote, last_position, &self.tile.ticker, producers);
         }
 
@@ -7963,6 +7977,45 @@ mod pq_aggregator {
             });
             Some(self.tile.events_producer.read_buffer(served?).unwrap().to_vec())
         }
+    }
+
+    #[test]
+    fn only_served_roots_get_aggregate_proofs() {
+        let mut rig = Rig::new();
+        let minority = [42; 32];
+        rig.ready();
+        rig.serve_data(SLOT, minority);
+        rig.store_vote_as(SLOT, DATA_ROOT, 1, Some(0), 0, 1);
+        rig.store_vote_as(SLOT, DATA_ROOT, 2, Some(0), 0, 2);
+        rig.store_vote_as(SLOT, minority, 3, Some(0), 0, 3);
+        rig.send_next();
+        let first = rig.request();
+        assert_eq!(rig.tags(&first), [3]);
+        rig.respond(first.request_id, &[[3; 64]]);
+        assert!(rig.requests().is_empty());
+
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.send_next();
+        let second = rig.request();
+        assert_eq!(rig.tags(&second), [1]);
+        rig.respond(second.request_id, &[[1; 64]]);
+        let third = rig.request();
+        assert_eq!(rig.tags(&third), [1, 2]);
+    }
+
+    #[test]
+    fn an_unserved_root_supplies_only_votes_a_block_wanted() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.serve_data(SLOT, [42; 32]);
+        rig.store_vote_as(SLOT, DATA_ROOT, 1, Some(0), 0, 1);
+        rig.propose(&[SLOT + 2]);
+        rig.store_vote_as(SLOT, DATA_ROOT, 2, Some(0), 0, 2);
+        rig.send_next();
+        assert!(rig.requests().is_empty());
+        rig.open_vote_gate();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [2]);
     }
 
     #[test]

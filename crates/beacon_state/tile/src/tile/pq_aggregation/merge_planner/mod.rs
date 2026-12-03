@@ -12,7 +12,6 @@ use self::{
 pub(super) use self::{pick::Merge, planner::Planner};
 use super::{
     bits::Bits,
-    cost_model::ChildProof,
     proof_sources::ProofSources,
     proof_store::ProofStore,
     proof_targets::{AggregateTarget, BlockTarget, LeafKey, ProofTargets, TargetKey, pool},
@@ -239,7 +238,7 @@ impl MergePlanner<'_> {
     /// still end by the deadline.
     fn latest_start(&self, key: &TargetKey) -> Nanos {
         let (proof, deadline) = self.target(key);
-        let running = proof.id.map(|id| ChildProof::of(self.proofs.len(id)));
+        let running = proof.id.map(|id| self.proofs.child(id));
         deadline.saturating_sub(self.stats.cost().planned(&key.one_input_merge(running)))
     }
 

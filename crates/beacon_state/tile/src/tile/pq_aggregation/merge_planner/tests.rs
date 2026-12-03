@@ -1735,6 +1735,21 @@ mod budget {
     }
 }
 
+/// The answer's 5 proof bytes would read as a rate-2 proof of `2^20` words.
+#[test]
+fn a_top_up_prices_its_input_proof_by_the_plan_that_made_it() {
+    let mut lane = Lane::new(NORMAL);
+    lane.votes(0..300);
+    let first = lane.send(IDLE).unwrap();
+    let made = first.shape.output(first.shape.signatures);
+    assert_eq!((made.mu, made.log_inv_rate), (24, 1));
+    assert!(lane.answer(first, Answer::Proof).is_ok());
+
+    lane.votes(300..310);
+    let top_up = lane.send(AFTER_ANSWER).unwrap();
+    assert_eq!(top_up.shape.children, MergeShape::default().with_child(made).children);
+}
+
 #[test]
 fn a_request_carries_the_rate_of_its_merge() {
     let mut lane = Lane::new(NORMAL);

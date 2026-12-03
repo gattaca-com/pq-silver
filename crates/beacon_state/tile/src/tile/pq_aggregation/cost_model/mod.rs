@@ -51,9 +51,14 @@ impl Default for MergeShape {
 }
 
 impl MergeShape {
+    /// An input proof known by its size alone.
     pub(super) fn with_proof(self, len: ProofLen) -> Self {
+        self.with_input(len, ChildProof::of(len))
+    }
+
+    pub(super) fn with_input(self, len: ProofLen, child: ChildProof) -> Self {
         let shape = Self { request_bytes: self.request_bytes + len.bytes(), ..self };
-        shape.with_child(ChildProof::of(len))
+        shape.with_child(child)
     }
 
     /// The model does not price request bytes, so they stay.

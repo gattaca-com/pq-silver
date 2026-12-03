@@ -463,6 +463,11 @@ impl Lane {
             &mut ClaimCheck::default(),
             |proofs, visit| sent.picked.visit_members(proofs, &self.sources, visit),
         );
+        if let Ok(claims) = settled &&
+            let Some(id) = self.targets.proof_id(&sent.merge.key)
+        {
+            self.proofs.record_made(id, shape.output(claims));
+        }
         for id in sent.picked.proof_ids() {
             self.proofs.release(id);
         }

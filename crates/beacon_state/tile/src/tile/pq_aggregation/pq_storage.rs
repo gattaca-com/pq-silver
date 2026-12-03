@@ -207,6 +207,11 @@ impl PqStorage {
             &mut self.claim_check,
             |proofs, visit| merge.visit_members(proofs, sources, visit),
         );
+        if let Ok(claims) = finished &&
+            let Some(id) = self.targets.proof_id(key)
+        {
+            self.proofs.record_made(id, merge.shape().output(claims));
+        }
         for id in merge.proof_ids() {
             self.proofs.release(id);
         }

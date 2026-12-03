@@ -54,8 +54,9 @@ pub(in super::super) struct ChildProof {
 
 impl ChildProof {
     /// leanVM does not expose a proof's shape. Its size separates rate 1
-    /// from rate 2 and gives `mu` to about one step, whose rows are a few
-    /// percent of the child's.
+    /// from rate 2. It gives a fresh proof's `mu` to about one step, and a
+    /// merge's output's to about three: a proof with one input commits
+    /// `2^23` words in fewer bytes than a fresh proof of `2^20`.
     pub(in super::super) fn of(len: ProofLen) -> Self {
         let kib = f64::from(len.proof) / 1024.0;
         let log_inv_rate = if kib >= RATE_1_FROM_KIB { 1 } else { 2 };

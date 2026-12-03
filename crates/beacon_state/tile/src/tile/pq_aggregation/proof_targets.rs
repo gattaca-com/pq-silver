@@ -316,6 +316,13 @@ impl ProofTargets {
         Ok(claims)
     }
 
+    pub(super) fn proof_id(&self, key: &TargetKey) -> Option<ProofId> {
+        match key {
+            TargetKey::AggregateProof(target) => self.aggregate_proofs.get(target)?.proof.id,
+            TargetKey::BlockProof(slot) => self.block_proofs.get(slot)?.proof.id,
+        }
+    }
+
     pub(super) fn block_proof<'a>(
         &self,
         slot: Slot,

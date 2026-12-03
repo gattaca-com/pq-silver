@@ -113,8 +113,7 @@ impl MergePlanner<'_> {
         let key = &budget.window.key;
         let (running, _) = self.target(key);
         let model = self.stats.cost();
-        let running_len = running.id.map_or_else(ProofLen::default, |id| self.proofs.len(id));
-        merge.start(running, running_len, budget.idle);
+        merge.start(running, self.proofs, budget.idle);
         scratch.clear();
         match key {
             TargetKey::AggregateProof(key) => {
@@ -159,15 +158,19 @@ impl MergePlanner<'_> {
 }
 
 impl Merge {
-    fn start(&mut self, running: &RunningProof, running_len: ProofLen, idle: bool) {
-        let claims = running_len.claims as usize;
+    fn start(&mut self, running: &RunningProof, proofs: &ProofStore, idle: bool) {
         self.running = running.id;
         self.proofs.clear();
         self.votes.clear();
         let empty = MergeShape { idle, ..MergeShape::default() };
-        self.shape = if self.running.is_some() { empty.with_proof(running_len) } else { empty };
+        (self.shape, self.claims) = match running.id {
+            Some(id) => {
+                let len = proofs.len(id);
+                (empty.with_input(len, proofs.child(id)), len.claims as usize)
+            }
+            None => (empty, 0),
+        };
         self.groups = running.groups().len();
-        self.claims = claims;
         self.data = NamedData::of(running);
         self.new_votes = 0;
         self.cut = false;

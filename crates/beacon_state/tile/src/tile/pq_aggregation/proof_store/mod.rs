@@ -4,7 +4,7 @@ use silver_common::{
     ssz_view::MAX_COMMITTEES_PER_SLOT_PQ,
 };
 
-use super::{claims::Claim, proof_sources::SOURCE_SLOTS};
+use super::{claims::Claim, cost_model::ChildProof, proof_sources::SOURCE_SLOTS};
 
 pub(super) const MAX_AGGREGATE_PROOFS: usize = 256;
 pub(super) const MAX_BLOCK_PROOFS: usize = 8;
@@ -23,6 +23,8 @@ struct Buffer {
     bytes: Box<[u8]>,
     len: ProofLen,
     refs: u8,
+    /// The proof's shape as the merge that made it planned it.
+    made: Option<ChildProof>,
 }
 
 pub(super) struct ProofStore {
@@ -52,6 +54,7 @@ impl ProofStore {
         }
         buffer.len = len;
         buffer.refs = 1;
+        buffer.made = None;
         (ProofId(index as u16), &mut buffer.bytes[..required])
     }
 
@@ -70,6 +73,7 @@ impl ProofStore {
             if buffer.refs == owned && buffer.bytes.len() >= bytes.len() {
                 buffer.bytes[..bytes.len()].copy_from_slice(bytes);
                 buffer.len = len;
+                buffer.made = None;
                 return id;
             }
             self.release(id);
@@ -114,6 +118,18 @@ impl ProofStore {
 
     pub(super) fn len(&self, id: ProofId) -> ProofLen {
         self.buffer(id).len
+    }
+
+    pub(super) fn record_made(&mut self, id: ProofId, made: ChildProof) {
+        let buffer = &mut self.buffers[usize::from(id.0)];
+        assert!(buffer.refs > 0);
+        buffer.made = Some(made);
+    }
+
+    /// A proof this node did not make is read from its size.
+    pub(super) fn child(&self, id: ProofId) -> ChildProof {
+        let buffer = self.buffer(id);
+        buffer.made.unwrap_or_else(|| ChildProof::of(buffer.len))
     }
 
     pub(super) fn tail(&self, id: ProofId, len: usize) -> &[u8] {

@@ -267,7 +267,7 @@ mod tests {
             query: &query,
             ..request("GET", "/eth/v1/validator/attestation_data")
         });
-        let data: AttestationData = serde_json::from_str(&json(&out)["data"].to_string()).unwrap();
+        let data = AttestationData::deserialize(&json(&out)["data"]).unwrap();
         assert_eq!(
             outcome,
             Outcome::Response(Some(BeaconApiRequest::AttestationDataServed {

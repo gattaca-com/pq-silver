@@ -166,7 +166,7 @@ impl<'a> Response<'a> {
         request: impl FnOnce(TCacheRead) -> BeaconApiRequest,
     ) {
         match self.submissions.write_with(len, encode) {
-            Some(read) => self.outcome = Outcome::Response(Some(request(read))),
+            Some(read) => self.notify(request(read)),
             None => {
                 self.out.clear();
                 self.error(500, "api submissions cache full");

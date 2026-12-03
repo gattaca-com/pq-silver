@@ -141,6 +141,7 @@ fn main() -> io::Result<()> {
     let events = EventsPane::open(&base_dir, clock, gloas_fork_epoch, Theme::default());
 
     let peers = sources::peers::Peers::open(&base_dir);
+    let vc = sources::vc::Vc::open(&base_dir);
 
     let flamegraph = Flamegraph::attach(&app_name);
     let mut app = App::new(
@@ -149,6 +150,7 @@ fn main() -> io::Result<()> {
         timing_sets,
         tile_sets,
         peers,
+        vc,
         events,
         attestations,
         flamegraph,

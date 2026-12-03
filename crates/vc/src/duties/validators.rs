@@ -43,6 +43,10 @@ impl Validators {
         self.pubkeys.binary_search(pubkey).ok()
     }
 
+    pub fn known(&self) -> usize {
+        self.known
+    }
+
     pub fn any_index_known(&self) -> bool {
         self.known > 0
     }

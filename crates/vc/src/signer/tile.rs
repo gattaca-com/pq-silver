@@ -4,7 +4,7 @@ use flux::{
 };
 use silver_common::{
     Error, VcSpine,
-    vc_spine::{SignAnswer, SignerEvent, SignerRequest},
+    vc_spine::{SignAnswer, SignerEvent, SignerRequest, SigningReport, VcStat},
 };
 
 use super::{RemoteCache, Signer, Submitted, VrfSource, vrf::genesis_registry};
@@ -67,7 +67,8 @@ impl Tile<VcSpine> for SignerTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
-        let State::Signing(signer) = &mut self.state else { return };
+        let Self { shard, state, .. } = self;
+        let State::Signing(signer) = state else { return };
         adapter.consume(|request: SignerRequest, producers| match request {
             SignerRequest::Sign(request) => {
                 if signer.submit(&request) == Submitted::Refused {
@@ -75,7 +76,13 @@ impl Tile<VcSpine> for SignerTile {
                     producers.produce(SignerEvent::Signed { request, answer });
                 }
             }
-            SignerRequest::PrepareFor { slot } => signer.prepare_for(slot),
+            SignerRequest::PrepareFor { slot } => {
+                if let Some(report) = signer.slot_started(slot) {
+                    let report = SigningReport { signer: shard.index as u32, ..report };
+                    producers.produce(VcStat::Signing(report));
+                }
+                signer.prepare_for(slot);
+            }
         });
         if signer.work(|request, answer| {
             adapter.produce(SignerEvent::Signed { request: *request, answer })

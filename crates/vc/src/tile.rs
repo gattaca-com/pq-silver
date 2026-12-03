@@ -2,11 +2,11 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
     Error, VcSpine,
     ssz_view::XMSSPubkey,
-    vc_spine::{SignerEvent, SignerRequest},
+    vc_spine::{SignerEvent, SignerRequest, SlotReport, VcStat},
 };
 
 use crate::{
-    beacon_link::{BeaconLink, BeaconRequests},
+    beacon_link::{BeaconEvent, BeaconLink, BeaconRequests},
     config::Config,
     duties::Duties,
     signing::SignRequests,
@@ -18,6 +18,8 @@ pub struct ValidatorTile {
     requests: BeaconRequests,
     signs: SignRequests,
     prepared_slot: Option<u64>,
+    /// The latest the node announced.
+    head_slot: u64,
     loading: LoadingKeys,
 }
 
@@ -47,6 +49,7 @@ impl ValidatorTile {
             requests: BeaconRequests::default(),
             signs: SignRequests::default(),
             prepared_slot: None,
+            head_slot: 0,
             loading: LoadingKeys { pubkeys: Vec::new(), signers_loading: config.signer_tiles },
         })
     }
@@ -69,14 +72,30 @@ impl Tile<VcSpine> for ValidatorTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
-        let Self { beacon_link, duties, requests, signs, prepared_slot, loading } = self;
-        beacon_link.spin(requests, |event| duties.on_beacon_event(event, signs));
+        let Self { beacon_link, duties, requests, signs, prepared_slot, head_slot, loading } = self;
+        beacon_link.spin(requests, |event| {
+            if let BeaconEvent::Head(head) = &event {
+                *head_slot = head.slot;
+            }
+            duties.on_beacon_event(event, signs)
+        });
         // A request to an unhealthy node fails at once, and its duty retries
         // only from the next slot. The first tick once healthy starts the slot.
-        if let Some(genesis_time) = beacon_link.genesis_time() &&
+        // Slots still end while it is unhealthy, so each is reported.
+        let ended = if let Some(genesis_time) = beacon_link.genesis_time() &&
             beacon_link.is_healthy()
         {
-            duties.on_tick(genesis_time, requests, signs);
+            duties.on_tick(genesis_time, requests, signs)
+        } else {
+            duties.current_slot().and_then(|slot| duties.end_slot(slot))
+        };
+        if let Some(ended) = ended {
+            adapter.produce(VcStat::Slot(SlotReport {
+                node_healthy: beacon_link.is_healthy(),
+                head_slot: *head_slot,
+                calls: beacon_link.take_calls(),
+                ..ended
+            }));
         }
         if let Some(slot) = duties.current_slot() &&
             *prepared_slot != Some(slot)

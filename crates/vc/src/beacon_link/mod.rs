@@ -16,7 +16,10 @@ use flux_network::{NetworkEvent, NetworkWithExternalPoll};
 #[cfg(feature = "thread_park")]
 use mio::Waker;
 use mio::{Events, Poll, Token};
-use silver_common::Error;
+use silver_common::{
+    Error,
+    vc_spine::{BeaconCall, CallStats},
+};
 
 use self::{beacon_node::BeaconNode, chain::ExpectedGenesis};
 pub use self::{
@@ -79,8 +82,11 @@ impl BeaconLink {
         self.beacon_node.is_healthy()
     }
 
-    /// Sends the queued requests before waiting on the sockets, so a request
-    /// queued since the last spin does not wait out the poll timeout.
+    /// Every beacon node call's outcome and round trip since the last take.
+    pub fn take_calls(&mut self) -> [CallStats; BeaconCall::COUNT] {
+        self.beacon_node.take_calls()
+    }
+
     pub fn spin(
         &mut self,
         requests: &mut BeaconRequests,

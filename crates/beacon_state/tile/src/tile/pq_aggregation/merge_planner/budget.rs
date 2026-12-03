@@ -5,7 +5,7 @@ use super::{
         cost_model::{CostModel, MergeShape},
         proof_targets::TargetKey,
     },
-    Merge, MergePolicy, RateSchedule, Sent, WAKE_SLACK,
+    Merge, MergePolicy, MergeStart, RateSchedule, Sent, WAKE_SLACK,
     live_targets::Window,
 };
 
@@ -43,17 +43,21 @@ impl<'a> Budget<'a> {
         Self { window, idle, now, model, policy, growth_cap }
     }
 
-    /// Without a proof, a single input goes out even past the horizon.
+    /// Without a proof, a single input goes out even past the horizon. A
+    /// bare target's merge keeps the room its start reserves for top-ups, so
+    /// a held merge stops under a trace step that would spend that room.
     pub(super) fn refuses(&self, shape: &MergeShape, inputs: usize) -> bool {
         let planned = self.model.planned(shape);
-        let fitted = self.policy.fit.of(planned);
+        let fitted = self.policy.fit.of(planned) + self.reserve(shape);
         let late = (self.window.has_proof || inputs > 1) && fitted > self.time_left();
         late || (inputs > 1 && planned > self.growth_cap)
     }
 
     /// In an idle pass a merge may wait: a bare target as its start says,
     /// a target with a proof while a further merge would still fit after it.
-    /// A held merge would start idle after an answer and exceed its plan.
+    /// A held merge would start idle after an answer and exceed its plan. A
+    /// bare merge the budget cut goes out at once: waiting only shrinks its
+    /// room.
     pub(super) fn outcome(&self, merge: &Merge) -> Outcome {
         let Window { key, deadline, horizon, .. } = self.window;
         if merge.is_empty() {
@@ -106,18 +110,33 @@ impl<'a> Budget<'a> {
         self.model.planned(&self.window.key.one_input_merge(Some(shape.output(claims))))
     }
 
+    /// The room a bare target's merge of `shape` leaves for the top-ups its
+    /// start holds it for.
+    fn reserve(&self, shape: &MergeShape) -> Nanos {
+        if self.window.has_proof {
+            return Nanos(0);
+        }
+        let claims = shape.claims_in + shape.signatures;
+        let top_ups = match self.policy.start {
+            MergeStart::Latest { top_ups } => self.after(shape, claims) * top_ups,
+            MergeStart::AtFirstVote | MergeStart::At { .. } => Nanos(0),
+        };
+        self.policy.fit.of(top_ups)
+    }
+
     fn is_last(&self, shape: &MergeShape, claims: usize) -> bool {
         self.after(shape, claims) > self.spare(shape)
     }
 
     fn hold(&self, merge: &Merge) -> Option<Nanos> {
         let spare = self.spare(merge.shape());
-        let after = self.after(merge.shape(), merge.claims());
         let wait = if self.window.has_proof {
-            (after > spare).then_some(spare)?
+            (self.after(merge.shape(), merge.claims()) > spare).then_some(spare)?
+        } else if merge.is_cut() {
+            return None;
         } else {
             let to_deadline = self.window.deadline.saturating_sub(self.now);
-            self.policy.start.wait(spare, after, to_deadline)?
+            self.policy.start.wait(spare, self.reserve(merge.shape()), to_deadline)?
         };
         (wait > WAKE_SLACK).then(|| self.now + wait - WAKE_SLACK)
     }

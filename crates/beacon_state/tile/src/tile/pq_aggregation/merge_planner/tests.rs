@@ -11,6 +11,7 @@ use super::{
     super::{
         aggregator::PqAggregator,
         claims::{ClaimCheck, MAX_GROUPS},
+        cost_model::MergeShape,
         proof_targets::LeafKey,
         proved::DATA_PER_SLOT,
         test_util::{
@@ -1506,6 +1507,28 @@ fn top_ups_start_the_first_merge_earlier() {
         lane.wake.unwrap()
     };
     assert!(held_until(2) < held_until(0));
+}
+
+/// A burst of 300 votes arrives with room for 175 and a top-up. The 176th
+/// vote lifts the trace to `2^24` words, which would spend the top-up's room.
+#[test]
+fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
+    let mut lane = Lane::with_stats(Stats::default(), NORMAL);
+    lane.start = MergeStart::Latest { top_ups: 1 };
+    lane.votes(0..300);
+    let plans = |lane: &Lane, signatures, log_inv_rate| {
+        let merge = MergeShape { signatures, log_inv_rate, ..MergeShape::default() };
+        let top_up =
+            TargetKey::AggregateProof(key(0)).one_input_merge(Some(merge.output(signatures)));
+        lane.stats.cost().planned(&merge) + lane.stats.cost().planned(&top_up)
+    };
+    lane.at(deadline() - plans(&lane, 175, 2) - Nanos::from_millis(2));
+
+    let sent = lane.send(IDLE).expect("a merge its reserve cut goes out at once");
+    let signatures = sent.shape.signatures;
+    assert!(signatures <= 175, "{signatures} votes cross the step");
+    let ends = lane.now() + plans(&lane, signatures, sent.shape.log_inv_rate);
+    assert!(ends <= deadline(), "the top-up ends at {ends:?}, after {:?}", deadline());
 }
 
 #[test]

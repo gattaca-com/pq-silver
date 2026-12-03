@@ -100,6 +100,8 @@ pub struct Merge {
     groups: usize,
     claims: usize,
     data: NamedData,
+    /// The budget refused an input every cap allowed.
+    cut: bool,
 }
 
 impl MergePlanner<'_> {
@@ -168,6 +170,7 @@ impl Merge {
         self.claims = claims;
         self.data = NamedData::of(running);
         self.new_votes = 0;
+        self.cut = false;
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -180,6 +183,10 @@ impl Merge {
 
     pub fn shape(&self) -> &MergeShape {
         &self.shape
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
     }
 
     pub(super) fn new_votes(&self) -> usize {
@@ -308,7 +315,11 @@ impl Merge {
             return;
         }
         // Proofs of `MAX_STARK_PROOF_SIZE` at most never reach this cap.
-        if shape.request_bytes > MAX_REQUEST_LEN || budget.refuses(&shape, self.taken() + 1) {
+        if shape.request_bytes > MAX_REQUEST_LEN {
+            return;
+        }
+        if budget.refuses(&shape, self.taken() + 1) {
+            self.cut = true;
             return;
         }
         let new_positions = stored.group.positions.outside(covered);
@@ -339,7 +350,11 @@ impl Merge {
         let limit = claims.min(room).min(signatures).min(useful.count_outside(covered));
         let refused =
             |count| budget.refuses(&self.with_signatures(count, budget), self.taken() + count);
-        if limit == 0 || refused(1) {
+        if limit == 0 {
+            return;
+        }
+        if refused(1) {
+            self.cut = true;
             return;
         }
 
@@ -352,6 +367,7 @@ impl Merge {
                 taken = middle;
             }
         }
+        self.cut |= taken < limit;
 
         let positions = group
             .votes()

@@ -46,12 +46,12 @@ pub enum MergeStart {
 }
 
 impl MergeStart {
-    /// How long a bare target's merge with `spare` time waits. `None` sends
-    /// now.
-    pub(super) fn wait(self, spare: Nanos, after: Nanos, to_deadline: Nanos) -> Option<Nanos> {
+    /// How long a bare target's merge with `spare` time waits, keeping
+    /// `reserve` for its top-ups. `None` sends now.
+    pub(super) fn wait(self, spare: Nanos, reserve: Nanos, to_deadline: Nanos) -> Option<Nanos> {
         match self {
             Self::AtFirstVote => None,
-            Self::Latest { top_ups } => Some(spare.saturating_sub(after * top_ups)),
+            Self::Latest { .. } => Some(spare.saturating_sub(reserve)),
             Self::At { before_deadline } => {
                 Some(to_deadline.saturating_sub(before_deadline).min(spare))
             }

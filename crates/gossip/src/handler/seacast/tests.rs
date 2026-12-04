@@ -19,6 +19,7 @@ use super::*;
 
 const DOMAIN: GossipDomain = GossipDomain::new([7; 4], ForkName::Pq);
 const PEER: usize = 1;
+const CONNECTION: silver_common::PeerConnectionId = silver_common::PeerConnectionId::new(PEER, 0);
 const SLOT: u64 = 9;
 const BLOCK_ROOT: [u8; 32] = [0xb1; 32];
 
@@ -44,13 +45,13 @@ impl Node {
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 26),
             protobuf,
-            Some(DOMAIN),
+            Some(DOMAIN), Duration::from_secs(12),
         )
         .unwrap();
         handler.open_tcaches().unwrap();
         set(&mut handler);
         // The node sends its JOINs to the peer, and keeps its relations.
-        handler.seacast.peers.insert(PEER, [PEER as u8; 32]);
+        handler.seacast.peers.insert(PEER, (CONNECTION, [PEER as u8; 32]));
         let mut node =
             Self { handler, events: Vec::new(), handed: Vec::new(), _incoming: incoming };
         node.tick(now);
@@ -75,7 +76,7 @@ impl Node {
             let GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, .. } = *event else {
                 return true;
             };
-            assert_eq!(peer_id, PEER);
+            assert_eq!(peer_id, CONNECTION);
             let bytes = self.handler.mcache_publish.read_buffer(tcache).unwrap();
             let (msg, used) = seacast_waggle::split_frame(bytes, usize::MAX).unwrap().unwrap();
             assert_eq!(used, bytes.len());
@@ -103,7 +104,7 @@ impl Node {
             let GossipHandlerEvent::OpenWaggle { peer_id, topic } = *event else {
                 return true;
             };
-            assert_eq!(peer_id, PEER);
+            assert_eq!(peer_id, CONNECTION);
             topics.push(topic);
             false
         });
@@ -113,14 +114,14 @@ impl Node {
     /// The subscription of the peer's stream of `topic` was read.
     fn subscribed(&mut self, topic: u8) {
         let mut stream_id =
-            silver_common::P2pStreamId::new(PEER, 3, silver_common::StreamProtocol::Waggle, true);
+            silver_common::P2pStreamId::new(CONNECTION, 3, silver_common::StreamProtocol::Waggle, true);
         stream_id.set_topic(topic);
         self.handler.seacast_peer_event(&PeerEvent::P2pStreamSubscribed { stream_id });
     }
 
     fn receive(&mut self, frame: &[u8], now: Instant) {
         let events = &mut self.events;
-        self.handler.seacast_waggle(PEER, frame[0], &frame[1..], now, &mut |e| events.push(e));
+        self.handler.seacast_waggle(CONNECTION, frame[0], &frame[1..], now, &mut |e| events.push(e));
     }
 
     /// The bodies handed on as received on `topic`, and whether each is to
@@ -203,9 +204,9 @@ fn a_closed_waggle_stream_leaves_its_topic() {
     assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
     let closed = |topic: u8| {
         let mut stream_id =
-            silver_common::P2pStreamId::new(PEER, 3, silver_common::StreamProtocol::Waggle, true);
+            silver_common::P2pStreamId::new(CONNECTION, 3, silver_common::StreamProtocol::Waggle, true);
         stream_id.set_topic(topic);
-        PeerEvent::P2pStreamClosed { stream_id }
+        PeerEvent::P2pStreamClosed { stream_id, application_id: None }
     };
     a.handler.seacast_peer_event(&closed(silver_common::WAGGLE_NO_TOPIC));
     assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
@@ -530,7 +531,7 @@ fn a_backlog_marks_the_link_slow_for_a_while() {
     let slow_for = SeacastTuning::default().link_slow_for;
     let slow = |node: &Node| node.handler.seacast.core.as_ref().unwrap().slow.len();
     let backlog = |high| PeerEvent::P2pGossipBacklog {
-        p2p_peer: PEER,
+        p2p_peer: CONNECTION,
         high,
         bytes: 1,
         wait_ms: 100,
@@ -1238,9 +1239,9 @@ fn a_topic_stream_is_the_join_and_the_graft() {
     assert_eq!(state(&a), (true, true));
 
     let mut stream_id =
-        silver_common::P2pStreamId::new(PEER, 3, silver_common::StreamProtocol::Waggle, true);
+        silver_common::P2pStreamId::new(CONNECTION, 3, silver_common::StreamProtocol::Waggle, true);
     stream_id.set_topic(AGGREGATES as u8);
-    a.handler.seacast_peer_event(&PeerEvent::P2pStreamClosed { stream_id });
+    a.handler.seacast_peer_event(&PeerEvent::P2pStreamClosed { stream_id, application_id: None });
     assert_eq!(state(&a), (false, false));
     a.subscribed(AGGREGATES as u8);
     assert_eq!(state(&a), (true, true));
@@ -1488,6 +1489,72 @@ fn an_aggregate_whose_votes_are_seen_is_served() {
     assert_eq!(served(SeacastVerdict::Passed), 1);
     assert_eq!(served(SeacastVerdict::Seen), 1);
     assert_eq!(served(SeacastVerdict::Rejected), 0);
+}
+
+/// An aggregate held from its first chunk tells a peer nothing. Once it
+/// passes level 2 with no other of its votes passed it is forwarded, and the
+/// peer is told all the node has of it: its `have` changes no more.
+#[test]
+fn a_held_aggregate_that_passes_is_told() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let [first, late] = [0b011, 0b110]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let (id, ..) = woof_message(&late.0[0]).unwrap();
+    // Of `late`: the `have` the node wrote.
+    let told = |node: &mut Node| {
+        let of = |f: &Vec<u8>| woof_message(f).filter(|m| m.0 == id)?.1;
+        node.frames().iter().filter_map(of).fold(0, |have, m| have | m.have)
+    };
+    node.receive(&first.0[0], start);
+    for frame in &late.0 {
+        node.receive(frame, start);
+    }
+    node.tick(start + Duration::from_millis(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 2);
+    node.tick(start + Duration::from_millis(100));
+    assert_eq!(held(&node, &late.1), Some(true));
+    assert_eq!(told(&mut node), 0);
+
+    assert_eq!(node.delivered(topic).len(), 1);
+    node.verdict(true);
+    assert_eq!(held(&node, &late.1), Some(false));
+    node.tick(start + Duration::from_millis(150));
+    assert_eq!(told(&mut node), u64::MAX);
+}
+
+/// The aggregate forwarded fails level 2: the held one that takes its place
+/// is told to a peer, with the chunks the node has of it.
+#[test]
+fn a_held_aggregate_is_told_when_it_takes_the_place_of_one_that_failed() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let [first, late] = [0b011, 0b110]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let (id, ..) = woof_message(&late.0[0]).unwrap();
+    let mut has = 0u64;
+    for frame in &first.0 {
+        node.receive(frame, start);
+    }
+    for frame in &late.0[..8] {
+        let (_, _, piece) = woof_message(frame).unwrap();
+        has |= 1 << woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap().1.index;
+        node.receive(frame, start);
+    }
+    node.tick(start + Duration::from_millis(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 2);
+    node.tick(start + Duration::from_millis(100));
+    assert_eq!(held(&node, &late.1), Some(true));
+    node.frames();
+
+    assert_eq!(node.delivered(topic).len(), 1);
+    node.verdict(false);
+    assert_eq!(held(&node, &late.1), Some(false));
+    node.tick(start + Duration::from_millis(150));
+    let of = |f: &Vec<u8>| woof_message(f).filter(|m| m.0 == id)?.1;
+    assert_eq!(node.frames().iter().filter_map(of).fold(0, |have, m| have | m.have), has);
 }
 
 /// The HAVEs of an aggregate that are queued together are one `have`: a

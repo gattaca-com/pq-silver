@@ -249,7 +249,7 @@ type Catalog = TopicCatalogs<Host, StoreCodec>;
 /// known, since a chunk topic and its chunk ids bind it.
 pub(super) struct Seacast {
     /// The connections, for the node made after them.
-    peers: FxHashMap<usize, NodeId>,
+    peers: FxHashMap<usize, (silver_common::PeerConnectionId, NodeId)>,
     core: Option<Box<Core>>,
     /// A body sent as chunks is not sent whole, and one decoded from chunks
     /// is not forwarded whole: an envelope and an aggregate alike.
@@ -1049,10 +1049,31 @@ impl Core {
         let Some(at) = store.find(&group.key) else {
             return;
         };
+        let was_held = store.held(&group.key) == Some(true);
         store.settle(at, passed, seen);
-        if !passed {
-            store.promote(at);
+        let released = match passed {
+            true => (was_held && store.held(&group.key) == Some(false)).then_some(group.key),
+            false => store.promote(at),
+        };
+        if let Some(key) = released.filter(|_| self.catalog.types[t].codec.woof.is_some()) {
+            self.tell_released(topic_group(group.type_id, key));
         }
+    }
+
+    /// `group` is held no longer. In EIP-8529's messages a peer told nothing
+    /// of it while it was held is told what the node has of it: its `have`
+    /// may not change again, and the EIP has every peer told.
+    fn tell_released(&mut self, group: GroupId) {
+        let Self { node, env, catalog, .. } = self;
+        if node.dropped(&group) || node.expired(&group) || node.have_bits(&group).is_empty() {
+            return;
+        }
+        let store = &catalog.types[group.type_id.0 as usize].codec.store;
+        node.for_each(node.suppression_scope(&group, catalog), |node, peer| {
+            if !store.announced(&group.key, peer as usize) {
+                node.send_have(peer, group, env, catalog);
+            }
+        });
     }
 
     fn verdict(&mut self, hash: MessageId, verdict: SeacastVerdict) {
@@ -1414,7 +1435,7 @@ impl GossipHandler {
             };
             let payloads = self.seacast.payloads;
             let mut core = Box::new(Core::new(kinds, payloads, domain, self.seacast.tuning, now));
-            for (&peer, &id) in &self.seacast.peers {
+            for (&peer, &(_, id)) in &self.seacast.peers {
                 core.connect(peer, id);
             }
             self.seacast.core = Some(core);
@@ -1425,7 +1446,7 @@ impl GossipHandler {
     /// A frame of `peer`'s Waggle stream of `topic`.
     pub(super) fn seacast_waggle(
         &mut self,
-        peer: usize,
+        peer: silver_common::PeerConnectionId,
         topic: u8,
         msg: &[u8],
         now: Instant,
@@ -1435,7 +1456,7 @@ impl GossipHandler {
             return;
         };
         if let Some(core) = self.seacast_core(now) &&
-            !core.on_waggle(peer, t, msg)
+            !core.on_waggle(peer.index(), t, msg)
         {
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
                 p2p_peer: peer,
@@ -1467,16 +1488,16 @@ impl GossipHandler {
         match *event {
             PeerEvent::P2pNewConnection { p2p_peer_id, ref peer_id_full, ip, port, .. } => {
                 // Names the peer of the other lines of the target.
-                silver_log::debug!(target: "woof", peer = p2p_peer_id, ?ip, port, "peer");
+                silver_log::debug!(target: "woof", peer = ?p2p_peer_id, ?ip, port, "peer");
                 let id = node_id(peer_id_full);
-                self.seacast.peers.insert(p2p_peer_id, id);
+                self.seacast.peers.insert(p2p_peer_id.index(), (p2p_peer_id, id));
                 if let Some(core) = self.seacast.core.as_deref_mut() {
-                    core.connect(p2p_peer_id, id);
+                    core.connect(p2p_peer_id.index(), id);
                 }
             }
             PeerEvent::P2pGossipBacklog { p2p_peer, high, .. } => {
                 if let Some(core) = self.seacast.core.as_deref_mut() {
-                    core.backlog(p2p_peer, high, Instant::now());
+                    core.backlog(p2p_peer.index(), high, Instant::now());
                 }
             }
             PeerEvent::P2pStreamSubscribed { stream_id }
@@ -1485,27 +1506,27 @@ impl GossipHandler {
                 if let Some(core) = self.seacast.core.as_deref_mut() &&
                     let Some((t, false)) = waggle_type(stream_id.topic())
                 {
-                    silver_log::debug!(target: "woof", peer = stream_id.peer(), t, "rx open");
-                    core.subscribed(stream_id.peer(), t);
+                    silver_log::debug!(target: "woof", peer = ?stream_id.peer(), t, "rx open");
+                    core.subscribed(stream_id.peer().index(), t);
                 }
             }
             // A peer's Waggle stream ended, of either lane: it has left the
             // stream's type.
-            PeerEvent::P2pStreamClosed { stream_id }
+            PeerEvent::P2pStreamClosed { stream_id, .. }
                 if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
             {
                 if let Some(core) = self.seacast.core.as_deref_mut() &&
                     let Some((t, _)) = waggle_type(stream_id.topic())
                 {
-                    silver_log::debug!(target: "woof", peer = stream_id.peer(), t, "rx close");
-                    core.leave(stream_id.peer(), t);
+                    silver_log::debug!(target: "woof", peer = ?stream_id.peer(), t, "rx close");
+                    core.leave(stream_id.peer().index(), t);
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => {
-                silver_log::debug!(target: "woof", peer = p2p_peer, "peer gone");
-                self.seacast.peers.remove(&p2p_peer);
+                silver_log::debug!(target: "woof", peer = ?p2p_peer, "peer gone");
+                self.seacast.peers.remove(&p2p_peer.index());
                 if let Some(core) = self.seacast.core.as_deref_mut() {
-                    core.disconnect(p2p_peer);
+                    core.disconnect(p2p_peer.index());
                 }
             }
             _ => {}
@@ -1577,9 +1598,11 @@ impl GossipHandler {
         let mut budget = WRITE_BUDGET;
         let mut peers = std::mem::take(&mut core.env.to_write);
         peers.retain(|&peer| {
+            let Some(&(connection, _)) = self.seacast.peers.get(&(peer as usize)) else { return false };
             macro_rules! out {
                 () => {
                     Out {
+                        connection,
                         peer: peer as usize,
                         topics: &core.topics,
                         types: &mut core.catalog.types,
@@ -1615,7 +1638,9 @@ impl GossipHandler {
         // The chunks of the groups let go since they were held back.
         for t in 0..core.catalog.types.len() {
             while let Some((peer, chunk)) = core.catalog.types[t].codec.store.pop_deferred() {
+                let Some(&(connection, _)) = self.seacast.peers.get(&peer) else { continue };
                 let mut out = Out {
+                    connection,
                     peer,
                     topics: &core.topics,
                     types: &mut core.catalog.types,
@@ -1641,8 +1666,9 @@ impl GossipHandler {
             if reason == PenaltyReason::AskedForClaimedChunk {
                 continue;
             }
+            let Some(&(connection, _)) = self.seacast.peers.get(&(peer as usize)) else { continue };
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidControl {
-                p2p_peer: peer as usize,
+                p2p_peer: connection,
             }));
         }
         // The headers whose groups wait for Beacon State's word.

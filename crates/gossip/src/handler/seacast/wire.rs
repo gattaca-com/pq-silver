@@ -10,7 +10,7 @@ use seacast_waggle::{
 };
 use seacast_woof::{Metadata, chunk_bits, have_bits, message_len, write_message};
 use silver_common::{
-    Error, GossipTraffic, TCacheProducer, TCacheRead, TCacheReader, TProducer, waggle_control_topic,
+    Error, GossipTraffic, TCacheProducer, TCacheRead, routes, typed, PeerConnectionId, TProducer, waggle_control_topic,
 };
 
 use super::{
@@ -48,6 +48,7 @@ impl Default for Scratch {
 /// The messages to one peer.
 pub(super) struct Out<'a, F> {
     pub(super) peer: usize,
+    pub(super) connection: PeerConnectionId,
     /// By type: the topic, and its catalog for the store.
     pub(super) topics: &'a [Topic],
     pub(super) types: &'a mut [PayloadCatalog<Host, StoreCodec>],
@@ -56,7 +57,7 @@ pub(super) struct Out<'a, F> {
     /// topic.
     pub(super) control_stream: bool,
     pub(super) producer: &'a mut TProducer,
-    pub(super) reader: &'a mut TCacheReader,
+    pub(super) reader: &'a mut typed::Reader<routes::Gossip>,
     pub(super) scratch: &'a mut Scratch,
     pub(super) emit: &'a mut F,
 }
@@ -78,7 +79,7 @@ fn to_tcache(
 impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
     /// To the peer on `topic` (`WAGGLE_TOPICS`).
     fn send(&mut self, topic: u8, tcache: TCacheRead, traffic: GossipTraffic) {
-        (self.emit)(GossipHandlerEvent::SendWaggle { peer_id: self.peer, topic, tcache, traffic });
+        (self.emit)(GossipHandlerEvent::SendWaggle { peer_id: self.connection, topic, tcache, traffic });
     }
 
     /// Writes what `SeacastNode::next_to_send` gave.
@@ -119,7 +120,7 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         })
         .ok()?;
         if !with_claim {
-            *store.wire(frame) = Some(self.reader.acquire(read));
+            *store.wire(frame) = Some(self.reader.acquire_in::<routes::ControlGossip>(read).into_inner());
         }
         Some(read)
     }
@@ -151,7 +152,7 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         let read = to_tcache(self.producer, frame_len, |out| write_message(&id, None, snappy, out))
             .ok()?;
         if !with_header {
-            *store.wire(frame) = Some(self.reader.acquire(read));
+            *store.wire(frame) = Some(self.reader.acquire_in::<routes::ControlGossip>(read).into_inner());
         }
         silver_log::debug!(target: "woof", peer, id = %named, index, header = with_header, len = bytes, "tx chunk");
         Some(read)
@@ -267,7 +268,7 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
         // In EIP-8529's messages our stream of the topic is our JOIN and our
         // GRAFT: it is opened, and neither is written.
         if woof && let ControlMessage::Join(_) = message {
-            (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id: self.peer, topic: t as u8 });
+            (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id: self.connection, topic: t as u8 });
             silver_log::debug!(target: "woof", peer = self.peer, "tx open");
             return;
         }

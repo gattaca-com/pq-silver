@@ -669,22 +669,20 @@ impl Store {
 
     /// Where no group of the slot and committee of the assembly `at` is
     /// forwarded before its level 2, the held one with the most votes is,
-    /// unless a group that passed has its votes.
-    pub(super) fn promote(&mut self, at: usize) {
-        let Some(like) = self.assembly(at).map(|a| a.claim) else {
-            return;
-        };
+    /// unless a group that passed has its votes. Returns its key.
+    pub(super) fn promote(&mut self, at: usize) -> Option<Bytes32> {
+        let like = self.assembly(at).map(|a| a.claim)?;
         if self.ranked(&like).any(|(_, a)| a.primary()) {
-            return;
+            return None;
         }
         let covered = |a: &Assembly| {
             self.ranked(&like).any(|(_, by)| by.passed() && covers(&by.claim, &a.claim))
         };
         let waiting = self.ranked(&like).filter(|(_, a)| a.held && !a.settled && !covered(a));
         let next = waiting.max_by_key(|(_, a)| a.votes()).map(|(next, _)| next);
-        if let Some(a) = next.and_then(|next| self.assembly_mut(next)) {
-            a.held = false;
-        }
+        let a = self.assembly_mut(next?)?;
+        a.held = false;
+        Some(a.key)
     }
 
     /// The write of the held chunk `buf` to `peer` is put off.

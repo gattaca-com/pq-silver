@@ -1440,13 +1440,13 @@ mod tests {
         mgr.set_active_gossip_domains(domain, None, &mut |_| {});
 
         for i in 1..=3u8 {
-            connect(&mut mgr, &mut cap, i as usize, i, now);
+            connect(&mut mgr, &mut cap, connection_id(i as usize), i, now);
             let topics =
                 [Some(topic), (i == 2).then_some(GossipTopic::BeaconAggregateAndProofSegment)];
             for topic in topics.into_iter().flatten() {
                 mgr.handle_event(
                     PeerEvent::P2pGossipTopicSubscribe {
-                        p2p_peer: i as usize,
+                        p2p_peer: connection_id(i as usize),
                         topic,
                         digest: [0; 4],
                     },
@@ -1454,11 +1454,11 @@ mod tests {
                     &mut |event| cap.0.push(event),
                 );
             }
-            mgr.test_mesh_extend(topic, [i as usize]);
+            mgr.test_mesh_extend(topic, [connection_id(i as usize)]);
         }
 
         let remote =
-            silver_common::P2pStreamId::new(1, 0, silver_common::StreamProtocol::GossipSub, false);
+            silver_common::P2pStreamId::new(connection_id(1), 0, silver_common::StreamProtocol::GossipSub, false);
         for (id, originator_stream_id, expected) in
             [(0xCD, silver_common::LOCAL_GOSSIP_STREAM_ID, vec![1, 3]), (0xCE, remote, vec![2, 3])]
         {
@@ -1482,7 +1482,7 @@ mod tests {
                 .iter()
                 .filter_map(|event| match event {
                     PeerControl::P2pSend(P2pSend::Gossip(GossipMsgOut { peer_id, .. })) => {
-                        Some(*peer_id)
+                        Some(peer_id.index())
                     }
                     _ => None,
                 })

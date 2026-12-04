@@ -49,6 +49,7 @@ pub(crate) enum Outcome {
     Download(DownloadBody),
     AwaitingBlock(BlockRequest),
     AwaitingAggregate(AggregateRequest),
+    AwaitingWoofPublication { preparation_id: [u8; 32], ssz: TCacheRead },
     AwaitingProducedBlock(ProduceBlockRequest),
     AwaitingEnvelope(EnvelopeRequest),
     AwaitingVerdicts(Submission),

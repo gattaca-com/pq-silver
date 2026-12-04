@@ -13,7 +13,7 @@ use std::{
 
 use admission::{Admission, InboundAdmission};
 use buffa::{Message, MessageView};
-pub use context::{ClusterNodes, Context};
+pub use context::{ClusterNodes, Context, WaggleTopics};
 use fxhash::{FxHashMap, FxHashSet};
 pub use inbound_rate_limits::InboundLimits;
 use mio::{Poll, net::UdpSocket};

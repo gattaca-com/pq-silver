@@ -193,9 +193,9 @@ pub struct SeacastConfig {
     pub fast_uplink_mbps: u32,
     /// The uplink from which a source stripes ([c13]), in Mbit/s.
     pub stripe_uplink_mbps: u32,
-    /// On Waggle, a type's messages without pieces go on a control topic of
-    /// their own, the urgent lane (`seacast-bindings.md` §3). Off, the
-    /// default: on the chunk topic. Every node of a network runs the same.
+    /// Legacy SEACAST messages without pieces use a separate Waggle control
+    /// topic (the urgent lane in `seacast-bindings.md` §3). By default they
+    /// use the chunk topic. WOOF uses one topic for all aggregate messages.
     pub waggle_control_stream: bool,
     /// An aggregate travels in the messages of EIP-8529 (WOOF): its
     /// `AggregateID`, its header with the first chunk to a peer, its proof in
@@ -203,8 +203,8 @@ pub struct SeacastConfig {
     /// the topic is its JOIN and its GRAFT. Off: in SEACAST's own frames.
     /// Every node of a network runs the same.
     pub woof: bool,
-    /// With `woof`: the 64 chunks are 32 of the proof and 32 of Reed-Solomon
-    /// parity. Off, the default: the EIP's 64 plain slices.
+    /// The experimental coded mode is unavailable with signed WOOF.
+    /// Leave off to use the draft EIP's 64 plain slices.
     pub woof_coded: bool,
     /// With `woof`: an aggregate is disseminated as the EIP recommends, the
     /// default: two peers pushed to by the source alone, every peer told at

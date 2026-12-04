@@ -67,6 +67,7 @@ impl ApiStandIn {
                 slot: read.slot,
                 committee_index: 0,
                 data_root: read.data_root,
+                woof_aggregator: None,
             });
             self.next_read += 1;
         }

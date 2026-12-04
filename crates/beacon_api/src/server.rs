@@ -108,6 +108,8 @@ struct Requests {
 enum Pending {
     Block { request_id: u64, kind: Kind },
     Aggregate { request_id: u64, request: AggregateRequest },
+    PreparedWoof { request_id: u64, request: AggregateRequest },
+    WoofPublication { request_id: u64 },
     ProducedBlock { request_id: u64, request: Box<ProduceBlockRequest> },
     Envelope { request_id: u64, request: EnvelopeRequest },
     Submission(PendingSubmission),
@@ -195,6 +197,14 @@ impl Pending {
                 emit(request.state_request(first_id));
                 (Self::Aggregate { request_id: first_id, request }, 1)
             }
+            Outcome::AwaitingWoofPublication { preparation_id, ssz } => {
+                emit(BeaconApiRequest::PublishWoofAggregate {
+                    request_id: first_id,
+                    preparation_id,
+                    ssz,
+                });
+                (Self::WoofPublication { request_id: first_id }, 1)
+            }
             Outcome::AwaitingProducedBlock(request) => {
                 emit(request.state_request(first_id));
                 (Self::ProducedBlock { request_id: first_id, request: Box::new(request) }, 1)
@@ -256,6 +266,8 @@ impl Pending {
         match self {
             Self::Block { request_id: awaited, .. } |
             Self::Aggregate { request_id: awaited, .. } |
+            Self::PreparedWoof { request_id: awaited, .. } |
+            Self::WoofPublication { request_id: awaited } |
             Self::ProducedBlock { request_id: awaited, .. } |
             Self::Envelope { request_id: awaited, .. } |
             Self::BlindedBlockLock { request_id: awaited, .. } |
@@ -753,9 +765,9 @@ impl BeaconApi {
         )?;
         self.reader.open(TCacheId::ControlSlot, "api_control_slot", TReadMode::Sliding)?;
         self.reader.open(TCacheId::StorageDelivery, "api_storage_delivery", TReadMode::Sliding)?;
-        self.reader.open(
+        self.reader.open_forwarder(
+            TileId::ApplicationBoundary,
             TCacheId::BeaconStateHandoff,
-            "api_beacon_state_handoff",
             TReadMode::SlidingManualFree,
         )?;
         self.reader.open(
@@ -1191,8 +1203,8 @@ impl BeaconApi {
     /// What a handler deferred to another tile: framed into the waiting
     /// connection once everything it awaits has answered, or dropped if that
     /// connection closed meanwhile.
-    /// `submissions` is where handlers publish; framing a deferred answer
-    /// publishes nothing.
+    /// `submissions` is where handlers publish. An aggregate selected for
+    /// WOOF returns a new request to prepare it before framing the answer.
     /// A blinded block whose lock is held goes to the sidecar through
     /// `to_sidecar`, and its request waits on the sidecar's answer.
     pub fn handle_response(
@@ -1200,11 +1212,11 @@ impl BeaconApi {
         response: BeaconApiResponse,
         submissions: &mut TProducer,
         to_sidecar: &mut impl FnMut(u64, SidecarCall, &[u8]),
-    ) {
+    ) -> Option<BeaconApiRequest> {
         let request_id = response.request_id();
         let Some(token) = self.token_awaiting(request_id) else {
             silver_log::debug!(request_id, "answer for a connection already closed");
-            return;
+            return None;
         };
 
         let Self { connections, reader, ctx, recent_imports, .. } = self;
@@ -1224,7 +1236,7 @@ impl BeaconApi {
                 request_id,
                 call_path: SidecarCall::SubmitBlindedBlock,
             });
-            return;
+            return None;
         }
 
         let mut resp = Response::new(requests.http.write_buf_mut(), submissions);
@@ -1237,7 +1249,41 @@ impl BeaconApi {
                 BeaconApiResponse::AggregateAttestation { ssz, .. },
                 Pending::Aggregate { request, .. },
             ) => {
-                request.respond(&mut resp, ssz, reader, &ctx.spec);
+                if let Some(ssz) = ssz.filter(|_| request.aggregator_index.is_some()) {
+                    let posted = reader.acquire(ssz);
+                    if posted.buffer().is_ok() {
+                        let prepare = request.prepare_request(request_id, posted.to_read());
+                        requests.pending =
+                            Some(Pending::PreparedWoof { request_id, request: *request });
+                        return Some(prepare);
+                    }
+                    resp.error(500, "the aggregate could not be read for WOOF preparation");
+                } else {
+                    request.respond(&mut resp, ssz, reader, &ctx.spec);
+                }
+                true
+            }
+            (
+                BeaconApiResponse::PreparedWoofAggregate { preparation_id, ssz, .. },
+                Pending::PreparedWoof { request, .. },
+            ) => {
+                request.respond_woof(&mut resp, &preparation_id, ssz, reader, &ctx.spec);
+                true
+            }
+            (
+                BeaconApiResponse::LocalGossipResponse { response, .. },
+                Pending::WoofPublication { .. },
+            ) => {
+                match response {
+                    Ok(()) => resp.ok(),
+                    // Not judged: the same header and id may be posted again.
+                    Err(failure @ LocalGossipFailure::Unverifiable) => {
+                        resp.error(503, failure_message(failure))
+                    }
+                    Err(failure) => {
+                        resp.error(local_gossip_failure_code(failure), failure_message(failure))
+                    }
+                }
                 true
             }
             (
@@ -1265,7 +1311,7 @@ impl BeaconApi {
                 match response {
                     Ok(()) => resp.error(500, "the block could not be read"),
                     Err(failure) => {
-                        resp.error(lock_failure_code(failure), failure_message(failure))
+                        resp.error(local_gossip_failure_code(failure), failure_message(failure))
                     }
                 }
                 true
@@ -1287,6 +1333,7 @@ impl BeaconApi {
             requests.pending = None;
             self.resume_writing(token);
         }
+        None
     }
 
     pub fn handle_sidecar_response(
@@ -1534,6 +1581,14 @@ impl BeaconApi {
                     resp.error(503, "too many submissions awaiting publication, retry shortly");
                     self.resume_writing(token);
                 }
+                Outcome::AwaitingWoofPublication { .. }
+                    if self.outstanding_submissions() >= MAX_OUTSTANDING_SUBMISSIONS =>
+                {
+                    let requests = self.deferring(token);
+                    let mut resp = Response::new(requests.http.write_buf_mut(), submissions);
+                    resp.error(503, "too many submissions awaiting publication, retry shortly");
+                    self.resume_writing(token);
+                }
                 deferred => {
                     let (pending, ids_used) = Pending::defer(deferred, self.next_request_id, emit);
                     self.next_request_id += ids_used;
@@ -1578,6 +1633,7 @@ impl BeaconApi {
             .values()
             .filter_map(|conn| match conn.pending()? {
                 Pending::Submission(pending) => Some(pending.unanswered),
+                Pending::WoofPublication { .. } => Some(1),
                 _ => None,
             })
             .sum()
@@ -1689,7 +1745,7 @@ fn interrupted(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::Interrupted
 }
 
-fn lock_failure_code(failure: LocalGossipFailure) -> u16 {
+fn local_gossip_failure_code(failure: LocalGossipFailure) -> u16 {
     match failure {
         LocalGossipFailure::NotSynced => 503,
         LocalGossipFailure::TimedOut |
@@ -1823,10 +1879,14 @@ mod tests {
         }
 
         fn answer(&mut self, response: BeaconApiResponse) {
-            let Self { api, submissions, sidecar, .. } = self;
-            api.handle_response(response, submissions, &mut |request_id, call_path, body| {
-                sidecar.push((request_id, call_path, body.to_vec()))
-            });
+            let Self { api, submissions, sidecar, requests, .. } = self;
+            if let Some(request) =
+                api.handle_response(response, submissions, &mut |request_id, call_path, body| {
+                    sidecar.push((request_id, call_path, body.to_vec()))
+                })
+            {
+                requests.push(request);
+            }
         }
 
         fn serve_bytes(&mut self, bytes: &[u8]) -> TCacheRead {
@@ -3530,6 +3590,8 @@ mod tests {
             BeaconApiRequest::LocalGossip { request_id, .. } |
             BeaconApiRequest::PublishBlock { request_id, .. } |
             BeaconApiRequest::AggregateAttestation { request_id, .. } |
+            BeaconApiRequest::PrepareWoofAggregate { request_id, .. } |
+            BeaconApiRequest::PublishWoofAggregate { request_id, .. } |
             BeaconApiRequest::SyncCommitteeContribution { request_id, .. } |
             BeaconApiRequest::ProduceBlock { request_id, .. } |
             BeaconApiRequest::ExecutionPayloadEnvelope { request_id, .. } |
@@ -4282,8 +4344,13 @@ mod tests {
                 root_hex(0xab)
             ),
         );
-        let BeaconApiRequest::AggregateAttestation { request_id, slot, committee_index, data_root } =
-            deferred_request(server)
+        let BeaconApiRequest::AggregateAttestation {
+            request_id,
+            slot,
+            committee_index,
+            data_root,
+            woof_aggregator: None,
+        } = deferred_request(server)
         else {
             panic!("the aggregate is asked of the state tile")
         };
@@ -4312,6 +4379,114 @@ mod tests {
         assert_eq!(aggregate["committee_bits"], "0x0400");
         assert_eq!(aggregate["data"]["slot"], submission::SLOT.to_string());
         assert_eq!(parsed["data"]["proof"], "0x555555");
+    }
+
+    #[test]
+    fn woof_get_prepares_before_signing_and_post_waits_for_publication() {
+        use silver_beacon_state_data::bls::DOMAIN_AGGREGATE_AND_PROOF;
+        use silver_common::{
+            ssz_hash_pq::hash_tree_root_aggregate_header, ssz_view::SignedAggregateHeaderPqView,
+            xmss::SlotDuty,
+        };
+
+        let mut server = server_with(64, LONG_TIMEOUT);
+        let client = connect(tcp_addr(&server));
+        server.api.ctx = submission::pq_ctx();
+        server.api.ctx.node_status.target = Some(SyncUpdate::Following);
+        let slot = submission::SLOT;
+        get(
+            &client,
+            &format!(
+                "/eth/v2/validator/aggregate_attestation?slot={slot}&attestation_data_root={}\
+                 &committee_index=0&aggregate_format=woof&aggregator_index=7",
+                root_hex(0xab),
+            ),
+        );
+        let lookup = deferred_request(&mut server);
+        let request_id = request_id(&lookup);
+        assert!(matches!(lookup, BeaconApiRequest::AggregateAttestation {
+            slot: s, committee_index: 0, data_root, woof_aggregator: Some(7), ..
+        } if s == slot && data_root == [0xab; 32]));
+
+        let mut proved = aggregate_bytes(slot);
+        proved[ProvedAttestationView::FIXED + 132] = 1;
+        let ssz = server.serve_bytes(&proved);
+        server.answer(BeaconApiResponse::AggregateAttestation { request_id, ssz: Some(ssz) });
+        assert!(matches!(deferred_request(&mut server), BeaconApiRequest::PrepareWoofAggregate {
+            request_id: id, slot: s, committee_index: 0, aggregator_index: 7, data_root, ssz: prepared,
+        } if id == request_id && s == slot && data_root == [0xab; 32] && prepared == ssz));
+        let root = [0x99; 32];
+        let attestation = ProvedAttestationView::attestation(&proved);
+        let aggregate_header =
+            [&7u64.to_le_bytes()[..], &44u32.to_le_bytes(), &root, attestation].concat();
+        let prepared = server.serve_bytes(&aggregate_header);
+        let preparation_id = [0x77; 32];
+        server.answer(BeaconApiResponse::PreparedWoofAggregate {
+            request_id,
+            preparation_id,
+            ssz: Some(prepared),
+        });
+        let reader = std::thread::spawn(move || read_to_eof(client));
+        let response = serve(&mut server, reader, "prepared WOOF header");
+        let parsed: Value = serde_json::from_slice(body(&response)).unwrap();
+        assert_eq!(parsed["version"], "pq");
+        assert_eq!(parsed["preparation_id"], root_hex(0x77));
+        assert_eq!(parsed["data"]["aggregator_index"], "7");
+        assert_eq!(parsed["data"]["proof_chunks_root"], root_hex(0x99));
+        assert_eq!(parsed["data"]["aggregate"]["aggregation_bits"], "0x1a");
+        assert!(parsed["data"].get("proof").is_none());
+
+        let signing_header = hash_tree_root_aggregate_header(7, attestation, &root);
+        let leaf = SlotDuty::AggregateAndProof.leaf(slot).unwrap();
+        let signature = submission::xmss_signature(
+            DOMAIN_AGGREGATE_AND_PROOF,
+            &signing_header,
+            u64::from(leaf),
+        );
+        let signed = serde_json::json!({
+            "preparation_id": parsed["preparation_id"],
+            "signed_header": {
+                "message": parsed["data"],
+                "signature": format!("0x{}", hex::encode(signature)),
+            },
+        });
+        let client = connect(tcp_addr(&server));
+        post(&client, "/silver/v1/validator/aggregate_headers", &signed.to_string());
+        let BeaconApiRequest::PublishWoofAggregate { request_id, preparation_id: id, ssz } =
+            deferred_request(&mut server)
+        else {
+            panic!("the signed header is sent to Control");
+        };
+        assert_eq!(id, preparation_id);
+        let submitted = server.submissions.read_buffer(ssz).unwrap();
+        assert!(SignedAggregateHeaderPqView::check_size(submitted));
+        assert_eq!(SignedAggregateHeaderPqView::signature(submitted), &signature);
+        assert_eq!(&submitted[SIGNED_PQ_FIXED..], aggregate_header);
+        server.answer(BeaconApiResponse::LocalGossipResponse {
+            request_id,
+            response: Ok(()),
+            block_root: None,
+        });
+        let reader = std::thread::spawn(move || read_to_eof(client));
+        let response = serve(&mut server, reader, "WOOF publication result");
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+
+        // A submission that was not judged may be posted again: not a 4xx.
+        let client = connect(tcp_addr(&server));
+        post(&client, "/silver/v1/validator/aggregate_headers", &signed.to_string());
+        let BeaconApiRequest::PublishWoofAggregate { request_id, .. } =
+            deferred_request(&mut server)
+        else {
+            panic!("the signed header is sent to Control again");
+        };
+        server.answer(BeaconApiResponse::LocalGossipResponse {
+            request_id,
+            response: Err(LocalGossipFailure::Unverifiable),
+            block_root: None,
+        });
+        let reader = std::thread::spawn(move || read_to_eof(client));
+        let response = serve(&mut server, reader, "WOOF publication not judged");
+        assert!(response.starts_with(b"HTTP/1.1 503 "));
     }
 
     /// A PQ produceBlockV4 request, deferred to the state tile.

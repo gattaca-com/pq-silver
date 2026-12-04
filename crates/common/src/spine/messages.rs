@@ -110,6 +110,20 @@ pub enum BeaconApiRequest {
         slot: u64,
         committee_index: u64,
         data_root: [u8; 32],
+        woof_aggregator: Option<u64>,
+    },
+    PrepareWoofAggregate {
+        request_id: u64,
+        slot: u64,
+        committee_index: u64,
+        aggregator_index: u64,
+        data_root: [u8; 32],
+        ssz: TCacheRead,
+    },
+    PublishWoofAggregate {
+        request_id: u64,
+        preparation_id: [u8; 32],
+        ssz: TCacheRead,
     },
     SyncCommitteeContribution {
         request_id: u64,
@@ -314,6 +328,11 @@ pub enum BeaconApiResponse {
         request_id: u64,
         ssz: Option<TCacheRead>,
     },
+    PreparedWoofAggregate {
+        request_id: u64,
+        preparation_id: [u8; 32],
+        ssz: Option<TCacheRead>,
+    },
     /// `ssz` points into the `beacon_state` tcache.
     SyncCommitteeContribution {
         request_id: u64,
@@ -339,6 +358,7 @@ impl BeaconApiResponse {
         match self {
             Self::LocalGossipResponse { request_id, .. } |
             Self::AggregateAttestation { request_id, .. } |
+            Self::PreparedWoofAggregate { request_id, .. } |
             Self::SyncCommitteeContribution { request_id, .. } |
             Self::Block { request_id, .. } |
             Self::ProducedBlock { request_id, .. } |
@@ -469,6 +489,14 @@ pub enum LocalGossipFailure {
     Internal,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(u8)]
+pub enum WoofAggregateInput {
+    None,
+    Local,
+    Reassembled,
+}
+
 /// New decoded gossip message, either received from the network or injected
 /// locally. Consumed by the beacon state tile. The `protobuf` message can be
 /// broadcast by producing `PeerEvent::SendGossip` with details from this
@@ -481,6 +509,8 @@ pub struct NewGossipMsg {
     /// Originating fork domain: fixed at receipt, never rewritten.
     pub domain: GossipDomain,
     pub ssz_cache: SszCache,
+    /// The body is a WOOF aggregate: header length, signed header, proof.
+    pub woof_aggregate: WoofAggregateInput,
     /// What a local block must pass before it is relayed; anything else is
     /// relayed once it passes gossip validation.
     pub validation: BroadcastValidation,

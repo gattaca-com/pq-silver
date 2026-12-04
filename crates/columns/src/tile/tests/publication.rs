@@ -189,6 +189,7 @@ impl Rig {
                 topic: GossipTopic::DataColumnSidecar(column),
                 domain,
                 ssz_cache: SszCache::DataColumns,
+                woof_aggregate: silver_common::WoofAggregateInput::None,
                 msg_hash: MessageId { id: [0; 20] },
                 recv_ts: Nanos::now(),
                 ssz: read,

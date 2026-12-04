@@ -1203,6 +1203,7 @@ mod tests {
                     .domain_at(SidecarIdentity::of(bytes).unwrap().slot)
                     .unwrap(),
                 ssz_cache: SszCache::Gossip,
+                woof_aggregate: silver_common::WoofAggregateInput::None,
                 msg_hash: MessageId { id },
                 recv_ts,
                 ssz,

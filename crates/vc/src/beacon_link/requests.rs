@@ -61,6 +61,7 @@ pub struct Batch {
 pub enum Published {
     Attestations,
     Aggregates,
+    AggregateHeaders,
     PayloadAttestations,
     ProposerPreferences,
 }
@@ -70,6 +71,7 @@ impl Published {
         match self {
             Self::Attestations => "/eth/v2/beacon/pool/attestations",
             Self::Aggregates => "/eth/v2/validator/aggregate_and_proofs",
+            Self::AggregateHeaders => "/silver/v1/validator/aggregate_headers",
             Self::PayloadAttestations => "/eth/v1/beacon/pool/payload_attestations",
             Self::ProposerPreferences => "/eth/v1/validator/proposer_preferences",
         }
@@ -129,7 +131,9 @@ impl BeaconRequest {
             Self::PublishEnvelope { .. } => BeaconCall::PublishEnvelope,
             Self::Publish(Batch { kind, .. }) => match kind {
                 Published::Attestations => BeaconCall::PublishAttestations,
-                Published::Aggregates => BeaconCall::PublishAggregates,
+                Published::Aggregates | Published::AggregateHeaders => {
+                    BeaconCall::PublishAggregates
+                }
                 Published::PayloadAttestations => BeaconCall::PublishPayloadAttestations,
                 Published::ProposerPreferences => BeaconCall::PublishPreferences,
             },
@@ -288,11 +292,17 @@ impl BeaconRequests {
         committee_index: u64,
         aggregator_position: u8,
         attestation_data_root: &[u8; 32],
+        woof_aggregator_index: Option<u64>,
     ) -> RequestId {
         let root = Hex(attestation_data_root);
-        let path = self.path(format_args!(
+        let mut path = self.path(format_args!(
             "/eth/v2/validator/aggregate_attestation?attestation_data_root=0x{root}&slot={slot}&committee_index={committee_index}&aggregator_position={aggregator_position}"
         ));
+        if let Some(index) = woof_aggregator_index {
+            write!(self.paths, "&aggregate_format=woof&aggregator_index={index}")
+                .expect("writes to a String");
+            path.end = self.paths.len();
+        }
         let start = self.bodies.len();
         self.push(BeaconRequest::AggregateAttestation, path, start)
     }
@@ -316,6 +326,15 @@ impl BeaconRequests {
             this.push_hex(signature);
             this.bodies.push(b'}');
         });
+    }
+
+    /// `body` is the whole submission: a retry posts the same bytes.
+    pub fn publish_woof_aggregate(&mut self, slot: u64, body: &[u8]) -> RequestId {
+        let kind = Published::AggregateHeaders;
+        let path = self.path(format_args!("{}", kind.path()));
+        let start = self.bodies.len();
+        self.bodies.extend_from_slice(body);
+        self.push(BeaconRequest::Publish(Batch { kind, slot, count: 1 }), path, start)
     }
 
     pub fn proposer_duties(&mut self, epoch: u64) -> RequestId {
@@ -713,7 +732,7 @@ pub mod tests {
             slot: 65,
             is_aggregator: true,
         }]);
-        requests.aggregate_attestation(65, 3, 2, &[0xab; 32]);
+        requests.aggregate_attestation(65, 3, 2, &[0xab; 32], None);
         assert_eq!(bodies(&mut requests), [
             (
                 "/eth/v1/validator/beacon_committee_subscriptions".to_owned(),

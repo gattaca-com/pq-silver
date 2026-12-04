@@ -8,8 +8,9 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     ClObjectKind, ForkName, GossipDomain, LeanVmReq, PqPooled, ProposerPreparation, SlotSubnets,
-    compute_subnet_for_attestation,
+    WoofAggregateInput, compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
+    ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
@@ -20,7 +21,8 @@ use silver_common::{
 use silver_crypto_simd::xmss::SecretKey;
 use silver_slashing::Selection;
 use silver_ssz::ssz_view::{
-    AttestationPqView, INDEXED_ATTESTATION_PQ_FIXED, SingleAttestationPqView,
+    AttestationPqView, INDEXED_ATTESTATION_PQ_FIXED, SignedAggregateAndProofPqView,
+    SingleAttestationPqView,
 };
 
 use super::*;
@@ -979,6 +981,133 @@ fn a_failed_proof_mutes_its_peer_until_the_next_slot() {
 
     tile.muted_peers.clear();
     assert_eq!(send(&mut tile, msg, true), (1, 0), "unmuted at slot start");
+}
+
+#[test]
+fn woof_header_authenticates_the_chunks_before_the_proof_counts() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, mut gossip, _spine, mut adapter) =
+        pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
+    adapter.consume(|_: BeaconStateEvent, _| {});
+    adapter.consume(|_: PeerEvent, _| {});
+    let aggregate = PqAggregate::of_committee_zero(&mut tile);
+    let attestation = SignedAggregateAndProofPqView::aggregate(&aggregate.signed);
+    let proof = SignedAggregateAndProofPqView::proof(&aggregate.signed);
+    let leaves: [B256; 64] = std::array::from_fn(|i| {
+        // The fixture proof fits in 64 one-byte slices.
+        merkle::sha256(proof.get(i..i + 1).unwrap_or_default())
+    });
+    let chunks_root = merkle::merkleize(&leaves);
+    let aggregator_index = aggregate.aggregator as u64;
+    let root = hash_tree_root_aggregate_header(aggregator_index, attestation, &chunks_root);
+    let signing_root = bls::compute_signing_root(&root, &domain(bls::DOMAIN_AGGREGATE_AND_PROOF));
+    let leaf = compute_xmss_leaf_index(AGGREGATE_SLOT, LeafOffset::AggregateAndProof);
+    let bottom = key.bottom_tree((leaf >> 16) as u32);
+    let signature = key.sign(&bottom, &signing_root, leaf as u32);
+    let mut header = Vec::new();
+    header.extend_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+    header.extend_from_slice(&signature);
+    header.extend_from_slice(&aggregator_index.to_le_bytes());
+    header.extend_from_slice(&44u32.to_le_bytes());
+    header.extend_from_slice(&chunks_root);
+    header.extend_from_slice(attestation);
+
+    let mut send = |tile: &mut BeaconStateTile,
+                    adapter: &mut SpineAdapter<SilverSpine>,
+                    bytes: &[u8],
+                    topic,
+                    woof_aggregate| {
+        let mut msg = pq_gossip_msg(tile, &mut gossip, bytes, topic);
+        msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
+        msg.woof_aggregate = woof_aggregate;
+        if woof_aggregate == WoofAggregateInput::None {
+            msg.protobuf = None;
+        }
+        tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+        let mut result = None;
+        adapter.consume(|event: BeaconStateEvent, _| {
+            if let BeaconStateEvent::LocalGossipVerdict { result: verdict, .. } = event {
+                assert!(result.replace(verdict).is_none());
+            }
+        });
+        result.expect("one terminal validation verdict")
+    };
+    let mut tampered = header.clone();
+    tampered[SIGNED_PQ_FIXED + 12] ^= 1;
+    let mut wrong_leaf = header.clone();
+    let wrong = compute_xmss_leaf_index(AGGREGATE_SLOT, LeafOffset::BeaconProposer);
+    wrong_leaf[4..8].copy_from_slice(&(wrong as u32).to_le_bytes());
+    for (header, expected) in [
+        (&tampered, Err(LocalGossipFailure::Invalid)),
+        (&wrong_leaf, Err(LocalGossipFailure::Invalid)),
+        (&header, Ok(())),
+    ] {
+        assert_eq!(
+            send(
+                &mut tile,
+                &mut adapter,
+                header,
+                GossipTopic::BeaconAggregateAndProofSegment,
+                WoofAggregateInput::None,
+            ),
+            expected,
+        );
+        assert!(!tile.seen_aggregators.contains(2, aggregate.aggregator));
+        assert_eq!(voted_weight(&mut tile, aggregate.block_root), 0);
+    }
+
+    let assemble = |header: &[u8]| {
+        let mut out = (header.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(header);
+        out.extend_from_slice(proof);
+        out
+    };
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    assert_eq!(
+        send(&mut tile, &mut adapter, &assemble(&tampered), topic, WoofAggregateInput::Local),
+        Err(LocalGossipFailure::Invalid),
+        "the local submission must also authenticate its header",
+    );
+    let complete = assemble(&header);
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(false);
+    assert_eq!(
+        send(&mut tile, &mut adapter, &complete, topic, WoofAggregateInput::Reassembled),
+        Err(LocalGossipFailure::Invalid),
+        "an authenticated header does not waive proof verification",
+    );
+    assert_eq!(voted_weight(&mut tile, aggregate.block_root), 0);
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    assert_eq!(send(&mut tile, &mut adapter, &complete, topic, WoofAggregateInput::Local), Ok(()),);
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(false);
+    assert_eq!(
+        send(&mut tile, &mut adapter, &assemble(&tampered), topic, WoofAggregateInput::Local),
+        Err(LocalGossipFailure::Invalid),
+        "a covered submission still needs a valid header signature",
+    );
+    assert_eq!(
+        send(&mut tile, &mut adapter, &complete, topic, WoofAggregateInput::Local),
+        Ok(()),
+        "a covered submission does not verify or publish the proof again",
+    );
+    assert_eq!(
+        voted_weight(&mut tile, aggregate.block_root),
+        aggregate.attesters * MAX_EFFECTIVE_BALANCE
+    );
+    let (relays, _) = gossip_verdicts(&mut adapter);
+    assert_eq!(relays, 0, "a WOOF aggregate must not relay as legacy gossip");
+}
+
+#[test]
+fn only_a_current_pq_aggregator_can_prepare_a_woof_header() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, ..) = pq_tile(&key.public_key(), 0, AGGREGATE_SLOT);
+    let aggregate = PqAggregate::of_committee_zero(&mut tile);
+    let selected = aggregate.aggregator as u64;
+    assert!(tile.is_woof_aggregator(AGGREGATE_SLOT, 0, selected));
+    assert!(!tile.is_woof_aggregator(AGGREGATE_SLOT, 0, VALIDATORS as u64));
+    assert!(!tile.is_woof_aggregator(AGGREGATE_SLOT, u64::MAX, selected));
+    assert!(!tile.is_woof_aggregator(u64::MAX, 0, selected));
 }
 
 /// A canonical PQ envelope, its signature zeroed.

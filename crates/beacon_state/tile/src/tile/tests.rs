@@ -226,6 +226,7 @@ fn gossip_pending(
     let pin = tile.reader.acquire(read);
     BlockSourceMsg::Gossip(
         NewGossipMsg {
+            woof_aggregate: silver_common::WoofAggregateInput::None,
             stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
             topic: GossipTopic::BeaconBlock,
             domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -3515,6 +3516,7 @@ fn gossip_msg(producer: &mut TProducer, bytes: &[u8], topic: GossipTopic) -> New
     let ssz = tcache_write(producer, bytes);
     let protobuf = tcache_write(producer, b"encoded frame");
     NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
         topic,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -3547,6 +3549,7 @@ fn gossip_att_msg(
     let read = r.read();
     producer.loop_start();
     NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: P2pStreamId::new(0, 0, StreamProtocol::Unset, false),
         topic: GossipTopic::BeaconAttestation(subnet),
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -5259,10 +5262,16 @@ fn agg_subset_accepted_with_the_coverage_check_off() {
 
     let agg_one = pool_single_then_aggregate(&mut tile, vi_a, slot, ci);
     let agg_two = pool_single_then_aggregate(&mut tile, vi_b, slot, ci);
-    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two)), Feedback::Accept);
-    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one)), Feedback::Accept);
     assert_eq!(
-        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_two)),
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two), false),
+        Feedback::Accept
+    );
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one), false),
+        Feedback::Accept
+    );
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_two), false),
         Feedback::AlreadySeen
     );
 }
@@ -8327,7 +8336,7 @@ mod pq_aggregator {
         }
 
         fn served(&mut self) -> Option<Vec<u8>> {
-            self.tile.serve_aggregate(1, SLOT, 0, DATA_ROOT, &mut self.adapter.producers);
+            self.tile.serve_aggregate(1, SLOT, 0, DATA_ROOT, None, &mut self.adapter.producers);
             let mut served = None;
             self.sink.consume(|response: BeaconApiResponse, _| {
                 if let BeaconApiResponse::AggregateAttestation { ssz, .. } = response {

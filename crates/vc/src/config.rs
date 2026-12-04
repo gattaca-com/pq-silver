@@ -7,6 +7,7 @@ pub struct Config {
     pub spec: SpecConfig,
     pub genesis_validators_root: [u8; 32],
     pub beacon_node: String,
+    pub woof: bool,
     pub signer: SignerConfig,
     pub signer_tiles: usize,
     pub proposals: Option<ProposalConfig>,

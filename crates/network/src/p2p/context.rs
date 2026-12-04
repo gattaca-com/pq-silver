@@ -1,28 +1,50 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    MAX_WAGGLE_TOPIC, PeerId, ProtoIdentify, TCacheError, TCacheId, TCacheProducer, TCacheReader,
-    TProducer, TReadMode, TileId, WAGGLE_TOPICS, ssz_view::MAX_PAYLOAD_SIZE,
+    GossipTopic, MAX_WAGGLE_TOPIC, PeerId, ProtoIdentify, TCacheError, TCacheId, TCacheProducer,
+    TCacheReader, TProducer, TReadMode, TileId, WAGGLE_AGGREGATE_TOPIC, WAGGLE_TOPICS,
+    ssz_view::MAX_PAYLOAD_SIZE, waggle_control_topic,
 };
 
 use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};
 
-/// The Waggle topic ids, by `WAGGLE_TOPICS` index: the fork digest, then the
-/// name. None is known until the fork digest is.
+/// The Waggle topic IDs, by `WAGGLE_TOPICS` index. They are assigned once
+/// the fork digest is known.
 #[derive(Debug, Clone, Copy)]
 pub struct WaggleTopics {
     ids: [[u8; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()],
     lens: [u8; WAGGLE_TOPICS.len()],
+    woof_aggregates: bool,
 }
 
 impl Default for WaggleTopics {
     fn default() -> Self {
-        Self { ids: [[0; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()], lens: [0; WAGGLE_TOPICS.len()] }
+        Self {
+            ids: [[0; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()],
+            lens: [0; WAGGLE_TOPICS.len()],
+            woof_aggregates: false,
+        }
     }
 }
 
 impl WaggleTopics {
+    pub fn new(woof_aggregates: bool) -> Self {
+        Self { woof_aggregates, ..Self::default() }
+    }
+
     pub fn set_digest(&mut self, digest: [u8; 4]) {
         for (t, name) in WAGGLE_TOPICS.iter().enumerate() {
+            if self.woof_aggregates {
+                if t == WAGGLE_AGGREGATE_TOPIC {
+                    let digest = format!("{:08x}", u32::from_be_bytes(digest));
+                    let wire = GossipTopic::BeaconAggregateAndProof.to_wire(&digest);
+                    self.ids[t][..wire.len()].copy_from_slice(wire.as_bytes());
+                    self.lens[t] = wire.len() as u8;
+                    continue;
+                }
+                if t == waggle_control_topic(WAGGLE_AGGREGATE_TOPIC) as usize {
+                    continue;
+                }
+            }
             let len = digest.len() + name.len();
             self.ids[t][..4].copy_from_slice(&digest);
             self.ids[t][4..len].copy_from_slice(name);
@@ -301,5 +323,26 @@ mod waggle_tests {
         assert_eq!(topics.find(id), Some(1));
         assert_eq!(topics.find(b"other"), None);
         assert_eq!(topics.id(WAGGLE_TOPICS.len() as u8), None);
+    }
+
+    #[test]
+    fn woof_uses_one_full_wire_topic_for_aggregates() {
+        let mut topics = WaggleTopics::new(true);
+        let aggregate = WAGGLE_AGGREGATE_TOPIC as u8;
+        assert_eq!(topics.id(aggregate), None);
+        topics.set_digest([0, 2, 0xcc, 0xdd]);
+        let expected = b"/eth2/0002ccdd/beacon_aggregate_and_proof/ssz_snappy";
+        assert_eq!(topics.id(aggregate), Some(expected.as_slice()));
+        assert_eq!(topics.find(expected), Some(aggregate));
+        assert_eq!(topics.id(waggle_control_topic(WAGGLE_AGGREGATE_TOPIC)), None);
+        assert_eq!(topics.id(0), Some(b"\0\x02\xcc\xddexecution_payload_segment".as_slice()));
+        let old = [&[0, 2, 0xcc, 0xdd][..], WAGGLE_TOPICS[WAGGLE_AGGREGATE_TOPIC]].concat();
+        assert_eq!(topics.find(&old), None);
+        topics.set_digest([1, 2, 0xcc, 0xdd]);
+        assert_eq!(topics.find(expected), None);
+        assert_eq!(
+            topics.id(aggregate),
+            Some(b"/eth2/0102ccdd/beacon_aggregate_and_proof/ssz_snappy".as_slice())
+        );
     }
 }

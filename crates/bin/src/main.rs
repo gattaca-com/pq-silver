@@ -38,7 +38,7 @@ use silver_discovery::{DiscV5, Discovery};
 use silver_gossip::GossipHandler;
 use silver_httpcore::Bind;
 use silver_leanvm::{LeanVmTile, ProverConfig};
-use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
+use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p, WaggleTopics};
 use silver_peer::PeerManager;
 use silver_storage::{latest_local_checkpoint, tile::StorageTile};
 
@@ -120,6 +120,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut config = args.config()?;
+    #[cfg(feature = "seacast")]
+    if config.seacast.woof && config.seacast.woof_coded && config.seacast_aggregates() {
+        return Err("signed WOOF requires plain chunks: set [seacast] woof_coded = false".into());
+    }
     let prover_config = prover_config(config.take_prover())?;
     let cpu_set = CpuSet::of_process()?;
     let tile_cores = cpu_set.tile_cores(config.tile_cores());
@@ -234,6 +238,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         local_enr.node_id().attestation_subnets(spec.fork_at(boot_epoch), boot_epoch, attnet_count);
     let boot_format = spec.fork_at(boot_epoch);
     let mut gossip_topics = config.gossip_topics()?;
+    let woof_aggregates =
+        cfg!(feature = "seacast") && config.seacast_aggregates() && config.seacast.woof;
     // Bodies of a segmented kind come as segments, where the boot fork has the
     // segment topics.
     #[cfg(feature = "seacast")]
@@ -244,6 +250,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         gossip_topics.retain(|&topic| {
             (topic != GossipTopic::ExecutionPayload || !payloads) &&
                 (topic != GossipTopic::BeaconAggregateAndProof || !aggregates)
+        });
+    }
+    if woof_aggregates {
+        gossip_topics.retain(|topic| {
+            !matches!(
+                topic,
+                GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconAggregateAndProofSegment
+            )
         });
     }
     let mut configured_attnets = 0u64;
@@ -357,7 +371,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         evict_ingress: None,
         partial_columns: partial_columns.supports_sending(),
         reader: TCacheReader::new(tcaches),
-        waggle: Default::default(),
+        waggle: WaggleTopics::new(woof_aggregates),
     };
     p2p_context.assert_ingress_capacity();
     let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;

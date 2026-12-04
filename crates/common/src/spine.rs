@@ -10,8 +10,8 @@ pub use pq_measurement::*;
 pub use stream_id::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
 pub use stream_protocol::{
     ALL_PROTOCOLS, MAX_WAGGLE_TOPIC, MULTISTREAM_V1, REJECT_RESPONSE, RPC_PROTOCOLS,
-    StreamProtocol, WAGGLE_NO_TOPIC, WAGGLE_TOPICS, WAGGLE_TYPES, waggle_control_topic,
-    waggle_type,
+    StreamProtocol, WAGGLE_AGGREGATE_TOPIC, WAGGLE_NO_TOPIC, WAGGLE_TOPICS, WAGGLE_TYPES,
+    waggle_control_topic, waggle_type,
 };
 pub use tcache::*;
 

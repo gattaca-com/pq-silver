@@ -51,6 +51,7 @@ impl GossipWriter {
             )),
             domain: self.domain,
             ssz_cache: SszCache::Gossip,
+            woof_aggregate: silver_common::WoofAggregateInput::None,
             validation: BroadcastValidation::Gossip,
             msg_hash: MessageId { id },
             recv_ts,

@@ -1,48 +1,37 @@
 //! Replays PQ votes through the real beacon tile and leanVM prover, with a
-//! mocked controller and API tile. The last `--slots` fixture slots each get
-//! `--votes` votes, timed by the `--arrivals` curve. All but the last warm up;
-//! the last is measured. The replay ends once its reads are answered and no
-//! merge is in flight.
-//!
-//! ```text
-//! pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--votes 1548] [--slots 2]
-//!           [--positions 3] [--reads 7200,9000]
-//!           [--merge-start first-vote|latest:N] [--leanvm-cores 7]
-//!           [--node-core 0] [--mock-core 8]
-//!           [--leanvm-version TAG@REV] [--base-dir DIR] [--out pq_replay.log]
-//! ```
-//!
-//! Build the fixture with `pq_fixtures synth`; it sets the committee size.
+//! mocked controller and API tile. Each distribution supplies a vote count and
+//! its arrival curves. The replay measures the final slot after warming up on
+//! preceding slots and reads the proof at the configured aggregate deadline.
 
 use std::{
-    collections::HashMap,
-    env,
     ffi::{c_int, c_long},
-    fs::File,
-    path::PathBuf,
+    fs::{self, File},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::{Arc, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use clap::{Parser, ValueEnum};
 use flux::{
     tile::{TileConfig, attach_tile, tile_runner},
     utils::ThreadNiceness,
 };
 use mimalloc::MiMalloc;
-use silver_beacon_state::{BeaconStateTile, tile::pq_aggregation::MergeStart};
+use silver_beacon_state::BeaconStateTile;
 use silver_beacon_state_data::{CheckpointState, SLOTS_PER_EPOCH};
 use silver_common::{
     Nanos, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
     test_util::ShmemDir,
-    ticker::{BASIS_POINTS, SlotTicker, attestation_due_bps},
+    ticker::{BASIS_POINTS, ReplayClock, SlotTicker, attestation_due_bps},
 };
-use silver_config::{EngineConfig, SyncingConfig};
+use silver_config::{EngineConfig, PqAggregatorStrategy, SyncingConfig};
 use silver_e2e::pq_replay::{
-    ApiRead, ApiStandIn, ArrivalCurve, DueVote, GossipWriter, MockedPqTile, PqFixture, Report,
+    ApiRead, ApiStandIn, Distribution, DueVote, GossipWriter, MockedPqTile, PqFixture, Report,
     RunSetup, SlotStarts, VoteBuilder,
 };
-use silver_leanvm::{LOG_INV_RATE, LeanVmTile, ProverConfig};
+use silver_leanvm::{LeanVmTile, ProverConfig};
 
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
@@ -66,41 +55,33 @@ const GOSSIP_TCACHE_SIZE: usize = 1 << 26;
 /// Lets the tiles start before the first replayed slot does.
 const START_MARGIN: Duration = Duration::from_millis(500);
 
+const PQ_DATA: &str = "crates/e2e/data/pq";
+
+#[derive(Parser)]
+#[command(
+    about = "Replay PQ votes through the beacon tile and leanVM to measure how many a proof covers by the deadline"
+)]
 struct Args {
-    flags: HashMap<String, String>,
+    /// Vote count per slot and arrival times. Choose mainnet-late, early-tight,
+    /// early-wide, two-waves, late-tight, late-wide, or @FILE.
+    #[arg(long, value_name = "NAME|@FILE", default_value = "mainnet-late")]
+    distribution: String,
+    /// Aggregate proof deadline and read time in milliseconds from slot start
+    #[arg(long, value_name = "MS", default_value_t = 7200)]
+    deadline: u64,
+    /// Aggregate proof strategy
+    #[arg(long, value_enum, default_value_t)]
+    strategy: PqAggregatorStrategy,
+    /// Number of physical cores to use for leanVM
+    #[arg(long, value_name = "N", default_value = "1")]
+    leanvm_cores: NonZeroUsize,
 }
 
-impl Args {
-    fn parse() -> Result<Self, String> {
-        let argv: Vec<String> = env::args().skip(1).collect();
-        let pairs = argv.chunks(2).map(|pair| match pair {
-            [flag, value] if flag.starts_with("--") => Ok((flag[2..].to_owned(), value.clone())),
-            _ => Err(format!("expected `--flag value`, got {pair:?}")),
-        });
-        Ok(Self { flags: pairs.collect::<Result<_, _>>()? })
-    }
-
-    fn get<T: std::str::FromStr>(&self, flag: &str, default: Option<T>) -> Result<T, String> {
-        match self.flags.get(flag) {
-            Some(value) => value.parse().map_err(|_| format!("--{flag}: cannot parse {value}")),
-            None => default.ok_or(format!("--{flag} is required")),
-        }
-    }
-
-    fn list(&self, flag: &str, default: &str) -> Result<Vec<u64>, String> {
-        let value = self.flags.get(flag).map_or(default, String::as_str);
-        value.split(',').map(|item| item.parse().map_err(|_| format!("--{flag}: {item}"))).collect()
-    }
-
-    fn merge_start(&self) -> Result<MergeStart, String> {
-        match self.flags.get("merge-start").map(String::as_str) {
-            None | Some("first-vote") => Ok(MergeStart::AtFirstVote),
-            Some(latest) => latest
-                .strip_prefix("latest:")
-                .and_then(|top_ups| top_ups.parse().ok())
-                .map(|top_ups| MergeStart::Latest { top_ups })
-                .ok_or(format!("--merge-start: first-vote or latest:N, got {latest}")),
-        }
+fn distribution_path(name: &str) -> PathBuf {
+    if let Some(path) = name.strip_prefix('@') {
+        PathBuf::from(path)
+    } else {
+        Path::new(PQ_DATA).join("arrivals").join(format!("{name}.curve"))
     }
 }
 
@@ -110,7 +91,7 @@ fn main() -> ExitCode {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init()
         .ok();
-    match run() {
+    match run(Args::parse()) {
         Ok(summary) => {
             print!("{summary}");
             ExitCode::SUCCESS
@@ -122,25 +103,22 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<String, String> {
-    let args = Args::parse()?;
-    let fixture = PqFixture::load(&args.get::<PathBuf>("fixture", None)?)?;
-    let curve: ArrivalCurve = (args.flags.get("arrivals").ok_or("--arrivals is required")?)
-        .parse()
-        .map_err(|error| format!("--arrivals: {error}"))?;
-    let vote_count = args.get("votes", Some(1548))?;
-    let slot_count: usize = args.get("slots", Some(2))?;
-    let positions = args.list("positions", "3")?;
-    let reads_ms = args.list("reads", "7200,9000")?;
-    let merge_start = args.merge_start()?;
-    let leanvm_count = args.get("leanvm-cores", Some(7))?;
-    let node_core = args.get("node-core", Some(0))?;
-    let mock_core = args.get("mock-core", Some(8))?;
-    let out: PathBuf = args.get("out", Some(PathBuf::from("pq_replay.log")))?;
-
+fn run(args: Args) -> Result<String, String> {
+    let Args { distribution, deadline, strategy, leanvm_cores } = args;
+    let path = distribution_path(&distribution);
+    let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let Distribution { votes: vote_count, curves } =
+        text.parse().map_err(|e| format!("{}: {e}", path.display()))?;
+    let vote_count = vote_count.get();
+    let fixture = PqFixture::load(&Path::new(PQ_DATA).join("fixture"))?;
+    let slot_ms = fixture.spec.slot_duration_ms();
+    if !(1..=slot_ms).contains(&deadline) {
+        return Err(format!("--deadline must be between 1 and {slot_ms} ms"));
+    }
     let available = fixture.slots.len();
-    if !(1..=available).contains(&slot_count) {
-        return Err(format!("--slots: 1 to {available}, got {slot_count}"));
+    let slot_count = if curves.len() == 1 { available } else { curves.len() };
+    if slot_count == 0 || slot_count > available {
+        return Err(format!("distribution requires {slot_count} slots, fixture has {available}"));
     }
     let slots: Vec<_> =
         fixture.slots[available - slot_count..].iter().map(|votes| votes.slot).collect();
@@ -156,6 +134,20 @@ fn run() -> Result<String, String> {
         }
     }
 
+    let mut cores = silver_leanvm::physical_cores(0);
+    let count = leanvm_cores.get();
+    if count > cores.len() {
+        return Err(format!(
+            "--leanvm-cores requests {count} physical cores, {} available",
+            cores.len()
+        ));
+    }
+    // Give each tile a separate core when possible. On smaller hosts the
+    // beacon and mock tiles can share a core.
+    let node_core = if cores.len() > count { cores.remove(0) } else { cores[0] };
+    let mock_core = cores.get(count).copied().unwrap_or(node_core);
+    cores.truncate(count);
+
     let gossip = TCache::producer(TCacheId::ControlProcessing, GOSSIP_TCACHE_SIZE);
     let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
     let handoff = TCache::producer(TCacheId::BeaconStateHandoff, BEACON_STATE_TCACHE_SIZE);
@@ -170,20 +162,15 @@ fn run() -> Result<String, String> {
         TCache::producer(TCacheId::ControlSlot, 1 << 16).cache_ref(),
     ]);
 
-    let mut leanvm_cores = silver_leanvm::physical_cores(node_core + 1);
-    leanvm_cores.retain(|&core| core != mock_core);
-    leanvm_cores.truncate(leanvm_count);
     let setup = RunSetup::new(
-        args.flags.get("leanvm-version").cloned(),
-        leanvm_cores.clone(),
+        option_env!("PQ_REPLAY_LEANVM_VERSION").map(str::to_owned),
+        cores.clone(),
         node_core,
         mock_core,
-        LOG_INV_RATE,
-        &merge_start,
+        strategy.to_possible_value().expect("named replay strategy").get_name(),
     );
-    let leanvm_config = TileConfig::new(leanvm_cores[0], Some(ThreadNiceness::Highest));
-    let mut leanvm_tile =
-        LeanVmTile::new(leanvm_cores.clone(), ProverConfig::default(), tcaches, leanvm);
+    let leanvm_config = TileConfig::new(cores[0], Some(ThreadNiceness::Highest));
+    let mut leanvm_tile = LeanVmTile::new(cores, ProverConfig::default(), tcaches, leanvm);
     let warm_up_start = Instant::now();
     leanvm_tile.start_prover();
     let warm_up_took = warm_up_start.elapsed();
@@ -192,9 +179,12 @@ fn run() -> Result<String, String> {
     let ready = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let first_start_secs = (ready + START_MARGIN).as_millis().div_ceil(1000) as u64;
     let genesis = first_start_secs - first_slot * slot_secs;
-    let ticker = SlotTicker::new(genesis, &spec, Duration::from_secs(4));
+    let mut ticker = SlotTicker::new(genesis, &spec, Duration::from_secs(4));
+    let replay_clock = Arc::new(ReplayClock::default());
+    ticker.set_replay_clock(replay_clock.clone());
+    ticker.set_replay_aggregate_deadline_ms(deadline);
     let mut votes = Vec::new();
-    for &slot in &slots {
+    for (&slot, curve) in slots.iter().zip(curves.iter().cycle()) {
         let start = ticker.slot_start(slot);
         votes.extend(curve.offsets_ms(vote_count).enumerate().map(|(position, ms)| DueVote {
             at: start + Nanos::from_millis(ms),
@@ -202,14 +192,12 @@ fn run() -> Result<String, String> {
             position,
         }));
     }
-    let reads = (slots.iter())
-        .flat_map(|&slot| {
-            let (start, data_root) = (ticker.slot_start(slot), builder.data_root(slot));
-            reads_ms.iter().map(move |&ms| ApiRead {
-                at: start + Nanos::from_millis(ms),
-                slot,
-                data_root,
-            })
+    let reads = slots
+        .iter()
+        .map(|&slot| ApiRead {
+            at: ticker.pq_aggregate_due(slot, 0),
+            slot,
+            data_root: builder.data_root(slot),
         })
         .collect();
 
@@ -227,7 +215,7 @@ fn run() -> Result<String, String> {
         None,
         EngineConfig::default().get_payload_timeout(),
     )
-    .with_merge_start(merge_start);
+    .with_merge_policy(strategy.into());
 
     let (outcome, result) = mpsc::channel();
     let slot = Nanos::from_millis(spec.slot_duration_ms());
@@ -237,31 +225,29 @@ fn run() -> Result<String, String> {
         slot,
         attestation_due: slot * attestation_due_bps(gloas) / BASIS_POINTS,
     };
-    let log = File::create(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    fs::create_dir_all("target").map_err(|e| format!("target: {e}"))?;
+    let out =
+        PathBuf::from(format!("target/pq_replay-{first_start_secs}-{}.log", std::process::id()));
+    let log = File::create_new(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mocked = MockedPqTile::new(
         ticker,
         votes,
         builder,
         GossipWriter::new(gossip, fork_digest),
-        ApiStandIn::new(boundary, &slots, &positions, reads),
-        Report::new(log, slot_starts),
+        ApiStandIn::new(boundary, &slots, &[0], reads),
+        Report::new(log, slot_starts, vote_count),
+        replay_clock.clone(),
         slot_count - 1,
         outcome,
     );
     eprintln!(
         "pq_replay: leanVM warmed up in {warm_up_took:.1?}, genesis {genesis}, slots {slots:?}, \
-         positions {positions:?}, reads {reads_ms:?} ms, log {}",
+         {vote_count} votes per slot, deadline {deadline} ms, log {}",
         out.display()
     );
 
-    let base_dir = match args.flags.get("base-dir") {
-        Some(dir) => (PathBuf::from(dir), None),
-        None => {
-            let shmem = ShmemDir::new().map_err(|e| e.to_string())?;
-            (shmem.path().to_owned(), Some(shmem))
-        }
-    };
-    let spine = SilverSpine::new_with_base_dir(&base_dir.0, None);
+    let shmem = ShmemDir::new().map_err(|e| e.to_string())?;
+    let spine = SilverSpine::new_with_base_dir(shmem.path(), None);
     spine.start(None, None, |scoped| {
         // The allocator keeps the warm-up's memory per thread, so the thread
         // that warmed the prover up runs its tile.
@@ -275,5 +261,9 @@ fn run() -> Result<String, String> {
         run_leanvm();
     });
     let summary = result.recv().map_err(|_| "the replay ended without a report".to_owned())??;
-    Ok(setup.render() + &summary)
+    Ok(format!(
+        "{}skipped  {:.3}s of idle replay time\n{summary}",
+        setup.render(),
+        replay_clock.skipped().as_secs()
+    ))
 }

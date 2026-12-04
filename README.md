@@ -142,6 +142,20 @@ max_inbound_streams_per_second = 50  # default 50; must be positive
 A stream over the limit is reset at accept with application error code 3.
 Each reset increments `network.InboundStreamRateLimited` and reports a `LowTolerance` misbehaviour to the peer manager.
 
+### PQ aggregation
+
+Set the strategy at the top level of the node’s TOML file, before any table headers.
+The names match the replay’s `--strategy` option.
+
+```toml
+pq_aggregator_strategy = "predict-merge-time"  # default
+```
+
+`predict-merge-time` budgets time for a second merge. `predict-distribution` also forecasts
+incoming votes. `greedy` starts with the first vote, and `one-shot` collects votes for a
+single committee proof. For block proofs, `predict-distribution` and `one-shot` use
+the `predict-merge-time` rules to merge incoming aggregates.
+
 ### Overriding a network's defaults
 
 These `[chain_config]` keys replace the network's own values:

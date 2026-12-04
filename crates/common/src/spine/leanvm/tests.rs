@@ -12,7 +12,8 @@ fn request(signatures: u16, lengths: &[ProofLen]) -> LeanVmReq {
     });
     let mut children = [ProofLen::default(); MAX_PROOFS];
     children[..lengths.len()].copy_from_slice(lengths);
-    LeanVmReq { request_id: 0, signatures, proofs: lengths.len() as u8, children, body }
+    let proofs = lengths.len() as u8;
+    LeanVmReq { request_id: 0, signatures, proofs, log_inv_rate: 2, children, body }
 }
 
 fn proof_bytes(claims: &[Claim], proof: &[u8]) -> Vec<u8> {

@@ -7,7 +7,7 @@ use silver_common::{
 
 use super::{
     super::{
-        cost_model::MergeShape,
+        cost_model::ChildProof,
         proof_sources::ProofSources,
         stats::Stats,
         test_util::{DATA_MARKER_AT, Lane, aggregate_of, signature_batch},
@@ -211,10 +211,10 @@ fn equal_smallest_aggregates_give_way_in_arrival_order() {
 
 #[test]
 fn an_aggregate_that_would_pass_max_request_len_is_left_out() {
-    let sample = MergeShape { proofs: 1, claims_in: MAX_PROOF_CLAIMS, ..signature_batch(0) };
+    let sample = signature_batch(0).with_child(ChildProof::fresh(MAX_PROOF_CLAIMS));
     let mut stats = Stats::default();
     let predicted = stats.cost().predict(&sample);
-    stats.record_answer(&sample, predicted, predicted, true);
+    stats.record_answer(&sample, predicted, true);
     let mut lane = Lane::with_stats(stats, 1);
     let block = SLOT + 4;
     lane.propose(&[block]);

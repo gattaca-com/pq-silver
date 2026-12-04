@@ -12,7 +12,7 @@ mod tile;
 mod vote_builder;
 
 pub use api_stand_in::{ApiRead, ApiStandIn};
-pub use arrivals::ArrivalCurve;
+pub use arrivals::{ArrivalCurve, Distribution};
 pub use fixture::PqFixture;
 pub use gossip_writer::GossipWriter;
 pub use report::{Report, RunSetup, SlotStarts};

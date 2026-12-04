@@ -1,9 +1,13 @@
-use std::{sync::mpsc::Sender, time::Duration};
+use std::{
+    sync::{Arc, mpsc::Sender},
+    time::Duration,
+};
 
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    BeaconApiRequest, BeaconApiResponse, Nanos, SilverSpine, SyncUpdate, ticker::SlotTicker,
+    BeaconApiRequest, BeaconApiResponse, Nanos, SilverSpine, SyncUpdate,
+    ticker::{ReplayClock, SlotTicker},
     wake_within,
 };
 
@@ -33,6 +37,7 @@ pub struct MockedPqTile {
     writer: GossipWriter,
     api: ApiStandIn,
     report: Option<Report>,
+    clock: Arc<ReplayClock>,
     warm_up: usize,
     following: bool,
     outcome: Sender<Result<String, String>>,
@@ -47,6 +52,7 @@ impl MockedPqTile {
         writer: GossipWriter,
         api: ApiStandIn,
         report: Report,
+        clock: Arc<ReplayClock>,
         warm_up: usize,
         outcome: Sender<Result<String, String>>,
     ) -> Self {
@@ -59,6 +65,7 @@ impl MockedPqTile {
             writer,
             api,
             report: Some(report),
+            clock,
             warm_up,
             following: false,
             outcome,
@@ -83,7 +90,7 @@ impl MockedPqTile {
                 |out| builder.write(slot, position, out),
                 &mut adapter.producers,
             );
-            report.on_written(slot, written);
+            report.on_written(slot, written + self.clock.skipped());
             self.next_vote += 1;
         }
         self.votes.get(self.next_vote).map(|due| due.at)
@@ -105,7 +112,7 @@ impl Tile<SilverSpine> for MockedPqTile {
         let next_vote = self.send_votes(now, adapter);
         let next_read = self.api.send_reads(now, &mut adapter.producers);
         let report = self.report.as_mut().expect("report until teardown");
-        report.consume(adapter);
+        report.consume(adapter, self.clock.skipped());
 
         let reads_answered = next_read.is_none() && self.api.all_answered();
         let drained =
@@ -117,6 +124,17 @@ impl Tile<SilverSpine> for MockedPqTile {
             return;
         }
         let next = [next_vote, next_read].into_iter().flatten().min().unwrap_or(now + DRAIN);
-        wake_within(adapter, Duration::from_nanos(next.saturating_sub(now).0));
+        let mut wait = Duration::from_nanos(next.saturating_sub(now).0);
+        if next_read.is_some() &&
+            wait > Duration::from_millis(1) &&
+            self.api.sent_reads_answered() &&
+            report.can_skip_idle()
+        {
+            self.clock.idle_until(next);
+            // The beacon advances the shared clock through its remaining
+            // tick phases. Recheck the input deadline after it does so.
+            wait = Duration::from_millis(1);
+        }
+        wake_within(adapter, wait);
     }
 }

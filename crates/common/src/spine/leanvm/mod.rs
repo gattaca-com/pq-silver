@@ -72,6 +72,9 @@ pub struct LeanVmReq {
     pub request_id: u64,
     pub signatures: u16,
     pub proofs: u8,
+    /// The proof's code rate is `2^-log_inv_rate`. A lower rate proves
+    /// faster and makes a larger proof.
+    pub log_inv_rate: u8,
     /// Entries at or above `proofs` are ignored on receipt.
     pub children: [ProofLen; MAX_PROOFS],
     /// Signed claims, then each child's claims and proof.

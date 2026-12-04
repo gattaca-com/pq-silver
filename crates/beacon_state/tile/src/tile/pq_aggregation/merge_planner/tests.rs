@@ -11,12 +11,14 @@ use super::{
     super::{
         aggregator::PqAggregator,
         claims::{ClaimCheck, MAX_GROUPS},
+        cost_model::MergeShape,
         proof_targets::LeafKey,
         proved::DATA_PER_SLOT,
         test_util::{
             Answer, Lane, SLOT, SLOT_MS, Single, aggregate_of, answer, group_of, visit_groups,
         },
     },
+    policy::Percent,
     queue::Source,
     *,
 };
@@ -109,11 +111,11 @@ impl Lane {
         lane
     }
 
-    /// An aggregate proof of one vote that, 600 ms before its deadline,
+    /// An aggregate proof of one vote that, 500 ms before its deadline,
     /// holds back a last merge of ten votes in an idle pass.
     fn holding_a_last_merge() -> Self {
         let mut lane = Self::with_proved_vote();
-        lane.at(deadline() - Nanos::from_millis(600));
+        lane.at(deadline() - Nanos::from_millis(500));
         lane.votes(1..11);
         assert!(lane.send(IDLE).is_none(), "no further merge would fit after this one");
         lane
@@ -127,7 +129,8 @@ fn a_slice_longer_than_the_request_is_a_bug() {
     lane.votes(0..1);
     let planner = lane.planner();
     let mut merge = Merge::default();
-    let pass = planner.plan_next_merge(true, &mut Scratch::default(), &mut merge);
+    let pass =
+        planner.plan_next_merge(MergePolicy::default(), true, &mut Scratch::default(), &mut merge);
     assert!(pass.sent.is_some());
     let mut body = vec![0; merge.shape().request_bytes + 1];
     merge.write(&mut body, planner.proofs, planner.sources);
@@ -154,7 +157,7 @@ fn due() -> Nanos {
 fn without_a_proof_near_its_deadline_the_first_merge_takes_what_fits() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..100);
-    lane.at(deadline() - Nanos::from_millis(500));
+    lane.at(deadline() - Nanos::from_millis(200));
     let sent = lane.send(IDLE).unwrap();
     assert!((1..100).contains(&sent.shape.signatures));
     assert!(lane.answer(sent, Answer::Proof).is_ok());
@@ -355,7 +358,7 @@ fn votes_on_chain_are_not_merged() {
 #[test]
 fn a_lost_overdue_merge_shrinks_the_next_merge_until_it_is_answered() {
     let after_a_lost_merge = |overdue: bool| {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = Lane::warm(NORMAL);
         lane.vote_of(0, 0, 0);
         let lost = lane.send(IDLE).unwrap();
         if overdue {
@@ -365,7 +368,7 @@ fn a_lost_overdue_merge_shrinks_the_next_merge_until_it_is_answered() {
         assert!(lane.answer(lost, Answer::Lost).is_err());
 
         lane.at(deadline() - Nanos::from_secs(2));
-        (0..300).for_each(|position| lane.vote_of(1, 0, position));
+        (0..1_000).for_each(|position| lane.vote_of(1, 0, position));
         let next = lane.send(IDLE).unwrap();
         assert_eq!(next.aggregate_key().committee_index, 1);
         let signatures = next.shape.signatures;
@@ -721,7 +724,7 @@ fn a_gap_vote_an_aggregate_covers_before_the_gate_is_never_sent() {
 
 #[test]
 fn a_second_aggregate_of_a_heard_committee_competes_with_its_gap_votes() {
-    for (new_votes, proofs, signatures) in [(10, 1, 10), (60, 2, 0)] {
+    for (new_votes, proofs, signatures) in [(10, 1, 10), (150, 2, 0)] {
         let mut lane = Lane::new(NORMAL);
         lane.propose(&[BLOCK]);
         lane.aggregate(SLOT, 0, 0..10);
@@ -942,7 +945,8 @@ mod picking {
     use silver_common::{
         Nanos,
         leanvm::{
-            MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, SIGNED_CLAIM_SIZE,
+            MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, ProofLen,
+            SIGNED_CLAIM_SIZE,
         },
         ssz_view::{
             ATTESTATION_DATA_SIZE, MAX_ATTESTATIONS_PQ, MAX_STARK_PROOF_SIZE,
@@ -967,12 +971,17 @@ mod picking {
     const NOW: Nanos = Nanos::from_secs(100);
     const FAR: Nanos = Nanos::from_secs(10_000);
 
-    /// The guard never binds.
+    /// The guard never binds: the window holds the largest merge there is.
     fn roomy() -> Stats {
         let mut stats = Stats::default();
-        let sample = MergeShape { proofs: 1, claims_in: MAX_PROOF_CLAIMS, ..signature_batch(0) };
+        let child = ProofLen {
+            claims: (MAX_PROOF_CLAIMS / MAX_PROOFS) as u32,
+            proof: MAX_STARK_PROOF_SIZE as u32,
+        };
+        let sample = (0..MAX_PROOFS)
+            .fold(signature_batch(MAX_SIGNATURES), |shape, _| shape.with_proof(child));
         let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, predicted, true);
+        stats.record_answer(&sample, predicted, true);
         stats
     }
 
@@ -981,8 +990,7 @@ mod picking {
         let mut stats = Stats::default();
         let sample = signature_batch(1);
         let round_trip = Nanos::from_millis(1);
-        let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, round_trip, true);
+        stats.record_answer(&sample, round_trip, true);
         stats.overdue(round_trip, round_trip * 3u64);
         stats
     }
@@ -1117,7 +1125,7 @@ mod picking {
             (false, false, false, vote_horizon),
             (true, false, false, vote_horizon),
             (true, true, false, vote_horizon),
-            (true, false, true, NOW + Nanos::from_secs(1)),
+            (true, false, true, NOW + Nanos::from_secs(2)),
         ];
         let mut running_signatures = 0;
         for (with_running, idle, with_aggregates, horizon) in rows {
@@ -1135,8 +1143,16 @@ mod picking {
                 setup.votes(SLOT, 0, 1, 0..200);
             }
 
-            let merge = setup.pick().unwrap();
-            let ends = NOW + setup.lane.stats.cost().planned(&merge.shape);
+            let mut merge = setup.pick();
+            let picked_at = setup.lane.now();
+            if merge.is_none() && idle {
+                // A table step leaves time spare, so an idle merge into a proof holds.
+                setup.lane.at(setup.lane.wake.expect("the merge is held"));
+                merge = setup.lane.send(idle);
+            }
+            let merge = merge.unwrap();
+            let start = NOW + (setup.lane.now() - picked_at);
+            let ends = start + setup.lane.stats.cost().planned(&merge.shape);
             assert!(
                 ends <= setup.horizon,
                 "running={with_running}, idle={idle}, aggregates={with_aggregates}: {ends:?} > {:?}",
@@ -1148,7 +1164,7 @@ mod picking {
                 let signatures = signatures(&merge);
                 assert!(signatures > 0);
                 let more = MergeShape { signatures: signatures + 1, ..*&merge.shape };
-                assert!(NOW + setup.lane.stats.cost().planned(&more) > setup.horizon);
+                assert!(start + setup.lane.stats.cost().planned(&more) > setup.horizon);
                 if with_running && !idle {
                     running_signatures = signatures;
                     let positions: Vec<_> =
@@ -1156,10 +1172,7 @@ mod picking {
                     assert_eq!(positions, (0..signatures).collect::<Vec<_>>(), "in arrival order");
                 }
                 if idle {
-                    assert!(
-                        signatures < running_signatures,
-                        "{signatures} >= {running_signatures}"
-                    );
+                    assert_eq!(signatures, running_signatures, "an idle start costs nothing more");
                 }
             }
         }
@@ -1202,8 +1215,7 @@ mod picking {
         let round_trip = Nanos::from_secs(1);
         let mut stats = Stats::default();
         let sample = signature_batch(128);
-        let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, round_trip, true);
+        stats.record_answer(&sample, round_trip, true);
         let mut setup = Setup::new(stats);
         setup.votes(SLOT, 0, 1, 0..300);
         let merge = setup.pick().unwrap();
@@ -1247,13 +1259,13 @@ mod picking {
     #[test]
     fn a_picked_aggregate_shrinks_the_votes_of_its_group() {
         let mut setup = Setup::new(roomy());
-        setup.aggregate(aggregate_of(SLOT, 0, 1, 0..80));
-        setup.votes(SLOT, 0, 1, 30..100);
+        setup.aggregate(aggregate_of(SLOT, 0, 1, 0..400));
+        setup.votes(SLOT, 0, 1, 350..420);
         let merge = setup.pick().unwrap();
-        assert_eq!(counts(&setup, &merge), (1, 20, 100));
+        assert_eq!(counts(&setup, &merge), (1, 20, 420));
         let positions: Vec<_> =
             picked(&merge).into_iter().map(|(_, _, position)| position).collect();
-        assert_eq!(positions, (80..100).collect::<Vec<_>>());
+        assert_eq!(positions, (400..420).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1356,7 +1368,7 @@ mod picking {
     fn a_vote_group_of_a_fifth_data_is_left_out() {
         let mut setup = Setup::new(roomy());
         setup.running = data_groups(SLOT, 0, 3);
-        setup.aggregate(aggregate_of(SLOT, 0, 4, 0..80));
+        setup.aggregate(aggregate_of(SLOT, 0, 4, 0..400));
         setup.votes(SLOT, 1, 5, 0..3);
         let sent = setup.pick().unwrap();
         assert_eq!(picked_aggregates(&setup, &sent), 1);
@@ -1461,38 +1473,344 @@ mod picking {
     }
 }
 
-const PROVE_ONCE: MergeStart = MergeStart::Latest { top_ups: 0 };
-
 /// A cold model refuses every multi-input first merge by its growth guard.
-fn cold_lane(start: MergeStart) -> Lane {
+fn cold_lane(split: Option<Percent>) -> Lane {
     let mut lane = Lane::with_stats(Stats::default(), NORMAL);
-    lane.start = start;
+    lane.policy.split = split;
     lane.votes(0..50);
     lane
 }
 
 #[test]
-fn prove_once_lifts_the_growth_guard_of_the_first_merge() {
-    assert_eq!(cold_lane(MergeStart::AtFirstVote).send_when_due().shape.signatures, 1);
-    assert_eq!(cold_lane(PROVE_ONCE).send_when_due().shape.signatures, 50);
+fn a_held_start_lifts_the_growth_guard_of_the_first_merge() {
+    assert_eq!(cold_lane(None).send_when_due().shape.signatures, 1);
+    assert_eq!(cold_lane(Some(Percent(100))).send_when_due().shape.signatures, 50);
+}
+
+/// A burst of 300 votes arrives with room for 175 and a top-up. The 176th
+/// vote lifts the trace to `2^24` words, which would spend the top-up's room.
+#[test]
+fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
+    let mut lane = Lane::with_stats(Stats::default(), NORMAL);
+    lane.policy.split = Some(Percent(0));
+    lane.votes(0..300);
+    let plans = |lane: &Lane, signatures, log_inv_rate| {
+        let merge = MergeShape { signatures, log_inv_rate, ..MergeShape::default() };
+        let top_up =
+            TargetKey::AggregateProof(key(0)).one_input_merge(Some(merge.output(signatures)));
+        lane.stats.cost().planned(&merge) + lane.stats.cost().planned(&top_up)
+    };
+    lane.at(deadline() - plans(&lane, 175, 2) - Nanos::from_millis(2));
+
+    let sent = lane.send(IDLE).expect("a merge its reserve cut goes out at once");
+    let signatures = sent.shape.signatures;
+    assert!(signatures <= 175, "{signatures} votes cross the step");
+    let ends = lane.now() + plans(&lane, signatures, sent.shape.log_inv_rate);
+    assert!(ends <= deadline(), "the top-up ends at {ends:?}, after {:?}", deadline());
 }
 
 #[test]
-fn prove_once_holds_a_bare_target_and_ends_by_its_deadline() {
-    let mut lane = cold_lane(PROVE_ONCE);
+fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
+    let mut lane = cold_lane(Some(Percent(100)));
     assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
     let sent = lane.send_when_due();
-    let ends = lane.now() + lane.stats.cost().planned(&sent.shape);
+    assert_eq!(sent.shape.signatures, 50);
+    let top_up = MergeShape { signatures: 50, log_inv_rate: 2, ..MergeShape::default() };
+    let top_up = top_up.with_child(sent.shape.output(50));
+    let model = lane.stats.cost();
+    let ends = lane.now() + model.planned(&sent.shape) + model.planned(&top_up);
     assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
     assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
 }
 
 #[test]
-fn top_ups_start_the_first_merge_earlier() {
-    let held_until = |top_ups| {
-        let mut lane = cold_lane(MergeStart::Latest { top_ups });
+fn one_shot_holds_a_rate_two_merge_and_keeps_the_proof() {
+    let mut lane = cold_lane(None);
+    lane.policy = MergePolicy::one_shot();
+    assert!(lane.send(IDLE).is_none());
+
+    let sent = lane.send_when_due();
+    assert_eq!(sent.shape.signatures, 50);
+    assert_eq!(sent.shape.log_inv_rate, 2);
+    let ends = lane.now() + lane.stats.cost().planned(&sent.shape);
+    assert!(ends <= deadline() && deadline() - ends <= WAKE_SLACK);
+    assert_eq!(lane.answer(sent, Answer::Proof), Ok(50));
+
+    lane.votes(50..70);
+    assert!(lane.send(AFTER_ANSWER).is_none());
+    assert!(lane.send(IDLE).is_none());
+    assert_eq!(lane.served(0), 50);
+}
+
+/// `split:0` reserves a one-input merge, as `latest:1` did.
+#[test]
+fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {
+    let mut lane = cold_lane(Some(Percent(0)));
+    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+    let sent = lane.send_when_due();
+    assert_eq!(sent.shape.signatures, 50);
+    let model = lane.stats.cost();
+    let top_up = TargetKey::AggregateProof(key(0)).one_input_merge(Some(sent.shape.output(50)));
+    let ends = lane.now() + model.planned(&sent.shape) + model.planned(&top_up);
+    assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
+    assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
+}
+
+#[test]
+fn a_larger_split_top_up_starts_the_first_merge_earlier() {
+    let held_until = |percent| {
+        let mut lane = cold_lane(Some(Percent(percent)));
         assert!(lane.send(IDLE).is_none());
         lane.wake.unwrap()
     };
-    assert!(held_until(2) < held_until(0));
+    assert!(held_until(200) < held_until(50));
+}
+
+#[test]
+fn a_mark_runs_one_pass() {
+    let mut planner = Planner::default();
+    assert!(!planner.take_due(Nanos(0)), "quiet");
+    planner.mark();
+    planner.mark();
+    assert!(planner.take_due(Nanos(0)));
+    assert!(!planner.take_due(Nanos(0)), "the pass cleared the mark");
+}
+
+#[test]
+fn the_default_growth_cap_is_twice_the_longest_round_trip() {
+    let policy = MergePolicy::default();
+    let longest = Some(Nanos::from_millis(1_500));
+    assert_eq!(policy.growth_cap(0, longest), Nanos::from_millis(3_000));
+    assert_eq!(policy.growth_cap(5, longest), Nanos::from_millis(3_000));
+    assert_eq!(policy.growth_cap(0, None), Nanos(0), "a cold window takes one input");
+}
+
+#[test]
+fn a_late_start_lifts_the_growth_cap_of_the_first_merge_only() {
+    let policy = MergePolicy { split: Some(Percent(0)), ..MergePolicy::default() };
+    let longest = Some(Nanos::from_millis(1_500));
+    assert_eq!(policy.growth_cap(0, None), Nanos(u64::MAX));
+    assert_eq!(policy.growth_cap(1, longest), Nanos::from_millis(3_000));
+}
+
+mod budget {
+    use super::{
+        super::{
+            super::{
+                cost_model::{CostModel, MergeShape},
+                test_util::{group, running_of, signature_batch},
+            },
+            budget::Budget,
+            live_targets::Window,
+            policy::Sizing,
+        },
+        *,
+    };
+
+    const NOW: Nanos = Nanos::from_secs(100);
+
+    fn window(has_proof: bool, horizon: Nanos) -> Window {
+        let key = TargetKey::AggregateProof(key(0));
+        let merges = u32::from(has_proof);
+        Window {
+            waiting: 1,
+            key,
+            deadline: NOW + Nanos::from_millis(10),
+            horizon,
+            has_proof,
+            merges,
+        }
+    }
+
+    #[test]
+    fn only_a_bare_target_sends_one_input_past_its_horizon() {
+        let model = CostModel::default();
+        let horizon = NOW + Nanos::from_millis(10);
+        let budget = |has_proof| {
+            Budget::new(window(has_proof, horizon), true, NOW, &model, MergePolicy::default())
+        };
+        assert!(!budget(false).refuses(&signature_batch(1), 1));
+        assert!(budget(false).refuses(&signature_batch(2), 2));
+        assert!(budget(true).refuses(&signature_batch(1), 1));
+    }
+
+    #[test]
+    fn an_empty_merge_retries_at_an_earlier_horizon() {
+        let mut lane = Lane::two_proved_aggregate_proofs();
+        let earlier = lane.latest_start(0);
+        lane.at(earlier - Nanos::from_millis(100));
+        lane.vote_of(2, 2, 1);
+        assert!(lane.send(IDLE).is_none(), "an empty merge is skipped");
+        let retry = lane.wake.unwrap();
+        assert!(retry >= earlier && retry - earlier < TICK, "{retry:?} vs {earlier:?}");
+
+        let mut lane = Lane::with_proved_vote();
+        lane.at(deadline() - Nanos::from_millis(1));
+        lane.votes(1..2);
+        assert!(lane.send(IDLE).is_none(), "an empty merge is skipped");
+        assert_eq!(lane.wake, None, "the horizon is the deadline");
+    }
+
+    #[test]
+    fn a_fit_margin_refuses_a_merge_that_ends_exactly_at_the_horizon() {
+        let model = CostModel::default();
+        let shape = signature_batch(1);
+        let horizon = NOW + model.planned(&shape);
+        let budget = |fit| {
+            let policy = MergePolicy { fit: Percent(fit), ..MergePolicy::default() };
+            Budget::new(window(true, horizon), true, NOW, &model, policy)
+        };
+        assert!(!budget(100).refuses(&shape, 1));
+        assert!(budget(125).refuses(&shape, 1));
+    }
+
+    #[test]
+    fn only_a_merge_counts_towards_the_growth_schedule() {
+        let (running, _) = running_of(&[group(SLOT, 0, &[0, 1])], b"proof");
+        assert_eq!(running.merges(), 1);
+    }
+
+    #[test]
+    fn reserve_top_up_leaves_room_for_an_equal_batch() {
+        let policy = MergePolicy::reserve_top_up();
+        assert_eq!(policy.split, Some(Percent(100)));
+        assert_eq!(policy.fit, Percent(105));
+        assert_eq!(policy.sizing, Sizing::PerSecond);
+        assert_eq!(policy.growth_cap(0, None), Nanos(u64::MAX));
+    }
+
+    /// Room for a one-vote merge after a rate-1 merge of 200 votes, not for
+    /// one of 100.
+    #[test]
+    fn a_consumed_merge_keeps_rate_1_only_with_room_for_its_closing_merge() {
+        let model = CostModel::default();
+        let shape = signature_batch(200);
+        let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
+        let closing = |votes| {
+            let top_up = MergeShape { signatures: votes, log_inv_rate: 2, ..MergeShape::default() };
+            model.planned(&top_up.with_child(at_rate_1.output(200)))
+        };
+        assert!(closing(100) > closing(1) + Nanos::from_millis(20));
+        let room = model.planned(&at_rate_1) + closing(1) + Nanos::from_millis(10);
+        let horizon = window(true, NOW + room);
+        for (close, rate) in [(0, 1), (50, 2)] {
+            let policy = MergePolicy { close: Percent(close), ..MergePolicy::default() };
+            let budget = Budget::new(horizon, true, NOW, &model, policy);
+            assert_eq!(budget.rated(shape).log_inv_rate, rate, "close={close}");
+        }
+    }
+
+    fn rated(window: Window, shape: MergeShape) -> u8 {
+        let model = CostModel::default();
+        Budget::new(window, true, NOW, &model, MergePolicy::default()).rated(shape).log_inv_rate
+    }
+
+    #[test]
+    fn a_consumed_merge_proves_at_rate_1_from_mu_24() {
+        let far = window(true, NOW + Nanos::from_secs(100));
+        assert_eq!(signature_batch(200).mu(), 24);
+        assert_eq!(rated(far, signature_batch(200)), 1);
+        assert_eq!(signature_batch(100).mu(), 23);
+        assert_eq!(rated(far, signature_batch(100)), 2);
+    }
+
+    #[test]
+    fn the_last_merge_before_its_horizon_proves_at_rate_2() {
+        let shape = signature_batch(200);
+        let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
+        let horizon = NOW + CostModel::default().planned(&at_rate_1) + Nanos::from_millis(10);
+        assert_eq!(rated(window(true, horizon), shape), 2, "no merge fits after it");
+    }
+
+    #[test]
+    fn no_rate_schedule_proves_the_last_merge_below_rate_2() {
+        let model = CostModel::default();
+        let shape = signature_batch(200);
+        let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
+        let horizon = NOW + model.planned(&at_rate_1) + Nanos::from_millis(10);
+        let far = NOW + Nanos::from_secs(100);
+        for (rate_1_from_mu, consumed) in [(Some(0), 1), (None, 2)] {
+            let policy = MergePolicy { rate_1_from_mu, ..MergePolicy::default() };
+            let rated = |window| Budget::new(window, true, NOW, &model, policy).rated(shape);
+            assert_eq!(rated(window(true, far)).log_inv_rate, consumed, "a consumed merge");
+            assert_eq!(rated(window(true, horizon)).log_inv_rate, 2, "the last, rate {consumed}");
+            let block = Window { key: TargetKey::BlockProof(BLOCK), ..window(true, far) };
+            assert_eq!(rated(block).log_inv_rate, 2, "a block proof, rate {consumed}");
+        }
+    }
+
+    fn sized(horizon: Nanos, sizing: Sizing, taken: usize) -> usize {
+        let model = CostModel::default();
+        let policy = MergePolicy { sizing, ..MergePolicy::default() };
+        let budget = Budget::new(window(true, horizon), true, NOW, &model, policy);
+        budget.sized(0, taken, |votes| budget.rated(signature_batch(votes)))
+    }
+
+    /// From 176 votes a fresh trace commits `2^24` words.
+    #[test]
+    fn a_consumed_merge_stops_under_a_step_its_votes_do_not_pay_for() {
+        let far = NOW + Nanos::from_secs(100);
+        assert_eq!(sized(far, Sizing::PerSecond, 180), 175);
+        assert_eq!(sized(far, Sizing::PerSecond, 340), 340, "past the step, it pays");
+        assert_eq!(sized(far, Sizing::Fill, 180), 180);
+    }
+
+    /// The 352nd vote doubles the Keccak table and lifts the trace to
+    /// `2^25` words; the 176th lifts it to `2^24`.
+    #[test]
+    fn the_last_merge_stops_under_a_step_only_if_a_later_merge_still_fits() {
+        let ending = |votes| {
+            let last = signature_batch(votes);
+            NOW + CostModel::default().planned(&last) + Nanos::from_millis(1)
+        };
+        assert_eq!(sized(ending(360), Sizing::PerSecond, 360), 351);
+        assert_eq!(sized(ending(180), Sizing::PerSecond, 180), 180, "175 votes end it too");
+    }
+
+    /// The sixth vote doubles a fresh Keccak table, and the next votes pay
+    /// for it.
+    #[test]
+    fn a_held_first_merge_is_not_cut_at_a_step_while_it_gathers_votes() {
+        let model = CostModel::default();
+        let policy = MergePolicy {
+            sizing: Sizing::PerSecond,
+            split: Some(Percent(100)),
+            ..MergePolicy::default()
+        };
+        let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), true, NOW, &model, policy);
+        assert_eq!(bare.sized(0, 6, |votes| bare.rated(signature_batch(votes))), 6);
+    }
+
+    #[test]
+    fn a_block_proof_proves_at_the_last_rate() {
+        let far = Window {
+            key: TargetKey::BlockProof(BLOCK),
+            ..window(true, NOW + Nanos::from_secs(100))
+        };
+        assert_eq!(rated(far, signature_batch(200)), 2);
+    }
+}
+
+/// The answer's 5 proof bytes would read as a rate-2 proof of `2^20` words.
+#[test]
+fn a_top_up_prices_its_input_proof_by_the_plan_that_made_it() {
+    let mut lane = Lane::new(NORMAL);
+    lane.votes(0..300);
+    let first = lane.send(IDLE).unwrap();
+    let made = first.shape.output(first.shape.signatures);
+    assert_eq!((made.mu, made.log_inv_rate), (24, 1));
+    assert!(lane.answer(first, Answer::Proof).is_ok());
+
+    lane.votes(300..310);
+    let top_up = lane.send(AFTER_ANSWER).unwrap();
+    assert_eq!(top_up.shape.children, MergeShape::default().with_child(made).children);
+}
+
+#[test]
+fn a_request_carries_the_rate_of_its_merge() {
+    let mut lane = Lane::new(NORMAL);
+    lane.votes(0..300);
+    let sent = lane.send(IDLE).unwrap();
+    assert_eq!(sent.shape.log_inv_rate, 1, "far from its deadline the merge is consumed");
+    assert_eq!(sent.request.log_inv_rate, sent.shape.log_inv_rate);
 }

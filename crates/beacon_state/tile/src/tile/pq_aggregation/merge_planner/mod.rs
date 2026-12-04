@@ -1,17 +1,22 @@
-use std::cmp::Reverse;
-
 use flux::utils::ArrayVec;
 use silver_beacon_state_data::Slot;
-use silver_common::{Nanos, ssz_view::MAX_COMMITTEES_PER_SLOT_PQ};
+use silver_common::Nanos;
 
-pub(super) use self::pick::Merge;
-use self::{pick::NamedData, queue::PickQueue};
+#[cfg(test)]
+pub(super) use self::planner::NextMerge;
+pub use self::policy::{MergePolicy, Sizing};
+use self::{
+    budget::Budget,
+    live_targets::{Live, LiveTargets, MAX_LIVE},
+    pick::NamedData,
+    queue::PickQueue,
+};
+pub(super) use self::{pick::Merge, planner::Planner};
 use super::{
     bits::Bits,
     proof_sources::ProofSources,
-    proof_store::{MAX_BLOCK_PROOFS, ProofStore},
+    proof_store::ProofStore,
     proof_targets::{AggregateTarget, BlockTarget, LeafKey, ProofTargets, TargetKey, pool},
-    proved::{DATA_PER_SLOT, POOL_SLOTS},
     running_proof::RunningProof,
     slot_aggregates::StoredAggregate,
     slot_votes::VoteGroup,
@@ -19,7 +24,12 @@ use super::{
 };
 use crate::tile::IDLE_WAKE;
 
+mod budget;
+mod chain;
+mod live_targets;
 mod pick;
+mod planner;
+mod policy;
 mod queue;
 
 /// The slot clock counts whole milliseconds.
@@ -29,30 +39,16 @@ const TICK: Nanos = Nanos::from_millis(1);
 /// A held merge starts early to allow for the park and clock rounding.
 const WAKE_SLACK: Nanos = Nanos(IDLE_WAKE.as_nanos() as u64 + TICK.0);
 
-/// When a target without a proof sends its first merge.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MergeStart {
-    /// At its first vote, with no merge planned above twice the longest
-    /// round trip seen.
-    #[default]
-    AtFirstVote,
-    /// As late as leaves room for `top_ups` one-input merges before its
-    /// horizon, in one merge of any size. `top_ups: 0` proves once.
-    Latest { top_ups: u32 },
-}
-
-impl MergeStart {
-    fn holds_a_bare_target(self) -> bool {
-        matches!(self, Self::Latest { .. })
-    }
-}
-
 pub(super) struct Sent {
     pub key: TargetKey,
     pub new_votes: usize,
     pub groups: usize,
     pub horizon: Nanos,
     pub deadline: Nanos,
+    pub predicted: Nanos,
+    pub stretch: Option<super::cost_model::Stretch>,
+    /// The request does not go out straight after an answer.
+    pub idle: bool,
 }
 
 pub(super) struct Pass {
@@ -61,20 +57,20 @@ pub(super) struct Pass {
     pub wake: Option<Nanos>,
 }
 
-#[derive(Clone, Copy)]
-struct Live {
-    deadline: Nanos,
-    waiting: usize,
-    key: TargetKey,
-}
-
-// At most four retained duty slots with their leading groups.
-const MAX_LIVE: usize =
-    POOL_SLOTS as usize * DATA_PER_SLOT * MAX_COMMITTEES_PER_SLOT_PQ + MAX_BLOCK_PROOFS;
 #[derive(Default)]
 pub(super) struct Scratch {
     live: ArrayVec<Live, MAX_LIVE>,
     pick: PickQueue,
+    held: Option<Held>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    key: TargetKey,
+    horizon: Nanos,
+    wake: Nanos,
+    floor: usize,
+    merges: u32,
 }
 
 /// A pass decides which target merges next and what its merge takes.
@@ -87,7 +83,6 @@ pub(super) struct MergePlanner<'a> {
     /// The newest slot whose block imported.
     pub imported: Slot,
     pub now: Nanos,
-    pub start: MergeStart,
 }
 
 impl MergePlanner<'_> {
@@ -126,115 +121,124 @@ impl MergePlanner<'_> {
     }
 
     /// The planner picks the target with the earliest deadline and a
-    /// waiting vote, and plans a merge to end by its horizon. In an
-    /// idle pass, a target with a proof holds its merge back while a further
-    /// one would still fit, until `wake`. A held merge keeps the lane.
-    /// The pass returns, and no later target is tried before the wake.
+    /// waiting vote, and plans a merge to end by its horizon. A held merge
+    /// keeps the lane: the pass returns, and no later target is tried before
+    /// the wake.
     pub(super) fn plan_next_merge(
         &self,
+        policy: MergePolicy,
         idle: bool,
         scratch: &mut Scratch,
         merge: &mut Merge,
     ) -> Pass {
+        let held = scratch.held.take();
+        let queue = &mut scratch.pick;
+        let live = LiveTargets::fill(self, &mut scratch.live, queue, policy.one_shot);
         let mut wake = None;
-        let live = &mut scratch.live;
-        self.live(live, &mut scratch.pick);
-        if let Some(gate) = self.next_gate(live) {
+        if let Some(gate) = live.gate(self) {
             Self::wake(&mut wake, gate);
         }
-        for &Live { deadline, key, .. } in live.iter().filter(|live| live.waiting > 0) {
-            let earlier = live.iter().take_while(|live| live.deadline < deadline);
-            let horizon = self.horizon(earlier.map(|live| &live.key), deadline);
-            self.pick(&key, horizon.saturating_sub(self.now), idle, &mut scratch.pick, merge);
+        for window in live.windows(self.now) {
+            let policy = if policy.one_shot && matches!(window.key, TargetKey::BlockProof(_)) {
+                MergePolicy::reserve_top_up()
+            } else {
+                policy
+            };
+            let mut budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
+            if policy.rule &&
+                let TargetKey::AggregateProof(key) = window.key &&
+                let Some(history) = &self.stats.rule
+            {
+                if idle &&
+                    let Some(held) = held &&
+                    held.key == window.key &&
+                    held.horizon == window.horizon &&
+                    held.merges == window.merges &&
+                    self.now < held.wake &&
+                    window.waiting < held.floor
+                {
+                    Self::wake(&mut wake, held.wake);
+                    scratch.held = Some(held);
+                    return Pass { sent: None, wake };
+                }
+                let target = self.aggregate_proof(&key);
+                let Some(group) = self
+                    .sources
+                    .slot(key.slot)
+                    .and_then(|entry| entry.votes.group(&target.committee))
+                else {
+                    continue
+                };
+                let child = target.proof.id.map(|id| self.proofs.child(id));
+                let hand = child.map_or(0, |proof| proof.claims);
+                let started = std::time::Instant::now();
+                let forecast = history.forecast(
+                    target.last_position,
+                    key,
+                    self.now,
+                    hand + window.waiting,
+                    group.committee_len(),
+                );
+                let stretch = history.spread.stretch();
+                let chain = chain::Chain {
+                    forecast,
+                    model: self.stats.cost(),
+                    stretch,
+                    left: window.horizon.saturating_sub(self.now).as_secs(),
+                };
+                let decision = chain.decide(
+                    hand,
+                    child,
+                    window.waiting.min(silver_common::leanvm::MAX_SIGNATURES),
+                );
+                silver_log::debug!(
+                    solve_ns = started.elapsed().as_nanos() as u64,
+                    "aggregate rule solve"
+                );
+                match decision {
+                    chain::Decision::NoFit => {
+                        if window.horizon < window.deadline {
+                            Self::wake(&mut wake, window.horizon);
+                        }
+                        continue;
+                    }
+                    chain::Decision::Send(votes) => {
+                        budget.rule_votes = Some(votes);
+                        self.pick(&budget, queue, merge);
+                        if merge.is_empty() {
+                            continue;
+                        }
+                        let sent = Sent { stretch: Some(stretch), ..budget.sent(merge) };
+                        return Pass { sent: Some(sent), wake };
+                    }
+                    chain::Decision::Wait { delay, floor } => {
+                        let at = self.now + delay;
+                        Self::wake(&mut wake, at);
+                        scratch.held = Some(Held {
+                            key: window.key,
+                            horizon: window.horizon,
+                            wake: at,
+                            floor,
+                            merges: window.merges,
+                        });
+                        return Pass { sent: None, wake };
+                    }
+                }
+            }
+            self.pick(&budget, queue, merge);
             if merge.is_empty() {
-                if horizon < deadline {
-                    Self::wake(&mut wake, horizon);
+                if window.horizon < window.deadline {
+                    Self::wake(&mut wake, window.horizon);
                 }
                 continue;
             }
-            // A held merge would start idle after a response and exceed its plan.
-            if idle && let Some(at) = self.hold_until(merge, &key, horizon) {
+            if let Some(at) = budget.hold(merge) {
                 Self::wake(&mut wake, at);
                 return Pass { sent: None, wake };
             }
-            let sent = Sent {
-                key,
-                new_votes: merge.new_votes(),
-                groups: merge.groups_len(),
-                horizon,
-                deadline,
-            };
-            return Pass { sent: Some(sent), wake };
+            return Pass { sent: Some(budget.sent(merge)), wake };
         }
         Pass { sent: None, wake }
-    }
-
-    fn hold_until(&self, merge: &Merge, key: &TargetKey, horizon: Nanos) -> Option<Nanos> {
-        let model = self.stats.cost();
-        let send_at = horizon.saturating_sub(model.planned(merge.shape()));
-        let after = model.planned(&key.one_input_merge(Some(merge.claims())));
-        let (running, _) = self.target(key);
-        if running.id.is_none() {
-            let MergeStart::Latest { top_ups } = self.start else { return None };
-            let send_at = send_at.saturating_sub(after * top_ups);
-            let wait = send_at.saturating_sub(self.now);
-            return (wait > WAKE_SLACK).then(|| send_at - WAKE_SLACK);
-        }
-        let wait = send_at.saturating_sub(self.now);
-        (wait > WAKE_SLACK && after > wait).then(|| send_at - WAKE_SLACK)
-    }
-
-    /// The earliest deadline comes first, with ties favoring more waiting
-    /// votes. An aggregate proof waits while its head does not lead its
-    /// slot. A block packs only `DATA_PER_SLOT` heads of a slot.
-    fn live(&self, live: &mut ArrayVec<Live, MAX_LIVE>, coverage: &mut PickQueue) {
-        live.clear();
-        let aggregate_proofs = (self.targets.aggregate_proofs().iter()).filter(|(key, target)| {
-            self.sources.slot(key.slot).is_some_and(|entry| {
-                entry.votes.leading().any(|data| *data == target.committee.data)
-            })
-        });
-        let aggregate_proofs =
-            aggregate_proofs.map(|(&target, _)| TargetKey::AggregateProof(target));
-        let block_proofs =
-            self.targets.block_proofs().keys().filter(|&&slot| self.is_live_block_proof(slot));
-        let targets = aggregate_proofs.chain(block_proofs.map(|&slot| TargetKey::BlockProof(slot)));
-        for key in targets {
-            let (proof, deadline) = self.target(&key);
-            if deadline > self.now && !proof.is_stopped() {
-                live.push(Live { deadline, waiting: self.waiting(&key, coverage), key });
-            }
-        }
-        live.sort_unstable_by_key(|live| (live.deadline, Reverse(live.waiting), live.key));
-    }
-
-    /// The clock opens the older slots of a block proof, and the votes of its
-    /// newest slot. The earliest such time whose closed slots hold an input:
-    /// among the block proofs of `live` for older slots, among all for votes.
-    fn next_gate(&self, live: &[Live]) -> Option<Nanos> {
-        let block_proofs = live.iter().filter_map(|live| match live.key {
-            TargetKey::BlockProof(slot) => Some((slot, self.block(slot))),
-            TargetKey::AggregateProof(_) => None,
-        });
-        let holds = |slot| {
-            self.sources
-                .slot(slot)
-                .is_some_and(|entry| !entry.aggregates.is_empty() || !entry.votes.is_empty())
-        };
-        let behind_the_gate = |(slot, block): &(Slot, &BlockTarget)| {
-            let opens = *block.input_slots(*slot, self.now, self.imported).start();
-            (*pool(*slot).start()..opens).any(holds)
-        };
-        let older = block_proofs.filter(behind_the_gate).map(|(_, block)| block.older_open);
-        let votes = (self.targets.block_proofs().iter())
-            .filter(|(slot, block)| {
-                self.now < block.votes_open &&
-                    self.sources
-                        .slot(*pool(**slot).end())
-                        .is_some_and(|entry| !entry.votes.is_empty())
-            })
-            .map(|(_, block)| block.votes_open);
-        older.chain(votes).min()
     }
 
     /// A block proof is live from its first aggregate of the newest slot
@@ -327,20 +331,12 @@ impl MergePlanner<'_> {
         }
     }
 
-    /// When a merge of a target due at `deadline` must end: by then, and
-    /// before the latest start of each `earlier` target still ahead.
-    fn horizon<'a>(&self, earlier: impl Iterator<Item = &'a TargetKey>, deadline: Nanos) -> Nanos {
-        (earlier.map(|key| self.latest_start(key)))
-            .filter(|start| *start > self.now)
-            .fold(deadline, Nanos::min)
-    }
-
     /// The latest time a merge of one more input into `key` may start and
     /// still end by the deadline.
     fn latest_start(&self, key: &TargetKey) -> Nanos {
         let (proof, deadline) = self.target(key);
-        let claims_in = proof.id.map(|id| self.proofs.claims(id).len());
-        deadline.saturating_sub(self.stats.cost().planned(&key.one_input_merge(claims_in)))
+        let running = proof.id.map(|id| self.proofs.child(id));
+        deadline.saturating_sub(self.stats.cost().planned(&key.one_input_merge(running)))
     }
 
     /// Makes the planner run again by the first millisecond at or after `at`.

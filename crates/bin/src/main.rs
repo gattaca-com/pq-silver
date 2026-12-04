@@ -393,7 +393,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         checkpoint,
         config.suggested_fee_recipient(),
         config.engine_config().get_payload_timeout(),
-    );
+    )
+    .with_merge_policy(config.pq_aggregator_strategy.into());
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

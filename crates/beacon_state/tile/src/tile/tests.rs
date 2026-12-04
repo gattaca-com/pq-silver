@@ -7826,7 +7826,7 @@ mod pq_aggregator {
         }
 
         fn ready(&mut self) {
-            self.tile.pq_aggregator.on_prover_ready();
+            self.tile.pq_aggregator.on_prover_ready(true);
             self.send_next();
         }
 
@@ -7999,7 +7999,7 @@ mod pq_aggregator {
             self.ready();
             self.vote_in(SLOT - 1, DATA_ROOT, 1);
             let request = self.request();
-            self.advance_ms(300);
+            self.advance_ms(49);
             self.receive_response(request.request_id, answer);
             self.at_slot_ms(SLOT, 1_000);
         }
@@ -8035,6 +8035,21 @@ mod pq_aggregator {
             }
         });
         assert_eq!(served, [(SLOT, 0xdddddddd), (SLOT, 0x04030201), (SLOT + 1, 0x04030201)]);
+    }
+
+    #[test]
+    fn the_prover_rate_range_controls_intermediate_aggregate_requests() {
+        for (allows_rate_1, expected_rate) in [(false, 2), (true, 1)] {
+            let mut rig = Rig::new();
+            rig.tile = rig.tile.with_merge_policy(MergePolicy {
+                rate_1_from_mu: Some(0),
+                ..MergePolicy::default()
+            });
+            rig.sink.produce(LeanVmReady { allows_rate_1 });
+            rig.tile.consume_shared(&mut rig.adapter);
+            rig.vote(1);
+            assert_eq!(rig.request().log_inv_rate, expected_rate);
+        }
     }
 
     #[test]
@@ -8231,38 +8246,50 @@ mod pq_aggregator {
         assert_eq!(rig.tags(&second), [1, 3], "both live votes are proved");
     }
 
-    #[test]
-    fn a_block_proof_read_rearms_a_held_merge_in_the_same_loop() {
+    /// Trains the model on one vote of a slot outside every block pool,
+    /// answered after `round_trip`. Then, 11 s into `SLOT`, block `SLOT + 2`
+    /// holds aggregate `[2]` and has `[2, 3]` waiting.
+    fn block_merge_after_training(round_trip: Nanos) -> Rig {
         let mut rig = Rig::new();
         rig.ready();
-        let start = rig.tile.ticker.slot_start(SLOT).as_millis_u64();
-        rig.vote(1);
+        rig.at_slot_ms(SLOT - 5, 1_000);
+        rig.vote_in(SLOT - 5, DATA_ROOT, 1);
         let first = rig.request();
-        // The round trip makes the later block merge hold across the read.
-        rig.tile.ticker.set_since_genesis_ms(start + 3_310);
+        rig.at(rig.tile.ticker.since_genesis() + round_trip);
         rig.respond(first.request_id, &[[1; 64]]);
-
-        let earlier = SLOT + 1;
-        rig.tile.ticker.set_since_genesis_ms(start + 7_000);
-        rig.tile.pq_aggregator.set_local_proposals(
-            &[earlier, earlier + 1],
-            false,
-            &rig.tile.ticker,
-            &mut rig.adapter.producers,
-        );
+        rig.at_slot_ms(SLOT, 11_000);
+        rig.propose(&[SLOT + 1, SLOT + 2]);
         rig.aggregate(SLOT, &[[2; 64]]);
         rig.aggregate(SLOT, &[[2; 64], [3; 64]]);
-        assert!(rig.requests().is_empty(), "the block merge is held");
+        rig
+    }
 
-        rig.tile.pq_aggregator.on_block_proof_read(
-            earlier,
-            &rig.tile.ticker,
-            &mut rig.adapter.producers,
-        );
+    /// A plan of three quarters of a slot makes the block merge the last
+    /// before its deadline, both before the read and after it. The plan
+    /// scales with the training round trip.
+    #[test]
+    fn a_block_proof_read_rearms_a_held_merge_in_the_same_loop() {
+        let probe_round_trip = Nanos::from_millis(100);
+        let probe = block_merge_after_training(probe_round_trip);
+        let probe_planned =
+            probe.tile.pq_aggregator.next_merge(&probe.tile.ticker).unwrap().planned;
+        let ticker = &probe.tile.ticker;
+        let slot = ticker.slot_start(SLOT + 1) - ticker.slot_start(SLOT);
+        let scale = 0.75 * slot.as_secs() / probe_planned.as_secs();
+        let mut rig =
+            block_merge_after_training(Nanos::from_secs_f64(probe_round_trip.as_secs() * scale));
+        assert!(rig.requests().is_empty(), "the block merge is held");
+        let held_until = rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().latest_start;
+
+        let producers = &mut rig.adapter.producers;
+        rig.tile.pq_aggregator.on_block_proof_read(SLOT + 1, &rig.tile.ticker, producers);
         rig.send_next();
         assert!(rig.requests().is_empty(), "the shorter hold is still ahead");
+        let latest_start =
+            rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().latest_start;
+        assert!(latest_start < held_until, "the read brings the hold forward");
 
-        rig.tile.ticker.set_since_genesis_ms(start + 7_146);
+        rig.at(latest_start - Nanos::from_millis(1));
         rig.send_next();
         let merge = rig.request();
         assert_eq!(rig.tags(&merge), [2, 3]);
@@ -8273,11 +8300,10 @@ mod pq_aggregator {
         for same_loop in [true, false] {
             let mut rig = Rig::new();
             rig.ready();
-            rig.at_slot_ms(SLOT, 5_400);
             rig.vote(1);
             let first = rig.request();
             assert_eq!(rig.tags(&first), [1]);
-            rig.advance_ms(700);
+            rig.advance_ms(120);
             let proof = FakeProof::new(&[[1; 64]], b"proof");
             rig.receive_response(first.request_id, FakeAnswer::Proven(&proof));
             if !same_loop {
@@ -8285,12 +8311,12 @@ mod pq_aggregator {
                 assert!(rig.requests().is_empty());
             }
             rig.vote(2);
-            if same_loop {
-                let second = rig.request();
-                assert_eq!(rig.tags(&second), [1, 2]);
-            } else {
-                assert!(rig.requests().is_empty(), "a cold merge would miss the deadline");
-            }
+            let second = rig.request();
+            assert_eq!(
+                rig.tags(&second),
+                [1, 2],
+                "an idle start costs no more, same loop {same_loop}"
+            );
         }
     }
 
@@ -8298,13 +8324,12 @@ mod pq_aggregator {
     fn a_retry_after_a_full_tcache_keeps_the_answer_trigger() {
         let mut rig = Rig::new();
         rig.ready();
-        rig.at_slot_ms(SLOT, 5_400);
         rig.vote(1);
         let first = rig.request();
         rig.vote(2);
 
         let pin = rig.fill_tcache();
-        rig.advance_ms(700);
+        rig.advance_ms(120);
         rig.respond(first.request_id, &[[1; 64]]);
         assert!(rig.requests().is_empty());
         drop(pin);
@@ -8335,7 +8360,7 @@ mod pq_aggregator {
             rig.ready();
             rig.vote(7);
             let warmup = rig.request();
-            rig.advance_ms(800);
+            rig.advance_ms(130);
             rig.respond(warmup.request_id, &[[7; 64]]);
 
             let pq = &mut rig.tile.pq_aggregator;

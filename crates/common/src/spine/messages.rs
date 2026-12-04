@@ -1842,7 +1842,9 @@ pub struct EngineHealthEvent {
 
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
-pub struct LeanVmReady;
+pub struct LeanVmReady {
+    pub allows_rate_1: bool,
+}
 
 impl BeaconStateEvent {
     pub fn view(&self) -> SszView {

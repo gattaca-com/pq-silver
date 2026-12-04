@@ -1,4 +1,33 @@
-use std::str::FromStr;
+use std::{num::NonZeroUsize, str::FromStr};
+
+/// A vote total and one arrival curve per slot. A single curve repeats.
+pub struct Distribution {
+    pub votes: NonZeroUsize,
+    pub curves: Vec<ArrivalCurve>,
+}
+
+impl FromStr for Distribution {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let mut lines = text.trim().lines();
+        let votes = lines
+            .next()
+            .and_then(|line| line.trim().strip_prefix("votes="))
+            .and_then(|count| count.parse::<NonZeroUsize>().ok())
+            .ok_or("expected votes=N on the first line, with N greater than zero")?;
+        let curves = lines
+            .enumerate()
+            .map(|(i, line)| {
+                line.trim().parse().map_err(|error| format!("line {}: {error}", i + 2))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if curves.is_empty() {
+            return Err("expected at least one arrival curve after the vote total".into());
+        }
+        Ok(Self { votes, curves })
+    }
+}
 
 /// The share of a slot's votes arrived by each time into the slot, as
 /// `t_ms:percent` points, linear between them.
@@ -59,7 +88,21 @@ impl FromStr for ArrivalCurve {
 
 #[cfg(test)]
 mod tests {
-    use super::ArrivalCurve;
+    use super::{ArrivalCurve, Distribution};
+
+    #[test]
+    fn distribution_sizes_every_slot_from_its_header() {
+        let schedule: Distribution = "votes=3\n5:0,15:100\n20:0,30:100\n".parse().unwrap();
+        let slots: Vec<Vec<_>> = schedule
+            .curves
+            .iter()
+            .map(|curve| curve.offsets_ms(schedule.votes.get()).collect())
+            .collect();
+        assert_eq!(slots, [vec![5, 10, 15], vec![20, 25, 30]]);
+        for input in ["", "5:0,15:100", "votes=3", "votes=0\n5:0,15:100", "votes=3\n5:0"] {
+            assert!(input.parse::<Distribution>().is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn samples_between_points() {

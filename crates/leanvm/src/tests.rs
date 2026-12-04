@@ -132,6 +132,7 @@ impl Rig {
             request_id,
             signatures: signatures.len() as u16,
             proofs: proofs.len() as u8,
+            log_inv_rate: 2,
             children,
             body,
         }
@@ -193,6 +194,17 @@ fn signatures_of_a_request_reach_lean_vm_unchanged() {
     };
     assert_eq!((*decoded_key, *decoded_message), (key, message));
     assert_eq!(decoded_signature.to_bytes(), signature.to_bytes());
+}
+
+#[test]
+fn a_request_proves_at_its_own_rate() {
+    let mut rig = Rig::new(Vec::new());
+    let request = rig.prepare(1, &[[0; SIGNED_CLAIM_SIZE]], &[]);
+    for log_inv_rate in [1, 2, 3] {
+        let request = LeanVmReq { log_inv_rate, ..request };
+        let decoded = read_request(&mut rig.tile.reader, request).unwrap();
+        assert_eq!(decoded.log_inv_rate, usize::from(log_inv_rate));
+    }
 }
 
 #[test]

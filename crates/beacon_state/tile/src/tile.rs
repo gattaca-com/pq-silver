@@ -49,7 +49,7 @@ use crate::{
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
-        pq_aggregation::{Claim, MergeStart, PqAggregator},
+        pq_aggregation::{Claim, MergePolicy, PqAggregator},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
@@ -403,8 +403,8 @@ impl BeaconStateTile {
         tile
     }
 
-    pub fn with_merge_start(mut self, start: MergeStart) -> Self {
-        self.pq_aggregator = self.pq_aggregator.with_merge_start(start);
+    pub fn with_merge_policy(mut self, policy: MergePolicy) -> Self {
+        self.pq_aggregator = self.pq_aggregator.with_merge_policy(policy);
         self
     }
 
@@ -1287,7 +1287,9 @@ impl BeaconStateTile {
             self.handle_engine_response(eng_resp, producers);
         });
 
-        adapter.consume(|_: LeanVmReady, _| self.pq_aggregator.on_prover_ready());
+        adapter.consume(|ready: LeanVmReady, _| {
+            self.pq_aggregator.on_prover_ready(ready.allows_rate_1)
+        });
         adapter.consume(|resp: LeanVmResp, producers| {
             let now = self.ticker.since_genesis();
             self.pq_aggregator.on_response(resp, now, &mut self.reader, producers);

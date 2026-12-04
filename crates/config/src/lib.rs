@@ -64,6 +64,25 @@ impl SyncCommitteeSubnets {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum PqAggregatorStrategy {
+    /// Let the first batch grow while there is still time to prove it
+    /// and add as many votes again before the deadline.
+    #[default]
+    PredictMergeTime,
+    /// Predict when more votes will arrive. Before each merge, decide
+    /// whether proving now or waiting will cover more votes by the deadline.
+    PredictDistribution,
+    /// Start proving with the first vote. When the prover is free,
+    /// merge waiting votes into the proof if time allows.
+    Greedy,
+    /// Collect votes for one proof. Start it as late as the estimated
+    /// proving time allows. Votes arriving after it starts are left out.
+    OneShot,
+}
+
 fn default_beacon_api_bind() -> Vec<String> {
     vec!["127.0.0.1:5051".into()]
 }
@@ -308,6 +327,9 @@ pub struct Config {
     suggested_fee_recipient: Option<[u8; 20]>,
     #[serde(default)]
     pbs: Option<PbsConfig>,
+    /// Merge strategy used by the beacon node for PQ aggregation.
+    #[serde(default)]
+    pub pq_aggregator_strategy: PqAggregatorStrategy,
     /// How many cores the leanVM prover uses: the first physical cores after
     /// `tile_cores`. Unset: all of them. 0: no prover.
     #[serde(default)]
@@ -716,6 +738,24 @@ mod tests {
         let partial = Config::from_toml("[tile_cores]\nlog = 9", Overrides::default()).unwrap();
         assert_eq!(partial.tile_cores, TileCores { log: 9, ..TileCores::default() });
         assert!(Config::from_toml("[tile_cores]\nleanvm = 1", Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn pq_aggregator_strategy_defaults_to_predict_merge_time_and_accepts_replay_names() {
+        use PqAggregatorStrategy::*;
+        let parse = |text: &str| {
+            Config::from_toml(text, Overrides::default()).map(|c| c.pq_aggregator_strategy)
+        };
+        assert_eq!(parse("").unwrap(), PredictMergeTime);
+        for (name, expected) in [
+            ("predict-merge-time", PredictMergeTime),
+            ("predict-distribution", PredictDistribution),
+            ("greedy", Greedy),
+            ("one-shot", OneShot),
+        ] {
+            assert_eq!(parse(&format!("pq_aggregator_strategy = '{name}'")).unwrap(), expected);
+        }
+        assert!(parse("pq_aggregator_strategy = 'unknown'").is_err());
     }
 
     #[test]

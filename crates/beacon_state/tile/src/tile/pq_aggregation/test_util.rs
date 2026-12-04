@@ -12,8 +12,8 @@ use silver_common::{
 
 use super::{
     claims::{Claim, ClaimCheck, Committee, VerifiedVote},
-    cost_model::{CostModel, MergeShape},
-    merge_planner::{Merge, MergePlanner, MergeStart, Scratch, Sent as Plan},
+    cost_model::{CostModel, MergeShape, WINDOW},
+    merge_planner::{Merge, MergePlanner, MergePolicy, Scratch, Sent as Plan},
     proof_sources::ProofSources,
     proof_store::ProofStore,
     proof_targets::{LeafKey, ProofTargets, TargetKey},
@@ -131,7 +131,7 @@ pub(super) fn visit_groups(groups: &[Group], visit: &mut VisitMember<'_>) -> boo
 }
 
 pub(super) fn signature_batch(signatures: usize) -> MergeShape {
-    MergeShape { idle: false, proofs: 0, signatures, claims_in: 0, request_bytes: 0 }
+    MergeShape { signatures, ..MergeShape::default() }
 }
 
 /// The claim of position `position` of committee `index` voting `data`, the
@@ -275,7 +275,7 @@ pub(super) struct Lane {
     speed: u64,
     pub(super) slowdown: u64,
     pub(super) wake: Option<Nanos>,
-    pub(super) start: MergeStart,
+    pub(super) policy: MergePolicy,
 }
 
 impl Lane {
@@ -283,7 +283,18 @@ impl Lane {
         let mut stats = Stats::default();
         let sample = signature_batch(MAX_SIGNATURES);
         let predicted = stats.cost().predict(&sample);
-        stats.record_answer(&sample, predicted, predicted / speed, true);
+        stats.record_answer(&sample, predicted / speed, true);
+        Self::with_stats(stats, speed)
+    }
+
+    /// A full cost window, so the fit's own margin rules.
+    pub(super) fn warm(speed: u64) -> Self {
+        let mut stats = Stats::default();
+        let sample = signature_batch(MAX_SIGNATURES);
+        let round_trip = stats.cost().predict(&sample) / speed;
+        for _ in 0..WINDOW {
+            stats.record_answer(&sample, round_trip, true);
+        }
         Self::with_stats(stats, speed)
     }
 
@@ -301,7 +312,7 @@ impl Lane {
             speed,
             slowdown: 1,
             wake: None,
-            start: MergeStart::default(),
+            policy: MergePolicy::default(),
         }
     }
 
@@ -317,7 +328,6 @@ impl Lane {
             stats: &self.stats,
             imported: self.imported,
             now: self.now(),
-            start: self.start,
         }
     }
 
@@ -365,10 +375,9 @@ impl Lane {
             stats: &self.stats,
             imported: self.imported,
             now: self.now(),
-            start: self.start,
         };
         let mut merge = Merge::default();
-        let pass = planner.plan_next_merge(idle, &mut self.scratch, &mut merge);
+        let pass = planner.plan_next_merge(self.policy, idle, &mut self.scratch, &mut merge);
         self.wake = pass.wake;
         let plan = pass.sent?;
         let mut written = vec![0xAA; merge.shape().request_bytes];
@@ -445,7 +454,6 @@ impl Lane {
     pub(super) fn answer(&mut self, sent: Sent, answer: Answer) -> Result<usize, &'static str> {
         let shape = sent.shape;
         let round_trip = CostModel::default().predict(&shape) * self.slowdown / self.speed;
-        let predicted = self.stats.cost().predict(&shape);
         self.at(self.now() + round_trip);
         let claims = sent.claims();
         let body = match answer {
@@ -463,10 +471,15 @@ impl Lane {
             &mut ClaimCheck::default(),
             |proofs, visit| sent.picked.visit_members(proofs, &self.sources, visit),
         );
+        if let Ok(claims) = settled &&
+            let Some(id) = self.targets.proof_id(&sent.merge.key)
+        {
+            self.proofs.record_made(id, shape.output(claims));
+        }
         for id in sent.picked.proof_ids() {
             self.proofs.release(id);
         }
-        self.stats.record_answer(&shape, predicted, round_trip, settled.is_ok());
+        self.stats.record_answer(&shape, round_trip, settled.is_ok());
         settled
     }
 

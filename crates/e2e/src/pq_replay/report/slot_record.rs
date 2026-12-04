@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use silver_beacon_state_data::Slot;
 use silver_common::{Nanos, PqMergeFailure, PqTarget};
 
@@ -10,14 +8,7 @@ const MAX_LOST: f64 = 0.01;
 pub struct SlotRecord {
     pub written: Vec<Nanos>,
     pub verified: Vec<Nanos>,
-    pub committees: BTreeMap<u16, Committee>,
     pub targets: Vec<Target>,
-}
-
-#[derive(Default)]
-pub struct Committee {
-    pub size: u16,
-    pub votes: usize,
 }
 
 pub struct Target {
@@ -46,11 +37,12 @@ pub struct Job {
 }
 
 impl SlotRecord {
-    pub fn on_vote(&mut self, committee: u16, size: u16, at: Nanos) {
-        self.verified.push(at);
-        let held = self.committees.entry(committee).or_default();
-        held.size = size;
-        held.votes += 1;
+    fn has_read(&self) -> bool {
+        self.aggregate_targets().any(|target| !target.reads.is_empty())
+    }
+
+    pub fn can_skip_idle(&self) -> bool {
+        self.has_read() && self.written.len() == self.verified.len() && self.merges_settled()
     }
 
     pub fn target_mut(&mut self, target: PqTarget) -> &mut Target {
@@ -121,5 +113,41 @@ impl Job {
         self.settled = Some(at);
         self.failure = failure;
         self.claims_out = failure.is_none().then_some(claims);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_skip_waits_for_the_read_votes_and_prover() {
+        let at = Nanos::from_secs(7);
+        let aggregate = PqTarget::Aggregate { slot: 1, committee: 0, data: 0 };
+        let mut slot = SlotRecord::default();
+        assert!(!slot.can_skip_idle());
+        slot.written.push(at);
+        slot.target_mut(aggregate).reads.push(Read { at, claims: 0 });
+        assert!(!slot.can_skip_idle());
+
+        slot.verified.push(at);
+        slot.target_mut(aggregate).jobs.push(Job {
+            id: 0,
+            sent: at,
+            settled: None,
+            predicted: Nanos::from_secs(1),
+            proofs: 0,
+            signatures: 1,
+            claims_in: 0,
+            claims_out: None,
+            idle: true,
+            failure: None,
+        });
+        assert!(!slot.can_skip_idle());
+        slot.job_mut(0).unwrap().settle(at + Nanos::from_secs(1), 1, None);
+        assert!(slot.can_skip_idle());
+
+        slot.written.push(at + Nanos::from_secs(2));
+        assert!(!slot.can_skip_idle());
     }
 }

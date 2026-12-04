@@ -79,6 +79,10 @@ impl ApiStandIn {
         }
     }
 
+    pub fn sent_reads_answered(&self) -> bool {
+        self.answered > 0 && self.answered == self.next_read
+    }
+
     pub fn all_answered(&self) -> bool {
         self.answered == self.reads.len()
     }

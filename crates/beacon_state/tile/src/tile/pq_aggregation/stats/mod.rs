@@ -1,9 +1,15 @@
 use silver_beacon_state_data::{AGGREGATORS_PER_COMMITTEE, Slot};
 use silver_common::{Nanos, ticker::SlotTicker};
 
+mod arrivals;
+use arrivals::ArrivalCurve;
+pub(super) use arrivals::Forecast;
+
 use super::{
-    cost_model::{CostModel, MergeShape},
+    VerifiedVote,
+    cost_model::{CostModel, MergeShape, Spread},
     deadline_tracker::DeadlineTracker,
+    proof_targets::LeafKey,
 };
 
 /// What the aggregator learns from its own traffic: what a prover request
@@ -11,11 +17,43 @@ use super::{
 #[derive(Default)]
 pub(super) struct Stats {
     cost: CostModel,
+    pub(super) rule: Option<Box<RuleHistory>>,
     /// Indexed by the aggregate proof's last local aggregator position.
     /// A reader can pull all positions at once, even when their due times
     /// differ.
     aggregate_proof_deadlines: [DeadlineTracker; AGGREGATORS_PER_COMMITTEE],
     block_proof_deadline: DeadlineTracker,
+}
+
+#[derive(Default)]
+pub(super) struct RuleHistory {
+    curves: [ArrivalCurve; AGGREGATORS_PER_COMMITTEE],
+    pub spread: Spread,
+}
+
+impl RuleHistory {
+    pub(super) fn vote(&mut self, vote: &VerifiedVote, position: u64, ticker: &SlotTicker) {
+        let key = LeafKey::new(vote);
+        self.curves[deadline_index(position)].vote(
+            key,
+            vote.committee_position,
+            vote.committee_len,
+            ticker.since_genesis(),
+            ticker.slot_start(key.slot),
+            ticker.slot_duration().as_secs_f64(),
+        );
+    }
+
+    pub(super) fn forecast(
+        &self,
+        position: u64,
+        key: LeafKey,
+        now: Nanos,
+        seen: usize,
+        committee: usize,
+    ) -> Forecast<'_> {
+        self.curves[deadline_index(position)].forecast(key, now, seen, committee)
+    }
 }
 
 impl Stats {
@@ -57,21 +95,11 @@ impl Stats {
         self.cost.overdue(predicted, elapsed)
     }
 
-    /// Returns the round trip over the prediction.
     /// An answer feeds the cost model only when it produced a proof.
-    pub(super) fn record_answer(
-        &mut self,
-        shape: &MergeShape,
-        predicted: Nanos,
-        round_trip: Nanos,
-        proved: bool,
-    ) -> f64 {
-        let predicted_secs = predicted.as_secs();
-        let ratio = if predicted_secs > 0.0 { round_trip.as_secs() / predicted_secs } else { 0.0 };
+    pub(super) fn record_answer(&mut self, shape: &MergeShape, round_trip: Nanos, proved: bool) {
         if proved {
-            self.cost.record(shape, predicted, round_trip);
+            self.cost.record(shape, round_trip);
         }
-        ratio
     }
 }
 

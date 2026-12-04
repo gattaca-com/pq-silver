@@ -1,7 +1,7 @@
 use flux::{spine::SpineProducers, utils::ArrayVec};
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    LeanVmReq, Nanos, PqEvent, PqMergeVotes, PqVoteSlots, TCacheRead,
+    LeanVmReq, PqEvent, PqMergeVotes, PqVoteSlots, TCacheRead,
     leanvm::{
         MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_REQUEST_LEN, MAX_SIGNATURES, ProofLen, RequestBody,
         SIGNED_CLAIM_SIZE,
@@ -22,6 +22,7 @@ use super::{
         slot_votes::{StoredVote, VoteGroup},
     },
     MergePlanner, TargetKey,
+    budget::{Budget, last_passing},
     queue::{PickQueue, Source, Touched},
 };
 use crate::tile::Producers;
@@ -99,6 +100,8 @@ pub struct Merge {
     groups: usize,
     claims: usize,
     data: NamedData,
+    /// The budget refused an input every cap allowed.
+    cut: bool,
 }
 
 impl MergePlanner<'_> {
@@ -106,28 +109,11 @@ impl MergePlanner<'_> {
     /// first, while every cap, the fit and the growth guard allow. A pick
     /// changes only the gains of its own committee, so only those are ranked
     /// again.
-    pub(super) fn pick(
-        &self,
-        key: &TargetKey,
-        time_left: Nanos,
-        idle: bool,
-        scratch: &mut PickQueue,
-        merge: &mut Merge,
-    ) {
+    pub(super) fn pick(&self, budget: &Budget<'_>, scratch: &mut PickQueue, merge: &mut Merge) {
+        let key = &budget.window.key;
         let (running, _) = self.target(key);
         let model = self.stats.cost();
-        let guarded = running.id.is_some() || !self.start.holds_a_bare_target();
-        let refused_in_time = |shape: &MergeShape, inputs| {
-            let planned = model.planned(shape);
-            if (running.id.is_some() || inputs > 1) && planned > time_left {
-                return true;
-            }
-            let longest = model.longest_round_trip();
-            let grows = longest.is_none_or(|longest| planned > Nanos(longest.0.saturating_mul(2)));
-            guarded && inputs > 1 && grows
-        };
-        let running_len = running.id.map_or_else(ProofLen::default, |id| self.proofs.len(id));
-        merge.start(running, running_len, idle);
+        merge.start(running, self.proofs);
         scratch.clear();
         match key {
             TargetKey::AggregateProof(key) => {
@@ -157,16 +143,11 @@ impl MergePlanner<'_> {
             let taken = merge.taken();
             match candidate.source {
                 Source::Aggregate(index) => {
-                    merge.add_aggregate(
-                        entry.aggregates.at(index),
-                        covered,
-                        self.proofs,
-                        refused_in_time,
-                    );
+                    merge.add_aggregate(entry.aggregates.at(index), covered, self.proofs, budget);
                 }
                 Source::Votes(index) => {
                     let group = entry.votes.at(index);
-                    merge.add_votes(group, covered, &candidate.useful, refused_in_time);
+                    merge.add_votes(group, covered, &candidate.useful, budget);
                 }
             }
             if merge.taken() > taken {
@@ -177,22 +158,22 @@ impl MergePlanner<'_> {
 }
 
 impl Merge {
-    fn start(&mut self, running: &RunningProof, running_len: ProofLen, idle: bool) {
-        let claims = running_len.claims as usize;
+    fn start(&mut self, running: &RunningProof, proofs: &ProofStore) {
         self.running = running.id;
         self.proofs.clear();
         self.votes.clear();
-        self.shape = MergeShape {
-            idle,
-            proofs: usize::from(self.running.is_some()),
-            signatures: 0,
-            claims_in: claims,
-            request_bytes: running_len.bytes(),
+        let empty = MergeShape::default();
+        (self.shape, self.claims) = match running.id {
+            Some(id) => {
+                let len = proofs.len(id);
+                (empty.with_input(len, proofs.child(id)), len.claims as usize)
+            }
+            None => (empty, 0),
         };
         self.groups = running.groups().len();
-        self.claims = claims;
         self.data = NamedData::of(running);
         self.new_votes = 0;
+        self.cut = false;
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -205,6 +186,10 @@ impl Merge {
 
     pub fn shape(&self) -> &MergeShape {
         &self.shape
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
     }
 
     pub(super) fn new_votes(&self) -> usize {
@@ -302,6 +287,7 @@ impl Merge {
             request_id,
             signatures: self.shape.signatures as u16,
             proofs: self.shape.proofs as u8,
+            log_inv_rate: self.shape.log_inv_rate,
             children,
             body,
         }
@@ -312,20 +298,14 @@ impl Merge {
         stored: &StoredAggregate,
         touched: &mut Touched,
         proofs: &ProofStore,
-        refused_in_time: impl Fn(&MergeShape, usize) -> bool,
+        budget: &Budget<'_>,
     ) {
         let len = proofs.len(stored.proof);
-        let claims_in = len.claims as usize;
         let covered = &touched.covered;
         let (claims, gain) =
             (stored.group.positions.count_outside(covered), stored.useful.count_outside(covered));
         let opens = usize::from(touched.covered == Bits::default());
-        let shape = MergeShape {
-            proofs: self.shape.proofs + 1,
-            claims_in: self.shape.claims_in + claims_in,
-            request_bytes: self.shape.request_bytes + len.bytes(),
-            ..self.shape
-        };
+        let shape = budget.rated(self.shape.with_proof(len));
         if shape.proofs > MAX_PROOFS ||
             self.groups + opens > MAX_GROUPS ||
             !self.data.admits(&stored.group.committee.data)
@@ -338,7 +318,11 @@ impl Merge {
             return;
         }
         // Proofs of `MAX_STARK_PROOF_SIZE` at most never reach this cap.
-        if shape.request_bytes > MAX_REQUEST_LEN || refused_in_time(&shape, self.taken() + 1) {
+        if shape.request_bytes > MAX_REQUEST_LEN {
+            return;
+        }
+        if budget.refuses(&shape, self.taken() + 1) {
+            self.cut = true;
             return;
         }
         let new_positions = stored.group.positions.outside(covered);
@@ -354,7 +338,7 @@ impl Merge {
         group: VoteGroup<'_>,
         touched: &mut Touched,
         useful: &Bits,
-        refused_in_time: impl Fn(&MergeShape, usize) -> bool,
+        budget: &Budget<'_>,
     ) {
         let covered = &touched.covered;
         let opens = usize::from(touched.covered == Bits::default());
@@ -367,20 +351,20 @@ impl Merge {
         let room = MAX_REQUEST_LEN.saturating_sub(self.shape.request_bytes) / SIGNED_CLAIM_SIZE;
         let signatures = MAX_SIGNATURES.saturating_sub(self.shape.signatures);
         let limit = claims.min(room).min(signatures).min(useful.count_outside(covered));
-        let refused = |count| refused_in_time(&self.with_signatures(count), self.taken() + count);
-        if limit == 0 || refused(1) {
+        let refused =
+            |count| budget.refuses(&self.with_signatures(count, budget), self.taken() + count);
+        if limit == 0 {
+            return;
+        }
+        if refused(1) {
+            self.cut = true;
             return;
         }
 
-        let (mut taken, mut over) = (1, limit + 1);
-        while over - taken > 1 {
-            let middle = taken + (over - taken) / 2;
-            if refused(middle) {
-                over = middle;
-            } else {
-                taken = middle;
-            }
-        }
+        let taken = last_passing(1, limit + 1, |count| !refused(count));
+        let taken =
+            budget.sized(self.new_votes, taken, |count| self.with_signatures(count, budget));
+        self.cut |= taken < limit;
 
         let positions = group
             .votes()
@@ -388,16 +372,16 @@ impl Merge {
             .filter(|&position| useful.contains(position) && !covered.contains(position))
             .take(taken)
             .collect();
-        self.commit(self.with_signatures(taken), touched, &positions, taken, taken);
+        self.commit(self.with_signatures(taken, budget), touched, &positions, taken, taken);
         self.votes.push(VotePick { slot: group.slot(), index: group.index, positions });
     }
 
-    fn with_signatures(&self, count: usize) -> MergeShape {
-        MergeShape {
+    fn with_signatures(&self, count: usize, budget: &Budget<'_>) -> MergeShape {
+        budget.rated(MergeShape {
             signatures: self.shape.signatures + count,
             request_bytes: self.shape.request_bytes + count * SIGNED_CLAIM_SIZE,
             ..self.shape
-        }
+        })
     }
 
     /// Adds `claims` new claims at `positions` of a committee.

@@ -38,6 +38,7 @@ impl FromStr for Sizing {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergePolicy {
+    pub rule: bool,
     /// A bare target holds its first merge until it and one top-up of this
     /// share of its votes just fit before its horizon. `100` splits the
     /// time left between two merges of equal votes, whatever the prover's
@@ -67,7 +68,15 @@ pub struct MergePolicy {
 impl Default for MergePolicy {
     fn default() -> Self {
         let (growth, fit, rate_1_from_mu) = (Some(Percent(200)), Percent(100), Some(24));
-        Self { split: None, growth, fit, rate_1_from_mu, close: Percent(0), sizing: Sizing::Fill }
+        Self {
+            rule: false,
+            split: None,
+            growth,
+            fit,
+            rate_1_from_mu,
+            close: Percent(0),
+            sizing: Sizing::Fill,
+        }
     }
 }
 
@@ -93,14 +102,18 @@ impl MergePolicy {
     }
 }
 
-/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `split:P`. Keys:
-/// `start` (`vote`, `split:P`), `growth` (`P`, `none`), `fit` (`P`), `rate`
+/// `rule` selects the rolling aggregate planner. Otherwise use
+/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `split:P`. Keys: `start`
+/// (`vote`, `split:P`), `growth` (`P`, `none`), `fit` (`P`), `rate`
 /// (`2`, `1@MU`), `close` (`P`), `size` (`fill`, `per-second`). Percentages
 /// are integers.
 impl FromStr for MergePolicy {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
+        if text == "rule" {
+            return Ok(Self { rule: true, ..Self::devnet() });
+        }
         let mut parts = text.split(',');
         let mut policy = match parts.next().unwrap_or_default() {
             "greedy" => Self::default(),

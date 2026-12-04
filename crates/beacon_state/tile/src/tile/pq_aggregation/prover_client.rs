@@ -267,6 +267,8 @@ impl Settled {
         let outcome = if late { "late" } else { finished.err().unwrap_or("ok") };
         let target = sent.key.name();
         let slot = Some(sent.key.slot());
+        let covered = sent.stretch.map(|s| s.covered);
+        let q = sent.stretch.map_or(q, |s| s.factor);
         let (groups, new_votes, idle) = (sent.groups, sent.new_votes, sent.idle);
         let slack_ms = sent.horizon.as_millis() - now.as_millis();
         silver_log::debug!(
@@ -286,6 +288,7 @@ impl Settled {
             round_trip_ms,
             predicted_ms,
             q,
+            covered,
             ratio,
             outcome,
             "leanvm merge"

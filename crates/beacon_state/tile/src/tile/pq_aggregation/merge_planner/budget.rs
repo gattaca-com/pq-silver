@@ -18,6 +18,7 @@ pub(super) struct Budget<'a> {
     model: &'a CostModel,
     policy: MergePolicy,
     growth_cap: Nanos,
+    pub(super) rule_votes: Option<usize>,
 }
 
 impl<'a> Budget<'a> {
@@ -29,13 +30,16 @@ impl<'a> Budget<'a> {
         policy: MergePolicy,
     ) -> Self {
         let growth_cap = policy.growth_cap(window.merges, model.longest_round_trip());
-        Self { window, idle, now, model, policy, growth_cap }
+        Self { window, idle, now, model, policy, growth_cap, rule_votes: None }
     }
 
     /// Without a proof, a single input goes out even past the horizon. A
     /// bare target's merge keeps the room its start reserves for top-ups, so
     /// a held merge stops under a trace step that would spend that room.
     pub(super) fn refuses(&self, shape: &MergeShape, inputs: usize) -> bool {
+        if let Some(limit) = self.rule_votes {
+            return shape.signatures > limit;
+        }
         let planned = self.model.planned(shape);
         let fitted = self.policy.fit.of(planned) + self.reserve(shape);
         let late = (self.window.has_proof || inputs > 1) && fitted > self.time_left();
@@ -54,7 +58,8 @@ impl<'a> Budget<'a> {
         taken: usize,
         shape: impl Fn(usize) -> MergeShape,
     ) -> usize {
-        if self.policy.sizing == Sizing::Fill || !self.window.has_proof {
+        if self.rule_votes.is_some() || self.policy.sizing == Sizing::Fill || !self.window.has_proof
+        {
             return taken;
         }
         let per_second = |votes: usize, shape: &MergeShape| {
@@ -74,9 +79,12 @@ impl<'a> Budget<'a> {
 
     /// The most votes below `count` whose merge lies under the trace step
     /// that `count` votes cross.
-    fn under_step(shape: &impl Fn(usize) -> MergeShape, count: usize) -> Option<usize> {
+    pub(super) fn under_step(shape: &impl Fn(usize) -> MergeShape, count: usize) -> Option<usize> {
+        if count <= 1 {
+            return None;
+        }
         let steps = shape(count).steps();
-        if count <= 1 || shape(1).steps() == steps {
+        if shape(1).steps() == steps {
             return None;
         }
         Some(last_passing(1, count, |votes| shape(votes).steps() != steps))
@@ -92,6 +100,7 @@ impl<'a> Budget<'a> {
             deadline,
             predicted: self.model.predict(merge.shape()),
             idle: self.idle,
+            stretch: None,
         }
     }
 
@@ -104,7 +113,8 @@ impl<'a> Budget<'a> {
     /// into a block.
     pub(super) fn rated(&self, shape: MergeShape) -> MergeShape {
         let last = MergeShape { log_inv_rate: DEFAULT_LOG_INV_RATE, ..shape };
-        if matches!(self.window.key, TargetKey::BlockProof(_)) ||
+        if self.rule_votes.is_some() ||
+            matches!(self.window.key, TargetKey::BlockProof(_)) ||
             self.policy.rate_1_from_mu.is_none_or(|from_mu| shape.mu() < from_mu)
         {
             return last;

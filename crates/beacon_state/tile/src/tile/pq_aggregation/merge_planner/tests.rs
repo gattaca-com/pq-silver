@@ -1593,7 +1593,14 @@ mod budget {
     fn window(has_proof: bool, horizon: Nanos) -> Window {
         let key = TargetKey::AggregateProof(key(0));
         let merges = u32::from(has_proof);
-        Window { key, deadline: NOW + Nanos::from_millis(10), horizon, has_proof, merges }
+        Window {
+            waiting: 1,
+            key,
+            deadline: NOW + Nanos::from_millis(10),
+            horizon,
+            has_proof,
+            merges,
+        }
     }
 
     #[test]

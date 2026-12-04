@@ -38,6 +38,7 @@ pub struct PqAggregator {
 
 impl PqAggregator {
     pub fn with_merge_policy(mut self, policy: MergePolicy) -> Self {
+        self.stats.rule = policy.rule.then(Box::default);
         self.planner = Planner::new(policy);
         self
     }
@@ -68,6 +69,9 @@ impl PqAggregator {
         if slot > ticker.current_slot().saturating_add(1) {
             silver_log::debug!(slot, "vote ahead of the PQ source window");
             return;
+        }
+        if let (Some(history), Some(position)) = (&mut self.stats.rule, last_position) {
+            history.vote(vote, position, ticker);
         }
         let block = self.storage.block_wants_votes(slot);
         if block && !self.store_vote(vote) {
@@ -255,6 +259,14 @@ impl PqAggregator {
         producers.produce(settled.measurement());
         let q = self.stats.cost().margin();
         let proved = settled.finished.is_ok();
+        if proved &&
+            settled.round_trip.0 > 0 &&
+            self.stats.rule.is_some() &&
+            self.stats.cost().longest_round_trip().is_some() &&
+            let Some(rule) = &mut self.stats.rule
+        {
+            rule.spread.record(settled.round_trip.as_secs() / settled.sent.predicted.as_secs());
+        }
         self.stats.record_answer(&settled.shape, settled.round_trip, proved);
         settled.log(now, q);
         self.planner.mark();

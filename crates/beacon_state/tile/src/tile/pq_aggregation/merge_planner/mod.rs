@@ -25,6 +25,7 @@ use super::{
 use crate::tile::IDLE_WAKE;
 
 mod budget;
+mod chain;
 mod live_targets;
 mod pick;
 mod planner;
@@ -45,6 +46,7 @@ pub(super) struct Sent {
     pub horizon: Nanos,
     pub deadline: Nanos,
     pub predicted: Nanos,
+    pub stretch: Option<super::cost_model::Stretch>,
     /// The request does not go out straight after an answer.
     pub idle: bool,
 }
@@ -59,6 +61,16 @@ pub(super) struct Pass {
 pub(super) struct Scratch {
     live: ArrayVec<Live, MAX_LIVE>,
     pick: PickQueue,
+    held: Option<Held>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    key: TargetKey,
+    horizon: Nanos,
+    wake: Nanos,
+    floor: usize,
+    merges: u32,
 }
 
 /// A pass decides which target merges next and what its merge takes.
@@ -119,13 +131,95 @@ impl MergePlanner<'_> {
         scratch: &mut Scratch,
         merge: &mut Merge,
     ) -> Pass {
-        let (live, queue) = LiveTargets::fill(self, scratch);
+        let held = scratch.held.take();
+        let queue = &mut scratch.pick;
+        let live = LiveTargets::fill(self, &mut scratch.live, queue);
         let mut wake = None;
         if let Some(gate) = live.gate(self) {
             Self::wake(&mut wake, gate);
         }
         for window in live.windows(self.now) {
-            let budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
+            let mut budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
+            if policy.rule &&
+                let TargetKey::AggregateProof(key) = window.key &&
+                let Some(history) = &self.stats.rule
+            {
+                if idle &&
+                    let Some(held) = held &&
+                    held.key == window.key &&
+                    held.horizon == window.horizon &&
+                    held.merges == window.merges &&
+                    self.now < held.wake &&
+                    window.waiting < held.floor
+                {
+                    Self::wake(&mut wake, held.wake);
+                    scratch.held = Some(held);
+                    return Pass { sent: None, wake };
+                }
+                let target = self.aggregate_proof(&key);
+                let Some(group) = self
+                    .sources
+                    .slot(key.slot)
+                    .and_then(|entry| entry.votes.group(&target.committee))
+                else {
+                    continue
+                };
+                let child = target.proof.id.map(|id| self.proofs.child(id));
+                let hand = child.map_or(0, |proof| proof.claims);
+                let started = std::time::Instant::now();
+                let forecast = history.forecast(
+                    target.last_position,
+                    key,
+                    self.now,
+                    hand + window.waiting,
+                    group.committee_len(),
+                );
+                let stretch = history.spread.stretch();
+                let chain = chain::Chain {
+                    forecast,
+                    model: self.stats.cost(),
+                    stretch,
+                    left: window.horizon.saturating_sub(self.now).as_secs(),
+                };
+                let decision = chain.decide(
+                    hand,
+                    child,
+                    window.waiting.min(silver_common::leanvm::MAX_SIGNATURES),
+                );
+                silver_log::debug!(
+                    solve_ns = started.elapsed().as_nanos() as u64,
+                    "aggregate rule solve"
+                );
+                match decision {
+                    chain::Decision::NoFit => {
+                        if window.horizon < window.deadline {
+                            Self::wake(&mut wake, window.horizon);
+                        }
+                        continue;
+                    }
+                    chain::Decision::Send(votes) => {
+                        budget.rule_votes = Some(votes);
+                        self.pick(&budget, queue, merge);
+                        if merge.is_empty() {
+                            continue;
+                        }
+                        let sent = Sent { stretch: Some(stretch), ..budget.sent(merge) };
+                        return Pass { sent: Some(sent), wake };
+                    }
+                    chain::Decision::Wait { delay, floor } => {
+                        let at = self.now + delay;
+                        Self::wake(&mut wake, at);
+                        scratch.held = Some(Held {
+                            key: window.key,
+                            horizon: window.horizon,
+                            wake: at,
+                            floor,
+                            merges: window.merges,
+                        });
+                        return Pass { sent: None, wake };
+                    }
+                }
+            }
             self.pick(&budget, queue, merge);
             if merge.is_empty() {
                 if window.horizon < window.deadline {

@@ -4,7 +4,9 @@ use silver_common::{Nanos, leanvm::ProofLen};
 
 pub(super) use self::trace_shape::{ChildProof, TableRows};
 
+mod spread;
 mod trace_shape;
+pub(super) use spread::{Spread, Stretch};
 
 /// Per request, padded Keccak row, other padded word, VM cycle, Keccak row,
 /// and committed codeword word.
@@ -190,7 +192,7 @@ impl CostModel {
         (self.seconds(&votes(last)) - self.seconds(&votes(first))) / (last - first) as f64
     }
 
-    fn seconds(&self, shape: &MergeShape) -> f64 {
+    pub(super) fn seconds(&self, shape: &MergeShape) -> f64 {
         self.scale.at(shape.proofs > 0) * dot(&self.scales, &self.terms(shape))
     }
 

@@ -1,5 +1,6 @@
 use std::cmp::Reverse;
 
+use flux::utils::ArrayVec;
 use silver_beacon_state_data::Slot;
 use silver_common::{Nanos, ssz_view::MAX_COMMITTEES_PER_SLOT_PQ};
 
@@ -9,7 +10,7 @@ use super::{
         proof_targets::{BlockTarget, TargetKey, pool},
         proved::{DATA_PER_SLOT, POOL_SLOTS},
     },
-    MergePlanner, Scratch,
+    MergePlanner,
     queue::PickQueue,
 };
 
@@ -31,6 +32,7 @@ pub(super) const MAX_LIVE: usize =
 /// One target's turn: what merges, and when its merge must end.
 #[derive(Clone, Copy)]
 pub(super) struct Window {
+    pub waiting: usize,
     pub key: TargetKey,
     pub deadline: Nanos,
     /// The deadline, or the latest start of an earlier-deadline target.
@@ -49,9 +51,9 @@ impl<'s> LiveTargets<'s> {
     /// counts coverage here, and comes back for the pass.
     pub(super) fn fill(
         view: &MergePlanner<'_>,
-        scratch: &'s mut Scratch,
-    ) -> (Self, &'s mut PickQueue) {
-        let Scratch { live, pick } = scratch;
+        live: &'s mut ArrayVec<Live, MAX_LIVE>,
+        pick: &mut PickQueue,
+    ) -> Self {
         live.clear();
         let aggregate_proofs = (view.targets.aggregate_proofs().iter()).filter(|(key, target)| {
             view.sources.slot(key.slot).is_some_and(|entry| {
@@ -73,7 +75,7 @@ impl<'s> LiveTargets<'s> {
             }
         }
         live.sort_unstable_by_key(|live| (live.deadline, Reverse(live.waiting), live.key));
-        (Self(live), pick)
+        Self(live)
     }
 
     /// Targets with a waiting vote. A merge ends before the latest start of
@@ -87,7 +89,7 @@ impl<'s> LiveTargets<'s> {
                 .fold(live.deadline, Nanos::min);
             let (key, deadline, has_proof, merges) =
                 (live.key, live.deadline, live.has_proof, live.merges);
-            Window { key, deadline, horizon, has_proof, merges }
+            Window { key, deadline, horizon, has_proof, merges, waiting: live.waiting }
         })
     }
 

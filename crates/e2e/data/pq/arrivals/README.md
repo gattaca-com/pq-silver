@@ -3,10 +3,10 @@
 Run a distribution by name from the repository root:
 
 ```sh
-just pq-aggregator --distribution late-tight --deadline 7200 --policy one-shot --leanvm-cores 2
+just pq-aggregator --distribution late-tight --deadline 7200 --strategy one-shot --leanvm-cores 2
 ```
 
-The defaults are `mainnet-late`, a 7,200 ms deadline, `predict-merge-time` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
+The defaults are `mainnet-late`, a 7,200 ms deadline, `predict-merge-time` strategy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
 
 | File | Source and intended load |
 | --- | --- |
@@ -34,11 +34,11 @@ votes=1500
 
 A single curve repeats across the bundled fixture’s five slots. Multiple curves replay in order, one per trailing fixture slot. Only the final slot is printed in detail, and the event log covers every slot. To migrate an older percentile-only curve, prepend its original `votes=N` total.
 
-## Replay policies
+## Replay strategies
 
 At the deadline, the replay reads the latest completed proof and counts the votes it contains. A merge adds a batch of votes to the proof.
 
-| Policy | How it chooses when to prove | Example from replay |
+| Strategy | How it chooses when to prove | Example from replay |
 |---|---|---|
 | `predict-merge-time` (default) | Estimates how long proving takes. With 400 votes waiting, it asks whether it has time to prove those 400 and add 400 more. If there is time to spare, it waits for a larger first batch and checks again. | On `early-tight`, it served 1,492 of 1,500 votes. |
 | `predict-distribution` | Uses observed vote arrival times to estimate how many more votes are likely to arrive. Before each merge, it compares proving now with waiting for a larger batch and chooses the plan expected to cover more votes by the deadline. Every merge produces a rate-2 proof. | On `mainnet-late`, it had the highest median across warm slots at 1,384.5 votes. |

@@ -9,7 +9,7 @@ pub struct RunSetup {
     leanvm_cores: Vec<usize>,
     node_core: usize,
     mock_core: usize,
-    policy: String,
+    strategy: String,
     tier: String,
     tier_from_env: bool,
     cpu: String,
@@ -22,7 +22,7 @@ impl RunSetup {
         leanvm_cores: Vec<usize>,
         node_core: usize,
         mock_core: usize,
-        policy: &str,
+        strategy: &str,
     ) -> Self {
         let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let cpu = (cpuinfo.lines())
@@ -35,7 +35,7 @@ impl RunSetup {
             leanvm_cores,
             node_core,
             mock_core,
-            policy: policy.to_owned(),
+            strategy: strategy.to_owned(),
             tier: format!("{:?}", experimental_dispatch::tier()),
             tier_from_env: env::var("LEANVM_TIER").is_ok_and(|tier| !tier.is_empty()),
             cpu,
@@ -51,7 +51,7 @@ impl RunSetup {
             "leanVM   {version}, tier {} ({chosen}): {}\n\
              cores    leanVM {} on {}, beacon tile on CPU {}, replay tile on CPU {}\n\
              cpu      {}, load {} at start\n\
-             policy   {}\n",
+             strategy {}\n",
             self.tier,
             instruction_sets(&self.tier),
             count(cores.len(), "core"),
@@ -60,7 +60,7 @@ impl RunSetup {
             self.mock_core,
             self.cpu,
             self.load,
-            self.policy,
+            self.strategy,
         )
     }
 }

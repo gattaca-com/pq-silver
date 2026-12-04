@@ -96,7 +96,7 @@ struct Args {
     deadline: u64,
     /// Aggregate proof strategy
     #[arg(long, value_enum, default_value = "predict-merge-time")]
-    policy: Strategy,
+    strategy: Strategy,
     /// Number of physical cores to use for leanVM
     #[arg(long, value_name = "N", default_value = "1")]
     leanvm_cores: NonZeroUsize,
@@ -129,7 +129,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<String, String> {
-    let Args { distribution, deadline, policy, leanvm_cores } = args;
+    let Args { distribution, deadline, strategy, leanvm_cores } = args;
     let path = distribution_path(&distribution);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let Distribution { votes: vote_count, curves } =
@@ -192,7 +192,7 @@ fn run(args: Args) -> Result<String, String> {
         cores.clone(),
         node_core,
         mock_core,
-        policy.to_possible_value().expect("named replay strategy").get_name(),
+        strategy.to_possible_value().expect("named replay strategy").get_name(),
     );
     let leanvm_config = TileConfig::new(cores[0], Some(ThreadNiceness::Highest));
     let mut leanvm_tile = LeanVmTile::new(cores, ProverConfig::default(), tcaches, leanvm);
@@ -238,7 +238,7 @@ fn run(args: Args) -> Result<String, String> {
         None,
         EngineConfig::default().get_payload_timeout(),
     )
-    .with_merge_policy(policy.policy());
+    .with_merge_policy(strategy.policy());
 
     let (outcome, result) = mpsc::channel();
     let slot = Nanos::from_millis(spec.slot_duration_ms());

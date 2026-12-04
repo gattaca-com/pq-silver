@@ -60,9 +60,9 @@ const PQ_DATA: &str = "crates/e2e/data/pq";
 #[derive(Parser)]
 #[command(about = "Replay PQ vote arrivals through the beacon tile and leanVM prover")]
 struct Args {
-    /// Distribution name or @FILE (mainnet, early, steady, two-waves,
-    /// missed-narrow, missed-wide, transition)
-    #[arg(long, value_name = "NAME|@FILE", default_value = "mainnet")]
+    /// Distribution name or @FILE (mainnet-late, early-tight, early-wide,
+    /// two-waves, late-tight, late-wide)
+    #[arg(long, value_name = "NAME|@FILE", default_value = "mainnet-late")]
     arrivals: String,
     /// Aggregate proof deadline and read time in milliseconds from slot start
     #[arg(long, value_name = "MS", default_value_t = 7200)]

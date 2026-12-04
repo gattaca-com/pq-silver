@@ -3,7 +3,7 @@
 Run a distribution by name from the repository root:
 
 ```sh
-just pq-aggregator --arrivals late-tight --deadline 7200 --policy one-shot --leanvm-cores 2
+just pq-aggregator --distribution late-tight --deadline 7200 --policy one-shot --leanvm-cores 2
 ```
 
 The defaults are `mainnet-late`, a 7,200 ms deadline, `predict-merge-time` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
@@ -21,11 +21,11 @@ The missed-slot curves pool first-seen timings for 27,272 matched individual vot
 
 Scaling to 1,500 votes preserves the empirical arrival shape. The replay measures how each planner handles that load. It cannot infer how those networks would propagate a tenfold increase in traffic.
 
-The [five-slot transition sequence](../sequences/transition.curve) replays consecutive Lighthouse committee 0 schedules from slots 49438–49442. Run it with `--arrivals @crates/e2e/data/pq/sequences/transition.curve`.
+The [five-slot transition sequence](../sequences/transition.curve) replays consecutive Lighthouse committee 0 schedules from slots 49438–49442. Run it with `--distribution @crates/e2e/data/pq/sequences/transition.curve`.
 
 ## Custom distributions
 
-Use `--arrivals @path/to/file.curve`. The first line gives the number of votes per slot. Each following line contains a curve of ascending `milliseconds:percent` points, from 0 to 100 percent.
+Use `--distribution @path/to/file.curve`. The first line gives the number of votes per slot. Each following line contains a curve of ascending `milliseconds:percent` points, from 0 to 100 percent.
 
 ```text
 votes=1500
@@ -34,11 +34,15 @@ votes=1500
 
 A single curve repeats across the bundled fixture’s five slots. Multiple curves replay in order, one per trailing fixture slot. Only the final slot is printed in detail, and the event log covers every slot. To migrate an older percentile-only curve, prepend its original `votes=N` total.
 
-| Policy | When it starts proving | Example from replay |
+## Replay policies
+
+At the deadline, the replay reads the latest completed proof and counts the votes it contains. A merge adds a batch of votes to the proof.
+
+| Policy | How it chooses when to prove | Example from replay |
 |---|---|---|
-| `greedy` | Starts with the first vote and adds waiting votes as the prover frees up. | On `late-tight`, it served 1,107 votes, the most in that slot. |
-| `predict-merge-time` (default) | Waits for a larger first batch while reserving enough time to add a second batch of the same size. | On `early-tight`, it served 1,492 of 1,500 votes. |
-| `predict-distribution` | Uses recent arrivals to estimate how many more votes will arrive, then decides whether to prove now or wait. Each merge produces a rate-2 proof. | On `mainnet-late`, it had the highest warm median at 1,384.5 votes. |
-| `one-shot` (baseline) | Waits until the latest planned start and makes one rate-2 proof. | On `two-waves`, one merge captured the 1,404-vote first wave. Covering the remaining 96 votes took additional merges. |
+| `predict-merge-time` (default) | Estimates how long proving takes. With 400 votes waiting, it asks whether it has time to prove those 400 and add 400 more. If there is time to spare, it waits for a larger first batch and checks again. | On `early-tight`, it served 1,492 of 1,500 votes. |
+| `predict-distribution` | Uses observed vote arrival times to estimate how many more votes are likely to arrive. Before each merge, it compares proving now with waiting for a larger batch and chooses the plan expected to cover more votes by the deadline. Every merge produces a rate-2 proof. | On `mainnet-late`, it had the highest median across warm slots at 1,384.5 votes. |
+| `greedy` | Starts proving as soon as the first vote arrives. As the prover becomes free, it adds waiting votes in batches that fit before the deadline. | On `late-tight`, it served 1,107 votes, the most in that slot. |
+| `one-shot` (baseline) | Collects votes for a single rate-2 proof. It starts as late as its proving-time estimate allows. Votes arriving after that point miss the proof. | On `two-waves`, its single merge captured the 1,404-vote first wave. The remaining 96 votes arrived later. |
 
 All examples use a 7.2 s deadline on one host. The devnet examples use two prover cores and one slot per distribution in a five-slot sequence. The `mainnet-late` median covers four warm slots on three cores.

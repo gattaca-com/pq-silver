@@ -59,13 +59,17 @@ const PQ_DATA: &str = "crates/e2e/data/pq";
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Strategy {
-    /// Budget proving time for a first batch and an equally large top-up.
+    /// Let the first batch grow while there is still time to prove it
+    /// and add as many votes again before the deadline.
     PredictMergeTime,
-    /// Forecast vote arrival times and replan a chain of rate-2 proofs.
+    /// Predict when more votes will arrive. Before each merge, decide
+    /// whether proving now or waiting will cover more votes by the deadline.
     PredictDistribution,
-    /// Start on the first vote and add votes whenever the prover is free.
+    /// Start proving with the first vote. When the prover is free,
+    /// merge waiting votes into the proof if time allows.
     Greedy,
-    /// Wait for the latest planned start and prove a single rate-2 batch.
+    /// Collect votes for one proof. Start it as late as the estimated
+    /// proving time allows. Votes arriving after it starts are left out.
     OneShot,
 }
 
@@ -86,7 +90,7 @@ struct Args {
     /// Distribution name or @FILE (mainnet-late, early-tight, early-wide,
     /// two-waves, late-tight, late-wide)
     #[arg(long, value_name = "NAME|@FILE", default_value = "mainnet-late")]
-    arrivals: String,
+    distribution: String,
     /// Aggregate proof deadline and read time in milliseconds from slot start
     #[arg(long, value_name = "MS", default_value_t = 7200)]
     deadline: u64,
@@ -125,8 +129,8 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<String, String> {
-    let Args { arrivals, deadline, policy, leanvm_cores } = args;
-    let path = distribution_path(&arrivals);
+    let Args { distribution, deadline, policy, leanvm_cores } = args;
+    let path = distribution_path(&distribution);
     let text = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let Distribution { votes: vote_count, curves } =
         text.parse().map_err(|e| format!("{}: {e}", path.display()))?;

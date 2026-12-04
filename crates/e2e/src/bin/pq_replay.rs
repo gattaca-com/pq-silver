@@ -19,14 +19,14 @@ use flux::{
     utils::ThreadNiceness,
 };
 use mimalloc::MiMalloc;
-use silver_beacon_state::{BeaconStateTile, tile::pq_aggregation::MergePolicy};
+use silver_beacon_state::BeaconStateTile;
 use silver_beacon_state_data::{CheckpointState, SLOTS_PER_EPOCH};
 use silver_common::{
     Nanos, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
     test_util::ShmemDir,
     ticker::{BASIS_POINTS, ReplayClock, SlotTicker, attestation_due_bps},
 };
-use silver_config::{EngineConfig, SyncingConfig};
+use silver_config::{EngineConfig, PqAggregatorStrategy, SyncingConfig};
 use silver_e2e::pq_replay::{
     ApiRead, ApiStandIn, Distribution, DueVote, GossipWriter, MockedPqTile, PqFixture, Report,
     RunSetup, SlotStarts, VoteBuilder,
@@ -57,33 +57,6 @@ const START_MARGIN: Duration = Duration::from_millis(500);
 
 const PQ_DATA: &str = "crates/e2e/data/pq";
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Strategy {
-    /// Let the first batch grow while there is still time to prove it
-    /// and add as many votes again before the deadline.
-    PredictMergeTime,
-    /// Predict when more votes will arrive. Before each merge, decide
-    /// whether proving now or waiting will cover more votes by the deadline.
-    PredictDistribution,
-    /// Start proving with the first vote. When the prover is free,
-    /// merge waiting votes into the proof if time allows.
-    Greedy,
-    /// Collect votes for one proof. Start it as late as the estimated
-    /// proving time allows. Votes arriving after it starts are left out.
-    OneShot,
-}
-
-impl Strategy {
-    fn policy(self) -> MergePolicy {
-        match self {
-            Self::PredictMergeTime => MergePolicy::reserve_top_up(),
-            Self::PredictDistribution => MergePolicy::rolling(),
-            Self::Greedy => MergePolicy::default(),
-            Self::OneShot => MergePolicy::one_shot(),
-        }
-    }
-}
-
 #[derive(Parser)]
 #[command(
     about = "Replay PQ votes through the beacon tile and leanVM to measure how many a proof covers by the deadline"
@@ -97,8 +70,8 @@ struct Args {
     #[arg(long, value_name = "MS", default_value_t = 7200)]
     deadline: u64,
     /// Aggregate proof strategy
-    #[arg(long, value_enum, default_value = "predict-merge-time")]
-    strategy: Strategy,
+    #[arg(long, value_enum, default_value_t)]
+    strategy: PqAggregatorStrategy,
     /// Number of physical cores to use for leanVM
     #[arg(long, value_name = "N", default_value = "1")]
     leanvm_cores: NonZeroUsize,
@@ -242,7 +215,7 @@ fn run(args: Args) -> Result<String, String> {
         None,
         EngineConfig::default().get_payload_timeout(),
     )
-    .with_merge_policy(strategy.policy());
+    .with_merge_policy(strategy.into());
 
     let (outcome, result) = mpsc::channel();
     let slot = Nanos::from_millis(spec.slot_duration_ms());

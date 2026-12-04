@@ -18,7 +18,7 @@ use flux::{
 use mimalloc::MiMalloc;
 use quinn_proto::{Endpoint, EndpointConfig};
 use silver_application_boundary::{ApplicationBoundaryTile, OtelEnvironment};
-use silver_beacon_state::{BeaconStateTile, SlotTicker, tile::pq_aggregation::MergePolicy};
+use silver_beacon_state::{BeaconStateTile, SlotTicker};
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_columns::tile::DataColumnsTile;
 #[cfg(feature = "alloc-profile")]
@@ -394,7 +394,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.suggested_fee_recipient(),
         config.engine_config().get_payload_timeout(),
     )
-    .with_merge_policy(MergePolicy::reserve_top_up());
+    .with_merge_policy(config.pq_aggregator_strategy.into());
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

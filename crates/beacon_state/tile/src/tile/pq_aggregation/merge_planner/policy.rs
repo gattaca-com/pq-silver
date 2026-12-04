@@ -1,4 +1,5 @@
 use silver_common::Nanos;
+use silver_config::PqAggregatorStrategy;
 
 /// Integer, so 100 and 200 reproduce the unscaled and the doubled value
 /// exactly.
@@ -65,6 +66,17 @@ impl Default for MergePolicy {
             rate_1_from_mu,
             close: Percent(0),
             sizing: Sizing::Fill,
+        }
+    }
+}
+
+impl From<PqAggregatorStrategy> for MergePolicy {
+    fn from(strategy: PqAggregatorStrategy) -> Self {
+        match strategy {
+            PqAggregatorStrategy::PredictMergeTime => Self::reserve_top_up(),
+            PqAggregatorStrategy::PredictDistribution => Self::rolling(),
+            PqAggregatorStrategy::Greedy => Self::default(),
+            PqAggregatorStrategy::OneShot => Self::one_shot(),
         }
     }
 }

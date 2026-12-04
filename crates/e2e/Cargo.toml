@@ -57,6 +57,7 @@ alloc-profile = ["silver_common/alloc-profile"]
 # `pq_replay` as the node runs: SIMD XMSS verify and parked tiles.
 pq-replay = [
     "dep:clap",
+    "silver_config/clap",
     "silver_beacon_state/crypto_simd",
     "silver_common/thread_park",
 ]

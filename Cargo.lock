@@ -6925,6 +6925,7 @@ dependencies = [
 name = "silver_config"
 version = "0.1.0-alpha.17"
 dependencies = [
+ "clap",
  "hex",
  "serde",
  "serde_yml",

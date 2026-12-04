@@ -1,21 +1,27 @@
-//! The `pq.*` events of `eth.telemetry/0.4`, built from the tiles'
+//! The `pq.*` events of `eth.telemetry/0.5`, built from the tiles'
 //! measurements: aggregate validation and prover operations. Events that
 //! span tiles are joined here, so no tile holds measurement state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use silver_beacon_state_data::BeaconStateReader;
 use silver_common::{
-    GossipTopic, IngestionTime, Nanos, PqAggregateSample, PqAggregateVerdict, PqMeasurement,
-    PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots,
+    GossipTopic, IngestionTime, MessageId, Nanos, PqAggregateSample, PqAggregateVerdict,
+    PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots,
 };
 
-use super::{Event, Outbox, otlp::KeyValues};
+use super::{
+    Event, Outbox,
+    otlp::KeyValues,
+    receipts::{Observed, Receipts},
+};
 
 /// Proof targets older than this many slots behind the newest are forgotten.
 const TARGET_SLOTS: u64 = 64;
 /// The aggregator has one merge in flight.
 const MERGES_MAX: usize = 4;
+/// Accepted local aggregates awaiting their fan-out.
+const SENDS_MAX: usize = 16;
 
 pub(super) const NOT_REACHED: &str = "not_reached";
 pub(super) const NOT_EXPOSED: &str = "not_exposed";
@@ -44,6 +50,13 @@ impl ProcessId {
             Some(at) => self.time(to, key, at),
             None => missing(to, key, gap),
         }
+    }
+
+    pub(super) fn closed(&self, to: &mut KeyValues, key: &str, at: IngestionTime, cause: &str) {
+        to.map(key, |closed| {
+            self.time(closed, "at", at);
+            closed.str("cause", cause);
+        });
     }
 
     pub(super) fn reference(&self, to: &mut KeyValues, key: &str, id: &str) {
@@ -141,11 +154,12 @@ impl Processed {
             PqAggregateVerdict::TooOld |
             PqAggregateVerdict::Ignored => ("ignored", "other"),
         };
+        // The store follows the verdict and decides nothing of it.
         let (stage, pool) = match sample.pooled {
             PqPooled::NotReached if sample.started.is_none() => ("precheck", "not_applicable"),
             PqPooled::NotReached | PqPooled::Unwanted => ("validation", "not_applicable"),
-            PqPooled::Refused => ("pool", "not_inserted"),
-            PqPooled::Stored { .. } => ("pool", "inserted"),
+            PqPooled::Refused => ("validation", "not_inserted"),
+            PqPooled::Stored => ("validation", "inserted"),
         };
         Self { outcome, reason, stage, pool }
     }
@@ -165,7 +179,11 @@ pub(super) struct PqEvents {
     merges: Vec<Merge>,
     /// Prover calls whose merge has not settled.
     proved: Vec<Proved>,
+    /// Ordered before their `LocalSent` by the shared measurement queue.
+    unsent: VecDeque<PqAggregateSample>,
+    receipts: Receipts,
     attempts: u64,
+    published: u64,
 }
 
 impl PqEvents {
@@ -183,13 +201,43 @@ impl PqEvents {
             targets: BTreeMap::new(),
             merges: Vec::new(),
             proved: Vec::new(),
+            unsent: VecDeque::new(),
+            receipts: Receipts::new(genesis, slot_duration),
             attempts: 0,
+            published: 0,
         }
     }
 
     pub(super) fn on_measurement(&mut self, measurement: PqMeasurement, out: &mut Outbox) {
         match measurement {
+            PqMeasurement::Received {
+                topic: GossipTopic::BeaconAggregateAndProof,
+                message,
+                fork_digest,
+                at,
+            } => self.on_received(message, fork_digest, at, out),
             PqMeasurement::Aggregate(sample) if !sample.local => self.on_processed(&sample, out),
+            PqMeasurement::Aggregate(sample) if sample.verdict == PqAggregateVerdict::Accepted => {
+                if self.unsent.len() == SENDS_MAX {
+                    self.unsent.pop_front();
+                    PqMeasurementCounters::SummaryEvictions.inc();
+                }
+                self.unsent.push_back(sample);
+            }
+            PqMeasurement::LocalSent {
+                topic: GossipTopic::BeaconAggregateAndProof,
+                message,
+                requested,
+                returned,
+                ..
+            } => {
+                let Some(at) = self.unsent.iter().position(|sample| sample.message == message)
+                else {
+                    return;
+                };
+                let sample = self.unsent.remove(at).expect("position is in bounds");
+                self.on_published(&sample, requested, returned, out);
+            }
             PqMeasurement::AggregateTarget {
                 slot,
                 committee,
@@ -203,12 +251,14 @@ impl PqEvents {
             PqMeasurement::BlockDuty { block_slot, .. } => {
                 self.open_target(PqTarget::Block { slot: block_slot }, 0, 0)
             }
-            // Publications and duties are declared unavailable in the context.
+            // Local failures and duties are declared unavailable in the context.
             PqMeasurement::Aggregate(_) |
             PqMeasurement::LocalSent { .. } |
             PqMeasurement::LocalSubmitted { .. } |
             PqMeasurement::LocalRefused { .. } |
+            PqMeasurement::Received { .. } |
             PqMeasurement::Object(_) |
+            PqMeasurement::BlockImported { .. } |
             PqMeasurement::AggregateDuty { .. } |
             PqMeasurement::AggregateDutyExpired { .. } |
             PqMeasurement::BlockDutyExpired { .. } |
@@ -290,7 +340,7 @@ impl PqEvents {
                 "sha256(MESSAGE_DOMAIN_VALID_SNAPPY ++ uint64_le(len(topic)) ++ topic ++ \
                  snappy_decompress(data))[:20]",
             );
-            data.str("pq.instrumentation_revision", "silver-pq-2");
+            data.str("pq.instrumentation_revision", "silver-pq-3");
             data.map("pq.hooks", hooks);
             if prover_threads > 0 {
                 data.int("pq.effective_prover_threads", prover_threads as u64);
@@ -312,41 +362,100 @@ impl PqEvents {
         self.targets.insert(target, proof);
     }
 
-    fn on_processed(&mut self, sample: &PqAggregateSample, out: &mut Outbox) {
+    /// The receipt names the first processing attempt.
+    fn on_received(
+        &mut self,
+        id: MessageId,
+        fork_digest: [u8; 4],
+        at: IngestionTime,
+        out: &mut Outbox,
+    ) {
+        match self.receipts.observe(id, at, self.attempts) {
+            Observed::New => {}
+            Observed::Known => return,
+            Observed::Lost => return PqMeasurementCounters::DroppedAggregateReceived.inc(),
+            Observed::Withheld => return PqMeasurementCounters::ReceiptsWithheld.inc(),
+        }
         let attempt = format!("attempt-{}", self.attempts);
         self.attempts += 1;
+        let process = &self.process;
+        out.record(Event::AggregateReceived, at.real(), None, |data| {
+            message(data, fork_digest, id);
+            process.reference(data, "pq.attempt", &attempt);
+            process.time(data, "pq.received", at);
+        });
+    }
+
+    fn on_processed(&mut self, sample: &PqAggregateSample, out: &mut Outbox) {
+        let receipt = self.receipts.bind(sample.message);
+        let attempt = match receipt {
+            Some((first, true)) => first,
+            _ => {
+                let fresh = self.attempts;
+                self.attempts += 1;
+                fresh
+            }
+        };
+        let attempt = format!("attempt-{attempt}");
+        let receipt_attempt = receipt.map(|(first, _)| format!("attempt-{first}"));
         let process = &self.process;
         let processed = Processed::of(sample);
         // A malformed aggregate reached no boundary, whatever check found it.
         let validated = sample.started.is_some() && sample.vote.is_some();
-        let ended = match sample.pooled {
-            PqPooled::Stored { usable: stored } => stored,
-            _ => sample.finished,
-        };
-        out.record(Event::AggregateProcessed, ended.real(), processed.error(), |data| {
-            message(data, sample);
+        out.record(Event::AggregateProcessed, sample.closed.real(), processed.error(), |data| {
+            message(data, sample.fork_digest, sample.message);
             process.reference(data, "pq.attempt", &attempt);
-            // One per delivery: only a delivery's first validation is measured.
-            // The schema requires the reference; no receipt is exported.
-            process.reference(data, "pq.receipt_attempt", &attempt);
+            match &receipt_attempt {
+                Some(first) => process.reference(data, "pq.receipt_attempt", first),
+                None => missing(data, "pq.receipt_attempt", NOT_EXPOSED),
+            }
             metadata(data, sample);
-            missing(data, "pq.queued", NOT_EXPOSED);
+            missing(data, "pq.submitted", NOT_EXPOSED);
+            data.map("pq.admission", |admission| admission.str("outcome", "unknown"));
             missing(data, "pq.started", if validated { NOT_EXPOSED } else { NOT_REACHED });
             process.point(data, "pq.finished", validated.then_some(sample.finished), NOT_REACHED);
             let usable = match sample.pooled {
-                PqPooled::Stored { .. } => NOT_EXPOSED,
+                PqPooled::Stored => NOT_EXPOSED,
                 PqPooled::Unwanted => "not_applicable",
                 PqPooled::NotReached | PqPooled::Refused => NOT_REACHED,
             };
             missing(data, "pq.usable", usable);
-            data.str("pq.validation_outcome", processed.outcome);
+            data.str("pq.outcome", processed.outcome);
             data.str("pq.pool_outcome", processed.pool);
             data.str("pq.reason", processed.reason);
-            data.str("pq.terminal_stage", processed.stage);
+            data.str("pq.decision_stage", processed.stage);
+            process.closed(data, "pq.closed", sample.closed, "resolved");
             if let Some(elapsed) = sample.proof_verify.filter(|_| validated) {
                 data.decimal("pq.proof_verify_ns", elapsed.0);
                 data.str("pq.proof_verify_scope", "caller");
             }
+        });
+    }
+
+    /// Invocation only: no handoff is read for an aggregate.
+    fn on_published(
+        &mut self,
+        sample: &PqAggregateSample,
+        invoked: IngestionTime,
+        returned: IngestionTime,
+        out: &mut Outbox,
+    ) {
+        let id = format!("publication-{}", self.published);
+        self.published += 1;
+        let process = &self.process;
+        out.record(Event::AggregatePublication, returned.real(), None, |data| {
+            message(data, sample.fork_digest, sample.message);
+            process.reference(data, "pq.publication", &id);
+            metadata(data, sample);
+            process.time(data, "pq.invoked", invoked);
+            // The fan-out reports no recipient count.
+            data.map("pq.result", |result| {
+                result.str("stage", "network");
+                result.str("outcome", "accepted");
+                process.time(result, "at", returned);
+                result.str("reason", "none");
+            });
+            process.closed(data, "pq.closed", returned, "resolved");
         });
     }
 
@@ -380,7 +489,7 @@ impl PqEvents {
             proof.proved_by = Some(request_id);
         }
         let process = &self.process;
-        let error = failure.map(|_| reason);
+        let error = (outcome == "failed").then_some(reason);
         out.record(Event::OperationCompleted, settled.real(), error, |data| {
             self.admission(data, &merge);
             let gap = match failure {
@@ -453,30 +562,35 @@ fn hooks(hooks: &mut KeyValues) {
     hooks.map("receipt", |receipt| {
         receipt.str(
             "code_location",
-            "unavailable: no clock is read at delivery, and the first read is the validation \
-             start in BeaconStateTile::handle_pq_aggregate_gossip \
-             (crates/beacon_state/tile/src/tile/gossip.rs). pq.aggregate_received is not emitted. \
-             The exporter allocates receipt_attempt, one per delivery, and it names no record. \
-             sizes.compressed_payload_bytes is not_exposed: the handler is passed the SSZ object \
-             only.",
+            "Controller::loop_body (crates/control/src/tile.rs), as the gossip handler's \
+             NewGossip event is taken, before the message is queued for the beacon state tile. \
+             Network deliveries only. handle_incoming (crates/gossip/src/message.rs) decompresses \
+             and deduplicates first. A message with an invalid snappy frame has no receipt. One \
+             receipt per gossip ID in a 64-slot window of 4096 keys: a full window loses the \
+             receipt and withholds later ones until that window ends. \
+             sizes.compressed_payload_bytes is not_exposed: the validation handler is passed the \
+             SSZ object only.",
         );
-        receipt.str("decompression", "unknown");
-        receipt.str("deduplication", "unknown");
+        receipt.str("decompression", "before");
+        receipt.str("deduplication", "before");
     });
     hooks.str(
         "validation_start",
         "unavailable: the one clock read is at BeaconStateTile::handle_pq_aggregate entry \
          (crates/beacon_state/tile/src/tile/gossip.rs), before the fork, slot-window and \
-         duplicate gates. pq.started is not_exposed. pq.queued is not_exposed: no clock is read \
-         where the message enters the tile's queue. terminal_stage is precheck for an aggregate \
-         refused before this entry and validation for one refused after it, gates included. Only \
-         the first validation of a delivery is measured.",
+         duplicate gates, and after the acceptance rules of precheck_pq_gossip. pq.started is \
+         not_exposed. pq.submitted is not_exposed and admission unknown: no clock is read where \
+         the message enters the tile's queue, and its acceptance is not observed. decision_stage \
+         is precheck for an aggregate refused before this entry and validation for one decided \
+         after it, gates included. Only the first validation of a delivery is measured.",
     );
     hooks.str(
         "validation_finish",
         "BeaconStateTile::handle_pq_aggregate (crates/beacon_state/tile/src/tile/gossip.rs): \
          LeanVmVerifier::verify returned, for an accepted aggregate. For any other verdict the \
-         clock is read after the handler returns, in handle_pq_aggregate_gossip. \
+         clock is read after the handler returns, in handle_pq_aggregate_gossip. The handler runs \
+         on the tile thread and reads state from in-memory views: it waits on no lock or fetch. \
+         closed.at is read in handle_pq_aggregate_gossip after the merge-input store resolves. \
          vote.committee.members is the committee length the bitlist was matched to; its \
          state_root is not_exposed: the handler does not hold the root of the state it read. \
          vote.signers is not_exposed above 2048 data bits. Reason other covers a repeated \
@@ -485,21 +599,26 @@ fn hooks(hooks: &mut KeyValues) {
     );
     hooks.str(
         "usable",
-        "unavailable: the one clock read follows PqAggregator::add_aggregate \
-         (crates/beacon_state/tile/src/tile/pq_aggregation/aggregator.rs), which stores a merge \
-         input. A block packs the proof only after a later merge, so pq.usable is not_exposed. \
+        "unavailable: no clock is read where a proof enters the pool block production reads. \
+         PqAggregator::add_aggregate \
+         (crates/beacon_state/tile/src/tile/pq_aggregation/aggregator.rs) stores a merge input, \
+         and a block packs the proof only after a later merge, so pq.usable is not_exposed. \
          pool_outcome inserted and not_inserted report that store. not_applicable covers a node \
          without a local proposer and a vote the next block cannot pack: the hook does not \
          separate them.",
     );
     hooks.str(
         "publish",
-        "unavailable: the PeerManager fan-out of PeerEvent::SendGossip \
-         (crates/control/src/tile.rs) returns no result, so no publication is known accepted. \
-         pq.aggregate_published is not emitted. pq.duty_scheduled and pq.duty_completed are not \
-         emitted either: a published duty needs that result, and no hook reads the proposal \
-         schedule, the collection close or the selection. pq.duty on an operation names the \
-         duty its proof target serves, and no duty record resolves it.",
+        "Invocation-only coverage: no handoff is read for an aggregate, so a local failure is \
+         not emitted. Controller::loop_body (crates/control/src/tile.rs) reads invoked before \
+         PeerManager::handle_event_with_partial takes the PeerEvent::SendGossip of an aggregate \
+         the beacon API submitted, and the result after it returns. The call fans out to mesh \
+         and topic peers synchronously and returns nothing: it may send to no peer, and no \
+         recipient count is reported. Its return is accepted at stage network with reason none. \
+         The gossip ID exists before the call. pq.duty_scheduled and pq.duty_completed are not \
+         emitted: no hook reads the proposal schedule, the collection close or the selection. \
+         pq.duty on an operation names the duty its proof target serves, and no duty record \
+         resolves it.",
     );
     hooks.str(
         "backend_start",
@@ -537,11 +656,11 @@ fn slot_of(target: PqTarget) -> u64 {
     }
 }
 
-fn message(data: &mut KeyValues, sample: &PqAggregateSample) {
+fn message(data: &mut KeyValues, fork_digest: [u8; 4], id: MessageId) {
     data.map("pq.message", |message| {
-        let digest = format!("{:08x}", u32::from_be_bytes(sample.fork_digest));
+        let digest = format!("{:08x}", u32::from_be_bytes(fork_digest));
         message.str("topic", &GossipTopic::BeaconAggregateAndProof.to_wire(&digest));
-        message.hex("gossip_id", &sample.message.id);
+        message.hex("gossip_id", &id.id);
     });
 }
 

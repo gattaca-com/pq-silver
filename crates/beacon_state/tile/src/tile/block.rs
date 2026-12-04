@@ -1,4 +1,7 @@
-use flux::{spine::SpineProducers, timing::Nanos};
+use flux::{
+    spine::SpineProducers,
+    timing::{IngestionTime, Nanos},
+};
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
@@ -6,8 +9,9 @@ use silver_beacon_state_data::{
     xmss::{LeafOffset, SignatureCheck, compute_xmss_leaf_index},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
-    SignedBlockLayout, StfGate, StfStamp, SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
+    BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, EngineFcuReq,
+    EngineNewPayloadReq, EngineReq, PqMeasurement, SignedBlockLayout, StfGate, StfStamp, SyncNeed,
+    SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
@@ -498,7 +502,7 @@ impl BeaconStateTile {
         let (applied, done) = self.apply_or_reject(&parsed, data)?;
         match gate {
             ImportGate::Now => {
-                self.import_block(parsed, applied, data, |event| producers.produce(event));
+                self.import_measured(parsed, applied, data, producers);
                 Ok(done)
             }
             ImportGate::DataColumns(ssz, source) => {
@@ -561,7 +565,7 @@ impl BeaconStateTile {
             return;
         };
 
-        self.import_block(parsed, applied, data, |event| producers.produce(event));
+        self.import_measured(parsed, applied, data, producers);
         if el_valid {
             self.fork_choice.on_payload_valid(&block_root);
         }
@@ -667,13 +671,34 @@ impl BeaconStateTile {
     /// Fork-choice import and head publish; the tick-to-attestable window
     /// ends when this returns.
     #[timed]
+    fn import_measured(
+        &mut self,
+        parsed: ParsedBlock,
+        applied: AppliedBlock,
+        data: &[u8],
+        producers: &mut Producers,
+    ) {
+        let object = ClObject {
+            kind: ClObjectKind::BeaconBlock,
+            slot: parsed.header.slot,
+            beacon_block_root: Some(parsed.block_root),
+            index: parsed.header.proposer_index,
+            execution_block_hash: None,
+        };
+        let imported = self.import_block(parsed, applied, data, |event| producers.produce(event));
+        if let Some(at) = imported {
+            producers.produce(PqMeasurement::BlockImported { object, at });
+        }
+    }
+
+    /// The import time, when measuring.
     fn import_block(
         &mut self,
         parsed: ParsedBlock,
         applied: AppliedBlock,
         block_data: &[u8],
         mut emit: impl FnMut(BeaconStateEvent),
-    ) {
+    ) -> Option<IngestionTime> {
         let AppliedBlock {
             id: new_id,
             justified,
@@ -754,6 +779,7 @@ impl BeaconStateTile {
         // lands this import, not one recompute later. Recompute moves
         // `last_applied` back to the head if this block lost.
         self.last_applied = new_id;
+        let imported = ClObjectKind::measuring().then(IngestionTime::now);
 
         if parsed.fork == BlockFork::Gloas {
             self.notify_ptc_from_block(block_data);
@@ -764,6 +790,7 @@ impl BeaconStateTile {
             self.publish_head_state(emit);
         }
         self.fork_choice.lift_finalized(self.head_finalized_checkpoint());
+        imported
     }
 
     pub(super) fn block_layout(&self, data: &[u8]) -> Result<SignedBlockLayout, PrecheckError> {

@@ -76,6 +76,9 @@ pub struct ClAttempt {
     pub local: bool,
     pub started: IngestionTime,
     pub finished: IngestionTime,
+    /// A block relayed on its gossip checks was accepted then. `outcome` may
+    /// still be a reject from the state transition that follows.
+    pub relayed: Option<IngestionTime>,
     pub outcome: ClOutcome,
     /// `None` for a message that does not decode.
     pub object: Option<ClObject>,

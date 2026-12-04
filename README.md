@@ -170,12 +170,12 @@ For example, `histogram_quantile(0.99, sum by (le, source) (rate(silver_timer_du
 
 ## PQ measurement events
 
-Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.4`) over OTLP gRPC:
+Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.5`) over OTLP gRPC:
 
 | Selector | Exported |
 | --- | --- |
 | `pq` | `pq.context`, `pq.aggregate_processed` and the `pq.operation_*` events, as logs. |
-| `cl` | `eth.cl.context`, and `eth.cl.object_published` and `eth.cl.object_processed` for signed blocks, as logs. |
+| `cl` | `eth.cl.context`, and `eth.cl.object_publication`, `eth.cl.object_processed` and `eth.cl.object_stage` for signed blocks, as logs. |
 | `bandwidth` | `eth.cl.traffic_context` as a log. No `eth.cl.gossip.*` counter is exported. |
 
 Enable the export with `--telemetry-events=pq,cl,bandwidth`, or in the node configuration:
@@ -196,21 +196,21 @@ The `pq` family:
 
 | Event | Exported |
 | --- | --- |
-| `pq.aggregate_processed` | The first validation of a gossiped aggregate: its verdict, validation finish, proof verification time and decoded vote. `queued`, `started` and `usable` are `not_exposed`. |
+| `pq.aggregate_received` | The first delivery of a gossiped aggregate to validation, once per gossip ID in a 64-slot window. |
+| `pq.aggregate_processed` | The first validation of a gossiped aggregate: its verdict, validation finish, proof verification time, decoded vote and closure. `submitted`, `started` and `usable` are `not_exposed`; `admission` is `unknown`. |
+| `pq.aggregate_publication` | The fan-out of an aggregate the beacon API submitted, `accepted` at stage `network`. Invocation only: no handoff, and no local failure. |
 | `pq.operation_admitted`, `pq.operation_completed` | Each prover call, with its backend start and finish. A refused call has neither. |
-| `pq.aggregate_received` | Not emitted: no clock is read when an aggregate is delivered. |
-| `pq.aggregate_published` | Not emitted: the peer fan-out returns no result. |
-| `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: a published duty needs that result, and no hook reads the proposal schedule, the collection close or the selection. |
+| `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: no hook reads the proposal schedule, the collection close or the selection. |
 
 `pq.context` gives the reasons in `hooks`:
 
 | Hook | Declared | Reason |
 | --- | --- | --- |
-| `receipt` | unavailable | No clock is read at delivery. |
-| `validation_start` | unavailable | The one clock read precedes the fork, slot-window and duplicate gates. |
+| `receipt` | available | As the control tile passes the message to the beacon state tile. Decompression and deduplication come before. Network deliveries only. |
+| `validation_start` | unavailable | The one clock read precedes the fork, slot-window and duplicate gates, and follows the acceptance rules of `precheck_pq_gossip`. |
 | `validation_finish` | available | After proof verification for an accepted aggregate, else after the handler returns. |
-| `usable` | unavailable | The one clock read is the store of a merge input. A block packs the proof only after a later merge. |
-| `publish` | unavailable | As for `pq.aggregate_published`. |
+| `usable` | unavailable | No clock is read where a proof enters the pool block production reads. `pool_outcome` reports the store of a merge input; a block packs the proof only after a later merge. |
+| `publish` | available | Invocation only. The fan-out returns nothing, may reach no peer and reports no recipient count. |
 | `backend_start`, `backend_finish` | available | Around one prover call. The interval includes proof serialization. |
 | `caller_scope` | unavailable | The aggregator reads no clock around the prover request. |
 
@@ -229,25 +229,30 @@ The `cl` family, for blocks alone:
 
 | Event | Blocks | Envelopes |
 | --- | --- | --- |
-| `eth.cl.object_published` | The handoff of a local submission, and whether validation refused it. | Not emitted. |
+| `eth.cl.object_publication` | The handoff of a local submission, then its fan-out (`accepted` at stage `network`), local refusal or suppression. Otherwise it expires with result `unknown`. | Not emitted. |
+| `eth.cl.object_received` | The first delivery of a gossiped block to validation, once per gossip ID in a 64-slot window. | Not emitted. |
 | `eth.cl.object_processed` | The first validation of a gossiped or locally submitted block. | Not emitted. |
-| `eth.cl.object_received`, `eth.cl.object_stage` | Not emitted. | Not emitted. |
+| `eth.cl.object_stage` | `import` successes, and failures of relayed blocks. | Not emitted. |
 
 Every other hook is declared in `eth.cl.context`, with its source location:
 
 | Hook | Blocks | Envelopes | Reason |
 | --- | --- | --- | --- |
 | `handoff` | `available` | `not_exposed` | Parking an envelope for its unseen block ends as an ignore does. |
-| `network_result` | `not_exposed` | `not_exposed` | The peer fan-out returns no result. No publication is reported `accepted`; an unrefused one ends `not_observed` after two slots. |
-| `receipt` | `not_exposed` | `not_exposed` | No clock is read at delivery. |
+| `network_result` | `available` | `not_exposed` | Blocks: the fan-out returns nothing, may reach no peer and reports no recipient count. |
+| `receipt` | `available` | `not_exposed` | Blocks: gossip deliveries only, after decompression and deduplication. |
 | `decode` | `not_applicable` | `not_applicable` | Validation reads the SSZ in place. |
 | `validation` | `available` | `not_exposed` | Blocks: the first validation only. Envelopes: as for `handoff`. |
-| `import` | `not_exposed` | `not_exposed` | Import errors have no hook. |
+| `import` | `available` | `not_exposed` | Blocks: success once fork choice holds the block, before the head recompute. Failures of relayed blocks only, as `error/other`. A held block dropped before import has no `cancelled` result. |
 | `payload_available` | `not_applicable` | `not_exposed` | Finalized sync skips the check, and a dropped wait has no hook. |
 | `execution_validation` | `not_applicable` | `not_exposed` | The engine tile reports an engine error as `SYNCING`. |
 
 Deferred retries, RPC and replay processing have no `eth.cl.object_processed`, nor do blocks received while syncing.
+A block relayed on its gossip checks is `accepted` at the relay, so a later state transition reject is not reported as `rejected`.
 Every publication has role `api_submission`: no duty record is exported for an `originator` to reference.
+A block relayed on its gossip checks finishes validation `accepted` at the relay.
+Its later state transition reject is an `import` stage, not a processing reject.
+An unrelayed accepted block has `validation_finished` `not_exposed`: the clock is read after the fork choice insert.
 
 ## Docker and Kubernetes
 

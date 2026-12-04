@@ -239,6 +239,11 @@ pub(super) mod decoded {
             let Self::Map(map) = self else { panic!("{self:?} is no map") };
             map.get(key).unwrap_or_else(|| panic!("no {key} in {map:?}"))
         }
+
+        pub(in crate::telemetry) fn has(&self, key: &str) -> bool {
+            let Self::Map(map) = self else { panic!("{self:?} is no map") };
+            map.contains_key(key)
+        }
     }
 
     /// The fields of `message`, with each length-delimited value's bytes.

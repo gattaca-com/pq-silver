@@ -1,4 +1,4 @@
-//! The bandwidth profile of `eth.telemetry/0.4`: `eth.cl.traffic_context` as
+//! The bandwidth profile of `eth.telemetry/0.5`: `eth.cl.traffic_context` as
 //! a log record. No direction is observed at the boundary the profile fixes,
 //! so no `eth.cl.gossip.*` series is exported.
 
@@ -83,7 +83,7 @@ impl TrafficContext {
             data.str("eth.cl.traffic.client_version", &revision);
             // The gossip stack is in-tree.
             data.str("eth.cl.traffic.network_library_revision", &revision);
-            data.str("eth.cl.traffic.instrumentation_revision", "silver-bandwidth-2");
+            data.str("eth.cl.traffic.instrumentation_revision", "silver-bandwidth-3");
             data.str("eth.cl.traffic.deployment_ref", "unknown");
             data.str("eth.cl.traffic.subscription_config_ref", "unknown");
             data.list("eth.cl.traffic.descriptors", |descriptors| self.descriptors(descriptors));

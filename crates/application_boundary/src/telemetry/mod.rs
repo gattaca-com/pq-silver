@@ -1,4 +1,4 @@
-//! Exports the measurement events of `eth.telemetry/0.4` as OTLP logs over
+//! Exports the measurement events of `eth.telemetry/0.5` as OTLP logs over
 //! gRPC. Records queue in memory; a full queue or a dead receiver drops them
 //! and never blocks the tile.
 
@@ -6,6 +6,7 @@ mod bandwidth;
 mod cl;
 mod otlp;
 mod pq;
+mod receipts;
 
 use std::{
     env,
@@ -30,7 +31,7 @@ use self::{
 use crate::grpc::{CallError, GrpcClient};
 
 const LOGS_EXPORT_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
-const SCHEMA_VERSION: &str = "eth.telemetry/0.4";
+const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
 const SCOPE_NAME: &str = "silver.telemetry";
 const SEVERITY_INFO: u64 = 9;
 
@@ -51,14 +52,14 @@ enum Event {
     Context,
     AggregateReceived,
     AggregateProcessed,
-    AggregatePublished,
+    AggregatePublication,
     OperationAdmitted,
     OperationCompleted,
     DutyScheduled,
     DutyCompleted,
     TrafficContext,
     ClContext,
-    ObjectPublished,
+    ObjectPublication,
     ObjectReceived,
     ObjectProcessed,
     ObjectStage,
@@ -69,14 +70,14 @@ impl Event {
         Self::Context,
         Self::AggregateReceived,
         Self::AggregateProcessed,
-        Self::AggregatePublished,
+        Self::AggregatePublication,
         Self::OperationAdmitted,
         Self::OperationCompleted,
         Self::DutyScheduled,
         Self::DutyCompleted,
         Self::TrafficContext,
         Self::ClContext,
-        Self::ObjectPublished,
+        Self::ObjectPublication,
         Self::ObjectReceived,
         Self::ObjectProcessed,
         Self::ObjectStage,
@@ -87,14 +88,14 @@ impl Event {
             Self::Context => "pq.context",
             Self::AggregateReceived => "pq.aggregate_received",
             Self::AggregateProcessed => "pq.aggregate_processed",
-            Self::AggregatePublished => "pq.aggregate_published",
+            Self::AggregatePublication => "pq.aggregate_publication",
             Self::OperationAdmitted => "pq.operation_admitted",
             Self::OperationCompleted => "pq.operation_completed",
             Self::DutyScheduled => "pq.duty_scheduled",
             Self::DutyCompleted => "pq.duty_completed",
             Self::TrafficContext => "eth.cl.traffic_context",
             Self::ClContext => "eth.cl.context",
-            Self::ObjectPublished => "eth.cl.object_published",
+            Self::ObjectPublication => "eth.cl.object_publication",
             Self::ObjectReceived => "eth.cl.object_received",
             Self::ObjectProcessed => "eth.cl.object_processed",
             Self::ObjectStage => "eth.cl.object_stage",
@@ -107,7 +108,7 @@ impl Event {
         match self {
             Self::TrafficContext => "traffic-0",
             Self::ClContext |
-            Self::ObjectPublished |
+            Self::ObjectPublication |
             Self::ObjectReceived |
             Self::ObjectProcessed |
             Self::ObjectStage => "cl-0",
@@ -120,14 +121,14 @@ impl Event {
             Self::Context => PqMeasurementCounters::GeneratedContext,
             Self::AggregateReceived => PqMeasurementCounters::GeneratedAggregateReceived,
             Self::AggregateProcessed => PqMeasurementCounters::GeneratedAggregateProcessed,
-            Self::AggregatePublished => PqMeasurementCounters::GeneratedAggregatePublished,
+            Self::AggregatePublication => PqMeasurementCounters::GeneratedAggregatePublished,
             Self::OperationAdmitted => PqMeasurementCounters::GeneratedOperationAdmitted,
             Self::OperationCompleted => PqMeasurementCounters::GeneratedOperationCompleted,
             Self::DutyScheduled => PqMeasurementCounters::GeneratedDutyScheduled,
             Self::DutyCompleted => PqMeasurementCounters::GeneratedDutyCompleted,
             Self::TrafficContext => PqMeasurementCounters::GeneratedTrafficContext,
             Self::ClContext => PqMeasurementCounters::GeneratedClContext,
-            Self::ObjectPublished => PqMeasurementCounters::GeneratedObjectPublished,
+            Self::ObjectPublication => PqMeasurementCounters::GeneratedObjectPublished,
             Self::ObjectReceived => PqMeasurementCounters::GeneratedObjectReceived,
             Self::ObjectProcessed => PqMeasurementCounters::GeneratedObjectProcessed,
             Self::ObjectStage => PqMeasurementCounters::GeneratedObjectStage,
@@ -139,14 +140,14 @@ impl Event {
             Self::Context => PqMeasurementCounters::DroppedContext,
             Self::AggregateReceived => PqMeasurementCounters::DroppedAggregateReceived,
             Self::AggregateProcessed => PqMeasurementCounters::DroppedAggregateProcessed,
-            Self::AggregatePublished => PqMeasurementCounters::DroppedAggregatePublished,
+            Self::AggregatePublication => PqMeasurementCounters::DroppedAggregatePublished,
             Self::OperationAdmitted => PqMeasurementCounters::DroppedOperationAdmitted,
             Self::OperationCompleted => PqMeasurementCounters::DroppedOperationCompleted,
             Self::DutyScheduled => PqMeasurementCounters::DroppedDutyScheduled,
             Self::DutyCompleted => PqMeasurementCounters::DroppedDutyCompleted,
             Self::TrafficContext => PqMeasurementCounters::DroppedTrafficContext,
             Self::ClContext => PqMeasurementCounters::DroppedClContext,
-            Self::ObjectPublished => PqMeasurementCounters::DroppedObjectPublished,
+            Self::ObjectPublication => PqMeasurementCounters::DroppedObjectPublished,
             Self::ObjectReceived => PqMeasurementCounters::DroppedObjectReceived,
             Self::ObjectProcessed => PqMeasurementCounters::DroppedObjectProcessed,
             Self::ObjectStage => PqMeasurementCounters::DroppedObjectStage,

@@ -835,11 +835,12 @@ impl Tile<SilverSpine> for Controller {
             let local_publication = match event {
                 PeerEvent::SendGossip {
                     originator_stream_id,
-                    topic: GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconBlock,
+                    topic: topic @ (GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconBlock),
+                    domain,
                     msg_hash,
                     ..
                 } if originator_stream_id == LOCAL_GOSSIP_STREAM_ID => {
-                    Some((msg_hash, IngestionTime::now()))
+                    Some((topic, msg_hash, domain.digest(), IngestionTime::now()))
                 }
                 _ => None,
             };
@@ -851,9 +852,15 @@ impl Tile<SilverSpine> for Controller {
                     producers,
                 )
             });
-            if let Some((message, requested)) = local_publication {
+            if let Some((topic, message, fork_digest, requested)) = local_publication {
                 let returned = IngestionTime::now();
-                producers.produce(PqMeasurement::LocalSent { message, requested, returned });
+                producers.produce(PqMeasurement::LocalSent {
+                    topic,
+                    message,
+                    fork_digest,
+                    requested,
+                    returned,
+                });
             }
         });
 
@@ -1025,7 +1032,12 @@ impl Tile<SilverSpine> for Controller {
                         },
                     );
                 }
-                GossipHandlerEvent::NewGossip(new_gossip_msg) => adapter.produce(new_gossip_msg),
+                GossipHandlerEvent::NewGossip(new_gossip_msg) => {
+                    if let Some(received) = PqMeasurement::received(&new_gossip_msg) {
+                        adapter.produce(received);
+                    }
+                    adapter.produce(new_gossip_msg)
+                }
                 GossipHandlerEvent::SendGossip(gossip_msg_out) => {
                     adapter.produce(P2pSend::Gossip(gossip_msg_out))
                 }

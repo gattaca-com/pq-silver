@@ -2526,6 +2526,7 @@ impl BeaconStateTile {
             ssz_len: signed.len() as u32,
             started: None,
             finished: now,
+            closed: now,
             proof_verify: None,
             pooled: PqPooled::NotReached,
             vote: None,
@@ -2547,8 +2548,9 @@ impl BeaconStateTile {
             _ => PqAggregateVerdict::Ignored,
         };
         // An accepted aggregate finished before its pool insertion.
+        sample.closed = IngestionTime::now();
         if feedback != Feedback::Accept {
-            sample.finished = IngestionTime::now();
+            sample.finished = sample.closed;
         }
         producers.produce(PqMeasurement::Aggregate(sample));
         feedback
@@ -2793,7 +2795,7 @@ impl BeaconStateTile {
         let pooled = match (merges, arrival) {
             (false, _) => PqPooled::Unwanted,
             (true, None) => PqPooled::Refused,
-            (true, Some(_)) => PqPooled::Stored { usable: IngestionTime::now() },
+            (true, Some(_)) => PqPooled::Stored,
         };
         let aggregator = aggregate.aggregator_index as u32;
         self.pq_aggregator.note_aggregate(
@@ -2875,6 +2877,7 @@ impl BeaconStateTile {
         let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
         let pre_verified = pre_verified || m.is_api_verified();
         let measured = ClObjectKind::measured(m.topic).map(|kind| (kind, IngestionTime::now()));
+        let mut relayed_at = None;
 
         let feedback = match m.topic {
             _ if m.domain.format() == ForkName::Pq && m.topic != GossipTopic::BeaconBlock => {
@@ -2908,6 +2911,7 @@ impl BeaconStateTile {
                         if do_relay && relay_once_parsed {
                             Self::relay_gossip(&m, Some(block_root), p);
                             relayed = true;
+                            relayed_at = measured.map(|_| IngestionTime::now());
                         }
                     },
                 );
@@ -2939,8 +2943,8 @@ impl BeaconStateTile {
             }
             _ => return true,
         };
-        if let Some((kind, started)) = measured {
-            self.measure_attempt(kind, started, &m, data, &feedback, producers);
+        if let Some(measured) = measured {
+            self.measure_attempt(measured, relayed_at, &m, data, &feedback, producers);
         }
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(&m, data, reason, producers),
@@ -2982,8 +2986,8 @@ impl BeaconStateTile {
 
     fn measure_attempt(
         &self,
-        kind: ClObjectKind,
-        started: IngestionTime,
+        (kind, started): (ClObjectKind, IngestionTime),
+        relayed: Option<IngestionTime>,
         m: &NewGossipMsg,
         data: &[u8],
         feedback: &Feedback,
@@ -3026,6 +3030,7 @@ impl BeaconStateTile {
             local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
             started,
             finished,
+            relayed,
             outcome,
             object,
         }));

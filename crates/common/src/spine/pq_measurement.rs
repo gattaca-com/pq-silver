@@ -4,8 +4,8 @@ use flux::{
 };
 
 use crate::{
-    ClAttempt, ClObjectKind, MessageId, PqMergeFailure, PqTarget, declare_counters,
-    merkle::bitlist_len,
+    ClAttempt, ClObject, ClObjectKind, ForkName, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
+    NewGossipMsg, PqMergeFailure, PqTarget, declare_counters, merkle::bitlist_len,
 };
 
 /// Data bits of the longest aggregation bitlist a sample carries.
@@ -21,11 +21,20 @@ pub const PQ_SAMPLE_BITS: usize = 2048;
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub enum PqMeasurement {
+    /// A measured object left the gossip handler for validation.
+    Received {
+        topic: GossipTopic,
+        message: MessageId,
+        fork_digest: [u8; 4],
+        at: IngestionTime,
+    },
     Aggregate(PqAggregateSample),
     /// The peer manager fanned out an aggregate or a block the beacon API
     /// submitted.
     LocalSent {
+        topic: GossipTopic,
         message: MessageId,
+        fork_digest: [u8; 4],
         requested: IngestionTime,
         returned: IngestionTime,
     },
@@ -37,6 +46,11 @@ pub enum PqMeasurement {
         handoff: IngestionTime,
     },
     Object(ClAttempt),
+    /// A block entered fork choice.
+    BlockImported {
+        object: ClObject,
+        at: IngestionTime,
+    },
     /// Validation refused a message the beacon API submitted.
     LocalRefused {
         message: MessageId,
@@ -111,6 +125,22 @@ pub enum PqMeasurement {
     },
 }
 
+impl PqMeasurement {
+    /// Network deliveries only: an API submission has its handoff.
+    pub fn received(m: &NewGossipMsg) -> Option<Self> {
+        let measured = match m.topic {
+            GossipTopic::BeaconAggregateAndProof => m.domain.format() == ForkName::Pq,
+            topic => ClObjectKind::measured(topic).is_some(),
+        };
+        (measured && m.stream_id != LOCAL_GOSSIP_STREAM_ID).then(|| Self::Received {
+            topic: m.topic,
+            message: m.msg_hash,
+            fork_digest: m.domain.digest(),
+            at: IngestionTime::now(),
+        })
+    }
+}
+
 /// One validation of a `SignedAggregateAndProof`.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
@@ -124,6 +154,8 @@ pub struct PqAggregateSample {
     /// `None`: a stateless check ended the validation.
     pub started: Option<IngestionTime>,
     pub finished: IngestionTime,
+    /// Read last, once the pool store has resolved.
+    pub closed: IngestionTime,
     pub proof_verify: Option<Nanos>,
     pub pooled: PqPooled,
     /// `None`: the SSZ layout check failed.
@@ -149,9 +181,7 @@ pub enum PqPooled {
     /// No local block packs it.
     Unwanted,
     Refused,
-    Stored {
-        usable: IngestionTime,
-    },
+    Stored,
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -254,6 +284,8 @@ declare_counters! {
         ExportErrors,
         // Join state evicted before its closing measurement arrived.
         SummaryEvictions,
+        // First deliveries an earlier tracking loss left uncertain.
+        ReceiptsWithheld,
         GeneratedTrafficContext,
         DroppedTrafficContext,
         // Failed calls of the gossip metrics export, and the points a receiver

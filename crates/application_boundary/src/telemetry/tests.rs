@@ -6,9 +6,9 @@ use std::{
 
 use silver_beacon_state_data::{BeaconStateOwner, SpecConfig};
 use silver_common::{
-    ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipCategory, IngestionTime, MessageId, Nanos,
-    PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqMeasurement, PqMeasurementCounters,
-    PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, RefusalCode,
+    ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipCategory, GossipTopic, IngestionTime,
+    MessageId, Nanos, PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqMeasurement,
+    PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, RefusalCode,
 };
 use silver_config::{Config, Overrides};
 use silver_httpcore::{Readiness, TokenRange};
@@ -20,6 +20,7 @@ use super::{
         Malformed,
         decoded::{Any, fields, key_values},
     },
+    receipts::{KEYS_MAX, Observed, Receipts, WINDOW_SLOTS},
     resource_attribute, uuid_v4,
 };
 use crate::grpc::{
@@ -112,8 +113,9 @@ fn sample(local: bool, now: IngestionTime) -> PqAggregateSample {
         ssz_len: 1500,
         started: Some(now),
         finished: now,
+        closed: now,
         proof_verify: Some(Nanos::from_millis(5)),
-        pooled: PqPooled::Stored { usable: now },
+        pooled: PqPooled::Stored,
         vote: Some(vote),
     }
 }
@@ -175,7 +177,7 @@ fn a_committee_proof_runs_from_admission_to_completion() {
     ]);
     for (seq, record) in records.iter().enumerate() {
         assert_eq!(record.attributes["eth.telemetry.event_seq"], Any::Int(seq as u64));
-        assert_eq!(record.attributes["eth.telemetry.schema_version"].str(), "eth.telemetry/0.4");
+        assert_eq!(record.attributes["eth.telemetry.schema_version"].str(), "eth.telemetry/0.5");
     }
 
     let from_signatures = records[1].data("workload");
@@ -210,7 +212,7 @@ fn a_committee_proof_runs_from_admission_to_completion() {
 }
 
 #[test]
-fn publications_and_duties_are_not_exported() {
+fn a_sent_local_aggregate_is_published_and_duties_are_not_exported() {
     let mut telemetry = telemetry();
     let now = IngestionTime::now();
     let message = MessageId { id: [7; 20] };
@@ -232,7 +234,13 @@ fn publications_and_duties_are_not_exported() {
         AGGREGATE_TARGET,
         PqMeasurement::ProofRead { target: AGGREGATE, at: now },
         PqMeasurement::Aggregate(sample(true, now)),
-        PqMeasurement::LocalSent { message, requested: now, returned: now },
+        PqMeasurement::LocalSent {
+            topic: GossipTopic::BeaconAggregateAndProof,
+            message,
+            fork_digest: [0x01, 0x02, 0x03, 0x04],
+            requested: now,
+            returned: now,
+        },
         PqMeasurement::Aggregate(refused),
         PqMeasurement::AggregateDutyExpired {
             slot: SLOT,
@@ -256,11 +264,23 @@ fn publications_and_duties_are_not_exported() {
     ];
     measurements.into_iter().for_each(|measurement| telemetry.on_measurement(measurement));
 
-    let [context] = &records(&telemetry)[..] else { panic!("the context alone") };
+    let [context, published] = &records(&telemetry)[..] else { panic!("one publication") };
     let publish = context.data("hooks").get("publish").str();
-    assert!(publish.starts_with("unavailable"));
-    assert!(publish.contains("pq.aggregate_published is not emitted"));
+    assert!(publish.starts_with("Invocation-only coverage"));
     assert!(publish.contains("pq.duty_scheduled and pq.duty_completed are not emitted"));
+
+    assert_eq!(published.name, "pq.aggregate_publication");
+    assert_eq!(published.data("publication").get("id").str(), "publication-0");
+    assert_eq!(published.data("metadata_status").str(), "decoded");
+    assert_eq!(*published.data("sizes").get("ssz_bytes"), Any::Int(1500));
+    assert!(!published.has("handoff") && !published.has("recipient_count"));
+    let result = published.data("result");
+    let fields = ["stage", "outcome", "reason"].map(|field| result.get(field).str());
+    assert_eq!(fields, ["network", "accepted", "none"]);
+    assert_eq!(result.get("at"), published.data("closed").get("at"));
+    assert_eq!(published.data("invoked").get("unix_ns").str(), now.real().0.to_string());
+    assert_eq!(published.data("closed").get("cause").str(), "resolved");
+    assert!(!published.attributes.contains_key("error.type"));
 }
 
 #[test]
@@ -283,6 +303,7 @@ fn a_block_proof_merge_names_its_proposal() {
     assert_eq!(*workload.get("input_proofs"), Any::Int(2));
     assert_eq!(records[1].data("duty").get("id").str(), "proposal-41");
     assert_eq!(records[2].data("outcome").str(), "discarded_late");
+    assert!(!records[2].attributes.contains_key("error.type"));
     // The prover ran, but its call was not seen.
     assert_eq!(records[2].data("started").get("missing").str(), "not_exposed");
 }
@@ -318,34 +339,54 @@ fn gossiped_aggregates_report_where_validation_ended() {
         vote: None,
         ..stored
     };
+    let received = PqMeasurement::Received {
+        topic: GossipTopic::BeaconAggregateAndProof,
+        message: stored.message,
+        fork_digest: stored.fork_digest,
+        at: now,
+    };
+    // A second delivery of the same ID in the window has no receipt.
+    telemetry.on_measurement(received);
+    telemetry.on_measurement(received);
     for sample in [stored, unwanted, seen, prechecked, malformed] {
         telemetry.on_measurement(PqMeasurement::Aggregate(sample));
     }
 
     let records = records(&telemetry);
-    // No receipt is exported: no clock is read at delivery.
-    assert_eq!(records.len(), 1 + 5);
+    assert_eq!(records.len(), 1 + 1 + 5);
     let hooks = records[0].data("hooks");
-    assert!(hooks.get("receipt").get("code_location").str().starts_with("unavailable"));
+    let receipt = hooks.get("receipt");
+    assert!(receipt.get("code_location").str().starts_with("Controller::loop_body"));
+    assert_eq!(receipt.get("decompression").str(), "before");
+    assert_eq!(receipt.get("deduplication").str(), "before");
     for hook in ["validation_start", "usable"] {
         assert!(hooks.get(hook).str().starts_with("unavailable"), "{hook}");
     }
+
+    let receipt = &records[1];
+    assert_eq!(receipt.name, "pq.aggregate_received");
+    assert_eq!(receipt.data("attempt").get("id").str(), "attempt-0");
+    assert_eq!(receipt.data("received").get("unix_ns").str(), now.real().0.to_string());
+    assert_eq!(receipt.data("message").get("gossip_id").str(), format!("0x{}", "07".repeat(20)));
+    // The first attempt is the receipt's; the later ones carry it.
     let processed = |at: usize| {
-        let processed = &records[at + 1];
+        let processed = &records[at + 2];
         assert_eq!(processed.name, "pq.aggregate_processed");
-        assert_eq!(processed.data("attempt"), processed.data("receipt_attempt"));
+        assert_eq!(processed.data("receipt_attempt").get("id").str(), "attempt-0");
+        assert_eq!(processed.data("admission").get("outcome").str(), "unknown");
+        assert_eq!(processed.data("closed").get("cause").str(), "resolved");
         assert_eq!(processed.data("attempt").get("id").str(), format!("attempt-{at}"));
         processed
     };
     let outcome = |record: &Record| {
-        ["validation_outcome", "pool_outcome", "reason", "terminal_stage", "metadata_status"]
+        ["outcome", "pool_outcome", "reason", "decision_stage", "metadata_status"]
             .map(|field| record.data(field).str().to_owned())
     };
 
     let stored = processed(0);
-    assert_eq!(outcome(stored), ["accepted", "inserted", "none", "pool", "decoded"]);
+    assert_eq!(outcome(stored), ["accepted", "inserted", "none", "validation", "decoded"]);
     // The start precedes the gates, and the store is of a merge input.
-    for unavailable in ["queued", "started", "usable"] {
+    for unavailable in ["submitted", "started", "usable"] {
         assert_eq!(stored.data(unavailable).get("missing").str(), "not_exposed");
     }
     assert!(stored.data("finished").get("unix_ns").str().len() == 19);
@@ -414,16 +455,26 @@ fn cl_attempt(object: ClObject, local: bool, outcome: ClOutcome, now: IngestionT
         local,
         started: now,
         finished: now,
+        relayed: None,
         outcome,
         object: Some(object),
     }
 }
 
 #[test]
-fn a_gossiped_block_is_processed_without_a_receipt_or_a_stage() {
+fn a_relayed_block_failing_its_transition_is_an_import_stage() {
     let mut telemetry = cl_telemetry();
     let now = IngestionTime::now();
     let block = cl_object(ClObjectKind::BeaconBlock, SLOT);
+    let accepted = cl_attempt(block, false, ClOutcome::Accepted, now);
+    let received = PqMeasurement::Received {
+        topic: GossipTopic::BeaconBlock,
+        message: accepted.message,
+        fork_digest: accepted.fork_digest,
+        at: now,
+    };
+    telemetry.on_measurement(received);
+    telemetry.on_measurement(received);
     let malformed = ClAttempt {
         object: None,
         ..cl_attempt(
@@ -433,17 +484,33 @@ fn a_gossiped_block_is_processed_without_a_receipt_or_a_stage() {
             now,
         )
     };
-    telemetry.on_measurement(PqMeasurement::Object(cl_attempt(
-        block,
-        false,
-        ClOutcome::Accepted,
-        now,
-    )));
+    telemetry.on_measurement(PqMeasurement::Object(accepted));
     telemetry.on_measurement(PqMeasurement::Object(malformed));
+    let relay = IngestionTime::from_real_at(Nanos(now.real().0 - 1_000), now);
+    let failed_import = ClAttempt {
+        started: IngestionTime::from_real_at(Nanos(now.real().0 - 2_000), now),
+        relayed: Some(relay),
+        ..cl_attempt(
+            cl_object(ClObjectKind::BeaconBlock, SLOT + 2),
+            false,
+            ClOutcome::Rejected,
+            now,
+        )
+    };
+    telemetry.on_measurement(PqMeasurement::Object(failed_import));
+    telemetry.on_measurement(PqMeasurement::BlockImported { object: block, at: now });
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| &record.name[b"eth.cl.".len()..]).collect();
-    assert_eq!(names, ["context", "object_processed", "object_processed"]);
+    assert_eq!(names, [
+        "context",
+        "object_received",
+        "object_processed",
+        "object_processed",
+        "object_processed",
+        "object_stage",
+        "object_stage",
+    ]);
     for record in &records {
         assert_eq!(record.attributes["eth.telemetry.context_id"].str(), "cl-0");
     }
@@ -464,11 +531,11 @@ fn a_gossiped_block_is_processed_without_a_receipt_or_a_stage() {
     };
     assert_eq!(statuses(0), [
         "available",
-        "not_exposed",
-        "not_exposed",
+        "available",
+        "available",
         "not_applicable",
         "available",
-        "not_exposed",
+        "available",
         "not_applicable",
         "not_applicable",
     ]);
@@ -483,36 +550,77 @@ fn a_gossiped_block_is_processed_without_a_receipt_or_a_stage() {
         "not_exposed",
     ]);
     assert_eq!(*coverage[1].get("publication_roles"), Any::List(Vec::new()));
-    for position in ["decompression", "deduplication", "validation_queue"] {
-        assert_eq!(coverage[0].get(&format!("receipt_after_{position}")).str(), "unknown");
-    }
+    let positions = ["decompression", "deduplication", "validation_queue"];
+    let after =
+        |kind: usize| positions.map(|at| coverage[kind].get(&format!("receipt_after_{at}")).str());
+    assert_eq!(after(0), ["yes", "yes", "no"]);
+    assert_eq!(after(1), ["unknown", "unknown", "unknown"]);
     let validation = coverage[0].get("hooks").get("validation").get("description").str();
     assert!(
         validation.contains("Deferred retries, RPC and replay processing are not instrumented")
     );
 
-    let processed = &records[1];
+    let receipt = &records[1];
     let topic = "/eth2/01020304/beacon_block/ssz_snappy";
+    assert_eq!(receipt.cl("receipt").get("id").str(), "receipt-0");
+    assert_eq!(receipt.cl("source").str(), "gossip");
+    assert_eq!(receipt.cl("message").get("topic").str(), topic);
+    assert_eq!(receipt.cl("received").get("unix_ns").str(), now.real().0.to_string());
+
+    let processed = &records[2];
     assert_eq!(processed.cl("message").get("topic").str(), topic);
     assert_eq!(processed.cl("outcome").str(), "accepted");
     assert_eq!(*processed.cl("object").get("proposer_index"), Any::Int(7));
-    assert_eq!(processed.cl("admitted"), processed.cl("validation_started"));
+    assert_eq!(processed.cl("receipt"), receipt.cl("receipt"));
+    assert_eq!(processed.cl("submitted").get("missing").str(), "not_exposed");
+    assert_eq!(processed.cl("admission").get("outcome").str(), "unknown");
     for decode in ["decode_started", "decode_finished"] {
         assert_eq!(processed.cl(decode).get("missing").str(), "not_applicable");
     }
-    let readiness = processed.cl("readiness");
-    assert_eq!(readiness.get("imported").get("missing").str(), "not_exposed");
-    assert_eq!(readiness.get("execution_status").str(), "not_applicable");
+    // Unrelayed, the acceptance is read after the import.
+    assert_eq!(processed.cl("validation_finished").get("missing").str(), "not_exposed");
+    assert_eq!(processed.cl("closed").get("cause").str(), "resolved");
+    let gaps = processed.cl("readiness_gaps");
+    assert!(!gaps.has("import"));
+    assert_eq!(gaps.get("execution").str(), "not_applicable");
 
-    let undecoded = &records[2];
+    let undecoded = &records[3];
+    assert_eq!(undecoded.cl("receipt").get("missing").str(), "not_exposed");
     assert_eq!(undecoded.cl("outcome").str(), "rejected");
     assert_eq!(undecoded.cl("object").get("missing").str(), "not_decoded");
-    assert_eq!(undecoded.cl("validation_finished"), undecoded.cl("terminal"));
+    assert_eq!(undecoded.cl("validation_finished"), undecoded.cl("closed").get("at"));
+    assert!(!undecoded.cl("readiness_gaps").has("import"));
     assert_eq!(undecoded.attributes["error.type"].str(), "invalid");
+
+    // The relay accepted it, so the transition's reject is its import failing.
+    let relayed = &records[4];
+    assert_eq!((relayed.cl("outcome").str(), relayed.cl("reason").str()), ("accepted", "none"));
+    let finished = relayed.cl("validation_finished").get("unix_ns").str();
+    assert_eq!(finished, relay.real().0.to_string());
+    assert_ne!(relayed.cl("validation_finished"), relayed.cl("closed").get("at"));
+    assert!(!relayed.cl("readiness_gaps").has("import"));
+    assert!(!relayed.attributes.contains_key("error.type"));
+
+    let failed = &records[5];
+    assert_eq!(failed.cl("related_attempt"), relayed.cl("attempt"));
+    assert_eq!(failed.cl("related_receipt").get("missing").str(), "not_exposed");
+    let result = ["stage", "outcome", "reason"].map(|field| failed.cl(field).str());
+    assert_eq!(result, ["import", "error", "other"]);
+    assert_eq!(failed.cl("observed"), relayed.cl("closed").get("at"));
+    assert_eq!(failed.attributes["error.type"].str(), "other");
+
+    let imported = &records[6];
+    let result = ["stage", "outcome", "reason"].map(|field| imported.cl(field).str());
+    assert_eq!(result, ["import", "success", "none"]);
+    assert_eq!(imported.cl("object"), processed.cl("object"));
+    for unowned in ["message", "related_receipt", "related_attempt"] {
+        assert_eq!(imported.cl(unowned).get("missing").str(), "not_exposed");
+    }
+    assert!(!imported.attributes.contains_key("error.type"));
 }
 
 #[test]
-fn a_local_block_publication_ends_by_its_validation_refusal_or_timeout() {
+fn a_local_block_publication_ends_by_its_fan_out_refusal_or_timeout() {
     let mut telemetry = cl_telemetry();
     let now = IngestionTime::now();
     let two_slots = Nanos::from_secs(2 * 12);
@@ -525,52 +633,84 @@ fn a_local_block_publication_ends_by_its_validation_refusal_or_timeout() {
         slot: attempt.object.unwrap().slot,
         handoff,
     };
-    let accepted = block(SLOT, ClOutcome::Accepted);
+    let sent = |attempt: &ClAttempt| PqMeasurement::LocalSent {
+        topic: GossipTopic::BeaconBlock,
+        message: attempt.message,
+        fork_digest: attempt.fork_digest,
+        requested: now,
+        returned: now,
+    };
+    let unanswered = block(SLOT, ClOutcome::Ignored);
+    let accepted = block(SLOT + 1, ClOutcome::Accepted);
     let rejected = block(SLOT + 2, ClOutcome::Rejected);
     let known = block(SLOT + 3, ClOutcome::Duplicate);
     let ignored = block(SLOT + 4, ClOutcome::Ignored);
+    // Sent on its gossip checks: its reject is its import failing.
+    let failed_import = ClAttempt { relayed: Some(now), ..block(SLOT + 5, ClOutcome::Rejected) };
+    let sent_first = block(SLOT + 6, ClOutcome::Accepted);
 
     // A proposer duty of the slot does not make the node the originator.
     telemetry.on_measurement(PqMeasurement::BlockDuty { block_slot: SLOT, known: now });
-    telemetry.on_measurement(submitted(&accepted, two_slots_ago));
-    telemetry.on_measurement(PqMeasurement::Object(accepted));
-    for attempt in [&rejected, &known, &ignored] {
+    telemetry.on_measurement(submitted(&unanswered, two_slots_ago));
+    telemetry.on_measurement(PqMeasurement::Object(unanswered));
+    for attempt in [&accepted, &rejected, &known, &ignored, &failed_import] {
         telemetry.on_measurement(submitted(attempt, now));
         telemetry.on_measurement(PqMeasurement::Object(*attempt));
     }
-    // The fan-out returns no result, so its measurement closes nothing.
-    let message = accepted.message;
-    telemetry.on_measurement(PqMeasurement::LocalSent { message, requested: now, returned: now });
+    telemetry.on_measurement(sent(&accepted));
+    telemetry.on_measurement(sent(&failed_import));
+    // The fan-out may return before the validation is measured.
+    telemetry.on_measurement(submitted(&sent_first, now));
+    telemetry.on_measurement(sent(&sent_first));
+    telemetry.on_measurement(PqMeasurement::Object(sent_first));
     telemetry.on_measurement(PqMeasurement::LocalRefused { message: ignored.message, at: now });
     telemetry.cl.as_mut().expect("cl is selected").spin(&mut telemetry.outbox);
 
     let records = records(&telemetry);
     let published: Vec<_> =
-        records.iter().filter(|record| record.name == "eth.cl.object_published").collect();
+        records.iter().filter(|record| record.name == "eth.cl.object_publication").collect();
     let outcomes: Vec<_> = published
         .iter()
         .map(|record| {
-            (record.cl("role").str(), record.cl("outcome").str(), record.cl("reason").str())
+            let result = record.cl("result");
+            let stage = if result.has("stage") { result.get("stage").str() } else { "" };
+            let cause = record.cl("closed").get("cause").str();
+            (record.cl("role").str(), result.get("outcome").str(), stage, cause)
         })
         .collect();
     assert_eq!(outcomes, [
-        ("api_submission", "failed", "invalid"),
-        ("api_submission", "duplicate_suppressed", "duplicate"),
-        ("api_submission", "failed", "other"),
-        ("api_submission", "not_observed", "timeout"),
+        ("api_submission", "failed", "local", "resolved"),
+        ("api_submission", "duplicate_suppressed", "local", "resolved"),
+        ("api_submission", "accepted", "network", "resolved"),
+        ("api_submission", "accepted", "network", "resolved"),
+        ("api_submission", "accepted", "network", "resolved"),
+        ("api_submission", "failed", "local", "resolved"),
+        ("api_submission", "unknown", "", "expired"),
     ]);
 
     let rejected = published[0];
+    assert_eq!(rejected.cl("result").get("reason").str(), "invalid");
     assert_eq!(rejected.cl("invoked").get("missing").str(), "not_reached");
     assert_eq!(rejected.attributes["error.type"].str(), "invalid");
     assert!(!published[1].attributes.contains_key("error.type"));
 
-    let block = published[3];
+    for accepted in &published[2..5] {
+        assert_eq!(accepted.cl("result").get("reason").str(), "none");
+        assert_eq!(accepted.cl("result").get("at"), accepted.cl("closed").get("at"));
+        assert_eq!(accepted.cl("invoked").get("unix_ns").str(), now.real().0.to_string());
+        assert!(!accepted.attributes.contains_key("error.type"));
+    }
+    let sent_first = published[4];
+    let root = format!("0x{}", "2e".repeat(32));
+    assert_eq!(sent_first.cl("object").get("beacon_block_root").str(), root);
+    let topic = "/eth2/01020304/beacon_block/ssz_snappy";
+    assert_eq!(sent_first.cl("message").get("topic").str(), topic);
+
+    let block = published[6];
     assert_eq!(block.cl("origin").get("basis").str(), "unknown");
     assert_eq!(block.cl("object").get("beacon_block_root").str(), format!("0x{}", "28".repeat(32)));
-    for unobserved in ["invoked", "returned"] {
-        assert_eq!(block.cl(unobserved).get("missing").str(), "not_exposed");
-    }
+    assert_eq!(block.cl("invoked").get("missing").str(), "not_exposed");
+    assert!(!block.attributes.contains_key("error.type"));
     assert!(records.iter().all(|record| record.name != "eth.cl.object_received"));
 }
 
@@ -590,13 +730,13 @@ fn a_publication_without_its_validation_is_still_exported() {
 
     let records = records(&telemetry);
     let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
-    assert_eq!(names, ["eth.cl.context", "eth.cl.object_published"]);
+    assert_eq!(names, ["eth.cl.context", "eth.cl.object_publication"]);
 
     let published = &records[1];
-    assert_eq!(published.cl("outcome").str(), "not_observed");
-    assert_eq!(published.cl("reason").str(), "timeout");
-    assert_eq!(published.attributes["error.type"].str(), "timeout");
-    for unobserved in ["object", "message", "invoked", "returned"] {
+    assert_eq!(published.cl("result").get("outcome").str(), "unknown");
+    assert_eq!(published.cl("closed").get("cause").str(), "expired");
+    assert!(!published.attributes.contains_key("error.type"));
+    for unobserved in ["object", "message", "invoked"] {
         assert_eq!(published.cl(unobserved).get("missing").str(), "not_exposed");
     }
 }
@@ -610,7 +750,7 @@ fn spin_exports_an_unanswered_publication_after_two_slots() {
     };
     for (handoff, exported) in [
         (now, vec!["eth.cl.context"]),
-        (mainnet_slots(2), vec!["eth.cl.context", "eth.cl.object_published"]),
+        (mainnet_slots(2), vec!["eth.cl.context", "eth.cl.object_publication"]),
     ] {
         let mut telemetry = cl_telemetry();
         telemetry.on_measurement(PqMeasurement::LocalSubmitted {
@@ -625,9 +765,37 @@ fn spin_exports_an_unanswered_publication_after_two_slots() {
         let names: Vec<_> = records.iter().map(|record| record.name.as_str()).collect();
         assert_eq!(names, exported);
         if let Some(published) = records.get(1) {
-            assert_eq!(published.cl("outcome").str(), "not_observed");
+            assert_eq!(published.cl("result").get("outcome").str(), "unknown");
         }
     }
+}
+
+#[test]
+fn a_full_receipt_window_loses_then_withholds_until_it_ends() {
+    let now = IngestionTime::now();
+    let slot_duration = Nanos::from_secs(12);
+    let at = |slot: u64| IngestionTime::from_real_at(Nanos(slot * slot_duration.0), now);
+    let id = |key: usize| {
+        let mut id = [0; 20];
+        id[..8].copy_from_slice(&key.to_le_bytes());
+        MessageId { id }
+    };
+    let mut receipts = Receipts::new(Nanos(0), slot_duration);
+    for key in 0..KEYS_MAX {
+        assert!(matches!(receipts.observe(id(key), at(0), key as u64), Observed::New));
+    }
+    assert!(matches!(receipts.observe(id(0), at(1), 0), Observed::Known));
+    assert!(matches!(receipts.observe(id(KEYS_MAX), at(10), 0), Observed::Lost));
+    // The first window retires, but the lost key's has not ended.
+    let lost_until = 10 + WINDOW_SLOTS;
+    assert!(matches!(receipts.observe(id(KEYS_MAX), at(WINDOW_SLOTS), 0), Observed::Withheld));
+    assert!(matches!(receipts.observe(id(KEYS_MAX + 1), at(lost_until), 1), Observed::New));
+    // A suppressed key stays withheld for its own window.
+    assert!(matches!(receipts.observe(id(KEYS_MAX), at(lost_until), 2), Observed::Withheld));
+
+    assert_eq!(receipts.bind(id(KEYS_MAX + 1)), Some((1, true)));
+    assert_eq!(receipts.bind(id(KEYS_MAX + 1)), Some((1, false)));
+    assert_eq!(receipts.bind(id(KEYS_MAX)), None);
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! The `pq.*` events of `eth.telemetry/0.5`, built from the tiles'
+//! The `pq.*` events of `eth.telemetry/0.6`, built from the tiles'
 //! measurements: aggregate validation and prover operations. Events that
 //! span tiles are joined here, so no tile holds measurement state.
 
@@ -335,12 +335,10 @@ impl PqEvents {
             data.str("pq.hardware_ref", "unknown");
             data.str("pq.metrics_node_ref", "unknown");
             data.str("pq.schedule_ref", "unknown");
-            data.str(
-                "pq.gossip_id_algorithm",
-                "sha256(MESSAGE_DOMAIN_VALID_SNAPPY ++ uint64_le(len(topic)) ++ topic ++ \
-                 snappy_decompress(data))[:20]",
-            );
-            data.str("pq.instrumentation_revision", "silver-pq-3");
+            data.map("pq.aggregate_transports", |transports| {
+                transports.map("gossipsub", gossipsub_transport);
+            });
+            data.str("pq.instrumentation_revision", "silver-pq-4");
             data.map("pq.hooks", hooks);
             if prover_threads > 0 {
                 data.int("pq.effective_prover_threads", prover_threads as u64);
@@ -448,6 +446,7 @@ impl PqEvents {
             process.reference(data, "pq.publication", &id);
             metadata(data, sample);
             process.time(data, "pq.invoked", invoked);
+            missing(data, "pq.origin_dispatch", NOT_EXPOSED);
             // The fan-out reports no recipient count.
             data.map("pq.result", |result| {
                 result.str("stage", "network");
@@ -557,9 +556,12 @@ impl PqEvents {
     }
 }
 
-/// Every hook of the contract: its code location, or why it is unavailable.
-fn hooks(hooks: &mut KeyValues) {
-    hooks.map("receipt", |receipt| {
+fn gossipsub_transport(transport: &mut KeyValues) {
+    // Placeholder: the contract registers no name for the gossip ID rule,
+    // sha256(MESSAGE_DOMAIN_VALID_SNAPPY ++ uint64_le(len(topic)) ++ topic ++
+    // snappy_decompress(data))[:20].
+    transport.str("identity_rule", "gossipsub");
+    transport.map("receipt", |receipt| {
         receipt.str(
             "code_location",
             "Controller::loop_body (crates/control/src/tile.rs), as the gossip handler's \
@@ -574,6 +576,43 @@ fn hooks(hooks: &mut KeyValues) {
         receipt.str("decompression", "before");
         receipt.str("deduplication", "before");
     });
+    transport.map("incomplete_receive", |incomplete| {
+        incomplete.str("coverage", "not_applicable");
+        incomplete.str(
+            "code_location",
+            "not applicable: handle_incoming (crates/gossip/src/message.rs) delivers an \
+             aggregate whole or not at all, and tracks no partial delivery",
+        );
+    });
+    transport.map("publish", |publish| {
+        publish.str(
+            "code_location",
+            "Invocation-only coverage: no handoff is read for an aggregate, so a local failure \
+             is not emitted. Controller::loop_body (crates/control/src/tile.rs) reads invoked \
+             before PeerManager::handle_event_with_partial takes the PeerEvent::SendGossip of \
+             an aggregate the beacon API submitted, and the result after it returns. The call \
+             picks mesh and topic peers synchronously and returns nothing: it may pick no \
+             peer, and no recipient count is reported. Its return is accepted at stage network \
+             with reason none. The gossip ID exists before the call. pq.duty_scheduled and \
+             pq.duty_completed are not emitted: no hook reads the proposal schedule, the \
+             collection close or the selection. pq.duty on an operation names the duty its \
+             proof target serves, and no duty record resolves it.",
+        );
+        // On return the message is in the relay cache and one send per picked
+        // peer is queued for the network tile. No peer queue has taken it yet.
+        publish.str("acceptance", "origin_admission");
+        publish.str(
+            "origin_dispatch",
+            "not exposed: Peer::queue_gossip (crates/network/src/p2p/quic/peer.rs) accepts the \
+             frame into a peer's outbound queue on the network tile, which is not passed the \
+             gossip ID. The control tile's send to the network tile precedes that queue, which \
+             can still refuse the frame. pq.origin_dispatch is not_exposed.",
+        );
+    });
+}
+
+/// Every hook of the contract: its code location, or why it is unavailable.
+fn hooks(hooks: &mut KeyValues) {
     hooks.str(
         "validation_start",
         "unavailable: the one clock read is at BeaconStateTile::handle_pq_aggregate entry \
@@ -606,19 +645,6 @@ fn hooks(hooks: &mut KeyValues) {
          pool_outcome inserted and not_inserted report that store. not_applicable covers a node \
          without a local proposer and a vote the next block cannot pack: the hook does not \
          separate them.",
-    );
-    hooks.str(
-        "publish",
-        "Invocation-only coverage: no handoff is read for an aggregate, so a local failure is \
-         not emitted. Controller::loop_body (crates/control/src/tile.rs) reads invoked before \
-         PeerManager::handle_event_with_partial takes the PeerEvent::SendGossip of an aggregate \
-         the beacon API submitted, and the result after it returns. The call fans out to mesh \
-         and topic peers synchronously and returns nothing: it may send to no peer, and no \
-         recipient count is reported. Its return is accepted at stage network with reason none. \
-         The gossip ID exists before the call. pq.duty_scheduled and pq.duty_completed are not \
-         emitted: no hook reads the proposal schedule, the collection close or the selection. \
-         pq.duty on an operation names the duty its proof target serves, and no duty record \
-         resolves it.",
     );
     hooks.str(
         "backend_start",
@@ -660,7 +686,8 @@ fn message(data: &mut KeyValues, fork_digest: [u8; 4], id: MessageId) {
     data.map("pq.message", |message| {
         let digest = format!("{:08x}", u32::from_be_bytes(fork_digest));
         message.str("topic", &GossipTopic::BeaconAggregateAndProof.to_wire(&digest));
-        message.hex("gossip_id", &id.id);
+        message.str("transport", "gossipsub");
+        message.hex("gossip_message_id", &id.id);
     });
 }
 

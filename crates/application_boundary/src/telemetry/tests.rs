@@ -177,7 +177,7 @@ fn a_committee_proof_runs_from_admission_to_completion() {
     ]);
     for (seq, record) in records.iter().enumerate() {
         assert_eq!(record.attributes["eth.telemetry.event_seq"], Any::Int(seq as u64));
-        assert_eq!(record.attributes["eth.telemetry.schema_version"].str(), "eth.telemetry/0.5");
+        assert_eq!(record.attributes["eth.telemetry.schema_version"].str(), "eth.telemetry/0.6");
     }
 
     let from_signatures = records[1].data("workload");
@@ -265,9 +265,13 @@ fn a_sent_local_aggregate_is_published_and_duties_are_not_exported() {
     measurements.into_iter().for_each(|measurement| telemetry.on_measurement(measurement));
 
     let [context, published] = &records(&telemetry)[..] else { panic!("one publication") };
-    let publish = context.data("hooks").get("publish").str();
-    assert!(publish.starts_with("Invocation-only coverage"));
-    assert!(publish.contains("pq.duty_scheduled and pq.duty_completed are not emitted"));
+    let transport = context.data("aggregate_transports").get("gossipsub");
+    assert_eq!(transport.get("identity_rule").str(), "gossipsub");
+    assert_eq!(transport.get("incomplete_receive").get("coverage").str(), "not_applicable");
+    let publish = transport.get("publish");
+    assert!(publish.get("code_location").str().starts_with("Invocation-only coverage"));
+    assert_eq!(publish.get("acceptance").str(), "origin_admission");
+    assert!(publish.get("origin_dispatch").str().starts_with("not exposed"));
 
     assert_eq!(published.name, "pq.aggregate_publication");
     assert_eq!(published.data("publication").get("id").str(), "publication-0");
@@ -279,6 +283,7 @@ fn a_sent_local_aggregate_is_published_and_duties_are_not_exported() {
     assert_eq!(fields, ["network", "accepted", "none"]);
     assert_eq!(result.get("at"), published.data("closed").get("at"));
     assert_eq!(published.data("invoked").get("unix_ns").str(), now.real().0.to_string());
+    assert_eq!(published.data("origin_dispatch").get("missing").str(), "not_exposed");
     assert_eq!(published.data("closed").get("cause").str(), "resolved");
     assert!(!published.attributes.contains_key("error.type"));
 }
@@ -355,7 +360,7 @@ fn gossiped_aggregates_report_where_validation_ended() {
     let records = records(&telemetry);
     assert_eq!(records.len(), 1 + 1 + 5);
     let hooks = records[0].data("hooks");
-    let receipt = hooks.get("receipt");
+    let receipt = records[0].data("aggregate_transports").get("gossipsub").get("receipt");
     assert!(receipt.get("code_location").str().starts_with("Controller::loop_body"));
     assert_eq!(receipt.get("decompression").str(), "before");
     assert_eq!(receipt.get("deduplication").str(), "before");
@@ -367,7 +372,9 @@ fn gossiped_aggregates_report_where_validation_ended() {
     assert_eq!(receipt.name, "pq.aggregate_received");
     assert_eq!(receipt.data("attempt").get("id").str(), "attempt-0");
     assert_eq!(receipt.data("received").get("unix_ns").str(), now.real().0.to_string());
-    assert_eq!(receipt.data("message").get("gossip_id").str(), format!("0x{}", "07".repeat(20)));
+    let message = receipt.data("message");
+    assert_eq!(message.get("transport").str(), "gossipsub");
+    assert_eq!(message.get("gossip_message_id").str(), format!("0x{}", "07".repeat(20)));
     // The first attempt is the receipt's; the later ones carry it.
     let processed = |at: usize| {
         let processed = &records[at + 2];

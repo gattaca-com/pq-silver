@@ -170,7 +170,7 @@ For example, `histogram_quantile(0.99, sum by (le, source) (rate(silver_timer_du
 
 ## PQ measurement events
 
-Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.5`) over OTLP gRPC:
+Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.6`) over OTLP gRPC:
 
 | Selector | Exported |
 | --- | --- |
@@ -198,19 +198,21 @@ The `pq` family:
 | --- | --- |
 | `pq.aggregate_received` | The first delivery of a gossiped aggregate to validation, once per gossip ID in a 64-slot window. |
 | `pq.aggregate_processed` | The first validation of a gossiped aggregate: its verdict, validation finish, proof verification time, decoded vote and closure. `submitted`, `started` and `usable` are `not_exposed`; `admission` is `unknown`. |
-| `pq.aggregate_publication` | The fan-out of an aggregate the beacon API submitted, `accepted` at stage `network`. Invocation only: no handoff, and no local failure. |
+| `pq.aggregate_publication` | The fan-out of an aggregate the beacon API submitted, `accepted` at stage `network`. Invocation only: no handoff, and no local failure. `origin_dispatch` is `not_exposed`. |
 | `pq.operation_admitted`, `pq.operation_completed` | Each prover call, with its backend start and finish. A refused call has neither. |
 | `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: no hook reads the proposal schedule, the collection close or the selection. |
 
-`pq.context` gives the reasons in `hooks`:
+`pq.context` gives the reasons in `hooks`, and in `aggregate_transports.gossipsub` for `receipt`, `incomplete_receive` and `publish`:
 
 | Hook | Declared | Reason |
 | --- | --- | --- |
 | `receipt` | available | As the control tile passes the message to the beacon state tile. Decompression and deduplication come before. Network deliveries only. |
+| `incomplete_receive` | not applicable | A gossiped aggregate is delivered whole or not at all. |
 | `validation_start` | unavailable | The one clock read precedes the fork, slot-window and duplicate gates, and follows the acceptance rules of `precheck_pq_gossip`. |
 | `validation_finish` | available | After proof verification for an accepted aggregate, else after the handler returns. |
 | `usable` | unavailable | No clock is read where a proof enters the pool block production reads. `pool_outcome` reports the store of a merge input; a block packs the proof only after a later merge. |
-| `publish` | available | Invocation only. The fan-out returns nothing, may reach no peer and reports no recipient count. |
+| `publish` | available | Invocation only. The fan-out returns nothing, may reach no peer and reports no recipient count. Its acceptance is `origin_admission`. |
+| `publish.origin_dispatch` | unavailable | A peer's outbound queue accepts the frame on the network tile, which is not passed the gossip ID. |
 | `backend_start`, `backend_finish` | available | Around one prover call. The interval includes proof serialization. |
 | `caller_scope` | unavailable | The aggregator reads no clock around the prover request. |
 

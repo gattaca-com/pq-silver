@@ -1,4 +1,4 @@
-use std::{env, fmt::Debug, fs};
+use std::{env, fs};
 
 /// What sets leanVM's prove time in this run, read before the warm-up loads
 /// the box.
@@ -22,7 +22,7 @@ impl RunSetup {
         leanvm_cores: Vec<usize>,
         node_core: usize,
         mock_core: usize,
-        policy: &impl Debug,
+        policy: &str,
     ) -> Self {
         let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
         let cpu = (cpuinfo.lines())
@@ -35,7 +35,7 @@ impl RunSetup {
             leanvm_cores,
             node_core,
             mock_core,
-            policy: format!("{policy:?}"),
+            policy: policy.to_owned(),
             tier: format!("{:?}", experimental_dispatch::tier()),
             tier_from_env: env::var("LEANVM_TIER").is_ok_and(|tier| !tier.is_empty()),
             cpu,

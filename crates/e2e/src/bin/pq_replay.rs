@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use flux::{
     tile::{TileConfig, attach_tile, tile_runner},
     utils::ThreadNiceness,
@@ -57,6 +57,29 @@ const START_MARGIN: Duration = Duration::from_millis(500);
 
 const PQ_DATA: &str = "crates/e2e/data/pq";
 
+#[derive(Clone, Copy, ValueEnum)]
+enum Strategy {
+    /// Hold the first batch to leave time for an equally large top-up.
+    ReserveTopUp,
+    /// Forecast vote arrivals and replan a chain of rate-2 proofs.
+    Rolling,
+    /// Start on the first vote and add votes whenever the prover is free.
+    Eager,
+    /// Wait for the latest planned start and prove a single rate-2 batch.
+    OneShot,
+}
+
+impl Strategy {
+    fn policy(self) -> MergePolicy {
+        match self {
+            Self::ReserveTopUp => MergePolicy::reserve_top_up(),
+            Self::Rolling => MergePolicy::rolling(),
+            Self::Eager => MergePolicy::default(),
+            Self::OneShot => MergePolicy::one_shot(),
+        }
+    }
+}
+
 #[derive(Parser)]
 #[command(about = "Replay PQ vote arrivals through the beacon tile and leanVM prover")]
 struct Args {
@@ -67,9 +90,9 @@ struct Args {
     /// Aggregate proof deadline and read time in milliseconds from slot start
     #[arg(long, value_name = "MS", default_value_t = 7200)]
     deadline: u64,
-    /// Merge policy (devnet, one-shot, rule, greedy or split:P)
-    #[arg(long, default_value = "devnet")]
-    policy: MergePolicy,
+    /// Aggregate proof strategy
+    #[arg(long, value_enum, default_value = "reserve-top-up")]
+    policy: Strategy,
     /// Number of physical cores to use for leanVM
     #[arg(long, value_name = "N", default_value = "1")]
     leanvm_cores: NonZeroUsize,
@@ -165,7 +188,7 @@ fn run(args: Args) -> Result<String, String> {
         cores.clone(),
         node_core,
         mock_core,
-        &policy,
+        policy.to_possible_value().expect("named replay strategy").get_name(),
     );
     let leanvm_config = TileConfig::new(cores[0], Some(ThreadNiceness::Highest));
     let mut leanvm_tile = LeanVmTile::new(cores, ProverConfig::default(), tcaches, leanvm);
@@ -211,7 +234,7 @@ fn run(args: Args) -> Result<String, String> {
         None,
         EngineConfig::default().get_payload_timeout(),
     )
-    .with_merge_policy(policy);
+    .with_merge_policy(policy.policy());
 
     let (outcome, result) = mpsc::channel();
     let slot = Nanos::from_millis(spec.slot_duration_ms());

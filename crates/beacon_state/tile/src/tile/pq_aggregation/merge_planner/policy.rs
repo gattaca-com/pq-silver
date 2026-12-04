@@ -1,5 +1,3 @@
-use std::str::FromStr;
-
 use silver_common::Nanos;
 
 /// Integer, so 100 and 200 reproduce the unscaled and the doubled value
@@ -22,18 +20,6 @@ pub enum Sizing {
     /// A merge stops under a trace step when that proves more votes per
     /// predicted second.
     PerSecond,
-}
-
-impl FromStr for Sizing {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        match text {
-            "fill" => Ok(Self::Fill),
-            "per-second" => Ok(Self::PerSecond),
-            _ => Err(format!("size: fill or per-second, got {text}")),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,9 +74,17 @@ impl MergePolicy {
     /// the first merge held to leave room for a top-up of as many votes,
     /// later merges stopping under a trace step where that pays, rate 1
     /// where it pays, and 5% of each plan kept in hand.
-    pub fn devnet() -> Self {
+    pub fn reserve_top_up() -> Self {
         let split = Some(Percent(100));
         Self { split, fit: Percent(105), sizing: Sizing::PerSecond, ..Self::default() }
+    }
+
+    pub fn one_shot() -> Self {
+        Self { one_shot: true, growth: None, rate_1_from_mu: None, ..Self::default() }
+    }
+
+    pub fn rolling() -> Self {
+        Self { rule: true, ..Self::reserve_top_up() }
     }
 
     /// The longest plan of a multi-input merge into a proof of `merges`
@@ -103,71 +97,4 @@ impl MergePolicy {
             _ => Nanos(u64::MAX),
         }
     }
-}
-
-/// `rule` selects the rolling aggregate planner. Otherwise use
-/// `PRESET[,key=value]…`. Presets: `devnet`, `greedy`, `split:P`. Keys: `start`
-/// (`vote`, `split:P`), `growth` (`P`, `none`), `fit` (`P`), `rate`
-/// (`2`, `1@MU`), `close` (`P`), `size` (`fill`, `per-second`). Percentages
-/// are integers.
-impl FromStr for MergePolicy {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, String> {
-        if text == "one-shot" {
-            return Ok(Self {
-                one_shot: true,
-                growth: None,
-                rate_1_from_mu: None,
-                ..Self::default()
-            });
-        }
-        if text == "rule" {
-            return Ok(Self { rule: true, ..Self::devnet() });
-        }
-        let mut parts = text.split(',');
-        let mut policy = match parts.next().unwrap_or_default() {
-            "greedy" => Self::default(),
-            "devnet" => Self::devnet(),
-            start => Self { split: split(start)?, ..Self::default() },
-        };
-        for part in parts {
-            let (key, value) = part.split_once('=').ok_or(format!("expected key=value: {part}"))?;
-            match key {
-                "start" => policy.split = split(value)?,
-                "growth" => policy.growth = limit(value)?,
-                "fit" => policy.fit = Percent(value.parse().map_err(|_| value.to_owned())?),
-                "rate" => policy.rate_1_from_mu = rate_1_from_mu(value)?,
-                "close" => policy.close = Percent(value.parse().map_err(|_| value.to_owned())?),
-                "size" => policy.sizing = value.parse()?,
-                _ => return Err(format!("unknown policy key {key}")),
-            }
-        }
-        Ok(policy)
-    }
-}
-
-fn split(text: &str) -> Result<Option<Percent>, String> {
-    if text == "vote" {
-        return Ok(None);
-    }
-    let percent = text.strip_prefix("split:").and_then(|percent| percent.parse().ok());
-    percent
-        .map(|percent| Some(Percent(percent)))
-        .ok_or(format!("start: vote or split:P, got {text}"))
-}
-
-fn rate_1_from_mu(text: &str) -> Result<Option<u8>, String> {
-    if text == "2" {
-        return Ok(None);
-    }
-    let mu = text.strip_prefix("1@").ok_or(format!("rate: 2 or 1@MU, got {text}"))?;
-    mu.parse().map(Some).map_err(|_| format!("rate: mu {mu}"))
-}
-
-fn limit(text: &str) -> Result<Option<Percent>, String> {
-    if text == "none" {
-        return Ok(None);
-    }
-    text.parse().map(|percent| Some(Percent(percent))).map_err(|_| format!("growth: {text}"))
 }

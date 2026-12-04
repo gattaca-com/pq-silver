@@ -140,7 +140,7 @@ impl MergePlanner<'_> {
         }
         for window in live.windows(self.now) {
             let policy = if policy.one_shot && matches!(window.key, TargetKey::BlockProof(_)) {
-                MergePolicy::devnet()
+                MergePolicy::reserve_top_up()
             } else {
                 policy
             };

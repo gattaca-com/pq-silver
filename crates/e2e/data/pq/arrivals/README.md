@@ -6,7 +6,7 @@ Run a distribution by name from the repository root:
 just pq-aggregator --arrivals late-tight --deadline 7200 --policy one-shot --leanvm-cores 2
 ```
 
-The defaults are `mainnet-late`, a 7,200 ms deadline, `devnet` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
+The defaults are `mainnet-late`, a 7,200 ms deadline, `reserve-top-up` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
 
 | File | Source and intended load |
 | --- | --- |
@@ -34,4 +34,9 @@ votes=1500
 
 A single curve repeats across the bundled fixture’s five slots. Multiple curves replay in order, one per trailing fixture slot. Only the final slot is printed in detail, and the event log covers every slot. To migrate an older percentile-only curve, prepend its original `votes=N` total.
 
-`one-shot` and `rule` select the single-merge and rolling rate-2 policies. The `devnet`, `greedy` and `split:P` policies also accept their existing comma-separated tuning options, such as `--policy devnet,rate=2`.
+| Policy | Aggregate scheduling |
+|---|---|
+| `reserve-top-up` (default) | Hold the first batch until it leaves just enough time for an equally large top-up. Later merges can use rate 1 when a closing merge still fits. |
+| `rolling` | Forecast arrivals from observed votes, compare starting now with waiting, and replan a chain of rate-2 proofs. |
+| `eager` | Start at the first vote and add waiting votes whenever the prover becomes free. |
+| `one-shot` (baseline) | Wait until the latest planned start, then make one rate-2 proof. |

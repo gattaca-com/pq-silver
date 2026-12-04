@@ -394,7 +394,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.suggested_fee_recipient(),
         config.engine_config().get_payload_timeout(),
     )
-    .with_merge_policy(MergePolicy::devnet());
+    .with_merge_policy(MergePolicy::reserve_top_up());
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

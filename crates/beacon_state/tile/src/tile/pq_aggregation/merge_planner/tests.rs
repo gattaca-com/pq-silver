@@ -1526,7 +1526,7 @@ fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
 #[test]
 fn one_shot_holds_a_rate_two_merge_and_keeps_the_proof() {
     let mut lane = cold_lane(None);
-    lane.policy = "one-shot".parse().unwrap();
+    lane.policy = MergePolicy::one_shot();
     assert!(lane.send(IDLE).is_none());
 
     let sent = lane.send_when_due();
@@ -1671,48 +1671,12 @@ mod budget {
     }
 
     #[test]
-    fn a_policy_parses_from_a_preset_and_overrides() {
-        let parse = |text: &str| text.parse::<MergePolicy>().unwrap();
-        assert_eq!(parse("greedy"), MergePolicy::default());
-        let custom = parse("greedy,start=split:0,fit=125");
-        assert_eq!(custom.split, Some(Percent(0)));
-        assert_eq!(custom.fit, Percent(125));
-        assert_eq!(parse("greedy,growth=none").growth, None);
-        assert!("greedy,speed=2".parse::<MergePolicy>().is_err());
-    }
-
-    #[test]
-    fn a_growth_limit_parses_as_a_percent_or_none() {
-        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.growth);
-        assert_eq!(parse("greedy"), Ok(Some(Percent(200))));
-        assert_eq!(parse("greedy,growth=150"), Ok(Some(Percent(150))));
-        assert_eq!(parse("devnet,growth=none"), Ok(None));
-        assert!(parse("greedy,growth=100x3/200").is_err());
-    }
-
-    /// `split:100` and `greedy,start=split:100` both lift the limit of the
-    /// held merge.
-    #[test]
-    fn a_held_start_lifts_the_growth_cap_whichever_way_it_is_set() {
-        let policy = "greedy,start=split:100".parse::<MergePolicy>().unwrap();
+    fn reserve_top_up_leaves_room_for_an_equal_batch() {
+        let policy = MergePolicy::reserve_top_up();
+        assert_eq!(policy.split, Some(Percent(100)));
+        assert_eq!(policy.fit, Percent(105));
+        assert_eq!(policy.sizing, Sizing::PerSecond);
         assert_eq!(policy.growth_cap(0, None), Nanos(u64::MAX));
-        assert_eq!(policy, "split:100".parse().unwrap());
-    }
-
-    #[test]
-    fn a_split_start_parses_as_a_preset_and_a_start() {
-        let parse = |text: &str| text.parse::<MergePolicy>();
-        let split = Some(Percent(100));
-        assert_eq!(parse("split:100"), Ok(MergePolicy { split, ..MergePolicy::default() }));
-        assert_eq!(parse("greedy,start=split:100").map(|policy| policy.split), Ok(split));
-        assert!(parse("split:half").is_err());
-    }
-
-    #[test]
-    fn the_devnet_preset_splits_the_time_between_two_merges_and_sizes_them_per_second() {
-        let devnet = "devnet".parse::<MergePolicy>().unwrap();
-        assert_eq!(devnet, MergePolicy::devnet());
-        assert_eq!(devnet, "split:100,fit=105,size=per-second".parse().unwrap());
     }
 
     /// Room for a one-vote merge after a rate-1 merge of 200 votes, not for
@@ -1730,22 +1694,9 @@ mod budget {
         let room = model.planned(&at_rate_1) + closing(1) + Nanos::from_millis(10);
         let horizon = window(true, NOW + room);
         for (close, rate) in [(0, 1), (50, 2)] {
-            let policy = format!("greedy,close={close}").parse::<MergePolicy>().unwrap();
+            let policy = MergePolicy { close: Percent(close), ..MergePolicy::default() };
             let budget = Budget::new(horizon, true, NOW, &model, policy);
             assert_eq!(budget.rated(shape).log_inv_rate, rate, "close={close}");
-        }
-        assert!("greedy,close=half".parse::<MergePolicy>().is_err());
-    }
-
-    #[test]
-    fn a_rate_parses_as_2_or_as_1_from_a_mu() {
-        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.rate_1_from_mu);
-        assert_eq!(parse("greedy"), Ok(Some(24)));
-        assert_eq!(parse("greedy,rate=1@24"), Ok(Some(24)));
-        assert_eq!(parse("greedy,rate=1@0"), Ok(Some(0)));
-        assert_eq!(parse("greedy,rate=2"), Ok(None));
-        for wrong in ["rate=1", "rate=3", "rate=1@x", "rate=1@24/2"] {
-            assert!(parse(&format!("greedy,{wrong}")).is_err(), "{wrong}");
         }
     }
 
@@ -1773,9 +1724,6 @@ mod budget {
 
     #[test]
     fn no_rate_schedule_proves_the_last_merge_below_rate_2() {
-        for wrong in ["rate=1/1", "rate=1@24/1", "rate=2/3"] {
-            assert!(format!("greedy,{wrong}").parse::<MergePolicy>().is_err(), "{wrong}");
-        }
         let model = CostModel::default();
         let shape = signature_batch(200);
         let at_rate_1 = MergeShape { log_inv_rate: 1, ..shape };
@@ -1831,14 +1779,6 @@ mod budget {
         };
         let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), true, NOW, &model, policy);
         assert_eq!(bare.sized(0, 6, |votes| bare.rated(signature_batch(votes))), 6);
-    }
-
-    #[test]
-    fn a_sizing_parses_from_its_name() {
-        let parse = |text: &str| text.parse::<MergePolicy>().map(|policy| policy.sizing);
-        assert_eq!(parse("greedy"), Ok(Sizing::Fill));
-        assert_eq!(parse("greedy,size=per-second"), Ok(Sizing::PerSecond));
-        assert!(parse("greedy,size=half").is_err());
     }
 
     #[test]

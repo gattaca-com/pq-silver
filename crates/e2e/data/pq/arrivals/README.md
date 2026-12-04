@@ -1,6 +1,12 @@
 # PQ replay arrival curves
 
-Each curve gives milliseconds after slot start and the cumulative percentage of votes received. Use `just pq-aggregator --votes 1500 --arrivals @crates/e2e/data/pq/arrivals/missed-wide.curve` from the repository root. The normal recipe uses the historical mainnet curve with 1,548 votes.
+Run a distribution by name from the repository root:
+
+```sh
+just pq-aggregator --arrivals missed-narrow --deadline 7200 --policy one-shot --leanvm-cores 2
+```
+
+The defaults are `mainnet`, a 7,200 ms deadline, `devnet` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
 
 | File | Source and intended load |
 | --- | --- |
@@ -8,7 +14,7 @@ Each curve gives milliseconds after slot start and the cumulative percentage of 
 | `early.curve` | PQ devnet 1, Lighthouse, slot 49414 committee 1 |
 | `steady.curve` | PQ devnet 1, gossip, slot 49425 committee 0 |
 | `two-waves.curve` | Lighthouse, slot 46801 committee 0. Scaling 146 early and ten post-deadline votes gives 1,404 and 96 votes |
-| `transition.curve` | Five consecutive Lighthouse committee 0 schedules, slots 49438–49442. Use `--slots 5` |
+| `transition.curve` | Five consecutive Lighthouse committee 0 schedules, slots 49438–49442. One curve per slot |
 | `missed-narrow.curve` | Lighthouse arrivals on confirmed missed slots, relative to the 3 s attestation deadline |
 | `missed-wide.curve` | Gossip arrivals for the same individual votes on the same missed slots |
 
@@ -16,4 +22,15 @@ The missed-slot curves pool first-seen timings for 27,272 matched individual vot
 
 Scaling to 1,500 votes preserves the empirical arrival shape. The replay measures how each planner handles that load. It cannot infer how those networks would propagate a tenfold increase in traffic.
 
-A one-line file repeats its curve in each slot. A multi-line file supplies one curve per replayed slot, in chronological order. Each slot receives the number of votes requested by `--votes`. The transition fixture preserves the observed order across the epoch boundary.
+## Custom distributions
+
+Use `--arrivals @path/to/file.curve`. The first line gives the number of votes per slot. Each following line contains a curve of ascending `milliseconds:percent` points, from 0 to 100 percent.
+
+```text
+votes=1500
+500:0,1000:80,3200:100
+```
+
+A single curve repeats across the bundled fixture’s five slots. Multiple curves replay in order, one per trailing fixture slot. Only the final slot is printed in detail, and the event log covers every slot. To migrate an older percentile-only curve, prepend its original `votes=N` total.
+
+`one-shot` and `rule` select the single-merge and rolling rate-2 policies. The `devnet`, `greedy` and `split:P` policies also accept their existing comma-separated tuning options, such as `--policy devnet,rate=2`.

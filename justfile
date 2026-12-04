@@ -117,14 +117,7 @@ da-fixtures host:
 da-local *args='':
   cargo run --release -p silver_e2e --features alloc-profile --bin da_replay -- {{args}}
 
-# Replay PQ votes on the committed fixture (crates/e2e/data/pq) through the real
-# beacon tile and leanVM prover, printing each slot's votes in the proof at the
-# 7.2 s read. The slot clock starts once leanVM is warm. `--slots N` replays the
-# last N fixture slots (default 2), all but the last as warm-up. `--slots 1` runs
-# cold: the cost model starts from its defaults. leanVM builds per CPU tier as
-# in scripts/build-prod.sh. Pins cores 0-8. Defaults to the devnet stand-in:
-# leanVM on one core at the x86v4 tier (override with LEANVM_TIER). Extra args
-# pass through and win, e.g. `--leanvm-cores 7` or `--policy greedy`.
+# Replay a named vote distribution on the bundled fixture through the beacon tile and leanVM.
 pq-aggregator *args='':
   #!/usr/bin/env bash
   set -euo pipefail
@@ -137,14 +130,10 @@ pq-aggregator *args='':
   # leanVM's tag and git rev, for the report's setup header.
   leanvm=$(sed -n '/^name = "lean_vm"$/,/^source/ s/^source = ".*tag=\(.*\)"$/\1/p' Cargo.lock)
   rev=${leanvm#*#}
+  PQ_REPLAY_LEANVM_VERSION="${leanvm%%#*} @ ${rev:0:7}" \
   RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+avx2,+pclmulqdq" RUSTC_WRAPPER="$wrapper" cargo build --profile release-prod --locked \
     -p silver_e2e --features silver_e2e/pq-replay,silver_e2e/leanvm_cpu_tiers --bin pq_replay
-  # Mainnet slot 15560256's vote arrivals, as teku saw them.
-  arrivals=@crates/e2e/data/pq/arrivals/mainnet.curve
-  LEANVM_TIER=${LEANVM_TIER:-x86v4} RUST_LOG=${RUST_LOG:-warn} target/release-prod/pq_replay \
-    --fixture crates/e2e/data/pq/fixture --arrivals $arrivals --positions 0 \
-    --reads 7200 --leanvm-cores 1 --leanvm-version "${leanvm%%#*} @ ${rev:0:7}" \
-    --out target/pq_replay.log {{args}}
+  LEANVM_TIER=${LEANVM_TIER:-x86v4} RUST_LOG=${RUST_LOG:-warn} target/release-prod/pq_replay {{args}}
 
 # Run surfer (the metrics TUI). It folds the watched silver's `#[timed]` perf
 # counters into the flamegraph whenever that silver published them (the producer

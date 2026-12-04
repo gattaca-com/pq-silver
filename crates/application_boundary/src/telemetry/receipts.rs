@@ -1,4 +1,4 @@
-//! First observations per `observe_delivery` of the 0.5 reference
+//! First observations per `observe_delivery` of the 0.6 reference
 //! (`tools/reference/cl_lifecycle.py`): one receipt per gossip ID and
 //! window, within a bounded key budget.
 

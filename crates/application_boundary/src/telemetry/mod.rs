@@ -1,4 +1,4 @@
-//! Exports the measurement events of `eth.telemetry/0.5` as OTLP logs over
+//! Exports the measurement events of `eth.telemetry/0.6` as OTLP logs over
 //! gRPC. Records queue in memory; a full queue or a dead receiver drops them
 //! and never blocks the tile.
 
@@ -31,7 +31,7 @@ use self::{
 use crate::grpc::{CallError, GrpcClient};
 
 const LOGS_EXPORT_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
-const SCHEMA_VERSION: &str = "eth.telemetry/0.5";
+const SCHEMA_VERSION: &str = "eth.telemetry/0.6";
 const SCOPE_NAME: &str = "silver.telemetry";
 const SEVERITY_INFO: u64 = 9;
 

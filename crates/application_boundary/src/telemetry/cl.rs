@@ -1,4 +1,4 @@
-//! The `cl` family of `eth.telemetry/0.5`: the publication, the first
+//! The `cl` family of `eth.telemetry/0.6`: the publication, the first
 //! validation and the import of signed blocks. Every other hook is declared
 //! unsupported.
 
@@ -329,7 +329,7 @@ impl ClEvents {
                 chain.decimal("slot_duration_ns", context.slot_duration.0);
             });
             data.str("eth.cl.client_revision", &format!("silver/{}", context.client_commit));
-            data.str("eth.cl.instrumentation_revision", "silver-cl-3");
+            data.str("eth.cl.instrumentation_revision", "silver-cl-4");
             data.str("eth.cl.protocol", "gossipsub");
             data.str("eth.cl.protocol_variant", "baseline");
             data.str(

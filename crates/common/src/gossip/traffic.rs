@@ -127,9 +127,13 @@ impl GossipCategory {
     pub fn of(topic: GossipTopic) -> Self {
         match topic {
             GossipTopic::BeaconAttestation(_) => Self::Attestation,
-            GossipTopic::BeaconAggregateAndProof => Self::Aggregate,
+            GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconAggregateAndProofSegment => {
+                Self::Aggregate
+            }
             GossipTopic::BeaconBlock => Self::BeaconBlock,
-            GossipTopic::ExecutionPayload => Self::ExecutionPayloadEnvelope,
+            GossipTopic::ExecutionPayload | GossipTopic::ExecutionPayloadSegment => {
+                Self::ExecutionPayloadEnvelope
+            }
             GossipTopic::DataColumnSidecar(_) => Self::DataAvailability,
             GossipTopic::VoluntaryExit |
             GossipTopic::ProposerSlashing |

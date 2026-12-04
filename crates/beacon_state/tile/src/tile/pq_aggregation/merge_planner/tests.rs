@@ -1523,6 +1523,25 @@ fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
     assert!(deadline() - ends <= WAKE_SLACK, "it starts as late as it may");
 }
 
+#[test]
+fn one_shot_holds_a_rate_two_merge_and_keeps_the_proof() {
+    let mut lane = cold_lane(None);
+    lane.policy = "one-shot".parse().unwrap();
+    assert!(lane.send(IDLE).is_none());
+
+    let sent = lane.send_when_due();
+    assert_eq!(sent.shape.signatures, 50);
+    assert_eq!(sent.shape.log_inv_rate, 2);
+    let ends = lane.now() + lane.stats.cost().planned(&sent.shape);
+    assert!(ends <= deadline() && deadline() - ends <= WAKE_SLACK);
+    assert_eq!(lane.answer(sent, Answer::Proof), Ok(50));
+
+    lane.votes(50..70);
+    assert!(lane.send(AFTER_ANSWER).is_none());
+    assert!(lane.send(IDLE).is_none());
+    assert_eq!(lane.served(0), 50);
+}
+
 /// `split:0` reserves a one-input merge, as `latest:1` did.
 #[test]
 fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {

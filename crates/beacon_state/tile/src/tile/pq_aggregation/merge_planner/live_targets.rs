@@ -53,9 +53,13 @@ impl<'s> LiveTargets<'s> {
         view: &MergePlanner<'_>,
         live: &'s mut ArrayVec<Live, MAX_LIVE>,
         pick: &mut PickQueue,
+        one_shot: bool,
     ) -> Self {
         live.clear();
         let aggregate_proofs = (view.targets.aggregate_proofs().iter()).filter(|(key, target)| {
+            if one_shot && target.proof.id.is_some() {
+                return false;
+            }
             view.sources.slot(key.slot).is_some_and(|entry| {
                 entry.votes.leading().any(|data| *data == target.committee.data)
             })

@@ -73,6 +73,7 @@ pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--flag value]..
 
 POLICY is PRESET[,key=value].. :
   devnet                split:100,fit=105,size=per-second
+  one-shot              hold one rate-2 aggregate merge to its latest start; blocks use devnet
   rule                  forecast a chain of rate-2 aggregate merges; blocks use devnet
   greedy                merge from the first vote, every vote that fits
   split:P               hold the first merge until it and a top-up of P% of its votes just fit

@@ -39,6 +39,8 @@ impl FromStr for Sizing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MergePolicy {
     pub rule: bool,
+    /// Hold a single rate-2 aggregate merge to its latest safe start.
+    pub one_shot: bool,
     /// A bare target holds its first merge until it and one top-up of this
     /// share of its votes just fit before its horizon. `100` splits the
     /// time left between two merges of equal votes, whatever the prover's
@@ -70,6 +72,7 @@ impl Default for MergePolicy {
         let (growth, fit, rate_1_from_mu) = (Some(Percent(200)), Percent(100), Some(24));
         Self {
             rule: false,
+            one_shot: false,
             split: None,
             growth,
             fit,
@@ -111,6 +114,14 @@ impl FromStr for MergePolicy {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
+        if text == "one-shot" {
+            return Ok(Self {
+                one_shot: true,
+                growth: None,
+                rate_1_from_mu: None,
+                ..Self::default()
+            });
+        }
         if text == "rule" {
             return Ok(Self { rule: true, ..Self::devnet() });
         }

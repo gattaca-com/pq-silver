@@ -172,7 +172,7 @@ impl<'a> Budget<'a> {
         let spare = self.spare(merge.shape());
         let wait = if self.window.has_proof {
             (self.after(merge.shape(), merge.claims()) > spare).then_some(spare)?
-        } else if merge.is_cut() || self.policy.split.is_none() {
+        } else if merge.is_cut() || (self.policy.split.is_none() && !self.policy.one_shot) {
             return None;
         } else {
             spare.saturating_sub(self.reserve(merge.shape()))

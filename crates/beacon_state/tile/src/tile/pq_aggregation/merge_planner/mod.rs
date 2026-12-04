@@ -133,12 +133,17 @@ impl MergePlanner<'_> {
     ) -> Pass {
         let held = scratch.held.take();
         let queue = &mut scratch.pick;
-        let live = LiveTargets::fill(self, &mut scratch.live, queue);
+        let live = LiveTargets::fill(self, &mut scratch.live, queue, policy.one_shot);
         let mut wake = None;
         if let Some(gate) = live.gate(self) {
             Self::wake(&mut wake, gate);
         }
         for window in live.windows(self.now) {
+            let policy = if policy.one_shot && matches!(window.key, TargetKey::BlockProof(_)) {
+                MergePolicy::devnet()
+            } else {
+                policy
+            };
             let mut budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
             if policy.rule &&
                 let TargetKey::AggregateProof(key) = window.key &&

@@ -15,7 +15,7 @@ use crate::{
     ctx::ApiCtx,
     http::{response::Response, router::Request},
     submission::{SubmittedEntry, post_submission},
-    validator::attestation_data::AttestationData,
+    validator::{aggregate_attestation::HEADER_FIXED, attestation_data::AttestationData},
 };
 
 /// A bitlist over one committee: its members and the terminator.
@@ -29,6 +29,55 @@ const _: () = assert!(
 
 pub(crate) fn post_aggregate_and_proofs(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     post_submission::<SubmittedAggregate>(req, ctx, resp);
+}
+
+pub(crate) fn post_aggregate_header(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
+    if !req.body_is_json() {
+        return resp.error(415, "only application/json bodies are read");
+    }
+    let Ok(publication) = serde_json::from_slice::<WoofPublication>(req.body) else {
+        return resp.error(400, "invalid WOOF publication body");
+    };
+    let SignedHeader { message, signature } = publication.signed_header;
+    if !ctx.spec.is_pq_at_slot(message.aggregate.data.slot) {
+        return resp.error(400, "WOOF aggregate headers require the PQ fork");
+    }
+    if let Err(reason) = message.aggregate.validate(&signature) {
+        return resp.error(400, reason);
+    }
+    let len = SIGNED_PQ_FIXED + HEADER_FIXED + message.aggregate.ssz_len();
+    resp.await_woof_publication(publication.preparation_id, len, |ssz| {
+        ssz[0..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+        ssz[4..SIGNED_PQ_FIXED].copy_from_slice(&signature);
+        let out = &mut ssz[SIGNED_PQ_FIXED..];
+        out[0..8].copy_from_slice(&message.aggregator_index.to_le_bytes());
+        out[8..12].copy_from_slice(&(HEADER_FIXED as u32).to_le_bytes());
+        out[12..HEADER_FIXED].copy_from_slice(&message.proof_chunks_root);
+        message.aggregate.encode(&mut out[HEADER_FIXED..]);
+    });
+}
+
+#[derive(Deserialize)]
+struct WoofPublication {
+    #[serde(deserialize_with = "bytes")]
+    preparation_id: [u8; 32],
+    signed_header: SignedHeader,
+}
+
+#[derive(Deserialize)]
+struct SignedHeader {
+    message: AggregateHeader,
+    #[serde(deserialize_with = "bytes")]
+    signature: XMSSSignature,
+}
+
+#[derive(Deserialize)]
+struct AggregateHeader {
+    #[serde(deserialize_with = "uint64")]
+    aggregator_index: u64,
+    aggregate: SubmittedAggregateAttestation,
+    #[serde(deserialize_with = "bytes")]
+    proof_chunks_root: [u8; 32],
 }
 
 #[derive(Deserialize)]
@@ -56,34 +105,43 @@ struct SubmittedAggregateAttestation {
     committee_bits: [u8; COMMITTEE_BITS_SIZE_PQ],
 }
 
-impl SubmittedAggregate<'_> {
-    fn attestation_len(&self) -> usize {
-        ATTESTATION_PQ_FIXED + self.message.aggregate.aggregation_bits.as_bytes().len()
+impl SubmittedAggregateAttestation {
+    fn ssz_len(&self) -> usize {
+        ATTESTATION_PQ_FIXED + self.aggregation_bits.as_bytes().len()
+    }
+
+    fn validate(&self, signature: &XMSSSignature) -> Result<(), &'static str> {
+        if bitvector_word(&self.committee_bits).count_ones() != 1 {
+            return Err("committee_bits must name exactly one committee");
+        }
+        let bits = self.aggregation_bits.as_bytes();
+        if bits.last().is_none_or(|&last| last == 0) {
+            return Err("aggregation_bits is not a bitlist over one committee");
+        }
+        if SlotDuty::AggregateAndProof.leaf(self.data.slot) != Some(leaf_index(signature)) {
+            return Err("incorrect XMSS aggregate and proof leaf");
+        }
+        Ok(())
+    }
+
+    fn encode(&self, attestation: &mut [u8]) {
+        attestation[0..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        self.data.encode((&mut attestation[4..132]).try_into().expect("128 bytes"));
+        attestation[132..ATTESTATION_PQ_FIXED].copy_from_slice(&self.committee_bits);
+        attestation[ATTESTATION_PQ_FIXED..].copy_from_slice(self.aggregation_bits.as_bytes());
     }
 }
 
 impl SubmittedEntry for SubmittedAggregate<'_> {
     fn accept(&self, _ctx: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
-        let aggregate = &self.message.aggregate;
-        if bitvector_word(&aggregate.committee_bits).count_ones() != 1 {
-            return Err("committee_bits must name exactly one committee");
-        }
-        let bits = aggregate.aggregation_bits.as_bytes();
-        if bits.last().is_none_or(|&last| last == 0) {
-            return Err("aggregation_bits is not a bitlist over one committee");
-        }
-        if SlotDuty::AggregateAndProof.leaf(aggregate.data.slot) !=
-            Some(leaf_index(&self.signature))
-        {
-            return Err("incorrect XMSS aggregate and proof leaf");
-        }
+        self.message.aggregate.validate(&self.signature)?;
         Ok([GossipTopic::BeaconAggregateAndProof])
     }
 
     fn ssz_len(&self) -> usize {
         SIGNED_PQ_FIXED +
             AGGREGATE_IN_MESSAGE +
-            self.attestation_len() +
+            self.message.aggregate.ssz_len() +
             self.message.proof.byte_len()
     }
 
@@ -94,16 +152,12 @@ impl SubmittedEntry for SubmittedAggregate<'_> {
         ssz[4..SIGNED_PQ_FIXED].copy_from_slice(&self.signature);
 
         let message = &mut ssz[SIGNED_PQ_FIXED..];
-        let proof_at = AGGREGATE_IN_MESSAGE + self.attestation_len();
+        let proof_at = AGGREGATE_IN_MESSAGE + aggregate.ssz_len();
         message[0..8].copy_from_slice(&self.message.aggregator_index.to_le_bytes());
         message[8..12].copy_from_slice(&(AGGREGATE_IN_MESSAGE as u32).to_le_bytes());
         message[12..16].copy_from_slice(&(proof_at as u32).to_le_bytes());
 
-        let attestation = &mut message[AGGREGATE_IN_MESSAGE..proof_at];
-        attestation[0..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
-        aggregate.data.encode((&mut attestation[4..132]).try_into().expect("128 bytes"));
-        attestation[132..ATTESTATION_PQ_FIXED].copy_from_slice(&aggregate.committee_bits);
-        attestation[ATTESTATION_PQ_FIXED..].copy_from_slice(aggregate.aggregation_bits.as_bytes());
+        aggregate.encode(&mut message[AGGREGATE_IN_MESSAGE..proof_at]);
         self.message.proof.decode_into(&mut message[proof_at..]);
     }
 }

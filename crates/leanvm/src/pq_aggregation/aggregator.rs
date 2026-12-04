@@ -3,9 +3,10 @@ use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
     AcquiredRead, IngestionTime, LeafKey, Nanos, PqAggregateSample, PqAggregationCounters, PqEvent,
     PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, RefusalCode, TCacheRead,
-    typed, routes, TargetKey,
+    typed, routes, TargetKey, WoofAggregateInput,
     ssz_view::{
         AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SignedAggregateAndProofPqView,
+        SignedAggregateHeaderPqView, WoofAggregatePqView,
     },
     ticker::SlotTicker,
 };
@@ -95,9 +96,12 @@ impl PqAggregator {
                 self.add_vote(&vote, input.last_position, input.at, ticker, producers);
                 self.bound_pin_span(input.read.seq());
             }
-            PqInput::Aggregate { read, shuffling, message, sample } => {
+            PqInput::Aggregate { read, shuffling, message, woof, sample } => {
+                // A reassembled WOOF delivery's sample belongs to no origin
+                // publication.
+                let sample = (woof != WoofAggregateInput::Reassembled).then_some(sample);
                 let stored = acquire(reader, read).is_some_and(|pin| {
-                    let stored = self.store_aggregate(&pin, shuffling, &message, ticker);
+                    let stored = self.store_aggregate(&pin, woof, shuffling, &message, ticker);
                     if !stored {
                         silver_log::debug!(seq = pin.seq(), "PQ aggregate not stored");
                     }
@@ -277,13 +281,14 @@ impl PqAggregator {
     fn store_aggregate(
         &mut self,
         pin: &AcquiredRead,
+        woof: WoofAggregateInput,
         shuffling: u64,
         message: &B256,
         ticker: &SlotTicker,
     ) -> bool {
         let read = move || {
             let (signed, _) = pin.buffer().ok()?;
-            let (attestation, proof) = (SignedAggregateAndProofPqView::aggregate(signed),SignedAggregateAndProofPqView::proof(signed));
+            let (attestation, proof) = aggregate_parts(signed, woof)?;
             let offset = proof.as_ptr() as usize - signed.as_ptr() as usize;
             Some((attestation, pin.with_range(offset, proof.len())?))
         };
@@ -512,8 +517,18 @@ fn acquire(reader: &mut typed::Reader<routes::LeanVm>, read: TCacheRead) -> Opti
 }
 
 /// The sample of a forwarded aggregate, once its pool store resolved.
-fn resolve_sample(mut sample: PqAggregateSample, stored: bool, producers: &mut Producers) {
-    
+/// The attestation and the proof of a signed aggregate framed as `woof` says.
+fn aggregate_parts(signed: &[u8], woof: WoofAggregateInput) -> Option<(&[u8], &[u8])> {
+    if woof == WoofAggregateInput::None {
+        use SignedAggregateAndProofPqView as View;
+        return Some((View::aggregate(signed), View::proof(signed)));
+    }
+    let (header, proof) = WoofAggregatePqView::split(signed)?;
+    Some((SignedAggregateHeaderPqView::aggregate(header), proof))
+}
+
+fn resolve_sample(sample: Option<PqAggregateSample>, stored: bool, producers: &mut Producers) {
+    let Some(mut sample) = sample else { return };
     sample.pooled = if stored { PqPooled::Stored } else { PqPooled::Refused };
     sample.closed = IngestionTime::now();
     producers.produce(PqMeasurement::Aggregate(sample));

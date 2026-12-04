@@ -116,3 +116,19 @@ pub fn hash_tree_root_aggregate_and_proof(
         attestation_proof_root(proof),
     ])
 }
+
+/// Root of a WOOF `AggregateHeader`, a plain Container.
+pub fn hash_tree_root_aggregate_header(
+    aggregator_index: u64,
+    aggregate: &[u8],
+    proof_chunks_root: &B256,
+) -> B256 {
+    if !AttestationPqView::check_canonical(aggregate) {
+        return ZERO_HASH;
+    }
+    merkleize(&[
+        uint64_chunk(aggregator_index),
+        AttestationPqView::root_of_canonical(aggregate),
+        *proof_chunks_root,
+    ])
+}

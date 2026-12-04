@@ -76,7 +76,9 @@ data lives in `~/.local/silver/<network>`.
 
 ### Devnet
 
-On `pq-devnet-2-waggle`, default builds include SEACAST, metrics and support for pull-only nodes. PQ aggregates use WOOF over Waggle with 64 plain chunks. Set `woof = false` under `[seacast]` to use SEACAST aggregate frames instead. Every peer using the aggregate segment topic must use the same wire format.
+On `pq-devnet-2-waggle`, default builds include SEACAST, metrics and support for pull-only nodes. PQ aggregates use WOOF with 64 plain chunks. Both chunks and their metadata travel on the EIP-8529 Waggle topic `/eth2/{fork_digest}/beacon_aggregate_and_proof/ssz_snappy`. Set `woof = false` under `[seacast]` to use legacy SEACAST aggregate frames on the segment topic.
+
+The validator gets the unsigned WOOF header with `aggregate_format=woof` and `aggregator_index` on `GET /eth/v2/validator/aggregate_attestation`. It returns the signed header and preparation ID to `POST /silver/v1/validator/aggregate_headers`. The proof stays on the beacon node. If the votes are already covered, the POST returns success after checking the header signature and sends no chunks. The validator retries transient failures with the same signed header and preparation ID during the duty slot. Use the matching Silver validator client with WOOF enabled. For a legacy node, run the validator client with `--woof=false`. Signed WOOF requires plain chunks, so leave `woof_coded` off.
 
 Point `--network` at the devnet's published metadata directory:
 

@@ -259,6 +259,7 @@ fn gossip_pending(
     producer.loop_start();
     let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let arrival = BlockArrival::Gossip(NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: TEST_STREAM_ID,
         topic: GossipTopic::BeaconBlock,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -4106,6 +4107,7 @@ fn gossip_msg(producer: &mut TProducer, bytes: &[u8], topic: GossipTopic) -> New
     let ssz = tcache_write(producer, bytes);
     let protobuf = tcache_write(producer, b"encoded frame");
     NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: TEST_STREAM_ID,
         topic,
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -4138,6 +4140,7 @@ fn gossip_att_msg(
     let read = r.read();
     producer.loop_start();
     NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: TEST_STREAM_ID,
         topic: GossipTopic::BeaconAttestation(subnet),
         domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
@@ -4227,6 +4230,7 @@ fn local_attestation_skips_the_batch_verify() {
     let (unchecked, local_subnet) = batched_att(&tile, 2, 0);
     let (forged, forged_subnet) = batched_att(&tile, 2, 1);
     let local = NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: LOCAL_GOSSIP_STREAM_ID,
         ..gossip_att_msg(&mut gp, &unchecked, local_subnet)
     };
@@ -5939,8 +5943,14 @@ fn agg_subset_accepted_with_the_coverage_check_off() {
 
     let agg_one = pool_single_then_aggregate(&mut tile, vi_a, slot, ci);
     let agg_two = pool_single_then_aggregate(&mut tile, vi_b, slot, ci);
-    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two), false), Feedback::Accept);
-    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one), false), Feedback::Accept);
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two), false),
+        Feedback::Accept
+    );
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one), false),
+        Feedback::Accept
+    );
     assert_eq!(
         tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_two), false),
         Feedback::AlreadySeen

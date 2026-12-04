@@ -7,7 +7,7 @@ use flux::{
 use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 
 use super::{
-    PqAggregateSample, PqEvent, PqTarget, TCacheRead, leanvm::MAX_GROUPS,
+    PqAggregateSample, PqEvent, PqTarget, TCacheRead, WoofAggregateInput, leanvm::MAX_GROUPS,
 };
 use crate::{
     ChainCheckpoints, declare_counters,
@@ -100,10 +100,12 @@ pub enum PqInput {
     /// A verified aggregate a local block wants. `read` is its signed
     /// aggregate in `PqInput`, naming its slot, one committee and the bits of
     /// its members. `shuffling` is the tag of the shuffling that verified it.
+    /// The aggregate is framed as `woof` says.
     Aggregate {
         read: TCacheRead,
         shuffling: u64,
         message: B256,
+        woof: WoofAggregateInput,
         sample: PqAggregateSample,
     },
     DataServed {

@@ -667,7 +667,9 @@ impl SignedAggregateAndProofPqView {
 //   [2420..2452) proof_chunks_root
 //   [2452..)     aggregate (Attestation)
 
-const AGGREGATE_HEADER_PQ_FIXED: usize = 8 + 4 + 32;
+/// The fixed part of `AggregateHeader`: aggregator index, the offset of
+/// `aggregate`, `proof_chunks_root`.
+pub const AGGREGATE_HEADER_PQ_FIXED: usize = 8 + 4 + 32;
 const HEADER_AGGREGATE_PQ_START: usize = SIGNED_PQ_FIXED + AGGREGATE_HEADER_PQ_FIXED;
 pub const SIGNED_AGG_HEADER_PQ_MIN: usize = HEADER_AGGREGATE_PQ_START + ATTESTATION_PQ_FIXED + 1;
 pub const SIGNED_AGG_HEADER_PQ_MAX: usize = SIGNED_AGG_HEADER_PQ_MIN + MAX_ATTESTING_INDICES_PQ / 8;
@@ -706,6 +708,24 @@ impl SignedAggregateHeaderPqView {
             u32_le(buf, 0) as usize == SIGNED_PQ_FIXED &&
             u32_le(buf, SIGNED_PQ_FIXED + 8) as usize == AGGREGATE_HEADER_PQ_FIXED &&
             AttestationPqView::check_canonical(&buf[HEADER_AGGREGATE_PQ_START..])
+    }
+}
+
+// -- A WOOF aggregate, as SEACAST hands it on ------------------------
+//
+//   [0..4)      header length `n`
+//   [4..4+n)    SignedAggregateHeader
+//   [4+n..)     proof
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct WoofAggregatePqView;
+
+impl WoofAggregatePqView {
+    /// The header and the proof. `None` if the header length overruns `buf`.
+    pub fn split(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (len, body) = buf.split_first_chunk::<4>()?;
+        body.split_at_checked(u32::from_le_bytes(*len) as usize)
     }
 }
 

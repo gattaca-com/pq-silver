@@ -79,7 +79,7 @@ reader!(Control as Control {
     BoundaryProcessing, Sliding, forward, [];
     RpcColumns, Sliding, "ctl_rpc_columns", [Columns];
     ProposedColumns, Sliding, "ctl_proposed_columns", [];
-    BeaconStateHandoff, Sliding, "ctl_beacon_state_handoff", [Columns];
+    BeaconStateHandoff, Sliding, "ctl_beacon_state_handoff", [Columns, BeaconApi];
 });
 
 reader!(Gossip as Control {
@@ -120,7 +120,7 @@ reader!(BeaconApi as ApplicationBoundary {
     ControlSlot, Sliding, "api_control_slot", [Cells];
     RpcColumns, Sliding, "api_rpc_columns", [Columns];
     StorageDelivery, Sliding, "api_storage_delivery", [];
-    BeaconStateHandoff, SlidingManualFree, "api_beacon_state_handoff", [];
+    BeaconStateHandoff, SlidingManualFree, forward, [];
     BoundaryProcessing, SlidingManualFree, "api_boundary_processing", [Control, BeaconState];
 });
 

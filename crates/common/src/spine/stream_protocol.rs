@@ -36,10 +36,12 @@ pub enum StreamProtocol {
 
 /// The object types on Waggle, each with a chunk topic and a control topic.
 pub const WAGGLE_TYPES: usize = 2;
-/// The Waggle topics, by index: each type's chunk topic, then each type's
-/// control topic, which carries its messages without pieces (the urgent lane,
-/// `seacast-bindings.md` §3). A topic id is the fork digest, then the name.
-/// The index travels on the stream id (`P2pStreamId::topic`).
+pub const WAGGLE_AGGREGATE_TOPIC: usize = 1;
+/// Legacy Waggle topic names, by index: the chunk topics, then the control
+/// topics for messages without pieces (the urgent lane, `seacast-bindings.md`
+/// §3). A legacy topic ID prefixes the name with the raw fork digest. WOOF
+/// uses the EIP-8529 topic ID at the aggregate index. The index travels on
+/// `P2pStreamId::topic`.
 pub const WAGGLE_TOPICS: [&[u8]; 2 * WAGGLE_TYPES] = [
     b"execution_payload_segment",
     b"beacon_aggregate_and_proof_segment",
@@ -48,8 +50,8 @@ pub const WAGGLE_TOPICS: [&[u8]; 2 * WAGGLE_TYPES] = [
 ];
 /// The topic of an inbound Waggle stream whose subscription is not read yet.
 pub const WAGGLE_NO_TOPIC: u8 = u8::MAX;
-/// The longest topic id: the fork digest and the longest name.
-pub const MAX_WAGGLE_TOPIC: usize = 4 + 42;
+/// The longest topic ID, including the full EIP-8529 aggregate topic.
+pub const MAX_WAGGLE_TOPIC: usize = b"/eth2/00000000/beacon_aggregate_and_proof/ssz_snappy".len();
 
 /// The type of Waggle topic `topic`, and whether it is the type's control
 /// topic. `None`: not a topic.

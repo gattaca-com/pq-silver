@@ -18,13 +18,19 @@
 //! Reed-Solomon parity, all one length: any 32 give the proof. The messages
 //! are the same; the EIP has no coding.
 
-use seacast_codec::{Sha256, rs_parity_rows, sha256};
+#[cfg(test)]
+use seacast_codec::rs_parity_rows;
+use seacast_codec::{Sha256, sha256};
 use seacast_core::Bytes32;
+#[cfg(test)]
+use silver_common::ssz_view::{
+    AGGREGATE_HEADER_PQ_FIXED, SIGNED_PQ_FIXED, SignedAggregateAndProofPqView, XMSS_SIGNATURE_SIZE,
+};
 use silver_common::{
-    merkle::{merkleize, uint64_chunk},
+    ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
-        AttestationPqView, MAX_STARK_PROOF_SIZE, SIGNED_AGG_HEADER_PQ_MAX, SIGNED_PQ_FIXED,
-        SignedAggregateAndProofPqView, SignedAggregateHeaderPqView, XMSS_SIGNATURE_SIZE,
+        AttestationPqView, MAX_STARK_PROOF_SIZE, SIGNED_AGG_HEADER_PQ_MAX,
+        SignedAggregateHeaderPqView,
     },
 };
 
@@ -43,10 +49,8 @@ const BRANCH_BYTES: usize = 32 * DEPTH;
 pub(super) const HEAD_BYTES: usize = 1 + 4 + BRANCH_BYTES;
 /// The fixed part of `AggregatePiece`: the offsets of its two fields.
 const PIECE_FIXED: usize = 4 + 4;
-/// The fixed part of `AggregateHeader`: aggregator index, the offset of
-/// `aggregate`, `proof_chunks_root`.
-const HEADER_FIXED: usize = 8 + 4 + 32;
 /// The fixed part of `AggregateAndProof`: aggregator index, two offsets.
+#[cfg(test)]
 const MESSAGE_FIXED: usize = 8 + 4 + 4;
 
 /// How a proof is cut into its 64 chunks.
@@ -106,6 +110,7 @@ pub(super) fn plain_chunk(proof: &[u8], index: usize) -> &[u8] {
 }
 
 /// The 64 segments of `proof`, coded, end to end: `out` is cleared first.
+#[cfg(test)]
 pub(super) fn coded_segments(proof: &[u8], out: &mut Vec<u8>) {
     let size = coded_size(proof.len());
     out.clear();
@@ -288,6 +293,7 @@ impl AggregateId {
 
 /// A `SignedAggregateHeader` read.
 pub(super) struct Header<'a> {
+    #[cfg(test)]
     pub(super) signature: &'a [u8; XMSS_SIGNATURE_SIZE],
     pub(super) aggregator_index: u64,
     pub(super) proof_chunks_root: Bytes32,
@@ -301,6 +307,7 @@ impl<'a> Header<'a> {
     pub(super) fn read(bytes: &'a [u8]) -> Option<Self> {
         use SignedAggregateHeaderPqView as View;
         View::check_size(bytes).then(|| Self {
+            #[cfg(test)]
             signature: View::signature(bytes),
             aggregator_index: View::aggregator_index(bytes),
             proof_chunks_root: *View::proof_chunks_root(bytes),
@@ -314,22 +321,24 @@ impl<'a> Header<'a> {
         AggregateId {
             slot: AttestationPqView::data(self.aggregate).slot(),
             aggregator_index: self.aggregator_index,
-            header_root: merkleize(&[
-                uint64_chunk(self.aggregator_index),
-                AttestationPqView::hash_tree_root(self.aggregate),
-                self.proof_chunks_root,
-            ]),
+            header_root: hash_tree_root_aggregate_header(
+                self.aggregator_index,
+                self.aggregate,
+                &self.proof_chunks_root,
+            ),
         }
     }
 
     /// The length of the `SignedAggregateAndProof` of this header and a
     /// proof of `proof` bytes.
+    #[cfg(test)]
     pub(super) fn whole_len(&self, proof: usize) -> usize {
         SIGNED_PQ_FIXED + MESSAGE_FIXED + self.aggregate.len() + proof
     }
 
     /// Writes the `SignedAggregateAndProof` of this header up to its proof,
     /// which is the rest of `out`, and returns where the proof starts.
+    #[cfg(test)]
     pub(super) fn write_whole(&self, out: &mut [u8]) -> usize {
         let proof_at = MESSAGE_FIXED + self.aggregate.len();
         out[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
@@ -343,15 +352,13 @@ impl<'a> Header<'a> {
     }
 }
 
-/// Appends the `SignedAggregateHeader` of the `SignedAggregateAndProof`
-/// `ssz`, whose chunks have the root `root`. The signature is the
-/// aggregate's own, over its `AggregateAndProof`: the EIP's is over the
-/// `AggregateHeader`, which no tile signs yet.
+/// Makes a header fixture from a legacy aggregate for transport tests.
+#[cfg(test)]
 pub(super) fn write_header(ssz: &[u8], root: &Bytes32, out: &mut Vec<u8>) {
     out.extend_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     out.extend_from_slice(SignedAggregateAndProofPqView::signature(ssz));
     out.extend_from_slice(&SignedAggregateAndProofPqView::aggregator_index(ssz).to_le_bytes());
-    out.extend_from_slice(&(HEADER_FIXED as u32).to_le_bytes());
+    out.extend_from_slice(&(AGGREGATE_HEADER_PQ_FIXED as u32).to_le_bytes());
     out.extend_from_slice(root);
     out.extend_from_slice(SignedAggregateAndProofPqView::aggregate(ssz));
 }

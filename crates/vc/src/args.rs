@@ -19,6 +19,9 @@ pub struct Args {
     network: Network,
     #[arg(long)]
     beacon_node: String,
+    /// Sign WOOF aggregate headers. Use false with a legacy beacon node.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    woof: bool,
     /// One JSON file per validator: `pubkey`, `privkey` and `vrf_seed`, each
     /// 0x-prefixed hex of 32 bytes. Files must be readable by their owner only.
     #[arg(long, group = "keys")]
@@ -86,6 +89,7 @@ impl Args {
         Ok(Config {
             genesis_validators_root: self.network.genesis_validators_root()?,
             beacon_node: self.beacon_node,
+            woof: self.woof,
             signer: SignerConfig {
                 keys_dir: self.keys_dir,
                 keystores_dir: self.keystores_dir,
@@ -154,6 +158,12 @@ mod tests {
         assert!((1..=MAX_DEFAULT_SIGNER_TILES).contains(&config(&[]).signer_tiles));
         assert_eq!(config(&["--signer-tiles=12"]).signer_tiles, 12);
         assert!(Args::try_parse_from([&REQUIRED[..], &["--signer-tiles=0"]].concat()).is_err());
+    }
+
+    #[test]
+    fn legacy_aggregate_signing_requires_explicit_opt_out() {
+        assert!(config(&[]).woof);
+        assert!(!config(&["--woof=false"]).woof);
     }
 
     #[test]

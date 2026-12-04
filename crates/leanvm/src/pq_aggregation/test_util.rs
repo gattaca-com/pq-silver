@@ -5,6 +5,7 @@ use silver_common::{
     AcquiredRange, ChainCheckpoints, IngestionTime, LeafKey, MessageId, Nanos, PQ_COMMITTEE_RANGE,
     PqAggregateSample, PqAggregateVerdict, PqInput, PqMergeFailure, PqPooled, RefusalCode, TCache,
     TCacheId, TCacheProducer, test_util::TestReader, TProducer, TRead, TReadMode, TargetKey,
+    WoofAggregateInput,
     leanvm::MAX_SIGNATURES,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SIGNED_PQ_FIXED,
@@ -626,6 +627,7 @@ pub(crate) fn aggregate_inputs(
             table.push(PqInput::validator_keys(validator, [[tag; 32]]));
         }
     }
-    let aggregate = PqInput::Aggregate { read, shuffling: TEST_SHUFFLING, message, sample };
+    let woof = WoofAggregateInput::None;
+    let aggregate = PqInput::Aggregate { read, shuffling: TEST_SHUFFLING, message, woof, sample };
     table.into_iter().chain([aggregate]).collect()
 }

@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     silver_log::info!(
         network = %config.spec.network_name(),
         beacon_node = %config.beacon_node,
+        woof = config.woof,
         data_dir = %config.signer.data_dir.display(),
         proposals = ?config.proposals,
         "loaded config"

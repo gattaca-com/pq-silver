@@ -302,6 +302,43 @@ mod tests {
     }
 
     #[test]
+    fn woof_and_legacy_aggregates_cannot_both_use_the_slot_leaf() {
+        use silver_beacon_state_data::bls::DOMAIN_AGGREGATE_AND_PROOF;
+        use silver_chain_spec::SpecConfig;
+        use silver_common::{
+            ssz_hash_pq::{hash_tree_root_aggregate_and_proof, hash_tree_root_aggregate_header},
+            ssz_view::ATTESTATION_PQ_FIXED,
+        };
+
+        use crate::signing::SigningDomains;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = signer(&[1], dir.path());
+        let pubkey = *signer.pubkeys().next().unwrap();
+        let leaf = SlotDuty::AggregateAndProof.leaf(SLOT).unwrap();
+        let mut aggregate = vec![0; ATTESTATION_PQ_FIXED + 1];
+        aggregate[..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        aggregate[4..12].copy_from_slice(&SLOT.to_le_bytes());
+        aggregate[132] = 1;
+        aggregate[ATTESTATION_PQ_FIXED] = 3;
+        let proof = [0x12; 64];
+        let header = hash_tree_root_aggregate_header(7, &aggregate, &[0x41; 32]);
+        let legacy = hash_tree_root_aggregate_and_proof(7, &aggregate, &proof);
+        assert_ne!(header, [0; 32]);
+        assert_ne!(legacy, [0; 32]);
+        let domains = SigningDomains::new(&SpecConfig::mainnet(), [0x8d; 32]);
+        let header = domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, SLOT, &header);
+        let legacy = domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, SLOT, &legacy);
+        let sign_header = request(pubkey, leaf, header);
+        assert_eq!(signer.submit(&sign_header), Submitted::Queued);
+        assert_eq!(signer.submit(&request(pubkey, leaf, legacy)), Submitted::Refused);
+        let (_, SignAnswer::Signature(signature)) = answers(&mut signer, 1).remove(0) else {
+            panic!("header signed");
+        };
+        assert!(silver_crypto_simd::xmss::verify(&pubkey, leaf.into(), &header, &signature));
+    }
+
+    #[test]
     fn signatures_overtake_bottom_trees() {
         let dir = tempfile::tempdir().unwrap();
         let mut signer = signer(&[1, 2], dir.path());

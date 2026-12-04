@@ -139,7 +139,7 @@ impl Host {
 }
 
 impl Host {
-    fn level1(&self, group: &GroupId) -> Option<Level1> {
+    pub(super) fn level1(&self, group: &GroupId) -> Option<Level1> {
         self.headers.iter().find(|h| h.0 == *group && h.1 != u64::MAX).map(|h| h.2)
     }
 
@@ -166,6 +166,12 @@ impl Host {
                 self.headers[self.next_header] = (group, self.wall_slot, word, seat);
                 self.next_header = (self.next_header + 1) % ACCEPTED;
             }
+        }
+    }
+
+    pub(super) fn forget_rejected_header(&mut self, group: GroupId) {
+        if let Some(h) = self.headers.iter_mut().find(|h| h.0 == group && h.1 != u64::MAX) {
+            h.1 = u64::MAX;
         }
     }
 

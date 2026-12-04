@@ -99,6 +99,18 @@ impl<'a> Response<'a> {
         submission.envelope = Some(publication);
     }
 
+    pub(crate) fn await_woof_publication(
+        &mut self,
+        preparation_id: [u8; 32],
+        len: usize,
+        encode: impl FnOnce(&mut [u8]),
+    ) {
+        let Some(ssz) = self.submissions.write_with(len, encode) else {
+            return self.error(503, "no room to queue the signed WOOF header");
+        };
+        self.defer(Outcome::AwaitingWoofPublication { preparation_id, ssz });
+    }
+
     pub(crate) fn await_block(
         &mut self,
         body: &[u8],

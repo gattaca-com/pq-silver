@@ -251,6 +251,7 @@ pub(super) mod tests {
                     responses.push((request_id, response));
                 }
                 BeaconApiResponse::AggregateAttestation { .. } |
+                BeaconApiResponse::PreparedWoofAggregate { .. } |
                 BeaconApiResponse::SyncCommitteeContribution { .. } |
                 BeaconApiResponse::Block { .. } => {}
                 BeaconApiResponse::ProducedBlock { .. } |

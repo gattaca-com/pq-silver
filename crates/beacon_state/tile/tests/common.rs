@@ -392,6 +392,7 @@ impl Harness {
             buf[..len].copy_from_slice(ssz)
         });
         self.inj_adapter.produce(NewGossipMsg {
+            woof_aggregate: silver_common::WoofAggregateInput::None,
             stream_id: null_stream_id(),
             topic: GossipTopic::BeaconBlock,
             domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),

@@ -471,21 +471,26 @@ mod tests {
     /// stream, and the stream takes the topic.
     #[test]
     fn a_waggle_subscription_is_read_exactly() {
-        let topics = topics();
-        let id = topics.id(1).unwrap().to_vec();
-        let Some(super::super::gossip_out::GossipWriteState::Subscribing { frame, len, .. }) =
-            super::super::gossip_out::GossipWriteState::subscribing(&id)
-        else {
-            panic!("no subscription frame");
-        };
-        let mut data = frame[..len as usize].to_vec();
-        data.extend_from_slice(&[5, 1, 2, 3, 4, 5]);
-        let mut io = MockIo { data, pos: 0, eof: false };
-        let mut p2p_id = P2pStreamId::new(0, 8, StreamProtocol::Waggle, true);
-        let state = GossipReadState::reading_topic().read_topic(&mut io, &mut p2p_id, &topics);
-        assert!(matches!(state, Ok(GossipReadState::ReadingLength { read: 0, .. })));
-        assert_eq!(p2p_id.topic(), 1);
-        assert_eq!(io.pos, len as usize);
+        use super::super::{super::context::WaggleTopics, gossip_out::GossipWriteState};
+
+        for mut topics in [WaggleTopics::default(), WaggleTopics::new(true)] {
+            topics.set_digest([1, 2, 3, 4]);
+            let aggregate = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
+            let id = topics.id(aggregate).unwrap();
+            let Some(GossipWriteState::Subscribing { frame, len, .. }) =
+                GossipWriteState::subscribing(id)
+            else {
+                panic!("no subscription frame");
+            };
+            let mut data = frame[..len as usize].to_vec();
+            data.extend_from_slice(&[5, 1, 2, 3, 4, 5]);
+            let mut io = MockIo { data, pos: 0, eof: false };
+            let mut p2p_id = P2pStreamId::new(0, 8, StreamProtocol::Waggle, true);
+            let state = GossipReadState::reading_topic().read_topic(&mut io, &mut p2p_id, &topics);
+            assert!(matches!(state, Ok(GossipReadState::ReadingLength { read: 0, .. })));
+            assert_eq!(p2p_id.topic(), aggregate);
+            assert_eq!(io.pos, len as usize);
+        }
     }
 
     /// A Waggle stream waiting for its subscription is in setup, so the

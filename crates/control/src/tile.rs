@@ -369,6 +369,14 @@ impl Controller {
                 (None, ExecutionPayloadView::slot_number(payload))
             }
             GossipTopic::BeaconAggregateAndProof => {
+                #[cfg(feature = "seacast")]
+                if self.gossip_handler.woof_aggregates_enabled() {
+                    return produce_response(
+                        producers,
+                        request_id,
+                        Err(LocalGossipFailure::Invalid),
+                    );
+                }
                 (Some(ssz_read), SignedAggregateAndProofPqView::agg_data(ssz).slot())
             }
             GossipTopic::PayloadAttestationMessage => {
@@ -468,7 +476,8 @@ impl Controller {
             "ctl_beacon_state_handoff",
             TReadMode::Sliding,
         )?;
-        self.reader.declare(TCacheId::BeaconStateHandoff, &[TileId::Columns]);
+        self.reader
+            .declare(TCacheId::BeaconStateHandoff, &[TileId::Columns, TileId::ApplicationBoundary]);
         self.gossip_handler.open_tcaches()
     }
 
@@ -778,6 +787,16 @@ impl Tile<SilverSpine> for Controller {
             });
         }
 
+        #[cfg(feature = "seacast")]
+        if let Some(schedule) = &self.gossip_schedule {
+            self.gossip_handler.expire_woof_preparations(
+                schedule.ticker.current_slot(),
+                |id, result| {
+                    produce_response(&mut adapter.producers, id, result);
+                },
+            );
+        }
+
         // Local status must land before the sync drive below: issuance is
         // capped against the imported head, and a one-loop-stale watermark
         // stalls lock-step tests (and costs a loop of latency live).
@@ -812,7 +831,23 @@ impl Tile<SilverSpine> for Controller {
                     self.slashing_protection.on_status(wall_slot, synced);
                     latest_status_event = Some((ssz, latest_block_slot, wall_slot));
                 }
-                BeaconStateEvent::LocalGossipVerdict { hash, result, block_root, .. } => {
+                BeaconStateEvent::LocalGossipVerdict { hash, result, block_root, standing } => {
+                    #[cfg(feature = "seacast")]
+                    if standing != VerdictStanding::Parked &&
+                        self.gossip_handler.settle_woof_publication(
+                            hash,
+                            result,
+                            // A covered WOOF header passed signature validation.
+                            standing == VerdictStanding::Seen,
+                            |id, result| {
+                                produce_response(producers, id, result);
+                            },
+                        )
+                    {
+                        return;
+                    }
+                    #[cfg(not(feature = "seacast"))]
+                    let _ = standing;
                     self.local_gossip.complete(hash, result, block_root, producers)
                 }
                 // PM keeps the reject for peer eviction (Status backing a
@@ -853,6 +888,71 @@ impl Tile<SilverSpine> for Controller {
             }
             BeaconApiRequest::PublishBlock { request_id, ssz, validation, block_root, .. } => {
                 self.on_local_block(request_id, ssz, validation, block_root, now, producers)
+            }
+            BeaconApiRequest::PrepareWoofAggregate {
+                request_id,
+                slot,
+                committee_index,
+                aggregator_index,
+                data_root,
+                ssz,
+            } => {
+                #[cfg(feature = "seacast")]
+                let prepared = self.gossip_handler.prepare_woof_aggregate(
+                    slot,
+                    committee_index,
+                    aggregator_index,
+                    data_root,
+                    &self.reader.acquire(ssz),
+                );
+                #[cfg(not(feature = "seacast"))]
+                let prepared = {
+                    let _ = (slot, committee_index, aggregator_index, data_root, ssz);
+                    None::<([u8; 32], TCacheRead)>
+                };
+                producers.produce(silver_common::BeaconApiResponse::PreparedWoofAggregate {
+                    request_id,
+                    preparation_id: prepared.map_or([0; 32], |(id, _)| id),
+                    ssz: prepared.map(|(_, ssz)| ssz),
+                });
+            }
+            BeaconApiRequest::PublishWoofAggregate { request_id, preparation_id, ssz } => {
+                #[cfg(feature = "seacast")]
+                {
+                    let read = self.reader.acquire(ssz);
+                    let header = read
+                        .buffer()
+                        .ok()
+                        .and_then(|(bytes, _)| {
+                            (bytes.len() <= silver_common::ssz_view::SIGNED_AGG_HEADER_PQ_MAX)
+                                .then(|| bytes.to_vec())
+                        })
+                        .filter(|_| read.revalidate().is_ok());
+                    let Some(header) = header else {
+                        return produce_response(
+                            producers,
+                            request_id,
+                            Err(LocalGossipFailure::Invalid),
+                        );
+                    };
+                    match self.gossip_handler.submit_woof_aggregate(
+                        request_id,
+                        preparation_id,
+                        &header,
+                    ) {
+                        Ok(Some(message)) => producers.produce(message),
+                        Ok(None) if self.gossip_handler.woof_already_published(preparation_id) => {
+                            produce_response(producers, request_id, Ok(()));
+                        }
+                        Ok(None) => {}
+                        Err(error) => produce_response(producers, request_id, Err(error)),
+                    }
+                }
+                #[cfg(not(feature = "seacast"))]
+                {
+                    let _ = (preparation_id, ssz);
+                    produce_response(producers, request_id, Err(LocalGossipFailure::Invalid));
+                }
             }
             BeaconApiRequest::LockBlindedBlock { request_id, ssz, block_root } => {
                 self.slashing_protection.on_local_block(

@@ -804,8 +804,15 @@ impl BeaconStateTile {
         slot: Slot,
         committee_index: u64,
         data_root: B256,
+        woof_aggregator: Option<u64>,
         producers: &mut Producers,
     ) {
+        if let Some(aggregator) = woof_aggregator &&
+            !self.is_woof_aggregator(slot, committee_index, aggregator)
+        {
+            producers.produce(BeaconApiResponse::AggregateAttestation { request_id, ssz: None });
+            return;
+        }
         let events = &mut self.events_producer;
         let written = if self.spec.is_pq_at_slot(slot) {
             let aggregate = self.pq_aggregator.aggregate(
@@ -1271,7 +1278,15 @@ impl BeaconStateTile {
                 slot,
                 committee_index,
                 data_root,
-            } => self.serve_aggregate(request_id, slot, committee_index, data_root, producers),
+                woof_aggregator,
+            } => self.serve_aggregate(
+                request_id,
+                slot,
+                committee_index,
+                data_root,
+                woof_aggregator,
+                producers,
+            ),
             BeaconApiRequest::SyncCommitteeContribution {
                 request_id,
                 slot,

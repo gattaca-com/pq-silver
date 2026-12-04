@@ -656,6 +656,7 @@ fn local_envelope_parked_for_its_block_has_its_verdict_at_import() {
     let hash = MessageId { id: [0x55; 20] };
     let (_, read) = publish_block_bytes(&mut u.rig.gossip, &signed);
     let message = NewGossipMsg {
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         stream_id: LOCAL_GOSSIP_STREAM_ID,
         topic: GossipTopic::ExecutionPayload,
         domain: GossipDomain::new([0; 4], ForkName::Gloas),

@@ -7,6 +7,8 @@ use std::{
 
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
+#[cfg(feature = "seacast")]
+use silver_common::ForkName;
 use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
     GossipMsgIn, GossipMsgOut, GossipPayloadCopies, GossipTopic, GossipTraffic, GossipTrafficBytes,
@@ -172,6 +174,13 @@ impl GossipHandler {
         if !topic.supports_format(domain.format()) {
             return None;
         }
+        #[cfg(feature = "seacast")]
+        if domain.format() == ForkName::Pq &&
+            topic == GossipTopic::BeaconAggregateAndProof &&
+            self.woof_aggregates_enabled()
+        {
+            return None;
+        }
         let mut encoded = [0; 8];
         let digest = if let Some((_, digest)) = self.domains.index_hex(domain) {
             digest
@@ -278,6 +287,7 @@ impl GossipHandler {
             topic,
             domain,
             ssz_cache: silver_common::SszCache::Gossip,
+            woof_aggregate: silver_common::WoofAggregateInput::None,
             msg_hash: msg_id,
             recv_ts,
             ssz: ssz_read,
@@ -642,6 +652,13 @@ impl GossipHandler {
                             GossipTrafficBytes::Recv
                                 .add(GossipTraffic::of(topic), snappy_data.len());
                             counted += snappy_data.len();
+                        }
+                        #[cfg(feature = "seacast")]
+                        if let Ok((GossipTopic::BeaconAggregateAndProof, domain)) = parsed &&
+                            domain.format() == ForkName::Pq &&
+                            self.woof_aggregates_enabled()
+                        {
+                            continue;
                         }
                         // A chunk is SEACAST's to read, or nobody's.
                         if matches!(

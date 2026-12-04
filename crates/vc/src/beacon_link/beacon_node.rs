@@ -125,7 +125,7 @@ impl BeaconNode {
         if !self.health.is_healthy() {
             silver_log::warn!(path, "beacon node unhealthy; request not sent");
             self.calls.unsent(request);
-            return on_event(BeaconEvent::Failed { id, request });
+            return on_event(BeaconEvent::Failed { id, request, transient: true });
         }
         let media = request.media_type();
         let mut headers = [("Accept", media), ("Content-Type", media), ("", ""), ("", "")];
@@ -147,7 +147,7 @@ impl BeaconNode {
             None => {
                 silver_log::warn!(path, "beacon node request not sent");
                 self.calls.unsent(request);
-                on_event(BeaconEvent::Failed { id, request });
+                on_event(BeaconEvent::Failed { id, request, transient: true });
             }
         }
     }
@@ -208,11 +208,11 @@ impl BeaconNode {
                 }
                 Ok(HttpResponse { status, .. }) => {
                     silver_log::warn!(?request, status, "beacon node request refused");
-                    on_event(BeaconEvent::Failed { id, request });
+                    on_event(BeaconEvent::Failed { id, request, transient: status >= 500 });
                 }
                 Err(reason) => {
                     silver_log::warn!(?request, ?reason, "beacon node request failed");
-                    on_event(BeaconEvent::Failed { id, request });
+                    on_event(BeaconEvent::Failed { id, request, transient: true });
                 }
             }
         });

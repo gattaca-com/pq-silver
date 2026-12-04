@@ -53,6 +53,8 @@ pub enum BeaconEvent<'a> {
     Failed {
         id: RequestId,
         request: BeaconRequest,
+        /// Not sent, not answered, or a 5xx: the same request may succeed.
+        transient: bool,
     },
     /// A 204: the node has nothing to give, such as payload attestation data
     /// for a slot without a block.
@@ -295,6 +297,45 @@ struct AggregateJson {
     committee_bits: [u8; COMMITTEE_BITS_SIZE_PQ],
 }
 
+impl AggregateJson {
+    fn write_ssz(&self, attestation: &mut Vec<u8>) {
+        let bits = self.aggregation_bits.as_bytes();
+        attestation.clear();
+        attestation.resize(ATTESTATION_PQ_FIXED + bits.len(), 0);
+        attestation[..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        let data_ssz = (&mut attestation[4..4 + ATTESTATION_DATA_SIZE]).try_into().expect("sized");
+        self.data.write_ssz(data_ssz);
+        attestation[4 + ATTESTATION_DATA_SIZE..ATTESTATION_PQ_FIXED]
+            .copy_from_slice(&self.committee_bits);
+        attestation[ATTESTATION_PQ_FIXED..].copy_from_slice(bits);
+    }
+}
+
+#[derive(Deserialize)]
+struct PreparedHeaderBody<'a> {
+    #[serde(borrow)]
+    data: &'a RawValue,
+    #[serde(deserialize_with = "bytes")]
+    preparation_id: [u8; 32],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderJson {
+    #[serde(deserialize_with = "uint64")]
+    aggregator_index: u64,
+    aggregate: AggregateJson,
+    #[serde(deserialize_with = "bytes")]
+    proof_chunks_root: [u8; 32],
+}
+
+pub(crate) struct PreparedHeader<'a> {
+    pub(crate) json: &'a str,
+    pub(crate) preparation_id: [u8; 32],
+    pub(crate) aggregator_index: u64,
+    pub(crate) proof_chunks_root: [u8; 32],
+}
+
 impl<'a> Aggregate<'a> {
     /// Writes the aggregate's PQ `Attestation` SSZ and its proof's bytes, and
     /// returns the served `{"aggregate", "proof"}` JSON.
@@ -308,20 +349,24 @@ impl<'a> Aggregate<'a> {
         let ProvedJson { aggregate, proof } =
             serde_json::from_str(data.get()).map_err(|_| "aggregate answer is malformed")?;
 
-        let bits = aggregate.aggregation_bits.as_bytes();
-        attestation.clear();
-        attestation.resize(ATTESTATION_PQ_FIXED + bits.len(), 0);
-        attestation[..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
-        let data_ssz = (&mut attestation[4..4 + ATTESTATION_DATA_SIZE]).try_into().expect("sized");
-        aggregate.data.write_ssz(data_ssz);
-        attestation[4 + ATTESTATION_DATA_SIZE..ATTESTATION_PQ_FIXED]
-            .copy_from_slice(&aggregate.committee_bits);
-        attestation[ATTESTATION_PQ_FIXED..].copy_from_slice(bits);
-
+        aggregate.write_ssz(attestation);
         proof_bytes.clear();
         proof_bytes.resize(proof.byte_len(), 0);
         proof.decode_into(proof_bytes);
         Ok(data.get())
+    }
+
+    pub(crate) fn parse_header(
+        &self,
+        attestation: &mut Vec<u8>,
+    ) -> Result<PreparedHeader<'a>, &'static str> {
+        let malformed = "WOOF aggregate answer is malformed";
+        let PreparedHeaderBody { data, preparation_id } =
+            serde_json::from_slice(self.0).map_err(|_| malformed)?;
+        let HeaderJson { aggregator_index, aggregate, proof_chunks_root } =
+            serde_json::from_str(data.get()).map_err(|_| malformed)?;
+        aggregate.write_ssz(attestation);
+        Ok(PreparedHeader { json: data.get(), preparation_id, aggregator_index, proof_chunks_root })
     }
 }
 

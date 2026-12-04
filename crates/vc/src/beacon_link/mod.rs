@@ -21,6 +21,8 @@ use silver_common::{
     vc_spine::{BeaconCall, CallStats},
 };
 
+#[cfg(test)]
+pub use self::requests::Batch;
 use self::{beacon_node::BeaconNode, chain::ExpectedGenesis};
 pub use self::{
     event_stream::Head,
@@ -28,7 +30,7 @@ pub use self::{
         Aggregate, AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData,
         ProducedBlock, SlotDuties, ValidatorIndices,
     },
-    requests::{BeaconRequest, BeaconRequests, CommitteeSubscription, RequestId},
+    requests::{BeaconRequest, BeaconRequests, CommitteeSubscription, Published, RequestId},
 };
 use crate::config::Config;
 
@@ -147,6 +149,7 @@ mod tests {
             spec: SpecConfig::mainnet(),
             genesis_validators_root: chain::GENESIS_VALIDATORS_ROOT,
             beacon_node: node,
+            woof: false,
             signer: SignerConfig::default(),
             signer_tiles: 1,
             proposals: None,

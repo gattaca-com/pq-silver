@@ -24,7 +24,10 @@ use seacast_core::{
     ValidationResult,
 };
 use seacast_gossipsub::{CONTEXT_BYTES, Layout, PayloadCodec, topic_group};
-use silver_common::{AcquiredRead, TCache, TCacheId, TCacheProducer, TProducer, TReservation};
+use silver_common::{
+    AcquiredRead, TCache, TCacheId, TCacheProducer, TProducer, TReservation,
+    ssz_view::{AttestationDataView, AttestationPqView, SignedAggregateHeaderPqView},
+};
 
 use super::{
     CLAIM_BYTES, Claim, MAX_PEERS, Meta, VOTES_AT, claim_of, covers,
@@ -127,6 +130,9 @@ struct Assembly {
     /// Level 2 ran. Failed, the group is held; passed, it is unless one that
     /// passed before has its votes.
     settled: bool,
+    /// Level 1 passed. Until then the claim is its sender's word: the group
+    /// is not ranked, and so neither demotes another nor is promoted.
+    authentic: bool,
     d: SegmentDescriptor,
     head_len: usize,
     have: [u64; MAX_N / 64],
@@ -149,6 +155,13 @@ struct Woof {
     id: AggregateId,
     chunking: Chunking,
     header_len: usize,
+    /// The peer whose header is kept, until its connection closes: the
+    /// header's signature is its word alone. `None`: ours, or that peer left.
+    supplier: Option<u16>,
+    /// A second header of the aggregate, of another signature, kept after
+    /// the first while that waits for its word, and the peer it came from,
+    /// if still connected.
+    alternate: Option<Option<u16>>,
     /// Plain, the chunks' lengths: each is in a place of the longest.
     lens: [u16; woof::CHUNKS],
 }
@@ -223,13 +236,8 @@ impl Assembly {
     }
 
     fn len(&self) -> usize {
-        self.header_at() + self.woof.as_ref().map_or(0, |w| w.header_len)
-    }
-
-    /// The `SignedAggregateHeader` of an aggregate in EIP-8529's messages.
-    fn header(&self) -> Option<Header<'_>> {
-        let w = self.woof.as_ref()?;
-        Header::read(self.bytes(self.header_at(), w.header_len))
+        // The header, and room for its alternate.
+        self.header_at() + self.woof.as_ref().map_or(0, |w| 2 * w.header_len)
     }
 
     /// The proof of a complete aggregate in EIP-8529's messages, in its
@@ -407,13 +415,21 @@ impl Store {
             root: read.proof_chunks_root,
             ..SegmentDescriptor::default()
         };
-        let w = Woof { id, chunking, header_len: header.len(), lens: [0; woof::CHUNKS] };
+        let w = Woof {
+            id,
+            chunking,
+            header_len: header.len(),
+            supplier: None,
+            alternate: None,
+            lens: [0; woof::CHUNKS],
+        };
         let (layout, context) = (Layout::Attached, [0; CONTEXT_BYTES]);
         let (key, head_len) = (id.header_root, woof::HEAD_BYTES);
         let at = self.open_at(&key, slot, layout, &context, claim, None, &d, head_len, Some(w))?;
         let a = self.assembly_mut(at)?;
         let header_at = a.header_at();
         a.bytes_mut(header_at, header.len()).copy_from_slice(header);
+        a.held = true;
         Some(at)
     }
 
@@ -444,7 +460,7 @@ impl Store {
             return None;
         };
         let (n, k, size) = (d.n() as usize, d.k() as usize, d.segment_size as usize);
-        let len = n * (size + head_len + 32) + woof.as_ref().map_or(0, |w| w.header_len);
+        let len = n * (size + head_len + 32) + woof.as_ref().map_or(0, |w| 2 * w.header_len);
         let Some(reservation) = self.producer.reserve(len, false) else {
             silver_log::warn!(group = %format_args!("{key8:016x}"), slot, len, "seacast assembly refused: no tcache room");
             return None;
@@ -462,6 +478,7 @@ impl Store {
             told: [0; MAX_PEERS / 64],
             held: false,
             settled: false,
+            authentic: woof.is_none(),
             d: *d,
             head_len,
             have: [0; MAX_N / 64],
@@ -584,19 +601,22 @@ impl Store {
     fn ranked(&self, claim: &Claim) -> impl Iterator<Item = (usize, &Assembly)> {
         let held = self.slots.iter().enumerate();
         let assemblies = held.filter_map(|(at, slot)| Some((at, slot.assembly.as_ref()?)));
-        assemblies.filter(move |(_, a)| self.ranked && a.ranks_with(claim))
+        assemblies.filter(move |(_, a)| self.ranked && a.authentic && a.ranks_with(claim))
     }
 
     fn assembly_mut(&mut self, at: usize) -> Option<&mut Assembly> {
         self.slots.get_mut(at)?.assembly.as_mut()
     }
 
-    /// Ranks the assembly `at`, just opened for a group from a peer. It is
-    /// forwarded if its votes are a strict superset of those of the group
-    /// forwarded so far, which is then held, or if there is none and no
-    /// group that passed level 2 has its votes. Otherwise it is held.
+    /// Ranks the assembly `at`, of a group from a peer that passed level 1.
+    /// It is forwarded if its votes are a strict superset of those of the
+    /// group forwarded so far, which is then held, or if there is none and
+    /// no group that passed level 2 has its votes. Otherwise it is held.
     pub(super) fn rank(&mut self, at: usize) {
-        let Some(new) = self.assembly(at).map(|a| a.claim) else {
+        let Some(new) = self.assembly_mut(at).map(|a| {
+            a.authentic = true;
+            a.claim
+        }) else {
             return;
         };
         if self.ranked(&new).all(|(ranked, _)| ranked != at) {
@@ -617,9 +637,20 @@ impl Store {
         }
     }
 
-    /// Whether a group that passed level 2 has every vote of `claim`.
-    pub(super) fn covered(&self, claim: &Claim) -> bool {
-        self.ranked(claim).any(|(_, a)| a.passed() && covers(&a.claim, claim))
+    /// Whether a group that passed level 2 has every vote of `claim`. WOOF
+    /// publications also match the attestation data of the covering header.
+    pub(super) fn covered(&self, claim: &Claim, data: Option<AttestationDataView<'_>>) -> bool {
+        self.ranked(claim).any(|(_, a)| {
+            a.passed() &&
+                covers(&a.claim, claim) &&
+                data.is_none_or(|data| {
+                    a.woof.as_ref().is_some_and(|w| {
+                        let header = a.bytes(a.header_at(), w.header_len);
+                        let aggregate = SignedAggregateHeaderPqView::aggregate(header);
+                        AttestationPqView::data(aggregate).as_bytes() == data.as_bytes()
+                    })
+                })
+        })
     }
 
     /// Of the group `key`: the chunks taken from peers, the chunk messages
@@ -663,7 +694,7 @@ impl Store {
     /// construction, and its chunks go out whatever its votes.
     pub(super) fn settle_ours(&mut self, at: usize) {
         if let Some(a) = self.assembly_mut(at) {
-            a.settled = true;
+            (a.settled, a.held, a.authentic) = (true, false, true);
         }
     }
 
@@ -845,8 +876,17 @@ impl Store {
             if let Some(asked) = slot.asked.get_mut(peer) {
                 *asked = 0;
             }
-            if let Some(word) = slot.assembly.as_mut().and_then(|a| a.told.get_mut(peer / 64)) {
+            let Some(a) = &mut slot.assembly else {
+                continue;
+            };
+            if let Some(word) = a.told.get_mut(peer / 64) {
                 *word &= !(1 << (peer % 64));
+            }
+            if let Some(w) = a.woof.as_mut().filter(|w| w.supplier == Some(peer as u16)) {
+                w.supplier = None;
+            }
+            if let Some(w) = a.woof.as_mut().filter(|w| w.alternate == Some(Some(peer as u16))) {
+                w.alternate = Some(None);
             }
         }
     }
@@ -855,6 +895,86 @@ impl Store {
     pub(super) fn header_of(&self, key: &Bytes32) -> Option<&[u8]> {
         let a = self.assembly(self.find(key)?)?;
         Some(a.bytes(a.header_at(), a.woof.as_ref()?.header_len))
+    }
+
+    /// The header of the assembly `at` came from `peer`.
+    pub(super) fn note_supplier(&mut self, at: usize, peer: usize) {
+        if let Some(w) = self.assembly_mut(at).and_then(|a| a.woof.as_mut()) {
+            w.supplier = Some(peer as u16);
+        }
+    }
+
+    /// The peer the header of the group `key` came from, if still connected.
+    pub(super) fn supplier(&self, key: &Bytes32) -> Option<usize> {
+        let a = self.find(key).and_then(|at| self.assembly(at))?;
+        a.woof.as_ref()?.supplier.map(usize::from)
+    }
+
+    /// Keeps `header`, which came from `peer` with a chunk that holds to the
+    /// root, as the alternate of the assembly `at`: one, of the length of
+    /// the header held and not its bytes, from a peer other than that one's,
+    /// and `valid`, which is asked last.
+    pub(super) fn note_alternate(
+        &mut self,
+        at: usize,
+        peer: usize,
+        header: &[u8],
+        valid: impl FnOnce() -> bool,
+    ) {
+        let Some(a) = self.assembly_mut(at) else {
+            return;
+        };
+        let (header_at, len) = (a.header_at(), header.len());
+        let free = |w: &&Woof| {
+            w.alternate.is_none() && w.header_len == len && w.supplier != Some(peer as u16)
+        };
+        if a.woof.as_ref().filter(free).is_none() || a.bytes(header_at, len) == header || !valid() {
+            return;
+        }
+        a.bytes_mut(header_at + len, len).copy_from_slice(header);
+        if let Some(w) = a.woof.as_mut() {
+            w.alternate = Some(Some(peer as u16));
+        }
+    }
+
+    /// The alternate header of the group `key` takes the place of its
+    /// header, with the peer it came from. `false`: it has none.
+    pub(super) fn promote_alternate(&mut self, key: &Bytes32) -> bool {
+        let Some(a) = self.find(key).and_then(|at| self.assembly_mut(at)) else {
+            return false;
+        };
+        let header_at = a.header_at();
+        let Some((len, supplier)) =
+            a.woof.as_mut().and_then(|w| Some((w.header_len, w.alternate.take()?)))
+        else {
+            return false;
+        };
+        a.bytes_mut(header_at, 2 * len).copy_within(len.., 0);
+        if let Some(w) = a.woof.as_mut() {
+            w.supplier = supplier;
+        }
+        true
+    }
+
+    /// Called after SEACAST has released the unadmitted group's pending chunks.
+    pub(super) fn discard_woof_header(&mut self, key: &Bytes32) {
+        if let Some(at) = self.find(key) {
+            let slot = &mut self.slots[at];
+            slot.assembly = None;
+            slot.deferred.clear();
+            slot.wire.iter_mut().for_each(|read| *read = None);
+        }
+    }
+
+    pub(super) fn replace_woof_header(&mut self, at: usize, signed: &[u8]) -> Option<()> {
+        let a = self.assembly_mut(at)?;
+        let w = a.woof.as_mut()?;
+        if w.header_len != signed.len() {
+            return None;
+        }
+        (w.supplier, w.alternate) = (None, None);
+        a.bytes_mut(a.header_at(), signed.len()).copy_from_slice(signed);
+        Some(())
     }
 
     /// The header to send with the chunk `buf` to `peer`: that of an
@@ -869,17 +989,18 @@ impl Store {
         Some(a.bytes(a.header_at(), len))
     }
 
-    /// The length of the `SignedAggregateAndProof` of the body `buf`, of a
-    /// complete aggregate in EIP-8529's messages. `None`: not one.
-    pub(super) fn whole_len(&self, buf: &Buf) -> Option<usize> {
+    /// Length of the internal WOOF body: signed header and proof.
+    pub(super) fn woof_body_len(&self, buf: &Buf) -> Option<usize> {
         let a = self.assembly(buf.assembly as usize)?;
-        Some(a.header()?.whole_len(a.proof()?.map(<[u8]>::len).sum()))
+        Some(4 + a.woof.as_ref()?.header_len + a.proof()?.map(<[u8]>::len).sum::<usize>())
     }
 
-    /// Writes that `SignedAggregateAndProof` to `out`, which is as long.
-    pub(super) fn write_whole(&self, buf: &Buf, out: &mut [u8]) -> Option<()> {
+    pub(super) fn write_woof_body(&self, buf: &Buf, out: &mut [u8]) -> Option<()> {
         let a = self.assembly(buf.assembly as usize)?;
-        let mut at = a.header()?.write_whole(out);
+        let len = a.woof.as_ref()?.header_len;
+        out.get_mut(..4)?.copy_from_slice(&(len as u32).to_le_bytes());
+        out.get_mut(4..4 + len)?.copy_from_slice(a.bytes(a.header_at(), len));
+        let mut at = 4 + len;
         for part in a.proof()? {
             out.get_mut(at..at + part.len())?.copy_from_slice(part);
             at += part.len();
@@ -1009,7 +1130,7 @@ impl Store {
     fn body(&self, at: usize) -> Option<Buf> {
         let a = self.assembly(at)?;
         // An aggregate in EIP-8529's messages has no body in one place: it
-        // is written where it goes (`write_whole`).
+        // is written where it goes (`write_woof_body`).
         let len = if a.woof.is_some() { 0 } else { a.d.total_length };
         Some(Buf {
             head: a.base,

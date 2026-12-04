@@ -226,8 +226,7 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         let t = have.group.type_id.0 as usize;
         let traffic = if have.offer { GossipTraffic::IHAVE } else { GossipTraffic::IDONTWANT };
         if let Some(read) = self.woof_control(t, &ControlMessage::Have(have)) {
-            let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
-            self.send(topic, read, traffic);
+            self.send(t as u8, read, traffic);
         }
         self.scratch.have = None;
     }
@@ -287,7 +286,8 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
             .ok(),
         };
         if let Some(read) = written {
-            let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
+            let topic =
+                if self.control_stream && !woof { waggle_control_topic(t) } else { t as u8 };
             self.send(topic, read, traffic);
         }
     }

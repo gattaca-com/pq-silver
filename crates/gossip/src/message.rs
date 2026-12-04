@@ -171,6 +171,7 @@ pub(super) fn handle_incoming(
         topic,
         domain,
         ssz_cache,
+        woof_aggregate: silver_common::WoofAggregateInput::None,
         msg_hash: msg_id,
         recv_ts,
         ssz: ssz_read,

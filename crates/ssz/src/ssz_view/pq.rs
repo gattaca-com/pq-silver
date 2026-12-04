@@ -646,7 +646,9 @@ impl SignedAggregateAndProofPqView {
 //   [2420..2452) proof_chunks_root
 //   [2452..)     aggregate (Attestation)
 
-const AGGREGATE_HEADER_PQ_FIXED: usize = 8 + 4 + 32;
+/// The fixed part of `AggregateHeader`: aggregator index, the offset of
+/// `aggregate`, `proof_chunks_root`.
+pub const AGGREGATE_HEADER_PQ_FIXED: usize = 8 + 4 + 32;
 const HEADER_AGGREGATE_PQ_START: usize = SIGNED_PQ_FIXED + AGGREGATE_HEADER_PQ_FIXED;
 pub const SIGNED_AGG_HEADER_PQ_MIN: usize = HEADER_AGGREGATE_PQ_START + ATTESTATION_PQ_FIXED + 1;
 pub const SIGNED_AGG_HEADER_PQ_MAX: usize = SIGNED_AGG_HEADER_PQ_MIN + MAX_ATTESTING_INDICES_PQ / 8;

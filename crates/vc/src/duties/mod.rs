@@ -28,7 +28,7 @@ use self::{
 use crate::{
     beacon_link::{
         Aggregate, AttestationData, BeaconEvent, BeaconRequest, BeaconRequests,
-        PayloadAttestationData, RequestId,
+        PayloadAttestationData, Published, RequestId,
     },
     clock::{DutyClock, DutyPhase, Tick},
     config::Config,
@@ -58,7 +58,7 @@ impl Duties {
             validators: Validators::new(pubkeys),
             schedule: DutySchedule::new(config.proposals.is_some()),
             attestations: DataRound::new("attestations"),
-            aggregations: Aggregations::new(),
+            aggregations: Aggregations::new(config.woof),
             payload_attestations: DataRound::new("payload attestations"),
             proposer: config.proposals.map(Proposer::new),
             slot_report: None,
@@ -100,7 +100,15 @@ impl Duties {
                 self.sign_payload_attestations(id, &data, signs)
             }
             BeaconEvent::Accepted { id, request } => self.on_answered(id, request, true, signs),
-            BeaconEvent::Failed { id, request } => self.on_failed(id, request, slot, signs),
+            BeaconEvent::Failed { id, request, transient } => {
+                if transient &&
+                    let BeaconRequest::Publish(batch) = request &&
+                    batch.kind == Published::AggregateHeaders
+                {
+                    self.aggregations.on_post_failed(id, slot);
+                }
+                self.on_failed(id, request, slot, signs)
+            }
             BeaconEvent::NoContent { id, request } => match request {
                 BeaconRequest::AttestationData => self.attestations.on_no_data(id),
                 BeaconRequest::PayloadAttestationData => self.payload_attestations.on_no_data(id),
@@ -154,10 +162,14 @@ impl Duties {
                 }
             }
             SignPurpose::Aggregate { validator_index, served } => {
-                if let (Some(signature), Some(proved)) =
+                if self.aggregations.woof {
+                    if let Some(signature) = signature {
+                        self.aggregations.post(slot, served, signature, requests);
+                    }
+                } else if let (Some(signature), Some(json)) =
                     (signature, self.aggregations.served(slot, served))
                 {
-                    requests.publish_aggregate(slot, validator_index, proved, signature);
+                    requests.publish_aggregate(slot, validator_index, json, signature);
                 }
             }
             SignPurpose::PayloadAttestation { validator_index } => {
@@ -266,6 +278,7 @@ impl Duties {
         self.schedule.request_due(slot, &self.validators, requests);
         self.schedule.subscriptions_due(slot, requests);
         self.fetch_due_data(slot, requests);
+        self.aggregations.repost(slot, requests);
 
         let Self { domains, validators, schedule, proposer, .. } = self;
         schedule.ask_randao(|duty| {
@@ -452,12 +465,18 @@ impl Duties {
     /// at `position`, which the node proved for that position's cutoff.
     fn fetch_aggregates(&mut self, slot: u64, position: u8, requests: &mut BeaconRequests) {
         let Some(data_root) = self.attestations.signed_root(slot) else { return };
+        let woof = self.aggregations.woof;
         let fetches = self.schedule.aggregators_at(slot, position).map(|duty| {
-            let id =
-                requests.aggregate_attestation(slot, duty.committee_index, position, data_root);
+            let id = requests.aggregate_attestation(
+                slot,
+                duty.committee_index,
+                position,
+                data_root,
+                woof.then_some(duty.validator_index),
+            );
             (id, *duty)
         });
-        self.aggregations.fetching(slot, fetches);
+        self.aggregations.fetching(slot, *data_root, fetches);
     }
 
     fn sign_aggregate(
@@ -545,6 +564,7 @@ mod tests {
                 spec: SpecConfig::mainnet(),
                 genesis_validators_root: GVR,
                 beacon_node: "http://localhost:5052".into(),
+                woof: false,
                 signer: SignerConfig::default(),
                 signer_tiles: 1,
                 proposals: Some(ProposalConfig {
@@ -911,6 +931,142 @@ mod tests {
         let mut harness = Harness::attesters();
         harness.duties.fetch_aggregates(SLOT, 1, &mut harness.requests);
         assert!(harness.sent().is_empty());
+    }
+
+    #[test]
+    fn woof_signs_only_the_header_for_the_requested_duty() {
+        use silver_common::{
+            ssz_hash_pq::hash_tree_root_aggregate_header, ssz_view::COMMITTEE_BITS_SIZE_PQ,
+        };
+
+        let mut harness = Harness::attesters();
+        harness.duties.aggregations.woof = true;
+        harness.attest(data_json(SLOT, EPOCH));
+        harness.duties.fetch_aggregates(SLOT, 1, &mut harness.requests);
+        let fetch = harness.sent();
+        assert_eq!(fetch.len(), 1);
+        assert!(fetch[0].1.ends_with("&aggregate_format=woof&aggregator_index=7"));
+
+        let chunks_root = [0x41; 32];
+        let preparation_id = format!("0x{}", hex::encode([0x37; 32]));
+        let mut committee_bits = [0; COMMITTEE_BITS_SIZE_PQ];
+        committee_bits[0] = 0x08;
+        let aggregate = json!({
+            "aggregation_bits": "0x0b",
+            "data": data_json(SLOT, EPOCH),
+            "committee_bits": format!("0x{}", hex::encode(committee_bits)),
+        });
+        let header = json!({
+            "aggregator_index": "7",
+            "aggregate": aggregate,
+            "proof_chunks_root": format!("0x{}", hex::encode(chunks_root)),
+        });
+        for body in [
+            json!({"version": "pq", "data": {"aggregate": aggregate, "proof": "0xc0ffee"}}),
+            {
+                let mut wrong = header.clone();
+                wrong["aggregator_index"] = json!("9");
+                json!({"version": "pq", "data": wrong, "preparation_id": preparation_id})
+            },
+            {
+                let mut wrong = header.clone();
+                wrong["aggregate"]["committee_bits"] = json!("0x1000");
+                json!({"version": "pq", "data": wrong, "preparation_id": preparation_id})
+            },
+            {
+                let mut wrong = header.clone();
+                wrong["aggregate"]["data"]["beacon_block_root"] =
+                    json!(format!("0x{}", "42".repeat(32)));
+                json!({"version": "pq", "data": wrong, "preparation_id": preparation_id})
+            },
+        ] {
+            harness.event(BeaconEvent::AggregateAttestation {
+                id: fetch[0].0,
+                aggregate: Aggregate(leaked(body)),
+            });
+            assert!(harness.signing().is_empty());
+            assert!(harness.sent().is_empty());
+        }
+
+        harness.event(BeaconEvent::AggregateAttestation {
+            id: fetch[0].0,
+            aggregate: Aggregate(leaked(json!({
+                "version": "pq",
+                "data": header,
+                "preparation_id": preparation_id,
+            }))),
+        });
+        let signing = harness.signing();
+        assert_eq!(signing.len(), 1);
+        assert_eq!(signing[0].pubkey, PUBKEY_A);
+        let data = AttestationData(leaked(json!({"data": data_json(SLOT, EPOCH)})));
+        let (data, _) = data.parse().unwrap();
+        let attestation =
+            [&(ATTESTATION_PQ_FIXED as u32).to_le_bytes()[..], &data, &committee_bits, &[0x0b]]
+                .concat();
+        // SSZ and signing roots calculated independently with SHA-256.
+        let (expected_header, expected_signing) = match EPOCH {
+            2 => (
+                "640c9097ef875963f9a73ac2b828ba36a32a5c3c02feffb065f21167fd8f85b0",
+                "a8c7141395332b4788918068506c6a968dc471116312bb4bc143a9dfd886a2e3",
+            ),
+            8 => (
+                "bb6071e0eeff74111154350cfcfb5dd0045a14468ef0440f5cf56dcf96724ea4",
+                "f20273ca11f049f3adba65c37ca717d9ac45a815891e917a41dfe70636dc29f4",
+            ),
+            _ => unreachable!("unknown preset"),
+        };
+        let root = hash_tree_root_aggregate_header(7, &attestation, &chunks_root);
+        assert_eq!(hex::encode(root), expected_header);
+        let KeyWork::Sign { leaf_index, signing_root } = signing[0].work else {
+            panic!("expected a header signing request");
+        };
+        assert_eq!(leaf_index, SlotDuty::AggregateAndProof.leaf(SLOT).unwrap());
+        assert_eq!(hex::encode(signing_root), expected_signing);
+
+        harness.sign(&signing[0], 0xe1);
+        let publish = harness.sent_json();
+        assert_eq!(publish.len(), 1);
+        assert_eq!(publish[0].1, "/silver/v1/validator/aggregate_headers");
+        assert_eq!(
+            publish[0].2,
+            json!({
+                "preparation_id": preparation_id,
+                "signed_header": {"message": header, "signature": signature_hex(0xe1)},
+            })
+        );
+
+        // A post that may pass goes out again within the duty's slot: the
+        // same body, nothing signed again, and a bounded number of times.
+        let genesis =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() -
+                SLOT * 12 -
+                6;
+        harness.duties.clock = DutyClock::start(genesis, 12_000);
+        assert_eq!(harness.duties.current_slot(), Some(SLOT));
+        let batch =
+            crate::beacon_link::Batch { kind: Published::AggregateHeaders, slot: SLOT, count: 1 };
+        let request = BeaconRequest::Publish(batch);
+        let fail = |harness: &mut Harness, id, transient| {
+            harness.event(BeaconEvent::Failed { id, request, transient });
+            let Harness { duties, requests, .. } = harness;
+            duties.aggregations.repost(SLOT, requests);
+            assert!(harness.signing().is_empty());
+            harness.sent_json()
+        };
+        let mut id = publish[0].0;
+        // A refusal is final, and so is a failure after the duty's slot.
+        assert!(fail(&mut harness, id, false).is_empty());
+        harness.duties.clock = DutyClock::start(genesis - 12, 12_000);
+        assert!(fail(&mut harness, id, true).is_empty());
+        harness.duties.clock = DutyClock::start(genesis, 12_000);
+        for _ in 0..2 {
+            let again = fail(&mut harness, id, true);
+            assert_eq!(again.len(), 1);
+            assert_eq!((&again[0].1, &again[0].2), (&publish[0].1, &publish[0].2));
+            id = again[0].0;
+        }
+        assert!(fail(&mut harness, id, true).is_empty());
     }
 
     #[test]

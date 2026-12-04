@@ -28,7 +28,7 @@ use crate::{
     },
     validator::{
         aggregate_attestation::aggregate_attestation,
-        aggregate_submission::post_aggregate_and_proofs,
+        aggregate_submission::{post_aggregate_and_proofs, post_aggregate_header},
         attestation_data::attestation_data,
         attester_duties::post_attester_duties,
         builder_preferences::post_builder_preferences,
@@ -137,6 +137,7 @@ pub(crate) const ROUTES: &[(Method, &str, Handler)] = &[
         "/eth/v1/validator/execution_payload_envelopes/{slot}/{beacon_block_root}",
         execution_payload_envelope,
     ),
+    (Method::Post, "/silver/v1/validator/aggregate_headers", post_aggregate_header),
 ];
 
 #[cfg(test)]

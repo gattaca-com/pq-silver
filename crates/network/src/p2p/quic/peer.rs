@@ -2277,10 +2277,12 @@ mod tests {
     #[test]
     fn a_waggle_stream_opened_tells_its_topic() {
         let (mut client_h, mut server_h) = (PeerHarness::new(), PeerHarness::new());
+        client_h.context.waggle = crate::WaggleTopics::new(true);
+        server_h.context.waggle = crate::WaggleTopics::new(true);
         client_h.context.waggle.set_digest([7; 4]);
         server_h.context.waggle.set_digest([7; 4]);
         let mut pair = PeerPair::new();
-        let topic = 1;
+        let topic = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
         assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
         let stream = pair.client_peer.outbound_waggle[topic as usize];
         assert!(stream.is_some());

@@ -11,7 +11,7 @@ use silver_beacon_state_data::{
     SyncSubcommittee,
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
     pq::xmss_pubkey,
-    xmss::SignatureCheck,
+    xmss::{LeafOffset, SignatureCheck, compute_xmss_leaf_index},
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
@@ -19,8 +19,9 @@ use silver_common::{
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId, Nanos,
     NewGossipMsg, PayloadValidationStatus, PeerEvent, PqAggregateSample, PqAggregateVerdict,
     PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
-    VerdictStanding, compute_subnet_for_attestation, hex32,
+    VerdictStanding, WoofAggregateInput, compute_subnet_for_attestation, hex32,
     metrics::timed,
+    ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
         AttestationDataView, AttesterSlashingView, BeaconBlockHeaderView, BuilderExitRequestView,
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
@@ -37,9 +38,10 @@ use silver_common::{
 };
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::{
-    AttestationPqView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
-    SignedAggregateAndProofPqView, SignedAggregateHeaderPqView, SignedExecutionPayloadBidPqView,
-    SignedExecutionPayloadBidView, SingleAttestationPqView, XMSSPubkey, bitvector_word,
+    AttestationPqView, MAX_STARK_PROOF_SIZE, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+    SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView, SignedAggregateHeaderPqView,
+    SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView, SingleAttestationPqView,
+    XMSSPubkey, bitvector_word,
 };
 
 use super::{
@@ -334,6 +336,61 @@ struct PqAggregateVotes {
     committee_index: u64,
     data_root: B256,
     aggregator_index: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PqAggregateSignature<'a> {
+    Legacy(&'a [u8]),
+    Header(&'a [u8]),
+    AuthenticatedHeader,
+}
+
+struct PqAggregateMessage<'a> {
+    aggregator_index: u64,
+    attestation: &'a [u8],
+    proof: &'a [u8],
+    signature: PqAggregateSignature<'a>,
+}
+
+impl<'a> PqAggregateMessage<'a> {
+    fn read(m: &NewGossipMsg, bytes: &'a [u8]) -> Option<Self> {
+        if m.woof_aggregate == WoofAggregateInput::None {
+            use SignedAggregateAndProofPqView as View;
+            return View::check_size(bytes).then(|| Self {
+                aggregator_index: View::aggregator_index(bytes),
+                attestation: View::aggregate(bytes),
+                proof: View::proof(bytes),
+                signature: PqAggregateSignature::Legacy(bytes),
+            });
+        }
+        use SignedAggregateHeaderPqView as View;
+        let (len, body) = bytes.split_first_chunk::<4>()?;
+        let (header, proof) = body.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        if !View::check_size(header) || proof.len() > MAX_STARK_PROOF_SIZE {
+            return None;
+        }
+        Some(Self {
+            aggregator_index: View::aggregator_index(header),
+            attestation: View::aggregate(header),
+            proof,
+            signature: match m.woof_aggregate {
+                WoofAggregateInput::Local => PqAggregateSignature::Header(header),
+                // Control only reassembles peer proofs with an authenticated header.
+                WoofAggregateInput::Reassembled => PqAggregateSignature::AuthenticatedHeader,
+                WoofAggregateInput::None => unreachable!(),
+            },
+        })
+    }
+}
+
+fn check_pq_aggregate_fields(aggregate: &[u8]) -> Result<(), Feedback> {
+    if AttestationPqView::data(aggregate).index() > 1 {
+        return Err(Feedback::reject("aggregate data index"));
+    }
+    if bitvector_word(AttestationPqView::committee_bits(aggregate)).count_ones() != 1 {
+        return Err(Feedback::reject("aggregate committee bits"));
+    }
+    Ok(())
 }
 
 impl BeaconStateTile {
@@ -2489,7 +2546,7 @@ impl BeaconStateTile {
     fn precheck_pq_gossip(&self, topic: GossipTopic, bytes: &[u8]) -> Result<(), Feedback> {
         use silver_common::ssz_view::{
             BeaconBlockHeaderView as Header, ProposerSlashingPqView as Slashing,
-            SignedAggregateAndProofPqView as Aggregate, SingleAttestationPqView as Attestation,
+            SingleAttestationPqView as Attestation,
         };
 
         if let Err(reason) = topic.check_pq_signed_message(bytes) {
@@ -2503,23 +2560,8 @@ impl BeaconStateTile {
                     return Err(Feedback::reject("attestation data index"));
                 }
             }
-            GossipTopic::BeaconAggregateAndProof => {
-                if Aggregate::agg_data(bytes).index() > 1 {
-                    return Err(Feedback::reject("aggregate data index"));
-                }
-                if bitvector_word(Aggregate::agg_committee_bits(bytes)).count_ones() != 1 {
-                    return Err(Feedback::reject("aggregate committee bits"));
-                }
-            }
             GossipTopic::BeaconAggregateAndProofSegment => {
-                let aggregate = SignedAggregateHeaderPqView::aggregate(bytes);
-                if AttestationPqView::data(aggregate).index() > 1 {
-                    return Err(Feedback::reject("aggregate data index"));
-                }
-                let committees = bitvector_word(AttestationPqView::committee_bits(aggregate));
-                if committees.count_ones() != 1 {
-                    return Err(Feedback::reject("aggregate committee bits"));
-                }
+                check_pq_aggregate_fields(SignedAggregateHeaderPqView::aggregate(bytes))?;
             }
             GossipTopic::ProposerSlashing => {
                 let slashing = bytes.try_into().expect("checked PQ slashing size");
@@ -2580,6 +2622,25 @@ impl BeaconStateTile {
         }
     }
 
+    pub(super) fn is_woof_aggregator(
+        &mut self,
+        slot: Slot,
+        committee: u64,
+        validator: u64,
+    ) -> bool {
+        // A preparation only lives during its duty, and arbitrary future slots
+        // must not trigger state advancement to an unbounded API input.
+        if slot != self.ticker.current_slot() || !self.spec.is_pq_at_slot(slot) {
+            return false;
+        }
+        let Ok(committee) = usize::try_from(committee) else { return false };
+        let state_id = self.aggregate_state(slot);
+        self.state
+            .read_view(state_id)
+            .aggregators(slot, committee)
+            .is_some_and(|mut selected| selected.any(|index| index == validator))
+    }
+
     fn aggregate_state(&mut self, slot: Slot) -> StateId {
         let head = self.canonical_state_id();
         let head_epoch = self.slot_state_at(head).slot / SLOTS_PER_EPOCH;
@@ -2616,20 +2677,16 @@ impl BeaconStateTile {
         data.source_epoch() == justified.epoch && *data.source_root() == justified.root
     }
 
-    /// Level 1 of an aggregate in EIP-8529's messages, on its
-    /// `SignedAggregateHeader` alone: what `handle_pq_aggregate` checks of an
-    /// aggregate before its signature and its proof. Nothing is recorded,
-    /// and nothing relayed: the verdict lets the group's chunks be forwarded.
-    /// The signature is the aggregate's own, over its `AggregateAndProof`,
-    /// so it is verified with the proof, at level 2.
+    /// Authenticate the WOOF chunk root before Control admits the group.
     fn handle_pq_aggregate_header(&mut self, header: &[u8]) -> Feedback {
         let aggregator_index = SignedAggregateHeaderPqView::aggregator_index(header);
         let aggregate = SignedAggregateHeaderPqView::aggregate(header);
-        let (state_id, votes, _) = match self.check_pq_aggregate(aggregator_index, aggregate) {
+        let (state_id, votes, _) = match self.check_pq_aggregate(aggregator_index, aggregate, false)
+        {
             Ok(checked) => checked,
             Err(feedback) => return feedback,
         };
-        match self.check_pq_aggregator(state_id, &votes) {
+        match self.verify_pq_aggregator(PqAggregateSignature::Header(header), state_id, &votes) {
             Ok(_) => Feedback::Accept,
             Err(feedback) => feedback,
         }
@@ -2656,13 +2713,15 @@ impl BeaconStateTile {
             pooled: PqPooled::NotReached,
             vote: None,
         };
-        // The precheck does not tell a layout failure from its other rejects.
-        if m.topic.check_pq_signed_message(signed).is_ok() {
-            sample.vote = self.pq_aggregate_vote(signed);
-        }
-        let feedback = match self.precheck_pq_gossip(m.topic, signed) {
-            Ok(()) => self.handle_pq_aggregate(signed, &mut sample, producers),
-            Err(feedback) => feedback,
+        let feedback = match PqAggregateMessage::read(m, signed) {
+            Some(message) => {
+                sample.vote = self.pq_aggregate_vote(message.attestation, message.proof.len());
+                match check_pq_aggregate_fields(message.attestation) {
+                    Ok(()) => self.handle_pq_aggregate(message, &mut sample, producers),
+                    Err(feedback) => feedback,
+                }
+            }
+            None => Feedback::reject("invalid PQ signed message"),
         };
         sample.verdict = match feedback {
             Feedback::Accept => PqAggregateVerdict::Accepted,
@@ -2681,16 +2740,19 @@ impl BeaconStateTile {
         feedback
     }
 
-    fn pq_aggregate_vote(&mut self, signed: &[u8]) -> Option<PqAggregateVote> {
-        let data = SignedAggregateAndProofPqView::agg_data(signed);
+    fn pq_aggregate_vote(
+        &mut self,
+        attestation: &[u8],
+        proof_len: usize,
+    ) -> Option<PqAggregateVote> {
+        let data = AttestationPqView::data(attestation);
         let mut vote = PqAggregateVote::new(
             data.slot(),
             self.attestation_root_memo.data_root(data.as_bytes()),
-            SignedAggregateAndProofPqView::proof(signed).len(),
-            SignedAggregateAndProofPqView::agg_aggregation_bits(signed),
+            proof_len,
+            AttestationPqView::aggregation_bits(attestation),
         )?;
-        let committee_bits =
-            bitvector_word(SignedAggregateAndProofPqView::agg_committee_bits(signed));
+        let committee_bits = bitvector_word(AttestationPqView::committee_bits(attestation));
         vote.committee =
             (committee_bits.count_ones() == 1).then(|| committee_bits.trailing_zeros() as u16);
         Some(vote)
@@ -2698,14 +2760,16 @@ impl BeaconStateTile {
 
     fn handle_pq_aggregate(
         &mut self,
-        signed: &[u8],
+        message: PqAggregateMessage<'_>,
         sample: &mut PqAggregateSample,
         producers: &mut Producers,
     ) -> Feedback {
         sample.started = Some(IngestionTime::now());
+        let verify_covered = matches!(message.signature, PqAggregateSignature::Header(_));
         let (state_id, votes, coverage) = match self.check_pq_aggregate(
-            SignedAggregateAndProofPqView::aggregator_index(signed),
-            SignedAggregateAndProofPqView::aggregate(signed),
+            message.aggregator_index,
+            message.attestation,
+            verify_covered,
         ) {
             Ok(checked) => checked,
             Err(feedback) => return feedback,
@@ -2714,31 +2778,31 @@ impl BeaconStateTile {
         if let Some(vote) = &mut sample.vote {
             vote.committee_len = Some(vote.bit_len as u16);
         }
-        let position = match self.verify_pq_aggregator(signed, state_id, &votes) {
+        let position = match self.verify_pq_aggregator(message.signature, state_id, &votes) {
             Ok(position) => position,
             Err(feedback) => return feedback,
         };
+        let Some(coverage) = coverage else { return Feedback::AlreadySeen };
         self.arrival_timers.aggregate(votes.target.attestation_slot, &self.ticker);
 
         let merges = self.has_local_proposers();
 
-        let data = SignedAggregateAndProofPqView::agg_data(signed);
+        let data = AttestationPqView::data(message.attestation);
         // One proof covers a block's attestations, so a vote the block may
         // not pack would cost it all of them.
         let merges = merges && self.packs_on_chain(state_id, data);
         let view = self.state.read_view(state_id);
         let domain = Self::attester_domain(&self.spec, &mut self.fork_data_roots, &view, data);
-        let (_, message) = self.attestation_root_memo.roots(data.as_bytes(), &domain);
+        let (_, attestation_root) = self.attestation_root_memo.roots(data.as_bytes(), &domain);
         let attesters = &self.stf_scratch.active;
         let claims = attesters.iter().map(|&attester| {
-            claim(xmss_pubkey(view.validators.pubkey(attester as usize)), &message)
+            claim(xmss_pubkey(view.validators.pubkey(attester as usize)), &attestation_root)
         });
         if merges && let Some(out) = self.pq_claims.get_mut(..attesters.len()) {
             out.iter_mut().zip(claims.clone()).for_each(|(out, claim)| *out = claim);
         }
         let verify_start = Instant::now();
-        let valid =
-            self.leanvm_verifier.verify(claims, SignedAggregateAndProofPqView::proof(signed));
+        let valid = self.leanvm_verifier.verify(claims, message.proof);
         sample.finished = IngestionTime::now();
         sample.proof_verify =
             Some(Nanos::from(sample.finished.internal().elapsed_since(verify_start)));
@@ -2746,17 +2810,19 @@ impl BeaconStateTile {
             return Feedback::reject("STARK proof invalid");
         }
         sample.pooled =
-            self.commit_pq_aggregate(signed, votes, position, coverage, merges, producers);
+            self.commit_pq_aggregate(message, votes, position, coverage, merges, producers);
         Feedback::Accept
     }
 
     /// The checks of an aggregate that need its `Attestation` and its
-    /// aggregator alone.
+    /// aggregator alone. Local WOOF submissions defer the seen verdict
+    /// until their header signature has been checked.
     fn check_pq_aggregate(
         &mut self,
         aggregator_index: u64,
         aggregate: &[u8],
-    ) -> Result<(StateId, PqAggregateVotes, Coverage), Feedback> {
+        verify_covered: bool,
+    ) -> Result<(StateId, PqAggregateVotes, Option<Coverage>), Feedback> {
         let data = AttestationPqView::data(aggregate);
         let slot = data.slot();
         let target_epoch = data.target_epoch();
@@ -2775,14 +2841,18 @@ impl BeaconStateTile {
         let bits = AttestationPqView::aggregation_bits(aggregate);
         let data_root = self.attestation_root_memo.data_root(data.as_bytes());
         let aggregator_index = aggregator_index as usize;
-        let coverage = self.unseen_aggregate_coverage(
+        let coverage = match self.unseen_aggregate_coverage(
             slot,
             target_epoch,
             committee_index as u64,
             aggregator_index,
             data_root,
             bits,
-        )?;
+        ) {
+            Ok(coverage) => Some(coverage),
+            Err(Feedback::AlreadySeen) if verify_covered => None,
+            Err(feedback) => return Err(feedback),
+        };
 
         let state_id = self.aggregate_state(slot);
         let view = self.state.read_view(state_id);
@@ -2829,29 +2899,9 @@ impl BeaconStateTile {
         Ok((state_id, votes, coverage))
     }
 
-    /// Whether the aggregator is one of its committee's.
-    fn check_pq_aggregator(
-        &self,
-        state_id: StateId,
-        aggregate: &PqAggregateVotes,
-    ) -> Result<(), Feedback> {
-        let view = self.state.read_view(state_id);
-        let committee_index = aggregate.committee_index as usize;
-        let Some(mut aggregators) =
-            view.aggregators(aggregate.target.attestation_slot, committee_index)
-        else {
-            return Err(Feedback::Ignore);
-        };
-        let aggregator = aggregate.aggregator_index as u64;
-        match aggregators.any(|selected| selected == aggregator) {
-            true => Ok(()),
-            false => Err(Feedback::reject("aggregator not selected")),
-        }
-    }
-
     fn verify_pq_aggregator(
         &mut self,
-        signed: &[u8],
+        signature: PqAggregateSignature<'_>,
         state_id: StateId,
         aggregate: &PqAggregateVotes,
     ) -> Result<u8, Feedback> {
@@ -2866,6 +2916,9 @@ impl BeaconStateTile {
         let Some(position) = aggregators.position(|selected| selected == aggregator) else {
             return Err(Feedback::reject("aggregator not selected"));
         };
+        if matches!(signature, PqAggregateSignature::AuthenticatedHeader) {
+            return Ok(position as u8);
+        }
         let Some(pubkey) = view.validator_xmss_pubkey(aggregate.aggregator_index) else {
             return Err(Feedback::Ignore);
         };
@@ -2876,7 +2929,30 @@ impl BeaconStateTile {
                 &view.imm.genesis_validators_root,
             ),
         );
-        if !SignatureCheck::aggregate_and_proof(signed, pubkey, &domain).verify() {
+        let check = match signature {
+            PqAggregateSignature::Legacy(signed) => {
+                SignatureCheck::aggregate_and_proof(signed, pubkey, &domain)
+            }
+            PqAggregateSignature::Header(header) => {
+                use SignedAggregateHeaderPqView as View;
+                let root = hash_tree_root_aggregate_header(
+                    View::aggregator_index(header),
+                    View::aggregate(header),
+                    View::proof_chunks_root(header),
+                );
+                SignatureCheck {
+                    public_key: pubkey,
+                    leaf_index: compute_xmss_leaf_index(
+                        target.attestation_slot,
+                        LeafOffset::AggregateAndProof,
+                    ),
+                    signing_root: bls::compute_signing_root(&root, &domain),
+                    signature: View::signature(header),
+                }
+            }
+            PqAggregateSignature::AuthenticatedHeader => unreachable!(),
+        };
+        if !check.verify() {
             return Err(Feedback::reject("aggregate bad signature"));
         }
         Ok(position as u8)
@@ -2931,7 +3007,7 @@ impl BeaconStateTile {
 
     fn commit_pq_aggregate(
         &mut self,
-        signed: &[u8],
+        message: PqAggregateMessage<'_>,
         aggregate: PqAggregateVotes,
         position: u8,
         coverage: Coverage,
@@ -2940,7 +3016,7 @@ impl BeaconStateTile {
     ) -> PqPooled {
         let target = aggregate.target;
         let (slot, committee_index) = (target.attestation_slot, aggregate.committee_index);
-        let bits = SignedAggregateAndProofPqView::agg_aggregation_bits(signed);
+        let bits = AttestationPqView::aggregation_bits(message.attestation);
         self.seen_aggregates.record(slot, committee_index, aggregate.data_root, bits);
         self.seen_aggregators.mark(target.target_epoch, aggregate.aggregator_index);
         BeaconStateCounters::AggregatesAccepted.inc();
@@ -2954,14 +3030,14 @@ impl BeaconStateTile {
             );
         }
         let attesters = &self.stf_scratch.active;
-        let attestation = SignedAggregateAndProofPqView::aggregate(signed);
+        let attestation = message.attestation;
         let arrival = merges
             .then(|| {
                 self.pq_aggregator.add_aggregate(
                     attestation,
                     attesters,
                     self.pq_claims.get(..attesters.len()).unwrap_or_default(),
-                    SignedAggregateAndProofPqView::proof(signed),
+                    message.proof,
                     &self.ticker,
                 )
             })
@@ -3056,7 +3132,14 @@ impl BeaconStateTile {
             return true;
         }
         let acquired = self.reader.acquire(read);
-        let Some(data) = acquired.buffer().ok().map(|(d, _)| d) else { return false };
+        let Ok((data, _)) = acquired.buffer() else {
+            if m.woof_aggregate != WoofAggregateInput::None ||
+                m.topic == GossipTopic::BeaconAggregateAndProofSegment
+            {
+                Self::local_verdict(&m, Feedback::Ignore, producers);
+            }
+            return false;
+        };
         let pre_verified = pre_verified || m.is_api_verified();
         let measured = ClObjectKind::measured(m.topic).map(|kind| (kind, IngestionTime::now()));
         let mut relayed_at = None;
@@ -3138,7 +3221,9 @@ impl BeaconStateTile {
         match feedback {
             Feedback::Reject { reason, .. } => self.reject_gossip(&m, data, reason, producers),
             Feedback::Accept => {
-                if do_relay {
+                if m.woof_aggregate != WoofAggregateInput::None {
+                    Self::local_verdict(&m, feedback, producers);
+                } else if do_relay {
                     Self::relay_gossip(&m, None, producers);
                 }
                 self.publish_status(producers);

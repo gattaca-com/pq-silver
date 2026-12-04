@@ -173,6 +173,7 @@ impl Node {
             topic: GossipTopic::DataColumnSidecar(index),
             domain: silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Fulu),
             ssz_cache: silver_common::SszCache::Gossip,
+            woof_aggregate: silver_common::WoofAggregateInput::None,
             msg_hash: MessageId { id },
             recv_ts: Nanos::now(),
             ssz,

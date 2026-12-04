@@ -6,7 +6,7 @@ Run a distribution by name from the repository root:
 just pq-aggregator --arrivals late-tight --deadline 7200 --policy one-shot --leanvm-cores 2
 ```
 
-The defaults are `mainnet-late`, a 7,200 ms deadline, `reserve-top-up` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
+The defaults are `mainnet-late`, a 7,200 ms deadline, `predict-time` policy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
 
 | File | Source and intended load |
 | --- | --- |
@@ -37,8 +37,8 @@ A single curve repeats across the bundled fixture’s five slots. Multiple curve
 | Policy | When it starts proving | Example from replay |
 |---|---|---|
 | `greedy` | Starts with the first vote and adds waiting votes as the prover frees up. | On `late-tight`, it served 1,107 votes, the most in that slot. |
-| `reserve-top-up` (default) | Waits for a larger first batch while reserving enough time to add a second batch of the same size. | On `early-tight`, it served 1,492 of 1,500 votes. |
-| `rolling` | Uses recent arrivals to estimate how many more votes will arrive, then decides whether to prove now or wait. Each merge produces a rate-2 proof. | On `mainnet-late`, it had the highest warm median at 1,384.5 votes. |
+| `predict-time` (default) | Waits for a larger first batch while reserving enough time to add a second batch of the same size. | On `early-tight`, it served 1,492 of 1,500 votes. |
+| `predict-arrivals` | Uses recent arrivals to estimate how many more votes will arrive, then decides whether to prove now or wait. Each merge produces a rate-2 proof. | On `mainnet-late`, it had the highest warm median at 1,384.5 votes. |
 | `one-shot` (baseline) | Waits until the latest planned start and makes one rate-2 proof. | On `two-waves`, one merge captured the 1,404-vote first wave. Covering the remaining 96 votes took additional merges. |
 
 All examples use a 7.2 s deadline on one host. The devnet examples use two prover cores and one slot per distribution in a five-slot sequence. The `mainnet-late` median covers four warm slots on three cores.

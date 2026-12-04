@@ -59,10 +59,10 @@ const PQ_DATA: &str = "crates/e2e/data/pq";
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Strategy {
-    /// Hold the first batch to leave time for an equally large top-up.
-    ReserveTopUp,
+    /// Budget proving time for a first batch and an equally large top-up.
+    PredictTime,
     /// Forecast vote arrivals and replan a chain of rate-2 proofs.
-    Rolling,
+    PredictArrivals,
     /// Start on the first vote and add votes whenever the prover is free.
     Greedy,
     /// Wait for the latest planned start and prove a single rate-2 batch.
@@ -72,8 +72,8 @@ enum Strategy {
 impl Strategy {
     fn policy(self) -> MergePolicy {
         match self {
-            Self::ReserveTopUp => MergePolicy::reserve_top_up(),
-            Self::Rolling => MergePolicy::rolling(),
+            Self::PredictTime => MergePolicy::reserve_top_up(),
+            Self::PredictArrivals => MergePolicy::rolling(),
             Self::Greedy => MergePolicy::default(),
             Self::OneShot => MergePolicy::one_shot(),
         }
@@ -91,7 +91,7 @@ struct Args {
     #[arg(long, value_name = "MS", default_value_t = 7200)]
     deadline: u64,
     /// Aggregate proof strategy
-    #[arg(long, value_enum, default_value = "reserve-top-up")]
+    #[arg(long, value_enum, default_value = "predict-time")]
     policy: Strategy,
     /// Number of physical cores to use for leanVM
     #[arg(long, value_name = "N", default_value = "1")]

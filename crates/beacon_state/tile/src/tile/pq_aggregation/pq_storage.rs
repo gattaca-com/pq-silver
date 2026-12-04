@@ -25,6 +25,9 @@ pub(super) struct PqStorage {
     /// The newest slot whose block imported.
     block_imported: Slot,
     roots: FxHashMap<(Slot, B256), AttestationRoot>,
+    /// Every attestation root counts as served, for a node with no validator
+    /// client to serve one.
+    serve_all: bool,
     sources: ProofSources,
     proofs: ProofStore,
     targets: ProofTargets,
@@ -59,8 +62,15 @@ impl PqStorage {
         candidate: Candidate,
         stored_for_block: bool,
     ) -> Option<Candidate> {
-        let root = self.roots.entry((vote.slot(), vote.data_root)).or_default();
+        let serve_all = self.serve_all;
+        let root = self.roots.entry((vote.slot(), vote.data_root)).or_insert_with(|| {
+            if serve_all { AttestationRoot::Served } else { AttestationRoot::default() }
+        });
         root.on_vote(vote, candidate, stored_for_block)
+    }
+
+    pub(super) fn serve_all_roots(&mut self) {
+        self.serve_all = true;
     }
 
     /// The committees waiting for the root, the first time it is served.

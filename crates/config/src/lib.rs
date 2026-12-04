@@ -291,6 +291,11 @@ pub struct Config {
     builder_bid_timeout_ms: u64,
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
+    /// Proves every committee's votes as a local aggregator would, for a node
+    /// with no validator client. Receiving them all needs an
+    /// `attestation_subnet_count` of at least the network's PQ subnet count.
+    #[serde(default)]
+    pq_aggregate_all: bool,
     /// Surround detection requires ~ 0.5GB of memory per epoch for 2.3M
     /// validators + another 0.5GB for the current epoch. Maximum is 16 epochs.
     /// Zero disables surround detection. Default is 1 epoch, i.e. ~ 1GB, when
@@ -677,6 +682,10 @@ impl Config {
             _ => subnets,
         });
         subnets == u64::MAX
+    }
+
+    pub fn pq_aggregate_all(&self) -> bool {
+        self.pq_aggregate_all
     }
 
     pub fn attestation_subnet_count(&self) -> u8 {

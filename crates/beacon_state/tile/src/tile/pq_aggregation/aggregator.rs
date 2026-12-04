@@ -96,6 +96,14 @@ impl PqAggregator {
         true
     }
 
+    /// Takes every attestation root as served from now on, so that each
+    /// committee's votes open their aggregate proof without a validator
+    /// client asking for the attestation data. Every root a committee votes
+    /// for gets a proof, minority roots included.
+    pub fn serve_all_roots(&mut self) {
+        self.storage.serve_all_roots();
+    }
+
     pub fn data_served(
         &mut self,
         slot: Slot,

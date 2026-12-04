@@ -23,7 +23,10 @@ const MIN_KECCAK_LOG: i32 = 9;
 const MIN_MU: u8 = 16;
 
 const MERGE: [f64; COLUMNS] = [20_435.0, 6.0, 39.0, 2_822.0, 17_440.0, 103.0, 31.0, 20_514.0];
-const SIGNATURE: [f64; COLUMNS] = [800.9, 186.46, 184.77, 170.29, 108.20, 110.19, 41.01, 1_330.7];
+// The guest hashes 64 bytes per declared claim in 136-byte Keccak blocks.
+const CLAIM_HASH_ROWS: f64 = 64.0 / 136.0;
+const SIGNATURE: [f64; COLUMNS] =
+    [800.9, 186.0 + CLAIM_HASH_ROWS, 184.77, 170.29, 108.20, 110.19, 41.01, 1_330.7];
 /// A merge with input proofs runs the recursion's own setup too.
 const RECURSION_CYCLES: f64 = 600.0;
 /// An input proof's rows at its `mu` of 20, and per `mu` above it. A rate-1
@@ -39,6 +42,11 @@ const CHILD_PER_MU_AT_RATE_2: [f64; COLUMNS] =
     [3_352.0, 283.0, 899.0, 681.0, 355.0, 1_023.0, 130.0, 4_603.0];
 const CHILD_PER_CLAIM: [f64; COLUMNS] = [25.5, 1.1, 8.5, 11.0, 0.3, 4.5, 0.1, 42.1];
 const CHILD_BASE_MU: u8 = 20;
+/// Keccak rows for verifying a rate-2 child, before hashing its claims.
+/// Measured from the guest's proof transcripts. WHIR opens an extra level at
+/// mu 24. A straight line across that jump misprices a whole padded table.
+const RATE_2_KECCAK: [f64; 8] =
+    [3_870.0, 4_000.0, 4_080.0, 4_200.0, 5_100.0, 5_350.0, 5_550.0, 5_690.0];
 
 /// A proof's size is `PROOF_KIB_AT_MU_20[rate - 1] + 7 KiB` per `mu` above 20.
 const PROOF_KIB_AT_MU_20: [f64; 4] = [233.0, 163.0, 136.0, 122.0];
@@ -80,9 +88,17 @@ impl ChildProof {
         };
         let mu = f64::from(self.mu.saturating_sub(CHILD_BASE_MU));
         let claims = self.claims as f64;
-        TableRows(array::from_fn(|column| {
+        let mut rows = array::from_fn(|column| {
             base[column] + per_mu[column] * mu + CHILD_PER_CLAIM[column] * claims
-        }))
+        });
+        if self.log_inv_rate == 2 &&
+            let Some(&verify) =
+                RATE_2_KECCAK.get(usize::from(self.mu.saturating_sub(CHILD_BASE_MU)))
+        {
+            // The parent hashes the child list and the output list.
+            rows[KECCAK] = verify + 2.0 * CLAIM_HASH_ROWS * claims;
+        }
+        TableRows(rows)
     }
 }
 

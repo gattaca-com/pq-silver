@@ -64,3 +64,18 @@ fn a_proof_size_gives_its_rate_and_mu_to_within_one() {
         assert_eq!(proof.claims, 5);
     }
 }
+
+/// Measured on the slot-4 replay fixture. One vote doubled the Keccak table
+/// for two fresh children and a child made by a previous top-up.
+#[test]
+fn rate_two_top_ups_cross_the_measured_keccak_steps() {
+    let chained = ChildProof { mu: 25, log_inv_rate: 2, claims: 847 };
+    for (child, last, padded) in [
+        (ChildProof::fresh(199), 323, 65_536.0),
+        (ChildProof::fresh(376), 320, 65_536.0),
+        (chained, 54, 16_384.0),
+    ] {
+        assert_eq!(on(child, last).keccak_padded, padded);
+        assert_eq!(on(child, last + 1).keccak_padded, padded * 2.0);
+    }
+}

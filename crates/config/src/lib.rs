@@ -200,8 +200,8 @@ pub struct SeacastConfig {
     /// An aggregate travels in the messages of EIP-8529 (WOOF): its
     /// `AggregateID`, its header with the first chunk to a peer, its proof in
     /// 64 chunks, HAVE and WANT as a `ProofChunkMetadata`. A peer's stream of
-    /// the topic is its JOIN and its GRAFT. Off, the default: in SEACAST's
-    /// own frames. Every node of a network runs the same.
+    /// the topic is its JOIN and its GRAFT. Off: in SEACAST's own frames.
+    /// Every node of a network runs the same.
     pub woof: bool,
     /// With `woof`: the 64 chunks are 32 of the proof and 32 of Reed-Solomon
     /// parity. Off, the default: the EIP's 64 plain slices.
@@ -235,7 +235,7 @@ impl Default for SeacastConfig {
             fast_uplink_mbps: 500,
             stripe_uplink_mbps: 1000,
             waggle_control_stream: false,
-            woof: false,
+            woof: true,
             woof_coded: false,
             woof_rules: true,
             retention_slots: None,
@@ -1080,6 +1080,16 @@ mod tests {
         let toml = "[retention]\nblock_epochs = 64";
         let short = Config::from_toml(toml, Overrides::default()).unwrap().retention();
         assert_eq!(short, RetentionConfig { block_epochs: Some(64), column_epochs: None });
+    }
+
+    #[test]
+    fn woof_is_on_unless_the_file_says() {
+        let cfg = Config::from_toml("[seacast]\neager = false", Overrides::default()).unwrap();
+        assert!(cfg.seacast_aggregates() && cfg.seacast.woof && cfg.seacast.woof_rules);
+        assert!(!cfg.seacast.woof_coded && !cfg.seacast.pull_only);
+
+        let off = Config::from_toml("[seacast]\nwoof = false", Overrides::default()).unwrap();
+        assert!(!off.seacast.woof);
     }
 
     #[test]

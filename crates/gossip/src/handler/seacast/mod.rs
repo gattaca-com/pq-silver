@@ -1049,10 +1049,31 @@ impl Core {
         let Some(at) = store.find(&group.key) else {
             return;
         };
+        let was_held = store.held(&group.key) == Some(true);
         store.settle(at, passed, seen);
-        if !passed {
-            store.promote(at);
+        let released = match passed {
+            true => (was_held && store.held(&group.key) == Some(false)).then_some(group.key),
+            false => store.promote(at),
+        };
+        if let Some(key) = released.filter(|_| self.catalog.types[t].codec.woof.is_some()) {
+            self.tell_released(topic_group(group.type_id, key));
         }
+    }
+
+    /// `group` is held no longer. In EIP-8529's messages a peer told nothing
+    /// of it while it was held is told what the node has of it: its `have`
+    /// may not change again, and the EIP has every peer told.
+    fn tell_released(&mut self, group: GroupId) {
+        let Self { node, env, catalog, .. } = self;
+        if node.dropped(&group) || node.expired(&group) || node.have_bits(&group).is_empty() {
+            return;
+        }
+        let store = &catalog.types[group.type_id.0 as usize].codec.store;
+        node.for_each(node.suppression_scope(&group, catalog), |node, peer| {
+            if !store.announced(&group.key, peer as usize) {
+                node.send_have(peer, group, env, catalog);
+            }
+        });
     }
 
     fn verdict(&mut self, hash: MessageId, verdict: SeacastVerdict) {

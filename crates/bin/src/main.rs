@@ -383,7 +383,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
     control_tile
         .set_gossip_clock(ticker.clone(), &checkpoint.state().immutable.genesis_validators_root);
-    let beacon_state_tile = BeaconStateTile::new(
+    let mut beacon_state_tile = BeaconStateTile::new(
         ticker,
         spec.clone(),
         &config.syncing_config(),
@@ -394,6 +394,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.suggested_fee_recipient(),
         config.engine_config().get_payload_timeout(),
     );
+    if config.pq_aggregate_all() {
+        let joined = config.attestation_subnet_count() as u64;
+        let subnets = chain_config.spec.attestation_subnet_count_pq;
+        if joined < subnets {
+            silver_log::warn!(
+                joined,
+                subnets,
+                "pq_aggregate_all: proving the committees of the joined subnets only; set attestation_subnet_count to at least the PQ subnet count for all"
+            );
+        } else {
+            silver_log::warn!(
+                "pq_aggregate_all: proving every committee's votes with no validator client"
+            );
+        }
+        beacon_state_tile.aggregate_all_committees();
+    }
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

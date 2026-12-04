@@ -93,6 +93,9 @@ pub struct PqAggregator {
     /// The newest slot whose block imported.
     block_imported: Slot,
     roots: FxHashMap<(Slot, B256), AttestationRoot>,
+    /// Every attestation root counts as served, for a node with no validator
+    /// client to serve one.
+    serve_all: bool,
     sources: ProofSources,
     proofs: ProofStore,
     targets: ProofTargets,
@@ -117,6 +120,7 @@ impl Default for PqAggregator {
         Self {
             block_imported: 0,
             roots: Default::default(),
+            serve_all: false,
             sources: ProofSources::default(),
             proofs: ProofStore::default(),
             targets: ProofTargets::default(),
@@ -170,7 +174,10 @@ impl PqAggregator {
         let Some(candidate) = Candidate::for_vote(vote, last_position, ticker, &self.stats) else {
             return
         };
-        let root = self.roots.entry((slot, vote.data_root)).or_default();
+        let serve_all = self.serve_all;
+        let root = self.roots.entry((slot, vote.data_root)).or_insert_with(|| {
+            if serve_all { AttestationRoot::Served } else { AttestationRoot::default() }
+        });
         if let Some(duty) = root.on_vote(vote, candidate, block) &&
             (block || self.store_vote(vote))
         {
@@ -185,6 +192,14 @@ impl PqAggregator {
         }
         self.notify(Trigger::Event);
         true
+    }
+
+    /// Takes every attestation root as served from now on, so that each
+    /// committee's votes open their aggregate proof without a validator
+    /// client asking for the attestation data. Every root a committee votes
+    /// for gets a proof, minority roots included.
+    pub fn serve_all_roots(&mut self) {
+        self.serve_all = true;
     }
 
     pub fn data_served(

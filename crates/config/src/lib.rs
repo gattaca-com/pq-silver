@@ -300,6 +300,11 @@ pub struct Config {
     builder_bid_timeout_ms: u64,
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
+    /// Proves every committee's votes as a local aggregator would, for a node
+    /// with no validator client. Receiving them all needs an
+    /// `attestation_subnet_count` of at least the network's PQ subnet count.
+    #[serde(default)]
+    pq_aggregate_all: bool,
     #[serde(default)]
     trusted_peers: Vec<Enr>,
     #[serde(default)]
@@ -600,6 +605,10 @@ impl Config {
 
     pub fn disable_weak_subjectivity_check(&self) -> bool {
         self.disable_weak_subjectivity_check
+    }
+
+    pub fn pq_aggregate_all(&self) -> bool {
+        self.pq_aggregate_all
     }
 
     pub fn attestation_subnet_count(&self) -> u8 {

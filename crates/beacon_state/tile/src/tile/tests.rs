@@ -8063,6 +8063,26 @@ mod pq_aggregator {
     }
 
     #[test]
+    fn aggregate_all_proves_votes_of_roots_never_served() {
+        let mut rig = Rig::new();
+        let other = [42; 32];
+        rig.tile.aggregate_all_committees();
+        rig.ready();
+        rig.store_vote_for(SLOT, DATA_ROOT, 1, Some(0), 0);
+        rig.store_vote_for(SLOT, other, 2, Some(0), 1);
+        rig.send_next();
+        let mut tags: Vec<u8> = Vec::new();
+        for _ in 0..4 {
+            let Some(request) = rig.requests().pop() else { break };
+            let carried = rig.tags(&request);
+            tags.extend(&carried);
+            rig.respond(request.request_id, &[[carried[0]; 64]]);
+        }
+        tags.sort_unstable();
+        assert_eq!(tags, [1, 2], "each root's committee is proved without a served root");
+    }
+
+    #[test]
     fn serving_a_root_promotes_each_waiting_committee_once() {
         let mut rig = Rig::new();
         rig.sink.consume(|_: PqEvent, _| {});

@@ -423,6 +423,16 @@ impl BeaconStateTile {
         self.reader.open(TCacheId::ControlSlot, "bs_control_slot", TReadMode::Strict)
     }
 
+    /// Proves the votes of every committee of every slot from the next tick
+    /// on, as a local aggregator would, with no validator client subscribing
+    /// or asking for attestation data: every root a committee votes for counts
+    /// as served. The beacon API serves the proofs as a duty's to any caller
+    /// that asks.
+    pub fn aggregate_all_committees(&mut self) {
+        self.aggregator_subnets.aggregate_all();
+        self.pq_aggregator.serve_all_roots();
+    }
+
     /// A read handle on the owned state, for wiring other tiles (lock-free
     /// seqlock reads). Valid across the anchor publish — same allocation.
     pub fn reader(&self) -> BeaconStateReader {
@@ -1043,6 +1053,7 @@ impl BeaconStateTile {
         self.attestation_pool.collapse_before(floor);
         self.unknown_root_votes.on_slot(slot);
         self.unknown_root_pq_votes.on_slot(slot);
+        self.aggregator_subnets.on_slot(slot);
         self.schedule_aggregator_duties(slot, producers);
         self.aggregator_subnets.prune_before(floor);
         self.sync_contribution_pool.prune_before(floor);

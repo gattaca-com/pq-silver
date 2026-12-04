@@ -7,6 +7,7 @@ version.workspace = true
 
 [dependencies]
 buffa.workspace = true
+clap = { workspace = true, optional = true }
 flux.workspace = true
 hdrhistogram.workspace = true
 mimalloc.workspace = true
@@ -55,6 +56,7 @@ lh-client = ["dep:futures", "dep:libp2p", "dep:tokio", "dep:async-trait"]
 alloc-profile = ["silver_common/alloc-profile"]
 # `pq_replay` as the node runs: SIMD XMSS verify and parked tiles.
 pq-replay = [
+    "dep:clap",
     "silver_beacon_state/crypto_simd",
     "silver_common/thread_park",
 ]

@@ -167,6 +167,10 @@ pub struct SeacastConfig {
     /// A peer on a slow link is pushed up to this share of a coded group's
     /// chunks, in percent, counting what it is known to hold; 100 is no bound.
     pub slow_push_pct: u8,
+    /// As `slow_push_pct`, of a peer on a link that is not slow. At 50 it is
+    /// pushed the chunks it needs to decode, and the rest of a group go to
+    /// the peers not yet full, the slow links' among them.
+    pub fast_push_pct: u8,
     /// A peer on a slow link is offered up to this share of a coded
     /// group's chunks, in percent, counting what it is known to hold.
     pub slow_offer_pct: u8,
@@ -176,8 +180,8 @@ pub struct SeacastConfig {
     /// The most peers a chunk is offered to as it is forwarded, and a group
     /// as it is published.
     pub offer_peers: usize,
-    /// The node pushes nothing and asks for what it takes, and tells its
-    /// peers so that they push nothing to it.
+    /// The node pushes nothing: every chunk is offered. Its peers push to it
+    /// as to any other.
     pub pull_only: bool,
     /// A link is slow from its gossip falling behind until it has caught up
     /// and this long has passed since it last fell behind, in milliseconds.
@@ -195,6 +199,24 @@ pub struct SeacastConfig {
     /// their own, the urgent lane (`seacast-bindings.md` §3). Off, the
     /// default: on the chunk topic. Every node of a network runs the same.
     pub waggle_control_stream: bool,
+    /// An aggregate travels in the messages of EIP-8529 (WOOF): its
+    /// `AggregateID`, its header with the first chunk to a peer, its proof in
+    /// 64 chunks, HAVE and WANT as a `ProofChunkMetadata`. A peer's stream of
+    /// the topic is its JOIN and its GRAFT. Off, the default: in SEACAST's
+    /// own frames. Every node of a network runs the same.
+    pub woof: bool,
+    /// With `woof`: the 64 chunks are 32 of the proof and 32 of Reed-Solomon
+    /// parity. Off, the default: the EIP's 64 plain slices.
+    pub woof_coded: bool,
+    /// With `woof`: an aggregate is disseminated as the EIP recommends, the
+    /// default: two peers pushed to by the source alone, every peer told at
+    /// once, one request of a peer at a time. Off: by SEACAST's rules and
+    /// the settings above, in the EIP's messages.
+    pub woof_rules: bool,
+    /// Whole slots a group is kept after its own; where any, it is kept past
+    /// the last by the gossip clock disparity. Unset, the default: none, and
+    /// for an aggregate by `woof_rules` the EIP's tracking window, two slots.
+    pub retention_slots: Option<u64>,
 }
 
 impl Default for SeacastConfig {
@@ -204,6 +226,7 @@ impl Default for SeacastConfig {
             r: 2,
             r_fast: 6,
             slow_push_pct: 100,
+            fast_push_pct: 100,
             slow_offer_pct: 50,
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
@@ -214,6 +237,10 @@ impl Default for SeacastConfig {
             fast_uplink_mbps: 500,
             stripe_uplink_mbps: 1000,
             waggle_control_stream: false,
+            woof: false,
+            woof_coded: false,
+            woof_rules: true,
+            retention_slots: None,
         }
     }
 }
@@ -330,6 +357,10 @@ pub struct Config {
     /// travel whole only.
     #[serde(default = "default_bool::<true>")]
     seacast_aggregates: bool,
+    /// Read by a build with the `seacast` feature only. Off: envelopes
+    /// travel whole only, on their gossipsub topic.
+    #[serde(default = "default_bool::<true>")]
+    seacast_payloads: bool,
     #[serde(default)]
     sync_committee_subnets: SyncCommitteeSubnets,
     /// Full multiselect protocol strings.
@@ -403,6 +434,11 @@ pub struct Config {
     builder_bid_timeout_ms: u64,
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
+    /// Off: an aggregate is not ignored for having no vote beyond those of
+    /// one aggregate seen, which the gossip rules ask. The first-seen rule by
+    /// aggregator and epoch stays.
+    #[serde(default = "default_bool::<true>")]
+    aggregate_coverage_check: bool,
     /// Surround detection requires ~ 0.5GB of memory per epoch for 2.3M
     /// validators + another 0.5GB for the current epoch. Maximum is 16 epochs.
     /// Zero disables surround detection. Default is 1 epoch, i.e. ~ 1GB, when
@@ -829,6 +865,8 @@ impl Config {
     pub fn gossip_backlog_low(&self) -> Duration {
         Duration::from_millis(self.gossip_backlog_low_ms)
     }
+    pub fn aggregate_coverage_check(&self) -> bool { self.aggregate_coverage_check }
+    pub fn seacast_payloads(&self) -> bool { self.seacast_payloads }
     pub fn seacast_payload_only(&self) -> bool {
         self.seacast_payload_only
     }
@@ -1052,6 +1090,13 @@ mod tests {
         let toml = "[retention]\nblock_epochs = 64";
         let short = Config::from_toml(toml, Overrides::default()).unwrap().retention();
         assert_eq!(short, RetentionConfig { block_epochs: Some(64), column_epochs: None });
+    }
+
+    #[test]
+    fn the_aggregate_coverage_check_is_on_unless_the_file_says() {
+        assert!(Config::from_toml("", Overrides::default()).unwrap().aggregate_coverage_check());
+        let off = Config::from_toml("aggregate_coverage_check = false", Overrides::default());
+        assert!(!off.unwrap().aggregate_coverage_check());
     }
 
     #[test]

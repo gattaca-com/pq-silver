@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use seacast_codec::build_merkle_layers;
 use seacast_core::GroupState;
 use seacast_gossipsub::{build_chunk, group_key};
+use seacast_woof::Metadata;
 use silver_common::{
     ForkName, GossipDomain, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
     ssz_view::{
@@ -91,6 +92,32 @@ impl Node {
         frames
     }
 
+    /// The topics whose stream to the peer the node opened since the last
+    /// call.
+    fn opened(&mut self) -> Vec<u8> {
+        while let Some(event) = self.handler.pop_event() {
+            self.events.push(event);
+        }
+        let mut topics = Vec::new();
+        self.events.retain(|event| {
+            let GossipHandlerEvent::OpenWaggle { peer_id, topic } = *event else {
+                return true;
+            };
+            assert_eq!(peer_id, PEER);
+            topics.push(topic);
+            false
+        });
+        topics
+    }
+
+    /// The subscription of the peer's stream of `topic` was read.
+    fn subscribed(&mut self, topic: u8) {
+        let mut stream_id =
+            silver_common::P2pStreamId::new(PEER, 3, silver_common::StreamProtocol::Waggle, true);
+        stream_id.set_topic(topic);
+        self.handler.seacast_peer_event(&PeerEvent::P2pStreamSubscribed { stream_id });
+    }
+
     fn receive(&mut self, frame: &[u8], now: Instant) {
         let events = &mut self.events;
         self.handler.seacast_waggle(PEER, frame[0], &frame[1..], now, &mut |e| events.push(e));
@@ -104,6 +131,10 @@ impl Node {
             let GossipHandlerEvent::NewGossip(msg) = event else {
                 return true;
             };
+            // A header handed on for its group's level 1 is `headers`'.
+            if msg.topic == GossipTopic::BeaconAggregateAndProofSegment {
+                return true;
+            }
             assert_eq!(msg.topic, topic);
             let ssz = self.handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap().to_vec();
             bodies.push((ssz, msg.protobuf.is_some()));
@@ -113,10 +144,42 @@ impl Node {
         bodies
     }
 
+    /// The headers handed on for the level 1 of their groups since the last
+    /// call, each with the message it went as.
+    fn headers(&mut self) -> Vec<(Vec<u8>, MessageId)> {
+        while let Some(event) = self.handler.pop_event() {
+            self.events.push(event);
+        }
+        let mut headers = Vec::new();
+        self.events.retain(|event| match event {
+            GossipHandlerEvent::NewGossip(msg)
+                if msg.topic == GossipTopic::BeaconAggregateAndProofSegment =>
+            {
+                assert!(msg.protobuf.is_none());
+                let ssz = self.handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap();
+                headers.push((ssz.to_vec(), msg.msg_hash));
+                false
+            }
+            _ => true,
+        });
+        headers
+    }
+
+    /// Beacon State's word on every header handed on since the last call.
+    /// Returns how many.
+    fn level1(&mut self, verdict: SeacastVerdict) -> usize {
+        let headers = self.headers();
+        for (_, hash) in &headers {
+            self.handler.seacast_verdict(*hash, verdict);
+        }
+        headers.len()
+    }
+
     /// Beacon State's verdict on every body taken by `delivered`.
     fn verdict(&mut self, passed: bool) {
+        let verdict = if passed { SeacastVerdict::Passed } else { SeacastVerdict::Rejected };
         for hash in std::mem::take(&mut self.handed) {
-            self.handler.seacast_verdict(hash, passed);
+            self.handler.seacast_verdict(hash, verdict);
         }
     }
 
@@ -201,6 +264,13 @@ fn aggregate_of(len: usize, bits: u8) -> Vec<u8> {
     ssz
 }
 
+/// The same of the aggregator `aggregator`.
+fn aggregate_by(len: usize, bits: u8, aggregator: u64) -> Vec<u8> {
+    let mut ssz = aggregate_of(len, bits);
+    ssz[SIGNED_PQ_FIXED..][..8].copy_from_slice(&aggregator.to_le_bytes());
+    ssz
+}
+
 /// Runs both nodes for a part of the slot. `keep` says
 /// whether a frame from the source arrives.
 fn run(a: &mut Node, b: &mut Node, start: Instant, mut keep: impl FnMut(&[u8]) -> bool) -> Instant {
@@ -209,6 +279,7 @@ fn run(a: &mut Node, b: &mut Node, start: Instant, mut keep: impl FnMut(&[u8]) -
         now += Duration::from_millis(50);
         a.tick(now);
         b.tick(now);
+        subscribe(a, b);
         let (to_b, to_a) = (a.frames(), b.frames());
         for frame in &to_b {
             if keep(frame) {
@@ -220,6 +291,19 @@ fn run(a: &mut Node, b: &mut Node, start: Instant, mut keep: impl FnMut(&[u8]) -
         }
     }
     now
+}
+
+/// Each node's streams opened are read by the other, and each header handed
+/// on passes.
+fn subscribe(a: &mut Node, b: &mut Node) {
+    for topic in a.opened() {
+        b.subscribed(topic);
+    }
+    for topic in b.opened() {
+        a.subscribed(topic);
+    }
+    a.level1(SeacastVerdict::Passed);
+    b.level1(SeacastVerdict::Passed);
 }
 
 fn is_chunk(frame: &[u8]) -> bool {
@@ -407,11 +491,11 @@ fn a_node_not_eager_pushes_nothing() {
     assert!(delivered[0].0 == ssz);
 }
 
-/// A pull-only node tells its peer, which then pushes it nothing: an envelope
-/// crosses both ways on offers and asks alone.
+/// A pull-only node pushes nothing, and is pushed to as any other: its
+/// envelope crosses on offers and asks alone, its peer's on a push.
 #[cfg(feature = "seacast-pull-only")]
 #[test]
-fn a_pull_only_node_is_pushed_nothing() {
+fn a_pull_only_node_pushes_nothing() {
     for from_a in [false, true] {
         let start = Instant::now();
         let pull_only = SeacastTuning { pull_only: true, ..SeacastTuning::default() };
@@ -425,7 +509,7 @@ fn a_pull_only_node_is_pushed_nothing() {
         source.tick(now);
         let first = source.frames();
         assert!(!first.is_empty(), "from a: {from_a}");
-        assert!(!first.iter().any(|frame| is_chunk(frame)), "from a: {from_a}");
+        assert_eq!(first.iter().any(|frame| is_chunk(frame)), !from_a, "from a: {from_a}");
         for frame in &first {
             sink.receive(frame, now);
         }
@@ -492,6 +576,34 @@ fn aggregates_off_go_whole() {
     assert!(!node.handler.seacast_skips(GossipTopic::BeaconAggregateAndProof));
     assert!(node.handler.seacast_skips(GossipTopic::ExecutionPayload));
     assert!(!node.handler.seacast_skips(GossipTopic::ExecutionPayloadSegment));
+}
+
+/// Payloads off, an envelope goes whole and nothing of its chunk topic is
+/// written, not the JOIN. The aggregates' type keeps its id and runs.
+#[test]
+fn payloads_off_go_whole() {
+    let start = Instant::now();
+    // Whether an envelope went as chunks, and whether a frame of each type
+    // was written.
+    let made = |payloads: bool| {
+        let mut node = Node::with(start, |handler| handler.set_seacast_payloads(payloads));
+        let topic = GossipTopic::ExecutionPayload;
+        let chunks = node.handler.seacast_publish(topic, &envelope(300_000));
+        node.tick(start + Duration::from_millis(50));
+        let frames = node.frames();
+        let of = |t| frames.iter().any(|f| silver_common::waggle_type(f[0]).unwrap().0 == t);
+        (node, [chunks, of(PAYLOADS), of(AGGREGATES)])
+    };
+    assert_eq!(made(true).1, [true, true, true]);
+    let (mut node, written) = made(false);
+    assert_eq!(written, [false, false, true]);
+    assert!(node.handler.seacast_skips(GossipTopic::ExecutionPayloadSegment));
+    assert!(!node.handler.seacast_skips(GossipTopic::ExecutionPayload));
+    assert!(node.handler.seacast_skips(GossipTopic::BeaconAggregateAndProof));
+    assert!(!node.handler.seacast_skips(GossipTopic::BeaconAggregateAndProofSegment));
+    assert!(
+        node.handler.seacast_publish(GossipTopic::BeaconAggregateAndProof, &aggregate(200_000))
+    );
 }
 
 /// A body whose slot and block cannot be read goes whole, as chunks never.
@@ -873,7 +985,7 @@ fn the_writes_of_a_held_group_wait_for_its_level_2() {
         assert!(store.withheld(&chunk));
         store.defer(&chunk, PEER);
         assert_eq!(store.pop_deferred(), None);
-        store.settle(at, passed);
+        store.settle(at, passed, false);
         assert_eq!(store.pop_deferred(), passed.then_some((PEER, chunk)));
         assert_eq!(store.pop_deferred(), None);
     }
@@ -905,4 +1017,706 @@ fn an_aggregate_a_valid_one_covers_is_never_forwarded() {
         forwarded.push(held(&node, &key) == Some(false));
     }
     assert_eq!(forwarded, [true, false, false, true]);
+}
+
+/// A node whose aggregates travel in the messages of EIP-8529.
+fn woof_node(now: Instant, coded: bool) -> Node {
+    woof_tuned(now, SeacastTuning { woof_coded: coded, ..SeacastTuning::default() })
+}
+
+/// [`woof_node`] with `tuning`.
+fn woof_tuned(now: Instant, tuning: SeacastTuning) -> Node {
+    Node::with(now, |handler| handler.set_seacast_tuning(SeacastTuning { woof: true, ..tuning }))
+}
+
+/// What a frame of the aggregates' type carries in EIP-8529's messages: its
+/// `AggregateID`, its metadata and its piece, decompressed. Every frame of
+/// the type names an aggregate: none is a JOIN, GRAFT or PRUNE. `None`: of
+/// another type.
+fn woof_message(frame: &[u8]) -> Option<(AggregateId, Option<Metadata>, Vec<u8>)> {
+    let (t, _) = silver_common::waggle_type(frame[0]).unwrap();
+    if t != AGGREGATES {
+        return None;
+    }
+    let pieces = seacast_waggle::decode_object_pieces(&frame[1..]).unwrap();
+    let message = seacast_woof::decode(pieces).unwrap();
+    let piece = match message.pieces.is_empty() {
+        true => Vec::new(),
+        false => snap::raw::Decoder::new().decompress_vec(message.pieces).unwrap(),
+    };
+    Some((AggregateId::from_bytes(message.object_id).unwrap(), message.metadata, piece))
+}
+
+/// What one node wrote to the other of an aggregate in EIP-8529's messages.
+#[derive(Default)]
+struct Written {
+    id: Option<AggregateId>,
+    root: Option<[u8; 32]>,
+    /// The last `have`, and the union of `request`.
+    have: u64,
+    request: u64,
+    /// The chunks sent, and how many a second time.
+    chunks: u64,
+    again: usize,
+    headers: usize,
+}
+
+impl Written {
+    /// Checks a frame against what the EIP holds its sender to: one id, a
+    /// `have` that never loses a bit, no request for a chunk announced, the
+    /// header with the first chunk and no other, each chunk proved to the
+    /// header's root.
+    fn see(&mut self, frame: &[u8], chunking: Chunking) {
+        let Some((id, metadata, piece)) = woof_message(frame) else {
+            return;
+        };
+        assert_eq!(*self.id.get_or_insert(id), id);
+        assert_eq!(id.slot, SLOT);
+        if let Some(metadata) = metadata {
+            assert_eq!(metadata.have & self.have, self.have);
+            assert_eq!(metadata.request & metadata.have, 0);
+            assert!(metadata.have != 0 || metadata.request != 0);
+            self.have = metadata.have;
+            self.request |= metadata.request;
+        }
+        if piece.is_empty() {
+            return;
+        }
+        let (header, chunk) = woof::read_piece(&piece, chunking.max_chunk()).unwrap();
+        if !header.is_empty() {
+            assert_eq!(self.chunks, 0);
+            let header = Header::read(header).unwrap();
+            assert_eq!(header.id(), id);
+            self.root = Some(header.proof_chunks_root);
+            self.headers += 1;
+        }
+        assert!(chunk.leaf(&self.root.unwrap()).is_some());
+        self.again += (self.chunks >> chunk.index & 1) as usize;
+        self.chunks |= 1 << chunk.index;
+    }
+}
+
+/// An aggregate of `len` bytes from one node to the other in EIP-8529's
+/// messages. `keep` says whether a frame from the source arrives. Gives what
+/// the source wrote, then what the other did.
+fn woof_crosses(coded: bool, len: usize, keep: impl FnMut(&[u8]) -> bool) -> [Written; 2] {
+    woof_crosses_by(SeacastTuning { woof_coded: coded, ..SeacastTuning::default() }, len, keep)
+}
+
+/// [`woof_crosses`] between two nodes of `tuning`.
+fn woof_crosses_by(
+    tuning: SeacastTuning,
+    len: usize,
+    mut keep: impl FnMut(&[u8]) -> bool,
+) -> [Written; 2] {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let chunking = if tuning.woof_coded { Chunking::Coded } else { Chunking::Plain };
+    let ssz = aggregate(len);
+    let start = Instant::now();
+    let (mut a, mut b) = (woof_tuned(start, tuning), woof_tuned(start, tuning));
+    let mut now = run(&mut a, &mut b, start, |_| true);
+    assert!(a.handler.seacast_publish(topic, &ssz));
+
+    let mut written = [Written::default(), Written::default()];
+    for _ in 0..60 {
+        now += Duration::from_millis(50);
+        a.tick(now);
+        b.tick(now);
+        subscribe(&mut a, &mut b);
+        let (to_b, to_a) = (a.frames(), b.frames());
+        for frame in &to_b {
+            written[0].see(frame, chunking);
+            if keep(frame) {
+                b.receive(frame, now);
+            }
+        }
+        for frame in &to_a {
+            written[1].see(frame, chunking);
+            a.receive(frame, now);
+        }
+    }
+    assert_eq!((written[0].headers, written[1].headers), (1, 0));
+    assert_eq!(written[1].chunks, 0);
+    assert!(written[0].chunks.count_ones() as usize >= chunking.k());
+
+    let delivered = b.delivered(topic);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == ssz);
+    assert!(!delivered[0].1);
+    assert!(a.delivered(topic).is_empty());
+    assert_eq!((a.penalties(), b.penalties()), (0, 0));
+
+    // What the other node holds of each chunk is a piece for its next peer,
+    // the chunks it computed among them.
+    let (id, root) = (written[0].id.unwrap(), written[0].root.unwrap());
+    let store = &b.handler.seacast.core.as_ref().unwrap().catalog.types[AGGREGATES].codec.store;
+    let at = store.find(&id.header_root).unwrap();
+    let mut piece = Vec::new();
+    for index in 0..woof::CHUNKS {
+        let frame = store.chunk(at, index).unwrap();
+        piece.clear();
+        woof::write_piece(&[], frame.as_bytes(), frame.tail(), &mut piece);
+        let (_, chunk) = woof::read_piece(&piece, chunking.max_chunk()).unwrap();
+        assert_eq!(chunk.index, index);
+        assert!(chunk.leaf(&root).is_some());
+    }
+    written
+}
+
+/// An aggregate travels as the EIP's 64 plain chunks, each sent once, and
+/// its header with the first.
+#[test]
+fn an_aggregate_crosses_in_the_messages_of_eip_8529() {
+    let [source, _] = woof_crosses(false, 200_000, |_| true);
+    assert_eq!((source.chunks, source.again), (u64::MAX, 0));
+}
+
+/// A proof shorter than the chunks are many leaves its last chunks empty.
+#[test]
+fn a_short_aggregate_crosses_in_the_messages_of_eip_8529() {
+    let proof = 40;
+    woof_crosses(false, SIGNED_PQ_FIXED + 16 + ATTESTATION_PQ_FIXED + 1 + proof, |_| true);
+}
+
+/// With coded chunks no chunk is sent twice either.
+#[test]
+fn an_aggregate_crosses_in_coded_chunks() {
+    let [source, _] = woof_crosses(true, 200_000, |_| true);
+    assert_eq!(source.again, 0);
+}
+
+/// Every third chunk message is lost: the receiver decodes from what
+/// arrives, parity among it. The first, which has the header, arrives. By
+/// SEACAST's rules: by the EIP's a chunk is asked of a peer one at a time
+/// and served to it once, so one lost from the only peer is not had again.
+#[test]
+fn an_aggregate_in_coded_chunks_is_decoded_under_loss() {
+    let mut seen = 0;
+    let tuning = SeacastTuning { woof_coded: true, woof_rules: false, ..SeacastTuning::default() };
+    woof_crosses_by(tuning, 200_000, |frame| {
+        let chunk = woof_message(frame).is_some_and(|(_, _, piece)| !piece.is_empty());
+        seen += chunk as usize;
+        !chunk || seen % 3 != 0
+    });
+}
+
+/// A plain chunk that is lost is asked for, and sent again. By SEACAST's
+/// rules: by the EIP's a chunk is written to a peer once, pushed or served.
+#[test]
+fn a_plain_chunk_lost_is_asked_for() {
+    let mut seen = 0;
+    let tuning = SeacastTuning { woof_rules: false, ..SeacastTuning::default() };
+    let [source, other] = woof_crosses_by(tuning, 200_000, |frame| {
+        let chunk = woof_message(frame).is_some_and(|(_, _, piece)| !piece.is_empty());
+        seen += chunk as usize;
+        !chunk || seen != 7
+    });
+    assert_eq!(source.again, 1);
+    assert_eq!(other.request.count_ones(), 1);
+}
+
+/// In EIP-8529's messages a peer's stream of the aggregates' topic is its
+/// JOIN and its GRAFT, and the stream's end its leaving. Ours are the stream
+/// this node opens, once.
+#[test]
+fn a_topic_stream_is_the_join_and_the_graft() {
+    let start = Instant::now();
+    let mut a = woof_node(start, false);
+    let t = TypeId(AGGREGATES as u8);
+    let state = |node: &Node| {
+        let node = &node.handler.seacast.core.as_ref().unwrap().node;
+        let related = node.in_set(node.out_pushees(t, 0, 0), PEER as PeerId) &&
+            node.in_set(node.in_pushers(t, 0, 0), PEER as PeerId);
+        (node.join_recv(PEER as PeerId, t).is_some(), related)
+    };
+    assert_eq!(a.opened(), [AGGREGATES as u8]);
+    assert_eq!(state(&a), (false, false));
+    // The control topic's stream says nothing of the type.
+    a.subscribed(silver_common::waggle_control_topic(AGGREGATES));
+    assert_eq!(state(&a), (false, false));
+    a.subscribed(AGGREGATES as u8);
+    assert_eq!(state(&a), (true, true));
+
+    let mut stream_id =
+        silver_common::P2pStreamId::new(PEER, 3, silver_common::StreamProtocol::Waggle, true);
+    stream_id.set_topic(AGGREGATES as u8);
+    a.handler.seacast_peer_event(&PeerEvent::P2pStreamClosed { stream_id });
+    assert_eq!(state(&a), (false, false));
+    a.subscribed(AGGREGATES as u8);
+    assert_eq!(state(&a), (true, true));
+    // No message of the type was written, and no stream opened again.
+    a.tick(start + Duration::from_millis(50));
+    assert!(a.opened().is_empty());
+    assert!(a.frames().iter().all(|frame| frame[0] as usize == PAYLOADS));
+}
+
+/// The chunk messages of `ssz` in EIP-8529's messages, as a source of its
+/// own writes them to a peer, the first with the header, and the group's
+/// key.
+fn woof_frames(ssz: &[u8], start: Instant) -> (Vec<Vec<u8>>, [u8; 32]) {
+    let (mut source, mut sink) = (woof_node(start, false), woof_node(start, false));
+    let mut now = run(&mut source, &mut sink, start, |_| true);
+    assert!(source.handler.seacast_publish(GossipTopic::BeaconAggregateAndProof, ssz));
+    let mut frames = Vec::new();
+    for _ in 0..20 {
+        now += Duration::from_millis(50);
+        source.tick(now);
+        let chunk = |frame: &Vec<u8>| woof_message(frame).is_some_and(|(_, _, p)| !p.is_empty());
+        frames.extend(source.frames().into_iter().filter(chunk));
+    }
+    assert_eq!(frames.len(), woof::CHUNKS);
+    let (id, ..) = woof_message(&frames[0]).unwrap();
+    (frames, id.header_root)
+}
+
+/// A node that a peer on the aggregates' topic has joined.
+fn woof_sink(start: Instant) -> Node {
+    woof_sink_by(start, SeacastTuning::default())
+}
+
+/// [`woof_sink`] of `tuning`.
+fn woof_sink_by(start: Instant, tuning: SeacastTuning) -> Node {
+    let mut node = woof_tuned(start, tuning);
+    node.opened();
+    node.subscribed(AGGREGATES as u8);
+    node
+}
+
+/// The header of an aggregate goes to Beacon State once, at the group's
+/// first chunk, and the group waits for the word on it: nothing of it is
+/// told to a peer, and its body is not handed on though every chunk is
+/// there. Passed, the group is taken.
+#[test]
+fn a_group_waits_for_the_word_on_its_header() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let ssz = aggregate(200_000);
+    let (frames, _) = woof_frames(&ssz, start);
+    let mut node = woof_sink(start);
+    let mut now = start;
+    for frame in &frames {
+        node.receive(frame, now);
+    }
+    now += Duration::from_millis(50);
+    node.tick(now);
+    let headers = node.headers();
+    assert_eq!(headers.len(), 1);
+    let (_, _, piece) = woof_message(&frames[0]).unwrap();
+    let (header, _) = woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap();
+    assert!(headers[0].0 == header);
+    // It is what Beacon State reads on the chunk topic.
+    let handed = GossipTopic::BeaconAggregateAndProofSegment;
+    assert_eq!(handed.check_pq_signed_message(&headers[0].0), Ok(()));
+    assert!(node.frames().iter().all(|frame| woof_message(frame).is_none()));
+    assert!(node.delivered(topic).is_empty());
+
+    node.handler.seacast_verdict(headers[0].1, SeacastVerdict::Passed);
+    now += Duration::from_millis(50);
+    node.tick(now);
+    assert!(node.headers().is_empty());
+    let delivered = node.delivered(topic);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == ssz);
+    assert!(node.frames().iter().any(|frame| woof_message(frame).is_some()));
+    assert_eq!(node.penalties(), 0);
+}
+
+/// A header Beacon State rejects costs the sender of its chunks, and one
+/// whose votes Beacon State has costs none: neither group is taken. One it
+/// cannot tell of goes to it again at the next block.
+#[test]
+fn a_group_is_taken_by_the_word_on_its_header() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let (frames, _) = woof_frames(&aggregate(200_000), start);
+    let taken = |verdict: SeacastVerdict, node: &mut Node| {
+        for frame in &frames {
+            node.receive(frame, start);
+        }
+        node.tick(start + Duration::from_millis(50));
+        assert_eq!(node.level1(verdict), 1);
+        node.tick(start + Duration::from_millis(100));
+        let told = node.frames().iter().any(|frame| woof_message(frame).is_some());
+        (node.delivered(topic).len(), told, node.penalties() > 0)
+    };
+    let mut node = woof_sink(start);
+    assert_eq!(taken(SeacastVerdict::Rejected, &mut node), (0, false, true));
+    let mut node = woof_sink(start);
+    assert_eq!(taken(SeacastVerdict::Seen, &mut node), (0, false, false));
+
+    let mut node = woof_sink(start);
+    assert_eq!(taken(SeacastVerdict::Unverifiable, &mut node), (0, false, false));
+    node.tick(start + Duration::from_millis(150));
+    assert!(node.headers().is_empty());
+    node.handler.seacast_block(BLOCK_ROOT, SLOT);
+    node.tick(start + Duration::from_millis(200));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 1);
+    node.tick(start + Duration::from_millis(250));
+    assert_eq!(node.delivered(topic).len(), 1);
+}
+
+/// In EIP-8529's messages the header has the votes of its aggregate, and of
+/// the aggregates of a slot and committee one is forwarded, as in SEACAST's
+/// own frames: the first, until one with strictly more of the votes comes.
+#[test]
+fn the_aggregate_with_the_most_votes_is_forwarded_by_its_header() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let bodies = [(0, 0b011), (1, 0b110), (2, 0b111), (3, 0b111)]
+        .map(|(len, bits)| aggregate_of(200_000 + len, bits));
+    let [first, other, more, same] = bodies.each_ref().map(|ssz| woof_frames(ssz, start));
+    node.receive(&first.0[0], start);
+    node.receive(&other.0[0], start);
+    assert_eq!([&first, &other].map(|(_, key)| held(&node, key)), [Some(false), Some(true)]);
+    node.receive(&more.0[0], start);
+    node.receive(&same.0[0], start);
+    let groups = [&first, &other, &more, &same];
+    assert_eq!(groups.map(|(_, key)| held(&node, key)), [true, true, false, true].map(Some));
+}
+
+/// Nothing of a held aggregate is written to a peer that was told nothing of
+/// it: a `have` is an offer to the peer that reads it.
+#[test]
+fn a_held_aggregate_in_the_messages_of_eip_8529_is_not_forwarded() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let [first, other] = [0b111, 0b011]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let mut now = start;
+    let mut written = |node: &mut Node, frames: &[Vec<u8>]| {
+        for frame in frames {
+            node.receive(frame, now);
+        }
+        for _ in 0..4 {
+            now += Duration::from_millis(50);
+            node.tick(now);
+            node.level1(SeacastVerdict::Passed);
+        }
+        let of = |frame: &Vec<u8>| woof_message(frame).map(|(id, ..)| id.header_root);
+        node.frames().iter().filter_map(of).collect::<Vec<_>>()
+    };
+    let told = written(&mut node, &first.0[..8]);
+    assert!(!told.is_empty() && told.iter().all(|key| *key == first.1));
+    let told = written(&mut node, &other.0[..8]);
+    assert!(told.iter().all(|key| *key != other.1));
+    assert_eq!(held(&node, &other.1), Some(true));
+}
+
+/// A group is kept to the end of its slot. By the EIP's rules an aggregate is
+/// kept two slots more and the disparity of the clocks, the EIP's tracking
+/// window, and a message about it after that is ignored. `retention_slots`
+/// sets it for either.
+#[test]
+fn an_aggregate_is_kept_for_its_tracking_window() {
+    let start = Instant::now();
+    let (frames, key) = woof_frames(&aggregate(200_000), start);
+    let (id, ..) = woof_message(&frames[0]).unwrap();
+    let (mut framed, mut have) = (Vec::new(), vec![frames[0][0]]);
+    let metadata = Metadata { have: u64::MAX, request: 0 }.to_bytes();
+    seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+    have.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+    // The aggregate is held until `ms` after the start of its slot.
+    let kept_to = |tuning: SeacastTuning, ms: u64| {
+        let mut node = woof_sink_by(start, tuning);
+        node.receive(&frames[0], start);
+        node.tick(start + Duration::from_millis(50));
+        assert_eq!(node.level1(SeacastVerdict::Passed), 1);
+        node.tick(start + Duration::from_millis(ms - 100));
+        assert!(held(&node, &key).is_some());
+        let at = start + Duration::from_millis(ms + 100);
+        node.tick(at);
+        assert!(held(&node, &key).is_none());
+        // A chunk of a group that ended opens it no more, and nothing is
+        // asked of a peer that tells of it.
+        node.frames();
+        node.receive(&frames[1], at);
+        node.receive(&have, at);
+        for step in 1..=40 {
+            node.tick(at + Duration::from_millis(50) * step);
+        }
+        assert!(held(&node, &key).is_none());
+        assert!(node.frames().iter().all(|frame| woof_message(frame).is_none()));
+    };
+    let eip = SeacastTuning::default();
+    kept_to(eip, 36_500);
+    let ours = SeacastTuning { woof_rules: false, ..eip };
+    kept_to(ours, 12_000);
+    kept_to(SeacastTuning { retention_slots: Some(1), ..ours }, 24_500);
+    kept_to(SeacastTuning { retention_slots: Some(0), ..eip }, 12_000);
+}
+
+/// Beacon State has the votes of an aggregate that came whole: the node
+/// keeps it and sends a chunk a peer asks for, as the EIP has a node send a
+/// chunk it holds. One Beacon State rejects is dropped.
+#[test]
+fn an_aggregate_whose_votes_are_seen_is_served() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let (frames, key) = woof_frames(&aggregate(200_000), start);
+    let (id, _, piece) = woof_message(&frames[0]).unwrap();
+    let index = woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap().1.index;
+    let (mut framed, mut request) = (Vec::new(), vec![frames[0][0]]);
+    let metadata = Metadata { have: 0, request: 1 << index }.to_bytes();
+    seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+    request.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+    // The chunks the node sends a peer that asks for one after `verdict`.
+    let served = |verdict: SeacastVerdict| {
+        let mut node = woof_sink(start);
+        for frame in &frames {
+            node.receive(frame, start);
+        }
+        node.tick(start + Duration::from_millis(50));
+        assert_eq!(node.level1(SeacastVerdict::Passed), 1);
+        node.tick(start + Duration::from_millis(100));
+        assert_eq!(node.delivered(topic).len(), 1);
+        for hash in std::mem::take(&mut node.handed) {
+            node.handler.seacast_verdict(hash, verdict);
+        }
+        assert_eq!(held(&node, &key), Some(verdict != SeacastVerdict::Passed));
+        // The peer's connection closes and opens: it sent the node nothing.
+        let core = node.handler.seacast.core.as_deref_mut().unwrap();
+        core.disconnect(PEER);
+        core.connect(PEER, [PEER as u8; 32]);
+        node.opened();
+        node.subscribed(AGGREGATES as u8);
+        node.frames();
+        node.receive(&request, start + Duration::from_millis(150));
+        node.tick(start + Duration::from_millis(200));
+        let chunk = |f: &Vec<u8>| woof_message(f).is_some_and(|(_, _, piece)| !piece.is_empty());
+        node.frames().iter().filter(|f| chunk(f)).count()
+    };
+    assert_eq!(served(SeacastVerdict::Passed), 1);
+    assert_eq!(served(SeacastVerdict::Seen), 1);
+    assert_eq!(served(SeacastVerdict::Rejected), 0);
+}
+
+/// The HAVEs of an aggregate that are queued together are one `have`: a
+/// source tells a peer of all its chunks in one message.
+#[test]
+fn the_haves_queued_together_are_one_message() {
+    let start = Instant::now();
+    let (mut source, mut sink) = (woof_node(start, false), woof_node(start, false));
+    let now = run(&mut source, &mut sink, start, |_| true);
+    let ssz = aggregate(200_000);
+    assert!(source.handler.seacast_publish(GossipTopic::BeaconAggregateAndProof, &ssz));
+    source.tick(now + Duration::from_millis(50));
+    let told = source.frames().iter().filter_map(|f| woof_message(f)?.1).collect::<Vec<_>>();
+    assert_eq!(told.iter().map(|m| (m.have, m.request)).collect::<Vec<_>>(), [(u64::MAX, 0)]);
+}
+
+/// A peer whose stream of the topic opens is told what the node holds of an
+/// aggregate it forwards: it was told nothing, and the node's `have` may not
+/// change again. It is the node's announcement to a relation that joins.
+#[test]
+fn a_peer_that_joins_is_told_what_is_held() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let (frames, _) = woof_frames(&aggregate(200_000), start);
+    let mut held = 0u64;
+    for frame in &frames[..8] {
+        let (_, _, piece) = woof_message(frame).unwrap();
+        held |= 1 << woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap().1.index;
+        node.receive(frame, start);
+    }
+    node.tick(start + Duration::from_millis(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 1);
+    node.tick(start + Duration::from_millis(100));
+    node.frames();
+
+    let core = node.handler.seacast.core.as_deref_mut().unwrap();
+    core.disconnect(PEER);
+    core.connect(PEER, [PEER as u8; 32]);
+    node.opened();
+    node.subscribed(AGGREGATES as u8);
+    node.tick(start + Duration::from_millis(150));
+    let told = node.frames().iter().filter_map(|f| woof_message(f)?.1).collect::<Vec<_>>();
+    assert_eq!(told.iter().map(|m| (m.have, m.request)).collect::<Vec<_>>(), [(held, 0)]);
+}
+
+/// An aggregate held after a peer was told of it: the peer is told of the
+/// chunks that come after, as the EIP has a `have` follow every change, and
+/// none is pushed. A chunk a peer requests is sent, to a peer told nothing of
+/// the aggregate too.
+#[test]
+fn a_held_aggregate_is_told_on_and_served() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let [first, more] = [0b011, 0b111]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let (id, _, piece) = woof_message(&first.0[0]).unwrap();
+    let mut now = start;
+    // Of `first`: the `have` the node wrote, and its chunks.
+    let mut written = |node: &mut Node, frames: &[Vec<u8>]| {
+        for frame in frames {
+            node.receive(frame, now);
+        }
+        let (mut have, mut chunks) = (0, 0);
+        for _ in 0..4 {
+            now += Duration::from_millis(50);
+            node.tick(now);
+            node.level1(SeacastVerdict::Passed);
+            for (of, metadata, piece) in node.frames().iter().filter_map(|f| woof_message(f)) {
+                if of == id {
+                    have |= metadata.map_or(0, |m| m.have);
+                    chunks += !piece.is_empty() as usize;
+                }
+            }
+        }
+        (have, chunks)
+    };
+    let (told, _) = written(&mut node, &first.0[..8]);
+    assert_ne!(told, 0);
+    written(&mut node, &more.0[..1]);
+    assert_eq!(held(&node, &first.1), Some(true));
+    let (after, sent) = written(&mut node, &first.0[8..16]);
+    assert!(after & told == told && after.count_ones() > told.count_ones());
+    assert_eq!(sent, 0);
+
+    // The peer's connection closes and opens: it was told nothing, and is
+    // told nothing of a held aggregate at its join.
+    let core = node.handler.seacast.core.as_deref_mut().unwrap();
+    core.disconnect(PEER);
+    core.connect(PEER, [PEER as u8; 32]);
+    node.opened();
+    node.subscribed(AGGREGATES as u8);
+    let index = woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap().1.index;
+    let (mut framed, mut request) = (Vec::new(), vec![first.0[0][0]]);
+    let metadata = Metadata { have: 0, request: 1 << index }.to_bytes();
+    seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+    request.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+    assert_eq!(written(&mut node, &[request]), (0, 1));
+    assert_eq!(node.penalties(), 0);
+}
+
+/// EIP-8529: a node holds the header of one aggregate of a slot and
+/// aggregator, the first valid one. Nothing of another is taken after, at no
+/// cost to its sender, and of two whose headers wait the first to pass is
+/// held.
+#[test]
+fn one_header_is_held_of_a_slot_and_aggregator() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let bodies = [0b011, 0b110].map(|bits| aggregate_of(200_000, bits));
+    let [first, other] = bodies.each_ref().map(|ssz| woof_frames(ssz, start));
+    let ids = [&first, &other].map(|(frames, _)| woof_message(&frames[0]).unwrap().0);
+    assert_eq!((ids[0].slot, ids[0].aggregator_index), (ids[1].slot, ids[1].aggregator_index));
+    assert_ne!(first.1, other.1);
+
+    let mut node = woof_sink(start);
+    for frame in &first.0 {
+        node.receive(frame, start);
+    }
+    node.tick(at(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 1);
+    for frame in &other.0 {
+        node.receive(frame, at(50));
+    }
+    node.tick(at(100));
+    assert!(node.headers().is_empty());
+    assert_eq!(held(&node, &other.1), None);
+    let delivered = node.delivered(topic);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == bodies[0]);
+    assert_eq!(node.penalties(), 0);
+
+    // Both wait for the word: the second to pass is not taken.
+    let mut node = woof_sink(start);
+    for frame in other.0.iter().chain(&first.0) {
+        node.receive(frame, start);
+    }
+    node.tick(at(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 2);
+    node.tick(at(100));
+    let delivered = node.delivered(topic);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == bodies[1]);
+    assert_eq!(node.penalties(), 0);
+}
+
+/// EIP-8529 holds a sender to what it sent and told. A second copy of a
+/// chunk from it is not read, nor is a `have` without a chunk an earlier one
+/// had, nor a `request` of a chunk it sent. None costs it. By SEACAST's
+/// rules, which ask at once for every chunk a `have` is read to add.
+#[test]
+fn a_sender_is_held_to_what_it_sent_and_told() {
+    let start = Instant::now();
+    let (frames, key) = woof_frames(&aggregate(200_000), start);
+    let (id, ..) = woof_message(&frames[0]).unwrap();
+    let metadata = |have: u64, request: u64| {
+        let (mut framed, mut frame) = (Vec::new(), vec![frames[0][0]]);
+        let metadata = Metadata { have, request }.to_bytes();
+        seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+        frame.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+        frame
+    };
+    let mut now = start;
+    // The chunks the node asks for and those it sends, in a part of the slot.
+    let mut written = |node: &mut Node| {
+        let (mut asked, mut sent) = (0, 0);
+        for _ in 0..20 {
+            now += Duration::from_millis(50);
+            node.tick(now);
+            node.level1(SeacastVerdict::Passed);
+            for (_, metadata, piece) in node.frames().iter().filter_map(|f| woof_message(f)) {
+                asked |= metadata.map_or(0, |m| m.request);
+                sent += !piece.is_empty() as usize;
+            }
+        }
+        (asked, sent)
+    };
+
+    let tuning = SeacastTuning { woof_rules: false, ..SeacastTuning::default() };
+    let mut node = woof_sink_by(start, tuning);
+    node.receive(&frames[0], start);
+    node.receive(&frames[0], start);
+    let counts = node.handler.seacast.core.as_ref().unwrap();
+    let counts = counts.catalog.types[AGGREGATES].codec.store.counts(&key);
+    assert_eq!(counts.map(|(taken, read, _)| (taken, read)), Some((1, 1)));
+    written(&mut node);
+
+    node.receive(&metadata(0b0110, 0), start);
+    assert_eq!(written(&mut node).0, 0b0110);
+    node.receive(&metadata(0b1000, 0), start);
+    assert_eq!(written(&mut node).0 & 0b1000, 0);
+    node.receive(&metadata(0b1110, 0), start);
+    assert_eq!(written(&mut node).0 & 0b1000, 0b1000);
+
+    node.receive(&metadata(0b1110, 0b0001), start);
+    assert_eq!(written(&mut node).1, 0);
+    assert_eq!(node.penalties(), 0);
+}
+
+/// By the EIP's rules one chunk is asked of a peer at a time
+/// (`MAX_REQUESTS_PER_PEER`); by SEACAST's, every chunk it tells of.
+#[test]
+fn a_peer_is_asked_for_one_chunk_at_a_time_by_the_rules_of_eip_8529() {
+    let start = Instant::now();
+    let (frames, _) = woof_frames(&aggregate(200_000), start);
+    let (id, ..) = woof_message(&frames[0]).unwrap();
+    let (mut framed, mut have) = (Vec::new(), vec![frames[0][0]]);
+    let metadata = Metadata { have: 0b0110, request: 0 }.to_bytes();
+    seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+    have.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+
+    let asked = |woof_rules: bool| {
+        let mut node =
+            woof_sink_by(start, SeacastTuning { woof_rules, ..SeacastTuning::default() });
+        node.receive(&frames[0], start);
+        let (mut now, mut asked) = (start, 0);
+        for step in 0..8 {
+            now += Duration::from_millis(50);
+            node.tick(now);
+            node.level1(SeacastVerdict::Passed);
+            for (_, metadata, _) in node.frames().iter().filter_map(|f| woof_message(f)) {
+                asked |= metadata.map_or(0, |m| m.request);
+            }
+            if step == 3 {
+                node.receive(&have, now);
+            }
+        }
+        asked
+    };
+    assert_eq!(asked(true).count_ones(), 1);
+    assert_eq!(asked(false), 0b0110);
 }

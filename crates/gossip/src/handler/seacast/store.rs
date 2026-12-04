@@ -15,7 +15,10 @@
 
 use std::{ptr::NonNull, slice};
 
-use seacast_codec::{BufferPool, ChunkBytes, MerkleTree, SegmentDescriptor, complete_in_place};
+use seacast_codec::{
+    BufferPool, ChunkBytes, MerkleTree, SegmentDescriptor, complete_in_place, rs_complete_in_place,
+    sha256,
+};
 use seacast_core::{
     Bytes32, ChunkBuffer, ChunkId, ChunkMsg, GroupId, PreallocVec, Shape, TypeCodec, TypeId,
     ValidationResult,
@@ -23,7 +26,10 @@ use seacast_core::{
 use seacast_gossipsub::{CONTEXT_BYTES, Layout, PayloadCodec, topic_group};
 use silver_common::{AcquiredRead, TCache, TCacheId, TCacheProducer, TProducer, TReservation};
 
-use super::{CLAIM_BYTES, Claim, MAX_PEERS, Meta, VOTES_AT, claim_of, covers};
+use super::{
+    CLAIM_BYTES, Claim, MAX_PEERS, Meta, VOTES_AT, claim_of, covers,
+    woof::{self, AggregateId, ChunkTree, Chunking, Header},
+};
 
 /// A coded group has at most 256 chunks, an uncoded one this many.
 const MAX_N: usize = seacast_codec::MAX_PLAIN_CHUNKS;
@@ -32,6 +38,8 @@ const NO_ASSEMBLY: u16 = u16::MAX;
 const SENDERS: usize = 8;
 /// Writes kept of a group that is held; the rest are left to its offers.
 const DEFERRED: usize = 1024;
+/// Aggregates known by their ids alone, from what peers told of them.
+const TOLD_IDS: usize = 1024;
 
 /// A chunk's frame, or a body, where it lies. A chunk of an assembly is cut
 /// at its data: the head is in `heads`, the data in `data` or `parity`.
@@ -130,6 +138,19 @@ struct Assembly {
     /// among them, and their bytes as sent (compressed).
     copies: u32,
     wire_bytes: u32,
+    woof: Option<Woof>,
+}
+
+/// What the assembly of an aggregate in EIP-8529's messages has more. Its
+/// frames' heads are `ProofChunk`s' and its descriptor is made up: 64 places
+/// of one length, the root its header commits. The header is kept after the
+/// leaves.
+struct Woof {
+    id: AggregateId,
+    chunking: Chunking,
+    header_len: usize,
+    /// Plain, the chunks' lengths: each is in a place of the longest.
+    lens: [u16; woof::CHUNKS],
 }
 
 // SAFETY: `base` is the reservation's buffer, which moves with it.
@@ -180,6 +201,9 @@ impl Assembly {
     }
 
     fn data_len(&self, index: usize) -> usize {
+        if let Some(w) = self.woof.as_ref().filter(|w| w.chunking == Chunking::Plain) {
+            return w.lens[index] as usize;
+        }
         match index < self.d.k() as usize {
             true => self.d.segment_length(index as u32),
             false => self.size(),
@@ -194,8 +218,31 @@ impl Assembly {
         self.heads_at() + self.n() * self.head_len
     }
 
-    fn len(&self) -> usize {
+    fn header_at(&self) -> usize {
         self.leaves_at() + self.n() * 32
+    }
+
+    fn len(&self) -> usize {
+        self.header_at() + self.woof.as_ref().map_or(0, |w| w.header_len)
+    }
+
+    /// The `SignedAggregateHeader` of an aggregate in EIP-8529's messages.
+    fn header(&self) -> Option<Header<'_>> {
+        let w = self.woof.as_ref()?;
+        Header::read(self.bytes(self.header_at(), w.header_len))
+    }
+
+    /// The proof of a complete aggregate in EIP-8529's messages, in its
+    /// parts: plain, the chunks; coded, what the data segments hold.
+    fn proof(&self) -> Option<impl Iterator<Item = &[u8]>> {
+        let w = self.woof.as_ref()?;
+        let (size, k) = (self.size(), w.chunking.k());
+        let coded = match w.chunking {
+            Chunking::Plain => None,
+            Chunking::Coded => Some(woof::coded_proof(self.bytes(0, k * size))?),
+        };
+        let chunks = (0..k).filter(move |_| coded.is_none());
+        Some(coded.into_iter().chain(chunks.map(move |i| self.bytes(i * size, self.data_len(i)))))
     }
 
     /// SAFETY of the three below: the ranges are within the reservation, and
@@ -250,6 +297,14 @@ struct Slot {
     deferred: Vec<(u16, u16)>,
     /// A chunk's message as written for a peer, pinned for the next.
     wire: Vec<Option<AcquiredRead>>,
+    /// By peer, the `have` told to it of an aggregate in EIP-8529's
+    /// messages: a peer rejects a `have` without a chunk an earlier one had.
+    announced: Vec<u64>,
+    /// By peer, what it did of such an aggregate: the `have` it told last,
+    /// and the chunks it sent.
+    heard: Vec<(u64, u64)>,
+    /// By peer, the chunks of such an aggregate it requested.
+    asked: Vec<u64>,
 }
 
 pub(super) struct Store {
@@ -265,19 +320,33 @@ pub(super) struct Store {
     /// of the slot it came in.
     freed: Box<[Bytes32]>,
     freed_at: usize,
+    /// The ids of aggregates peers told of, newest last written: an ask of a
+    /// group with no assembly needs its id.
+    told_ids: Vec<AggregateId>,
+    told_at: usize,
 }
 
 impl Store {
-    /// Room for the groups of two slots: an assembly is freed at the first
-    /// clock reading past its slot.
-    pub(super) fn new(cache: TCacheId, bytes: usize, per_slot: usize, ranked: bool) -> Self {
-        let slots = (0..2 * per_slot)
+    /// Room for the groups of `slots` slots: those a group is held in, and
+    /// one more, as an assembly is freed at the first clock reading past its
+    /// last.
+    pub(super) fn new(
+        cache: TCacheId,
+        bytes: usize,
+        per_slot: usize,
+        slots: usize,
+        ranked: bool,
+    ) -> Self {
+        let slots = (0..slots * per_slot)
             .map(|_| Slot {
                 assembly: None,
                 generation: 0,
                 ids: Box::new([[0; 59]; MAX_N]),
                 deferred: Vec::with_capacity(DEFERRED),
                 wire: (0..MAX_N).map(|_| None).collect(),
+                announced: vec![0; MAX_PEERS],
+                heard: vec![(0, 0); MAX_PEERS],
+                asked: vec![0; MAX_PEERS],
             })
             .collect();
         Self {
@@ -287,6 +356,8 @@ impl Store {
             ranked,
             freed: vec![[0; 32]; 4 * per_slot].into_boxed_slice(),
             freed_at: 0,
+            told_ids: Vec::with_capacity(TOLD_IDS),
+            told_at: 0,
         }
     }
 
@@ -310,6 +381,55 @@ impl Store {
         meta: Option<&Meta>,
         d: &SegmentDescriptor,
     ) -> Option<usize> {
+        let head_len = layout.fixed() + 32 * d.proof_len();
+        let claim = meta.map_or([0; CLAIM_BYTES], claim_of);
+        self.open_at(key, slot, layout, context, claim, meta, d, head_len, None)
+    }
+
+    /// An assembly for an aggregate in EIP-8529's messages, whose header is
+    /// `header`, read as `read`, and whose chunks are in places of `size`
+    /// bytes. `None` as `open`.
+    pub(super) fn open_woof(
+        &mut self,
+        slot: u64,
+        chunking: Chunking,
+        header: &[u8],
+        read: &Header<'_>,
+        claim: Claim,
+        size: usize,
+    ) -> Option<usize> {
+        let id = read.id();
+        let d = SegmentDescriptor {
+            version: 1 + (chunking == Chunking::Coded) as u8,
+            count: woof::CHUNKS as u32,
+            segment_size: size as u32,
+            total_length: (chunking.k() * size) as u64,
+            root: read.proof_chunks_root,
+            ..SegmentDescriptor::default()
+        };
+        let w = Woof { id, chunking, header_len: header.len(), lens: [0; woof::CHUNKS] };
+        let (layout, context) = (Layout::Attached, [0; CONTEXT_BYTES]);
+        let (key, head_len) = (id.header_root, woof::HEAD_BYTES);
+        let at = self.open_at(&key, slot, layout, &context, claim, None, &d, head_len, Some(w))?;
+        let a = self.assembly_mut(at)?;
+        let header_at = a.header_at();
+        a.bytes_mut(header_at, header.len()).copy_from_slice(header);
+        Some(at)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_at(
+        &mut self,
+        key: &Bytes32,
+        slot: u64,
+        layout: Layout,
+        context: &[u8; CONTEXT_BYTES],
+        claim: Claim,
+        meta: Option<&Meta>,
+        d: &SegmentDescriptor,
+        head_len: usize,
+        woof: Option<Woof>,
+    ) -> Option<usize> {
         if self.freed.contains(key) {
             return None;
         }
@@ -323,9 +443,8 @@ impl Store {
             silver_log::warn!(group = %format_args!("{key8:016x}"), slot, "seacast assembly refused: no free assembly");
             return None;
         };
-        let head_len = layout.fixed() + 32 * d.proof_len();
         let (n, k, size) = (d.n() as usize, d.k() as usize, d.segment_size as usize);
-        let len = n * (size + head_len + 32);
+        let len = n * (size + head_len + 32) + woof.as_ref().map_or(0, |w| w.header_len);
         let Some(reservation) = self.producer.reserve(len, false) else {
             silver_log::warn!(group = %format_args!("{key8:016x}"), slot, len, "seacast assembly refused: no tcache room");
             return None;
@@ -338,7 +457,7 @@ impl Store {
             slot,
             context: *context,
             layout,
-            claim: meta.map_or([0; CLAIM_BYTES], claim_of),
+            claim,
             meta: meta.copied(),
             told: [0; MAX_PEERS / 64],
             held: false,
@@ -351,6 +470,7 @@ impl Store {
             senders: 0,
             copies: 0,
             wire_bytes: 0,
+            woof,
         };
         // The last data segment is coded padded with zeros.
         assembly.bytes_mut((k - 1) * size, size).fill(0);
@@ -358,6 +478,9 @@ impl Store {
         let slot = &mut self.slots[free];
         slot.generation = slot.generation.wrapping_add(1);
         slot.assembly = Some(assembly);
+        slot.announced.fill(0);
+        slot.heard.fill((0, 0));
+        slot.asked.fill(0);
         Some(free)
     }
 
@@ -415,6 +538,15 @@ impl Store {
     ) -> Option<Buf> {
         let slot = self.slots.get_mut(at)?;
         let a = slot.assembly.as_mut()?;
+        // Plain, a chunk of an aggregate in EIP-8529's messages has the
+        // length it came with, which level 2 checks.
+        let size = a.size();
+        if let Some(w) = a.woof.as_mut().filter(|w| w.chunking == Chunking::Plain) &&
+            index < woof::CHUNKS &&
+            data.len() <= size
+        {
+            w.lens[index] = data.len() as u16;
+        }
         if index >= a.n() || head.len() != a.head_len || data.len() != a.data_len(index) {
             return None;
         }
@@ -504,8 +636,9 @@ impl Store {
     }
 
     /// Level 2 of the assembly `at` ran. Passed, the group is forwarded
-    /// unless one that passed before has its votes.
-    pub(super) fn settle(&mut self, at: usize, passed: bool) {
+    /// unless one that passed before has its votes. `seen` names in the log
+    /// one that did not pass as its votes were known.
+    pub(super) fn settle(&mut self, at: usize, passed: bool, seen: bool) {
         let Some(of) = self.assembly(at).map(|a| a.claim) else {
             return;
         };
@@ -515,7 +648,11 @@ impl Store {
         let held = !passed || self.ranked(&of).any(|other| covering(&other));
         if let Some(a) = self.assembly_mut(at) {
             (a.settled, a.held) = (true, held);
-            a.log(if passed { "seacast group decoded" } else { "seacast group failed level 2" });
+            a.log(match (passed, seen) {
+                (true, _) => "seacast group decoded",
+                (false, true) => "seacast group seen",
+                (false, false) => "seacast group failed level 2",
+            });
         }
         if held {
             self.slots[at].deferred.clear();
@@ -609,6 +746,149 @@ impl Store {
         a.meta.as_ref().filter(|_| !told)
     }
 
+    /// The id of the assembly `at`, of an aggregate in EIP-8529's messages.
+    pub(super) fn woof_id(&self, at: usize) -> Option<AggregateId> {
+        self.assembly(at)?.woof.as_ref().map(|w| w.id)
+    }
+
+    /// The root the chunks of the assembly `at` are proved to, and the
+    /// length of a chunk's place.
+    pub(super) fn woof_root(&self, at: usize) -> Option<(Bytes32, usize)> {
+        self.assembly(at).filter(|a| a.woof.is_some()).map(|a| (a.d.root, a.size()))
+    }
+
+    /// A peer told of the aggregate `id`, which has no assembly.
+    pub(super) fn note_id(&mut self, id: AggregateId) {
+        if self.told_ids.iter().any(|told| told.header_root == id.header_root) {
+            return;
+        }
+        match self.told_ids.len() < TOLD_IDS {
+            true => self.told_ids.push(id),
+            false => self.told_ids[self.told_at] = id,
+        }
+        self.told_at = (self.told_at + 1) % TOLD_IDS;
+    }
+
+    /// The id of the aggregate whose header's root is `key`: its assembly's,
+    /// or as a peer told it.
+    pub(super) fn id_of(&self, key: &Bytes32) -> Option<AggregateId> {
+        let held = self.find(key).and_then(|at| self.woof_id(at));
+        held.or_else(|| self.told_ids.iter().find(|id| id.header_root == *key).copied())
+    }
+
+    /// Adds `bits` to the `have` told to `peer` of the assembly `at`, and
+    /// returns all of it.
+    pub(super) fn announce(&mut self, at: usize, peer: usize, bits: u64) -> u64 {
+        let Some(told) = self.slots.get_mut(at).and_then(|s| s.announced.get_mut(peer)) else {
+            return 0;
+        };
+        *told |= bits;
+        *told
+    }
+
+    /// `peer` sent chunk `index` of the assembly `at`. `false`: it sent that
+    /// chunk before, which EIP-8529 rejects.
+    pub(super) fn note_sent(&mut self, at: usize, peer: usize, index: usize) -> bool {
+        let Some(heard) = self.slots.get_mut(at).and_then(|s| s.heard.get_mut(peer)) else {
+            return true;
+        };
+        let bit = 1u64 << (index % woof::CHUNKS);
+        let first = heard.1 & bit == 0;
+        heard.1 |= bit;
+        first
+    }
+
+    /// `peer` wrote a `ProofChunkMetadata` about the assembly `at`. `false`:
+    /// EIP-8529 rejects it, as its `have` is without a chunk an earlier one
+    /// had, or its `request` names a chunk the peer sent. A `request` of a
+    /// chunk in the peer's `have` is the node's to refuse.
+    pub(super) fn note_metadata(
+        &mut self,
+        at: usize,
+        peer: usize,
+        have: u64,
+        request: u64,
+    ) -> bool {
+        let Some(heard) = self.slots.get_mut(at).and_then(|s| s.heard.get_mut(peer)) else {
+            return true;
+        };
+        if heard.0 & !have != 0 || request & heard.1 != 0 {
+            return false;
+        }
+        heard.0 = have;
+        if let Some(asked) = self.slots[at].asked.get_mut(peer) {
+            *asked |= request;
+        }
+        true
+    }
+
+    /// Whether `peer` requested the chunk `buf` in EIP-8529's messages.
+    pub(super) fn asked(&self, buf: &Buf, peer: usize) -> bool {
+        let asked = self.slots.get(buf.assembly as usize).and_then(|s| s.asked.get(peer));
+        asked.is_some_and(|asked| asked >> (buf.index() % woof::CHUNKS) & 1 != 0)
+    }
+
+    /// Whether a `have` of the group `key` was told to `peer`.
+    pub(super) fn announced(&self, key: &Bytes32, peer: usize) -> bool {
+        let told = self.find(key).and_then(|at| self.slots[at].announced.get(peer));
+        told.is_some_and(|&told| told != 0)
+    }
+
+    /// The connection of `peer` closed: what is kept of it by assembly goes,
+    /// as its id may be another's next.
+    pub(super) fn peer_gone(&mut self, peer: usize) {
+        for slot in &mut self.slots {
+            if let Some(told) = slot.announced.get_mut(peer) {
+                *told = 0;
+            }
+            if let Some(heard) = slot.heard.get_mut(peer) {
+                *heard = (0, 0);
+            }
+            if let Some(asked) = slot.asked.get_mut(peer) {
+                *asked = 0;
+            }
+            if let Some(word) = slot.assembly.as_mut().and_then(|a| a.told.get_mut(peer / 64)) {
+                *word &= !(1 << (peer % 64));
+            }
+        }
+    }
+
+    /// The `SignedAggregateHeader` of the group `key`, as it came.
+    pub(super) fn header_of(&self, key: &Bytes32) -> Option<&[u8]> {
+        let a = self.assembly(self.find(key)?)?;
+        Some(a.bytes(a.header_at(), a.woof.as_ref()?.header_len))
+    }
+
+    /// The header to send with the chunk `buf` to `peer`: that of an
+    /// aggregate in EIP-8529's messages whose header the peer is not known
+    /// to hold. The peer then is.
+    pub(super) fn header_for(&mut self, buf: &Buf, peer: usize) -> Option<&[u8]> {
+        let a = self.assembly_mut(buf.assembly as usize)?;
+        let word = a.told.get_mut(peer / 64)?;
+        let told = *word >> (peer % 64) & 1 == 1;
+        *word |= 1 << (peer % 64);
+        let len = a.woof.as_ref().filter(|_| !told)?.header_len;
+        Some(a.bytes(a.header_at(), len))
+    }
+
+    /// The length of the `SignedAggregateAndProof` of the body `buf`, of a
+    /// complete aggregate in EIP-8529's messages. `None`: not one.
+    pub(super) fn whole_len(&self, buf: &Buf) -> Option<usize> {
+        let a = self.assembly(buf.assembly as usize)?;
+        Some(a.header()?.whole_len(a.proof()?.map(<[u8]>::len).sum()))
+    }
+
+    /// Writes that `SignedAggregateAndProof` to `out`, which is as long.
+    pub(super) fn write_whole(&self, buf: &Buf, out: &mut [u8]) -> Option<()> {
+        let a = self.assembly(buf.assembly as usize)?;
+        let mut at = a.header()?.write_whole(out);
+        for part in a.proof()? {
+            out.get_mut(at..at + part.len())?.copy_from_slice(part);
+            at += part.len();
+        }
+        (at == out.len()).then_some(())
+    }
+
     /// The layout of the frames of `buf`'s group.
     /// The group key of `buf`'s assembly.
     pub(super) fn key(&self, buf: &Buf) -> Option<Bytes32> {
@@ -629,8 +909,13 @@ impl Store {
         &mut self.slots[buf.assembly as usize].wire[buf.index()]
     }
 
-    /// Frees the assemblies of the slots before `wall_slot`: an assembly is
-    /// held to the end of its slot.
+    /// Whether the group `key` had an assembly that was freed lately.
+    pub(super) fn ended(&self, key: &Bytes32) -> bool {
+        self.freed.contains(key)
+    }
+
+    /// Frees the assemblies of the slots before `wall_slot`, the first whose
+    /// groups are kept (`Host::first_kept`).
     pub(super) fn expire(&mut self, wall_slot: u64) {
         let (freed, freed_at) = (&mut self.freed, &mut self.freed_at);
         for slot in &mut self.slots {
@@ -684,13 +969,53 @@ impl Store {
         data.get(total..)?.iter().all(|&b| b == 0).then_some(tree)
     }
 
+    /// Level 2 of an aggregate in EIP-8529's messages, in place. Plain,
+    /// every chunk is there with the length the proof's gives it. Coded,
+    /// every chunk not there is computed, the tree over all of them has the
+    /// committed root, and the data segments hold a proof. `None`: the group
+    /// is inconsistent, or not whole.
+    fn complete_woof(&mut self, at: usize) -> Option<ChunkTree> {
+        let a = self.slots.get_mut(at)?.assembly.as_mut()?;
+        let w = a.woof.as_ref()?;
+        let (n, k, size, have) = (a.n(), w.chunking.k(), a.size(), a.have[0]);
+        if w.chunking == Chunking::Plain {
+            let total: usize = w.lens.iter().map(|&len| len as usize).sum();
+            let whole =
+                have == u64::MAX && (0..n).all(|i| w.lens[i] as usize == woof::plain_len(total, i));
+            if !whole {
+                return None;
+            }
+        } else {
+            // SAFETY: two disjoint ranges of the reservation.
+            let (data, parity) = unsafe {
+                let base = a.base.as_ptr();
+                (
+                    slice::from_raw_parts_mut(base, k * size),
+                    slice::from_raw_parts_mut(base.add(k * size), (n - k) * size),
+                )
+            };
+            rs_complete_in_place(k, n, data, parity, |i| have >> i & 1 == 1)?;
+            woof::coded_proof(data)?;
+        }
+        let leaves_at = a.leaves_at();
+        let leaf = |i: usize| match have >> i & 1 == 1 {
+            true => a.bytes(leaves_at + i * 32, 32).try_into().unwrap_or_default(),
+            false => sha256(a.bytes(i * size, size)),
+        };
+        let tree = ChunkTree::of(&std::array::from_fn(leaf));
+        (tree.root() == a.d.root).then_some(tree)
+    }
+
     /// The segmented body of a complete assembly. Its `index` is the
     /// descriptor's `encoding`.
     fn body(&self, at: usize) -> Option<Buf> {
         let a = self.assembly(at)?;
+        // An aggregate in EIP-8529's messages has no body in one place: it
+        // is written where it goes (`write_whole`).
+        let len = if a.woof.is_some() { 0 } else { a.d.total_length };
         Some(Buf {
             head: a.base,
-            head_len: u32::try_from(a.d.total_length).ok()?,
+            head_len: u32::try_from(len).ok()?,
             index: a.d.encoding as u16,
             assembly: at as u16,
             generation: self.slots[at].generation,
@@ -716,6 +1041,8 @@ pub(super) struct StoreCodec {
     pub(super) store: Store,
     /// The type of the topic's groups, as `inner` has it.
     pub(super) object_type: TypeId,
+    /// The type's bodies are aggregates in EIP-8529's messages, cut so.
+    pub(super) woof: Option<Chunking>,
 }
 
 impl StoreCodec {
@@ -747,13 +1074,49 @@ impl StoreCodec {
     }
 }
 
+impl StoreCodec {
+    /// Level 2 of the assembly `at`, of an aggregate in EIP-8529's
+    /// messages: a chunk computed gets its frame's head and its id.
+    fn decode_woof(
+        &mut self,
+        at: usize,
+        group: &GroupId,
+        out_rebuilt: &mut PreallocVec<ChunkMsg<Buf>>,
+    ) -> Option<Buf> {
+        let had = self.store.assembly(at)?.have[0];
+        let tree = self.store.complete_woof(at)?;
+        for index in 0..woof::CHUNKS {
+            if had >> index & 1 == 0 {
+                let head = tree.head(index);
+                let slot = &mut self.store.slots[at];
+                let a = slot.assembly.as_mut()?;
+                let (size, heads_at, leaves_at) = (a.size(), a.heads_at(), a.leaves_at());
+                slot.ids[index] =
+                    self.inner.chunk_id(group, index as u32, &head, a.bytes(index * size, size));
+                a.bytes_mut(heads_at + index * head.len(), head.len()).copy_from_slice(&head);
+                a.bytes_mut(leaves_at + index * 32, 32).copy_from_slice(&tree.leaf(index));
+                a.have[0] |= 1 << index;
+            }
+            out_rebuilt.push(self.chunk_msg(at, index, tree.leaf(index))?);
+        }
+        self.store.body(at)
+    }
+}
+
 impl TypeCodec<Buf> for StoreCodec {
     fn shape(&self, chunk: &ChunkMsg<Buf>) -> Option<Shape> {
-        self.inner.shape(chunk)
+        match self.woof {
+            Some(chunking) => Some(Shape { n: woof::CHUNKS as u32, k: chunking.k() as u32 }),
+            None => self.inner.shape(chunk),
+        }
     }
 
+    /// A `ProofChunk` was read and proved before it was stored.
     fn check(&self, chunk: &ChunkMsg<Buf>) -> bool {
-        self.inner.check(chunk)
+        match self.woof {
+            Some(_) => chunk.frame.as_bytes().first().is_some_and(|&i| i as u32 == chunk.index),
+            None => self.inner.check(chunk),
+        }
     }
 
     /// A chunk is stored once its proof holds.
@@ -761,12 +1124,19 @@ impl TypeCodec<Buf> for StoreCodec {
         ValidationResult::Accept
     }
 
+    /// An aggregate in EIP-8529's messages has its header's root as its key.
     fn header_id(&self, chunk: &ChunkMsg<Buf>) -> Bytes32 {
-        self.inner.header_id(chunk)
+        match self.woof {
+            Some(_) => chunk.group.key,
+            None => self.inner.header_id(chunk),
+        }
     }
 
     fn context<'a>(&self, chunk: &'a ChunkMsg<Buf>) -> &'a [u8] {
-        self.inner.context(chunk)
+        match self.woof {
+            Some(_) => &[],
+            None => self.inner.context(chunk),
+        }
     }
 
     /// The object returned is the segmented body, as it lies in the assembly.
@@ -778,6 +1148,9 @@ impl TypeCodec<Buf> for StoreCodec {
         out_rebuilt: &mut PreallocVec<ChunkMsg<Buf>>,
     ) -> Option<Buf> {
         let at = self.store.find(&group.key)?;
+        if self.woof.is_some() {
+            return self.decode_woof(at, group, out_rebuilt);
+        }
         let (d, had, key, context, layout) = {
             let a = self.store.assembly(at)?;
             (a.d, a.have, a.key, a.context, a.layout)
@@ -809,6 +1182,9 @@ impl TypeCodec<Buf> for StoreCodec {
     }
 
     fn wire_size(&self, chunk: &ChunkMsg<Buf>, first_of_group: bool) -> usize {
-        self.inner.wire_size(chunk, first_of_group)
+        match self.woof {
+            Some(_) => seacast_codec::chunk_wire_size(chunk),
+            None => self.inner.wire_size(chunk, first_of_group),
+        }
     }
 }

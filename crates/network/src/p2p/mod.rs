@@ -101,6 +101,10 @@ pub enum NetEvent {
         stream: P2pStreamId,
         application_id: Option<u64>,
     },
+    /// The `TopicSubscription` of an inbound Waggle stream was read.
+    StreamSubscribed {
+        stream: P2pStreamId,
+    },
     /// A complete inbound RPC chunk has been decoded into a typed
     /// `RpcInbound`. Network tile produces this onto the `rpc_inbound`
     /// spine queue. Inline-payload variants (every `RpcRequest` variant
@@ -589,6 +593,15 @@ impl P2p {
         result.map_dropped(|dropped| {
             dropped.map_or(P2pSend::Gossip(msg), |old| old.into_message(msg.peer_id))
         })
+    }
+
+    /// Opens the Waggle stream for `topic` to `peer_id`, if there is none.
+    pub fn open_waggle(&mut self, peer_id: PeerConnectionId, topic: u8) -> SendResult {
+        self.peer_pass.touched = true; let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
+            Some(peer) => peer.open_waggle(topic),
+            None => SendResult::UnknownPeer,
+        };
+        result.map_dropped(|_| P2pSend::WaggleOpen { peer_id, topic })
     }
 
     /// A framed Waggle message to `peer_id`, on its stream for `topic`.

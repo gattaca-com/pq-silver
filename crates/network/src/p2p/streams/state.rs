@@ -405,6 +405,12 @@ impl StreamState {
             StreamState::Gossip { mut read, mut write } => {
                 if matches!(read, GossipReadState::ReadingTopic { .. }) {
                     read = read.read_topic(io, id, &context.waggle)?;
+                    if !matches!(
+                        read,
+                        GossipReadState::ReadingTopic { .. } | GossipReadState::Closed
+                    ) {
+                        emit(NetEvent::StreamSubscribed { stream: *id });
+                    }
                 }
                 if !matches!(read, GossipReadState::ReadingTopic { .. }) {
                     read = read.spin(

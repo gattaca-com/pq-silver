@@ -18,6 +18,7 @@
 mod host;
 mod store;
 mod wire;
+mod woof;
 
 use std::time::{Duration, Instant};
 
@@ -28,33 +29,39 @@ use seacast_codec::{
 use seacast_core::{
     Ask, BoundedDeferredStore, ChunkMsg, DispatchOutcome, GroupId, NodeConfig, NodeId, PeerId,
     PenaltyReason, PreallocVec, QueueEntry, Rpc, RuntimeEnv, SeacastNode, Shape, SourceOffers,
-    SplitMix64, TimerEvent, TypeCodec, TypeId, ValidationResult, Want,
+    SplitMix64, TimerEvent, TypeCodec, TypeId, TypeParams, ValidationResult, Want,
 };
 use seacast_gossipsub::{
     CONTEXT_BYTES, Layout, MAX_CHUNK_BYTES, PayloadCatalog, PayloadCodec, TopicCatalogs,
     topic_group,
 };
 use seacast_waggle::{
-    ControlMessage, Inbound, Message, WireTypes, decode as decode_message, decode_object_pieces,
+    ControlMessage, Inbound, Message, ObjectPieces, WireTypes, decode as decode_message,
+    decode_object_pieces,
 };
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
     Nanos, NewGossipMsg, PeerEvent, SszCache, TCacheId, TCacheProducer, msg_id_valid_snappy,
     ssz_view::{
-        ATTESTATION_DATA_SIZE, COMMITTEE_BITS_SIZE_PQ, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_VALIDATORS_PER_COMMITTEE,
-        SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView, XMSS_SIGNATURE_SIZE,
+        ATTESTATION_DATA_SIZE, AttestationPqView, COMMITTEE_BITS_SIZE_PQ,
+        EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
+        MAX_VALIDATORS_PER_COMMITTEE, SignedAggregateAndProofPqView,
+        SignedExecutionPayloadEnvelopePqView, XMSS_SIGNATURE_SIZE,
     },
     waggle_type,
 };
 
 use self::{
-    host::{Env, Host},
+    host::{Env, Host, Level1, NO_SEAT},
     store::{Buf, NoPool, Store, StoreCodec},
     wire::{Out, Scratch},
+    woof::{AggregateId, ChunkTree, Chunking, Header},
 };
 use super::GossipHandler;
-use crate::{GossipHandlerEvent, SeacastCounters, message::copy_compressed_to_protobuf_output};
+use crate::{
+    GossipHandlerEvent, SeacastCounters, SeacastVerdict,
+    message::copy_compressed_to_protobuf_output,
+};
 
 /// A kind of body that travels as chunks.
 struct Kind {
@@ -108,7 +115,10 @@ const META_SIGNATURE_AT: usize = META_COMMITTEE_AT + COMMITTEE_BITS_SIZE_PQ + ME
 pub(super) const CLAIM_BYTES: usize = 8 + COMMITTEE_BITS_SIZE_PQ + META_BITS;
 pub(super) type Claim = [u8; CLAIM_BYTES];
 /// A message of the chunk topics at its longest.
-const MAX_MESSAGE: usize = MAX_CHUNK_BYTES + 2 + META_BYTES;
+const MAX_MESSAGE: usize = {
+    let (own, woof) = (MAX_CHUNK_BYTES + 2 + META_BYTES, Chunking::Coded.max_piece());
+    if own > woof { own } else { woof }
+};
 
 fn context(slot: u64, block_root: &[u8; 32]) -> Context {
     let mut context = [0; CONTEXT_BYTES];
@@ -177,6 +187,17 @@ fn claim_of(meta: &Meta) -> Claim {
 /// Where the `aggregation_bits` start in a claim.
 const VOTES_AT: usize = 8 + COMMITTEE_BITS_SIZE_PQ;
 
+/// The claim of the `Attestation` of a header. `None`: its votes are of more
+/// than one committee.
+fn claim_of_aggregate(aggregate: &[u8]) -> Option<Claim> {
+    let bits = AttestationPqView::aggregation_bits(aggregate);
+    let mut claim = [0; CLAIM_BYTES];
+    claim[..8].copy_from_slice(&AttestationPqView::data(aggregate).slot().to_le_bytes());
+    claim[8..VOTES_AT].copy_from_slice(AttestationPqView::committee_bits(aggregate));
+    claim[VOTES_AT..].get_mut(..bits.len())?.copy_from_slice(bits);
+    Some(claim)
+}
+
 /// Whether the aggregate of `held` has every vote of the aggregate of `new`,
 /// on the same slot and committee.
 pub(super) fn covers(held: &Claim, new: &Claim) -> bool {
@@ -237,6 +258,8 @@ pub(super) struct Seacast {
     segments_only: bool,
     /// Off: aggregates travel whole only, and their segment topic is unused.
     aggregates: bool,
+    /// Off: envelopes travel whole only, and their segment topic is unused.
+    payloads: bool,
     tuning: SeacastTuning,
 }
 
@@ -248,6 +271,7 @@ pub struct SeacastTuning {
     pub r: usize,
     pub r_fast: usize,
     pub slow_push_pct: u8,
+    pub fast_push_pct: u8,
     pub slow_offer_pct: u8,
     pub slow_ask_pct: u8,
     pub offer_peers: usize,
@@ -264,6 +288,22 @@ pub struct SeacastTuning {
     /// Messages without pieces go on the type's control topic; off, the
     /// default, on its chunk topic.
     pub waggle_control_stream: bool,
+    /// An aggregate travels in the messages of EIP-8529: its id, its header
+    /// with the first chunk to a peer, its proof in 64 chunks. Off, the
+    /// default: in SEACAST's own frames. Every node of a network runs the
+    /// same.
+    pub woof: bool,
+    /// With `woof`: the 64 chunks are 32 of the proof and 32 of parity, in
+    /// place of the EIP's 64 slices.
+    pub woof_coded: bool,
+    /// With `woof`: an aggregate is disseminated as the EIP recommends
+    /// (`TypeParams::woof`), the default. Off: by SEACAST's rules and this
+    /// tuning, in the EIP's messages.
+    pub woof_rules: bool,
+    /// Whole slots a group is kept after its own, and where any, the
+    /// disparity of the clocks past the last. `None`, the default: none, and
+    /// for an aggregate by `woof_rules` the EIP's tracking window.
+    pub retention_slots: Option<u64>,
 }
 
 impl Default for SeacastTuning {
@@ -273,6 +313,7 @@ impl Default for SeacastTuning {
             r: 2,
             r_fast: 6,
             slow_push_pct: 100,
+            fast_push_pct: 100,
             slow_offer_pct: 50,
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
@@ -282,13 +323,20 @@ impl Default for SeacastTuning {
             fast_uplink_bps: 500e6,
             stripe_uplink_bps: 1000e6,
             waggle_control_stream: false,
+            woof: false,
+            woof_coded: false,
+            woof_rules: true,
+            retention_slots: None,
         }
     }
 }
 
 impl Seacast {
     fn enabled(&self, kind: usize) -> bool {
-        kind != AGGREGATES || self.aggregates
+        match kind {
+            PAYLOADS => self.payloads,
+            _ => self.aggregates,
+        }
     }
 }
 
@@ -300,6 +348,7 @@ impl Default for Seacast {
             payload_only: true,
             segments_only: true,
             aggregates: true,
+            payloads: true,
             tuning: SeacastTuning::default(),
         }
     }
@@ -333,15 +382,13 @@ struct Core {
     wire: WireTypes,
     /// `SeacastTuning::waggle_control_stream`.
     control_stream: bool,
-    /// The node takes only what it asks for, and tells each peer that joins
-    /// one of its types.
-    #[cfg(feature = "seacast-pull-only")]
-    pull_only: bool,
-    /// The peers owed our mode, each with the type it joined.
-    #[cfg(feature = "seacast-pull-only")]
-    mode_owed: Vec<(usize, usize)>,
+    /// The headers handed to Beacon State for the level 1 of their groups,
+    /// each as the message it went as.
+    checking: Vec<(MessageId, GroupId)>,
+    /// The groups whose header Beacon State could not tell of: handed again
+    /// at the next block it announces.
+    unverified: Vec<GroupId>,
     start: Instant,
-    heartbeat: f64,
     /// A received chunk, decompressed.
     frame: Vec<u8>,
     decoder: snap::raw::Decoder,
@@ -388,17 +435,12 @@ fn node_id(peer: &silver_common::PeerId) -> NodeId {
 impl Core {
     fn new(
         kinds: &'static [Kind],
+        payloads: bool,
         domain: GossipDomain,
         tuning: SeacastTuning,
         now: Instant,
     ) -> Self {
         let mut config = NodeConfig {
-            r: tuning.r,
-            r_fast: tuning.r_fast,
-            slow_push_pct: tuning.slow_push_pct,
-            slow_offer_pct: tuning.slow_offer_pct,
-            slow_ask_pct: tuning.slow_ask_pct,
-            offer_peers: tuning.offer_peers,
             uplink_bps: tuning.uplink_bps,
             fast_uplink_bps: tuning.fast_uplink_bps,
             stripe_uplink_bps: tuning.stripe_uplink_bps,
@@ -407,18 +449,19 @@ impl Core {
             ..NodeConfig::default()
         };
         config.capacities.max_peers = MAX_PEERS;
-        // No write is acknowledged to this tile.
-        config.source_offers = SourceOffers::Publish;
-        // The node pushes wider to the links that keep up, and asks less of
-        // and offers less to those that do not (`Core::backlog`).
-        config.link_adaptive = true;
-        let heartbeat = config.heartbeat;
+        let node = SeacastNode::new(config);
         let mut env = Env::new();
-        env.schedule_after(heartbeat, TimerEvent::Heartbeat);
+        env.schedule_after(node.heartbeat_delay(), TimerEvent::Heartbeat);
         let topic = |kind: &'static Kind| Topic { kind, name: wire_topic(domain, kind.segments) };
         let topics: Vec<Topic> = kinds.iter().map(topic).collect();
+        let woof = tuning.woof.then_some(match tuning.woof_coded {
+            true => Chunking::Coded,
+            false => Chunking::Plain,
+        });
         let of = |(t, topic): (usize, &Topic)| {
             let (object_type, kind) = (TypeId(t as u8), topic.kind);
+            let eip = woof.is_some() && t == AGGREGATES && tuning.woof_rules;
+            let kept = tuning.retention_slots.unwrap_or(if eip { woof::TRACKED_SLOTS } else { 0 });
             let codec = StoreCodec {
                 inner: PayloadCodec::with_layout(
                     object_type,
@@ -430,26 +473,65 @@ impl Core {
                     kind.cache,
                     kind.store_bytes,
                     kind.groups_per_slot + 1,
+                    2 + kept as usize,
                     kind.covers,
                 ),
                 object_type,
+                woof: woof.filter(|_| t == AGGREGATES),
             };
             let mut host = Host::new(MAX_PEERS, kind.groups_per_slot);
+            host.kept = kept;
+            // The header of an aggregate in EIP-8529's messages is Beacon
+            // State's to check before a chunk of it is forwarded.
+            host.by_header = woof.is_some() && t == AGGREGATES;
+            // A group may be asked for on an offer alone where a node may
+            // push none of it: this one, or a pull-only peer, which tells
+            // nobody. Not a group its header admits.
             host.any_group =
-                !tuning.eager || cfg!(feature = "seacast-pull-only") && tuning.pull_only;
+                !tuning.eager || cfg!(feature = "seacast-pull-only") && !host.by_header;
+            let rules = woof.filter(|_| host.by_header && tuning.woof_rules);
             let mut catalog = PayloadCatalog::of(object_type, host, codec, domain.digest());
+            let params = &mut catalog.params;
+            if let Some(chunking) = rules {
+                // The EIP's rules with its messages: the node's tuning and
+                // its reading of the links are SEACAST's and stay out.
+                *params = TypeParams {
+                    m: params.m,
+                    symmetric: params.symmetric,
+                    ..TypeParams::woof(chunking.max_chunk())
+                };
+            } else {
+                params.r = tuning.r;
+                params.r_fast = tuning.r_fast;
+                params.slow_push_pct = tuning.slow_push_pct;
+                params.fast_push_pct = tuning.fast_push_pct;
+                params.slow_offer_pct = tuning.slow_offer_pct;
+                params.slow_ask_pct = tuning.slow_ask_pct;
+                params.offer_peers = tuning.offer_peers;
+                // The node pushes wider to the links that keep up, and asks
+                // less of and offers less to those that do not
+                // (`Core::backlog`).
+                params.link_adaptive = true;
+            }
+            // No write is acknowledged to this tile.
+            params.source_offers = SourceOffers::Publish;
             // Off: no chunk is pushed, at publish, forward or rebuild; every
             // one is offered.
             catalog.params.eager = tuning.eager;
             // On Waggle there is no mesh: the node keeps its relations, with
-            // its own GRAFT and PRUNE.
-            catalog.params.host_relations = false;
+            // its own GRAFT and PRUNE. In EIP-8529's messages there is none
+            // of the two: a peer on the topic is in the relation
+            // (`Core::subscribed`).
+            catalog.params.host_relations = woof.is_some() && t == AGGREGATES;
+            // Off, the payloads' type keeps its id and is not run: no JOIN
+            // of it is written, and nothing of it is taken.
+            catalog.joined = payloads || t != PAYLOADS;
             catalog
         };
         let catalog = TopicCatalogs::new(topics.iter().enumerate().map(of).collect());
         Self {
             topics,
-            node: SeacastNode::new(config),
+            node,
             catalog,
             env,
             rng: SplitMix64::new(Nanos::now().0),
@@ -457,12 +539,13 @@ impl Core {
             domain,
             wire: WireTypes::identity().with(TypeId(AGGREGATES as u8), 3),
             control_stream: tuning.waggle_control_stream,
-            #[cfg(feature = "seacast-pull-only")]
-            pull_only: tuning.pull_only,
-            #[cfg(feature = "seacast-pull-only")]
-            mode_owed: Vec::with_capacity(MAX_PEERS * kinds.len()),
+            checking: Vec::with_capacity(
+                kinds.iter().map(|kind| 2 * (kind.groups_per_slot + 1)).sum(),
+            ),
+            unverified: Vec::with_capacity(
+                kinds.iter().map(|kind| 2 * (kind.groups_per_slot + 1)).sum(),
+            ),
             start: now,
-            heartbeat,
             frame: vec![0; MAX_MESSAGE],
             decoder: snap::raw::Decoder::new(),
             out: Scratch::default(),
@@ -510,8 +593,27 @@ impl Core {
             self.node.disconnect_peer(peer as PeerId, &mut self.env, &mut self.deferred);
             self.slow.retain(|&(slow, ..)| slow != peer);
             self.asked.retain(|&(asked, ..), _| asked != peer);
-            #[cfg(feature = "seacast-pull-only")]
-            self.mode_owed.retain(|&(owed, _)| owed != peer);
+            for of in &mut self.catalog.types {
+                of.codec.store.peer_gone(peer);
+            }
+        }
+    }
+
+    /// `peer` has opened its stream of the chunk topic of type `t`. In
+    /// EIP-8529's messages that is its JOIN and its GRAFT: it is linked for
+    /// the type and in its one relation, both ways. Our own are the stream we
+    /// open to it (`FrameOut::control`).
+    fn subscribed(&mut self, peer: usize, t: usize) {
+        if peer >= MAX_PEERS || t >= self.topics.len() || self.catalog.types[t].codec.woof.is_none()
+        {
+            return;
+        }
+        let (id, object_type) = (peer as PeerId, TypeId(t as u8));
+        // The topic's id has the fork's digest: the peer's JOIN is as ours.
+        let join = self.catalog.types[t].join;
+        self.node.on_join(id, join, &mut self.env, &self.catalog);
+        if !self.node.relation_added(id, object_type, 0, 0, &mut self.env, &self.catalog) {
+            silver_log::warn!(peer, t, "seacast: no room for the relation of a topic's peer");
         }
     }
 
@@ -618,7 +720,12 @@ impl Core {
             return true;
         }
         let id = peer as PeerId;
-        let message = decode_object_pieces(msg).and_then(|p| decode_message(p, &self.wire));
+        let pieces = decode_object_pieces(msg);
+        // Every message of a type in EIP-8529's messages names an aggregate.
+        if let (Some(chunking), Ok(p)) = (self.catalog.types[t].codec.woof, &pieces) {
+            return self.on_woof(peer, t, chunking, *p);
+        }
+        let message = pieces.and_then(|p| decode_message(p, &self.wire));
         let Ok(message) = message else {
             return false;
         };
@@ -654,35 +761,221 @@ impl Core {
                             self.log_claimed_asks(peer, id, want, |_, _| false);
                         }
                     }
-                    // A peer that joins a type is told our mode on it.
-                    #[cfg(feature = "seacast-pull-only")]
-                    ControlMessage::Join(_)
-                        if self.pull_only && !self.mode_owed.contains(&(peer, t)) =>
-                    {
-                        self.mode_owed.push((peer, t));
-                    }
                     _ => {}
                 }
                 frame.control(control, &mut self.part(id));
-            }
-            #[cfg(feature = "seacast-pull-only")]
-            Message::Mode { object_type, .. } if object_type.0 as usize != t => return false,
-            #[cfg(feature = "seacast-pull-only")]
-            Message::Mode { pull_only, .. } => {
-                self.node.set_peer_pull_only(id, pull_only);
-                // Its groups come as offers only: they may be asked for
-                // before a chunk admits them.
-                if pull_only {
-                    for of in &mut self.catalog.types {
-                        of.host.any_group = true;
-                    }
-                }
             }
             Message::Skipped => {}
         }
         frame.finish(&mut self.part(id));
         self.decode();
         true
+    }
+
+    /// One message about an aggregate, in EIP-8529's messages: its
+    /// `ProofChunkMetadata` is its sender's HAVE and WANT, its pieces a
+    /// chunk. `false`: malformed, or an id that is not the group's.
+    fn on_woof(&mut self, peer: usize, t: usize, chunking: Chunking, p: ObjectPieces<'_>) -> bool {
+        let Ok(p) = seacast_woof::decode(p) else {
+            return false;
+        };
+        let Some(id) = AggregateId::from_bytes(p.object_id) else {
+            return false;
+        };
+        let metadata = p.metadata;
+        silver_log::debug!(
+            target: "woof",
+            peer,
+            id = %id,
+            have = %format_args!("{:016x}", metadata.map_or(0, |m| m.have)),
+            request = %format_args!("{:016x}", metadata.map_or(0, |m| m.request)),
+            metadata = metadata.is_some(),
+            piece = p.pieces.len(),
+            "rx"
+        );
+        let group = topic_group(TypeId(t as u8), id.header_root);
+        let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
+        let store = &mut codec.store;
+        // The root commits the slot and the aggregator: an id with the root
+        // of a group held and another of either is not that group's.
+        match store.find(&id.header_root).map(|at| store.woof_id(at)) {
+            Some(held) if held != Some(id) => {
+                silver_log::debug!(target: "woof", peer, id = %id, why = "id", "rx drop");
+                return false;
+            }
+            Some(_) => {}
+            // Its tracking window has ended (EIP-8529): ignored.
+            None if store.ended(&id.header_root) => {
+                silver_log::debug!(target: "woof", peer, id = %id, why = "ended", "rx drop");
+                return true;
+            }
+            // The header of another aggregate of the slot and aggregator is
+            // held: not taken, and no fault of the sender.
+            None if host.seated((id.slot, id.aggregator_index), &group) => {
+                silver_log::debug!(target: "woof", peer, id = %id, why = "seated", "rx drop");
+                return true;
+            }
+            None => store.note_id(id),
+        }
+        let mut frame = Inbound::new();
+        if !p.pieces.is_empty() &&
+            let Some(chunk) = self.read_piece(peer, t, chunking, &id, p.pieces)
+        {
+            SeacastCounters::ChunksReceived.inc();
+            if self.asked.remove(&(peer, chunk.group.key, chunk.index)).is_some() {
+                SeacastCounters::ChunksReceivedAsked.inc();
+            }
+            frame.chunk(chunk, &mut self.part(peer as PeerId));
+        }
+        // The chunk of a message stands whatever its metadata is.
+        let store = &mut self.catalog.types[t].codec.store;
+        let metadata = metadata.filter(|m| {
+            let at = store.find(&id.header_root);
+            let holds = at.is_none_or(|at| store.note_metadata(at, peer, m.have, m.request));
+            if !holds {
+                SeacastCounters::WoofMetadataRefused.inc();
+                let (slot, have, request) = (id.slot, m.have, m.request);
+                silver_log::info!(peer, slot, have, request, "woof metadata refused");
+                silver_log::debug!(target: "woof", peer, id = %id, why = "metadata", "rx drop");
+            }
+            holds
+        });
+        if let Some(metadata) = metadata {
+            if metadata.have != 0 {
+                SeacastCounters::OfferIndicesReceived.add(metadata.have.count_ones() as u64);
+                // A peer that holds a chunk of the group has its header.
+                let store = &mut self.catalog.types[t].codec.store;
+                if let Some(at) = store.find(&id.header_root) {
+                    store.note_told(at, peer);
+                }
+            }
+            if metadata.request != 0 {
+                SeacastCounters::AskIndicesReceived.add(metadata.request.count_ones() as u64);
+            }
+            for message in metadata.messages(group).into_iter().flatten() {
+                frame.control(message, &mut self.part(peer as PeerId));
+            }
+        }
+        frame.finish(&mut self.part(peer as PeerId));
+        self.decode();
+        true
+    }
+
+    /// A chunk of the aggregate `id`, as the Snappy block of its
+    /// `AggregatePiece`: read, proved to the root of the group's header,
+    /// which is the piece's where the group has none, then put in its place
+    /// in the group's assembly. `None`: not to be given to the node.
+    fn read_piece(
+        &mut self,
+        peer: usize,
+        t: usize,
+        chunking: Chunking,
+        id: &AggregateId,
+        snappy: &[u8],
+    ) -> Option<ChunkMsg<Buf>> {
+        let bad = |env: &mut Env| {
+            env.penalties.push((peer as PeerId, PenaltyReason::InvalidChunkLevel1));
+            None
+        };
+        // The length is checked before a byte is decompressed.
+        let len = snap::raw::decompress_len(snappy).ok().filter(|&len| {
+            len <= chunking.max_piece() && snappy.len() <= snap::raw::max_compress_len(len)
+        });
+        let Some(len) = len.filter(|_| self.decoder.decompress(snappy, &mut self.frame).is_ok())
+        else {
+            return bad(&mut self.env);
+        };
+        let Some((header, chunk)) = woof::read_piece(&self.frame[..len], chunking.max_chunk())
+        else {
+            return bad(&mut self.env);
+        };
+        let (index, with_header, len) = (chunk.index, !header.is_empty(), chunk.chunk.len());
+        silver_log::debug!(target: "woof", peer, id = %id, index, header = with_header, len, "rx chunk");
+        // A chunk read and not given to the node, and why.
+        let dropped = |why: &str| {
+            silver_log::debug!(target: "woof", peer, id = %id, index, why, "rx chunk drop");
+        };
+        let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
+        let (key, slot) = (id.header_root, host.wall_slot);
+        let store = &mut codec.store;
+        let held = store.find(&key);
+        // A header is read where the group has none, and kept if the chunk
+        // it came with holds to it.
+        let opening = match held {
+            Some(_) => None,
+            // A chunk without one is of a sender that took this node to have
+            // it: not taken, and no fault of the sender.
+            None if header.is_empty() => {
+                dropped("no header");
+                return None;
+            }
+            None => match Header::read(header).filter(|read| read.id() == *id) {
+                Some(read) => Some(read),
+                None => {
+                    dropped("header");
+                    return bad(&mut self.env);
+                }
+            },
+        };
+        let (root, size) = match (&opening, held.and_then(|at| store.woof_root(at))) {
+            (Some(read), _) => (read.proof_chunks_root, match chunking {
+                Chunking::Plain => chunking.max_chunk(),
+                Chunking::Coded => chunk.chunk.len(),
+            }),
+            (None, Some(of)) => of,
+            (None, None) => return None,
+        };
+        // Coded, every chunk is as long as the group's first.
+        let sized = chunking == Chunking::Plain || chunk.chunk.len() == size && size > 0;
+        let Some(leaf) = chunk.leaf(&root).filter(|_| sized) else {
+            dropped("proof");
+            return bad(&mut self.env);
+        };
+        let at = match (held, opening) {
+            (Some(at), _) => at,
+            (None, Some(read)) => {
+                let Some(claim) = claim_of_aggregate(read.aggregate) else {
+                    return bad(&mut self.env);
+                };
+                let at = store.open_woof(slot, chunking, header, &read, claim, size)?;
+                // The claim is the sender's word until level 2.
+                store.rank(at);
+                at
+            }
+            (None, None) => return None,
+        };
+        // A peer that has a chunk of the group has its header.
+        store.note_told(at, peer);
+        if !store.note_sent(at, peer, chunk.index) {
+            SeacastCounters::WoofChunksRefused.inc();
+            silver_log::info!(peer, slot = id.slot, index = chunk.index, "woof chunk sent twice");
+            dropped("twice");
+            return None;
+        }
+        store.note_copy(at, snappy.len());
+        let group = topic_group(TypeId(t as u8), key);
+        let index = chunk.index;
+        match store.head(at, index) {
+            // Another copy of the chunk held.
+            Some(held) if held == chunk.head => {}
+            Some(_) => {
+                dropped("differs");
+                return None;
+            }
+            None => {
+                let cached_id = codec.inner.chunk_id(&group, index as u32, chunk.head, chunk.chunk);
+                store.put(at, index, chunk.head, chunk.chunk, &leaf, &cached_id)?;
+                store.note_sender(at, peer);
+            }
+        }
+        Some(ChunkMsg {
+            group,
+            index: index as u32,
+            cached_id: *store.id(at, index),
+            frame: store.chunk(at, index)?,
+            memo: leaf,
+            wire_len: snappy.len() as u32,
+        })
     }
 
     /// Logs each index of `want` that the asker's own holding names: on record
@@ -741,7 +1034,7 @@ impl Core {
             let object = self.catalog.decode(&group, &[first], &shape, &mut self.rebuilt);
             match object {
                 Some(body) => self.env.delivered.push((group, body)),
-                None => self.conclude(group, None),
+                None => self.conclude(group, None, false),
             }
         }
     }
@@ -749,31 +1042,91 @@ impl Core {
     /// Level 2 of `group` ran. Where it failed and so leaves its slot and
     /// committee with no group forwarded, the next best held is. Passed, the
     /// group stands for its slot and committee and none takes its place.
-    fn settle(&mut self, group: &GroupId, passed: bool) {
+    /// `seen`: it did not pass as its votes are Beacon State's already.
+    fn settle(&mut self, group: &GroupId, passed: bool, seen: bool) {
         let t = group.type_id.0 as usize;
         let store = &mut self.catalog.types[t].codec.store;
         let Some(at) = store.find(&group.key) else {
             return;
         };
-        store.settle(at, passed);
+        store.settle(at, passed, seen);
         if !passed {
             store.promote(at);
         }
     }
 
-    fn verdict(&mut self, hash: MessageId, passed: bool) {
+    fn verdict(&mut self, hash: MessageId, verdict: SeacastVerdict) {
+        if let Some(at) = self.checking.iter().position(|c| c.0 == hash) {
+            let (_, group) = self.checking.swap_remove(at);
+            return self.level1(group, verdict);
+        }
         let Some(at) = self.awaiting.iter().position(|a| a.hash == hash) else {
             return;
         };
         let Awaiting { group, body, .. } = self.awaiting.swap_remove(at);
-        if self.catalog.types[group.type_id.0 as usize].codec.store.live(&body) {
-            self.conclude(group, passed.then_some(body));
+        let codec = &self.catalog.types[group.type_id.0 as usize].codec;
+        if codec.store.live(&body) {
+            let passed = verdict == SeacastVerdict::Passed;
+            // Seen, the votes of the body are Beacon State's already. An
+            // aggregate in EIP-8529's messages is kept, held as one that
+            // failed: its chunks are owed to a peer that asks for them.
+            let kept = verdict == SeacastVerdict::Seen && codec.woof.is_some();
+            self.conclude(group, (passed || kept).then_some(body), passed);
+        }
+    }
+
+    /// Beacon State's word on the header of `group`, which is the group's
+    /// level 1 (`seacast.md` §4.2 `on_header_validated`). Passed, its chunks
+    /// that waited are taken. Seen, its votes are in what Beacon State has:
+    /// the group is not taken. Rejected, the senders of its chunks are at
+    /// fault. Not tellable, it waits for the next block.
+    fn level1(&mut self, group: GroupId, verdict: SeacastVerdict) {
+        let word = match verdict {
+            SeacastVerdict::Passed => Level1::Passed,
+            SeacastVerdict::Seen => Level1::Ignored,
+            SeacastVerdict::Rejected => Level1::Rejected,
+            SeacastVerdict::Unverifiable => {
+                if self.unverified.len() < self.unverified.capacity() {
+                    self.unverified.push(group);
+                }
+                return;
+            }
+        };
+        let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[group.type_id.0 as usize];
+        let seat =
+            codec.store.id_of(&group.key).map_or(NO_SEAT, |id| (id.slot, id.aggregator_index));
+        // Of two headers of a slot and aggregator the first to pass is held.
+        let word = match word {
+            Level1::Passed if host.seated(seat, &group) => Level1::Ignored,
+            word => word,
+        };
+        host.set_level1(group, word, seat);
+        self.node.on_groups_authenticated(
+            &[group],
+            &mut self.env,
+            &mut self.catalog,
+            &mut self.rng,
+            &mut self.deferred,
+        );
+        self.decode();
+    }
+
+    /// Beacon State announced a block: the headers it could not tell of go
+    /// to it again.
+    fn recheck(&mut self) {
+        for group in self.unverified.drain(..) {
+            let host = &mut self.catalog.types[group.type_id.0 as usize].host;
+            if host.to_check.len() < host.to_check.capacity() {
+                host.to_check.push(group);
+            }
         }
     }
 
     /// Ends level 2 of `group`. `verified`: its body, handed on at its decode
-    /// and accepted by Beacon State. `None`: it failed.
-    fn conclude(&mut self, group: GroupId, verified: Option<Buf>) {
+    /// and not refused by Beacon State; `None`: it failed, and the node drops
+    /// the group. `passed`: Beacon State accepted the body. A body that is
+    /// kept and did not pass is held as one that failed.
+    fn conclude(&mut self, group: GroupId, verified: Option<Buf>, passed: bool) {
         let codec = &self.catalog.types[group.type_id.0 as usize].codec;
         self.rebuilt.clear();
         let object = verified.filter(|_| codec.chunks(&group.key, &mut self.rebuilt).is_some());
@@ -791,7 +1144,8 @@ impl Core {
         {
             self.env.delivered.pop();
         }
-        self.settle(&group, object.is_some());
+        let passed = passed && object.is_some();
+        self.settle(&group, passed, object.is_some() && !passed);
     }
 
     fn timers(&mut self, now: Instant) {
@@ -804,13 +1158,16 @@ impl Core {
             }
             slow
         });
-        for of in &mut self.catalog.types {
-            of.codec.store.loop_start();
+        for PayloadCatalog { host, codec, .. } in &mut self.catalog.types {
+            codec.store.loop_start();
+            // An assembly is freed with its group, at the group's deadline.
+            let first = host.first_kept(self.env.now);
+            if first != host.expired {
+                codec.store.expire(first);
+                host.expired = first;
+            }
         }
         while let Some(event) = self.env.pop_due() {
-            if event == TimerEvent::Heartbeat {
-                self.env.schedule_after(self.heartbeat, TimerEvent::Heartbeat);
-            }
             self.node.on_timer(
                 event,
                 &mut self.env,
@@ -818,6 +1175,10 @@ impl Core {
                 &mut self.rng,
                 &mut self.deferred,
             );
+            // The next beat: the earliest heartbeat of a type.
+            if event == TimerEvent::Heartbeat {
+                self.env.schedule_after(self.node.heartbeat_delay(), TimerEvent::Heartbeat);
+            }
         }
         self.decode();
     }
@@ -828,10 +1189,7 @@ impl Core {
             Some(since) => since.as_secs_f64(),
             None => -self.start.duration_since(slot_start).as_secs_f64(),
         };
-        for PayloadCatalog { host, codec, .. } in &mut self.catalog.types {
-            if host.wall_slot != wall_slot {
-                codec.store.expire(wall_slot);
-            }
+        for PayloadCatalog { host, .. } in &mut self.catalog.types {
             host.wall_slot = wall_slot;
             host.slot_secs = slot.as_secs_f64();
             host.slot_start = slot_start;
@@ -854,6 +1212,9 @@ impl Core {
         let Some(context) = (kind.context)(ssz) else {
             return false;
         };
+        if let Some(chunking) = self.catalog.types[t].codec.woof {
+            return self.publish_woof(t, ssz, chunking);
+        }
         let (layout, meta) = (kind.layout, kind.meta.map(|meta| meta(ssz)));
         if meta == Some(None) {
             return false;
@@ -890,13 +1251,82 @@ impl Core {
             }
             self.rebuilt.push(codec.chunk_msg(at, index, leaf).expect("stored"));
         }
-        // Our own group: authentic without the domain's word, and level 2
-        // holds by construction.
+        self.source(t, at, group, Shape { n: d.n(), k: d.k() });
+        true
+    }
+
+    /// Publishes a local aggregate in EIP-8529's messages: its header, which
+    /// goes with the first chunk to a peer, and the 64 chunks of its proof.
+    fn publish_woof(&mut self, t: usize, ssz: &[u8], chunking: Chunking) -> bool {
+        let proof = SignedAggregateAndProofPqView::proof(ssz);
+        let aggregate = SignedAggregateAndProofPqView::aggregate(ssz);
+        let Some(claim) = claim_of_aggregate(aggregate) else {
+            return false;
+        };
+        let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
+        // An aggregate of ours adds nothing to one held whole that has its
+        // votes: it is not sent as chunks.
+        if codec.store.covered(&claim) {
+            return false;
+        }
+        let mut segments = Vec::new();
+        let size = match chunking {
+            Chunking::Plain => chunking.max_chunk(),
+            Chunking::Coded => {
+                woof::coded_segments(proof, &mut segments);
+                woof::coded_size(proof.len())
+            }
+        };
+        let chunk = |index: usize| match chunking {
+            Chunking::Plain => woof::plain_chunk(proof, index),
+            Chunking::Coded => &segments[index * size..][..size],
+        };
+        let tree = ChunkTree::of(&std::array::from_fn(|index| seacast_codec::sha256(chunk(index))));
+        let mut header = Vec::with_capacity(woof::MAX_HEADER);
+        woof::write_header(ssz, &tree.root(), &mut header);
+        let Some(read) = Header::read(&header) else {
+            return false;
+        };
+        let key = read.id().header_root;
+        let group = topic_group(TypeId(t as u8), key);
+        if codec.store.find(&key).is_some() {
+            return true;
+        }
+        let slot = host.wall_slot;
+        let Some(at) = codec.store.open_woof(slot, chunking, &header, &read, claim, size) else {
+            silver_log::warn!(slot, topic = %self.topics[t].kind.whole, "seacast: no room to publish");
+            return false;
+        };
+        self.rebuilt.clear();
+        for index in 0..woof::CHUNKS {
+            let (head, data, leaf) = (tree.head(index), chunk(index), tree.leaf(index));
+            let id = codec.inner.chunk_id(&group, index as u32, &head, data);
+            if codec.store.put(at, index, &head, data, &leaf, &id).is_none() {
+                return false;
+            }
+            self.rebuilt.push(codec.chunk_msg(at, index, leaf).expect("stored"));
+        }
+        self.source(t, at, group, Shape { n: woof::CHUNKS as u32, k: chunking.k() as u32 });
+        true
+    }
+
+    /// The group of the assembly `at` is a body of ours, its chunks in
+    /// `rebuilt`: authentic without the domain's word, and level 2 holds by
+    /// construction.
+    fn source(&mut self, t: usize, at: usize, group: GroupId, shape: Shape) {
+        let kind = self.topics[t].kind;
+        let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
+        let (slot, key) = (host.wall_slot, group.key);
         codec.store.settle_ours(at);
         host.admit(group);
+        if host.by_header {
+            let id = codec.store.woof_id(at);
+            let seat = id.map_or(NO_SEAT, |id| (id.slot, id.aggregator_index));
+            host.set_level1(group, Level1::Passed, seat);
+        }
         self.node.publish(
             group,
-            Shape { n: d.n(), k: d.k() },
+            shape,
             self.rebuilt.as_slice(),
             &mut self.env,
             &self.catalog,
@@ -919,8 +1349,8 @@ impl Core {
             group = %format_args!("{key8:016x}"),
             slot,
             topic = %kind.whole,
-            n = d.n(),
-            k = d.k(),
+            n = shape.n,
+            k = shape.k,
             links,
             slow = self.slow.len(),
             targets,
@@ -928,7 +1358,6 @@ impl Core {
             to_slow,
             "seacast published"
         );
-        true
     }
 }
 
@@ -943,6 +1372,11 @@ impl GossipHandler {
 
     pub fn set_seacast_aggregates(&mut self, aggregates: bool) {
         self.seacast.aggregates = aggregates;
+    }
+
+    /// Read when the node is made: a later call changes nothing.
+    pub fn set_seacast_payloads(&mut self, payloads: bool) {
+        self.seacast.payloads = payloads;
     }
 
     /// Read when the node is made: a later call changes nothing.
@@ -978,7 +1412,8 @@ impl GossipHandler {
                 true => &KINDS[..],
                 false => &KINDS[..AGGREGATES],
             };
-            let mut core = Box::new(Core::new(kinds, domain, self.seacast.tuning, now));
+            let payloads = self.seacast.payloads;
+            let mut core = Box::new(Core::new(kinds, payloads, domain, self.seacast.tuning, now));
             for (&peer, &id) in &self.seacast.peers {
                 core.connect(peer, id);
             }
@@ -1022,7 +1457,7 @@ impl GossipHandler {
         let only = self.seacast.payload_only && KINDS.iter().any(|kind| kind.whole == topic);
         let published = self.seacast_core(Instant::now()).is_some_and(|core| {
             let t = core.topics.iter().position(|of| of.kind.whole == topic);
-            t.is_some_and(|t| core.publish(t, ssz))
+            t.is_some_and(|t| core.catalog.types[t].joined && core.publish(t, ssz))
         });
         published && only
     }
@@ -1030,7 +1465,9 @@ impl GossipHandler {
     /// Connections open and close.
     pub fn seacast_peer_event(&mut self, event: &PeerEvent) {
         match *event {
-            PeerEvent::P2pNewConnection { p2p_peer_id, ref peer_id_full, .. } => {
+            PeerEvent::P2pNewConnection { p2p_peer_id, ref peer_id_full, ip, port, .. } => {
+                // Names the peer of the other lines of the target.
+                silver_log::debug!(target: "woof", peer = p2p_peer_id, ?ip, port, "peer");
                 let id = node_id(peer_id_full);
                 self.seacast.peers.insert(p2p_peer_id, id);
                 if let Some(core) = self.seacast.core.as_deref_mut() {
@@ -1042,6 +1479,16 @@ impl GossipHandler {
                     core.backlog(p2p_peer, high, Instant::now());
                 }
             }
+            PeerEvent::P2pStreamSubscribed { stream_id }
+                if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
+            {
+                if let Some(core) = self.seacast.core.as_deref_mut() &&
+                    let Some((t, false)) = waggle_type(stream_id.topic())
+                {
+                    silver_log::debug!(target: "woof", peer = stream_id.peer(), t, "rx open");
+                    core.subscribed(stream_id.peer(), t);
+                }
+            }
             // A peer's Waggle stream ended, of either lane: it has left the
             // stream's type.
             PeerEvent::P2pStreamClosed { stream_id }
@@ -1050,10 +1497,12 @@ impl GossipHandler {
                 if let Some(core) = self.seacast.core.as_deref_mut() &&
                     let Some((t, _)) = waggle_type(stream_id.topic())
                 {
+                    silver_log::debug!(target: "woof", peer = stream_id.peer(), t, "rx close");
                     core.leave(stream_id.peer(), t);
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => {
+                silver_log::debug!(target: "woof", peer = p2p_peer, "peer gone");
                 self.seacast.peers.remove(&p2p_peer);
                 if let Some(core) = self.seacast.core.as_deref_mut() {
                     core.disconnect(p2p_peer);
@@ -1067,15 +1516,49 @@ impl GossipHandler {
     pub fn seacast_block(&mut self, block_root: [u8; 32], slot: u64) {
         if let Some(core) = self.seacast.core.as_deref_mut() {
             core.catalog.types[PAYLOADS].host.note_block(block_root, slot);
+            core.recheck();
         }
     }
 
-    /// Beacon State's verdict on the message `hash`: `passed` where it
-    /// verified and accepted it.
-    pub fn seacast_verdict(&mut self, hash: MessageId, passed: bool) {
+    /// Beacon State's verdict on the message `hash`: a body handed on, or
+    /// the header of an aggregate in EIP-8529's messages.
+    pub fn seacast_verdict(&mut self, hash: MessageId, verdict: SeacastVerdict) {
         if let Some(core) = self.seacast.core.as_deref_mut() {
-            core.verdict(hash, passed);
+            core.verdict(hash, verdict);
         }
+    }
+
+    /// Hands the header of `group` to Beacon State, as a message on the
+    /// type's chunk topic: its verdict is the group's level 1.
+    fn seacast_header(
+        &mut self,
+        group: GroupId,
+        emit: &mut impl FnMut(GossipHandlerEvent),
+    ) -> Option<()> {
+        let core = self.seacast.core.as_deref_mut()?;
+        let (t, domain) = (group.type_id.0 as usize, core.domain);
+        let header = core.catalog.types[t].codec.store.header_of(&group.key)?;
+        let topic = KINDS[t].segments;
+        let msg_hash: MessageId = msg_id_valid_snappy(&core.topics[t].name, header);
+        let mut reservation = self.incoming_gossip_publish.reserve(header.len(), false)?;
+        let ssz = self.incoming_gossip_publish.reservation_buffer(&mut reservation).ok()?;
+        ssz[..header.len()].copy_from_slice(header);
+        reservation.increment_offset(header.len());
+        let ssz = reservation.read();
+        std::io::Write::flush(&mut reservation).ok()?;
+        core.checking.push((msg_hash, group));
+        emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
+            stream_id: LOCAL_GOSSIP_STREAM_ID,
+            topic,
+            domain,
+            ssz_cache: SszCache::Gossip,
+            msg_hash,
+            recv_ts: Nanos::now(),
+            ssz,
+            protobuf: None,
+            validation: BroadcastValidation::Gossip,
+        }));
+        Some(())
     }
 
     /// The slot clock: the wall slot, its start and a slot's length.
@@ -1091,22 +1574,6 @@ impl GossipHandler {
         let Some(core) = self.seacast.core.as_deref_mut() else {
             return;
         };
-        // Our mode, to each peer that joined a type, on the type's stream.
-        #[cfg(feature = "seacast-pull-only")]
-        while let Some((peer, t)) = core.mode_owed.pop() {
-            Out {
-                peer,
-                topics: &core.topics,
-                types: &mut core.catalog.types,
-                wire: core.wire,
-                control_stream: core.control_stream,
-                producer: &mut self.mcache_publish,
-                reader: &mut self.reader,
-                scratch: &mut core.out,
-                emit: &mut *emit,
-            }
-            .mode(t);
-        }
         let mut budget = WRITE_BUDGET;
         let mut peers = std::mem::take(&mut core.env.to_write);
         peers.retain(|&peer| {
@@ -1142,6 +1609,7 @@ impl GossipHandler {
                     DispatchOutcome::Wait | DispatchOutcome::Empty => done = true,
                 }
             }
+            out!().flush_have();
             !done
         });
         // The chunks of the groups let go since they were held back.
@@ -1177,6 +1645,20 @@ impl GossipHandler {
                 p2p_peer: peer as usize,
             }));
         }
+        // The headers whose groups wait for Beacon State's word.
+        for t in 0..core.catalog.types.len() {
+            while let Some(group) = self
+                .seacast
+                .core
+                .as_deref_mut()
+                .and_then(|core| core.catalog.types[t].host.to_check.pop())
+            {
+                let _ = self.seacast_header(group, emit);
+            }
+        }
+        let Some(core) = self.seacast.core.as_deref_mut() else {
+            return;
+        };
         let domain = core.domain;
         let mut delivered = std::mem::take(&mut core.env.delivered);
         delivered.retain(|(group, body)| {
@@ -1191,7 +1673,7 @@ impl GossipHandler {
                     // A copy that came whole has its verdict elsewhere: the
                     // group is left undecided to the end of its slot.
                     Ok(None) => {}
-                    Err(_) => core.conclude(group, None),
+                    Err(_) => core.conclude(group, None, false),
                 }
             }
             match handed {
@@ -1255,10 +1737,17 @@ impl GossipHandler {
         let topic = KINDS[kind].whole;
         let wire = wire_topic(domain, topic);
         let segmented = body.as_bytes();
-        let coded = body.index() == 1;
-        let len = match coded {
-            true => snap::raw::decompress_len(segmented).map_err(|_| Error::InvalidSnappy)?,
-            false => segmented.len(),
+        // An aggregate in EIP-8529's messages is put together where it goes:
+        // its header's fields, then its proof.
+        let store = self.seacast.core.as_ref().map(|core| &core.catalog.types[kind].codec.store);
+        let woof = store.and_then(|store| store.whole_len(body));
+        let coded = woof.is_none() && body.index() == 1;
+        let len = match (woof, coded) {
+            (Some(len), _) => len,
+            (None, true) => {
+                snap::raw::decompress_len(segmented).map_err(|_| Error::InvalidSnappy)?
+            }
+            (None, false) => segmented.len(),
         };
         if len > topic.max_uncompressed_size(domain.format()) {
             return Err(Error::GossipPayloadTooLarge);
@@ -1266,12 +1755,20 @@ impl GossipHandler {
         let mut reservation =
             self.incoming_gossip_publish.reserve(len, false).ok_or(Error::BufferTooSmall)?;
         let ssz = &mut self.incoming_gossip_publish.reservation_buffer(&mut reservation)?[..len];
-        let compressed = match coded {
-            true => {
+        let compressed = match (woof, coded) {
+            (Some(_), _) => {
+                let core = self.seacast.core.as_ref();
+                let store = core.map(|core| &core.catalog.types[kind].codec.store);
+                let written = store.and_then(|store| store.write_whole(body, ssz));
+                written.ok_or(Error::BufferTooSmall)?;
+                let n = self.compress(ssz)?;
+                &self.snap_scratch[..n]
+            }
+            (None, true) => {
                 snap::raw::Decoder::new().decompress(segmented, ssz)?;
                 segmented
             }
-            false => {
+            (None, false) => {
                 ssz.copy_from_slice(segmented);
                 let n = self.compress(segmented)?;
                 &self.snap_scratch[..n]

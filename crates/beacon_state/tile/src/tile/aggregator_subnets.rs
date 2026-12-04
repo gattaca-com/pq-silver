@@ -23,6 +23,8 @@ pub(super) struct AggregatorSubnets {
     by_slot: FxHashMap<Slot, Aggregating>,
     /// A committee is known only once its slot's shuffling is.
     unscheduled: Vec<SubscribedDuty>,
+    /// Every slot aggregates on every subnet, with no subscription.
+    all: bool,
 }
 
 impl AggregatorSubnets {
@@ -31,16 +33,46 @@ impl AggregatorSubnets {
         for SlotSubnets { slot, aggregating, aggregator_positions, .. } in
             SlotSubnets::decode_all(encoded)
         {
-            if aggregating != 0 {
-                let held = self.by_slot.entry(slot).or_default();
-                let mut new = aggregating & !held.subnets;
-                held.subnets |= aggregating;
-                held.positions |= aggregator_positions;
-                while new != 0 {
-                    let subnet = new.trailing_zeros().into();
-                    self.unscheduled.push(SubscribedDuty { slot, subnet, known });
-                    new &= new - 1;
-                }
+            self.add(slot, aggregating, aggregator_positions, known);
+        }
+    }
+
+    /// Aggregates on every subnet of every slot from the next tick on, as if
+    /// a local validator subscribed to each, naming no place in the
+    /// aggregation committee. For a node with no validator client that still
+    /// proves its committees' votes.
+    pub(super) fn aggregate_all(&mut self) {
+        self.all = true;
+    }
+
+    /// Under `aggregate_all`, takes every subnet of `slot` and of the next
+    /// slot as subscribed: a validator client subscribes ahead of its slot, so
+    /// a vote arriving before the next slot's tick is proved too. Each duty is
+    /// still taken at its own slot's tick.
+    pub(super) fn on_slot(&mut self, slot: Slot) {
+        if self.all {
+            let known = IngestionTime::now();
+            self.add(slot, u64::MAX, 0, known);
+            self.add(slot + 1, u64::MAX, 0, known);
+        }
+    }
+
+    fn add(
+        &mut self,
+        slot: Slot,
+        aggregating: u64,
+        aggregator_positions: u64,
+        known: IngestionTime,
+    ) {
+        if aggregating != 0 {
+            let held = self.by_slot.entry(slot).or_default();
+            let mut new = aggregating & !held.subnets;
+            held.subnets |= aggregating;
+            held.positions |= aggregator_positions;
+            while new != 0 {
+                let subnet = new.trailing_zeros().into();
+                self.unscheduled.push(SubscribedDuty { slot, subnet, known });
+                new &= new - 1;
             }
         }
     }
@@ -113,5 +145,30 @@ mod tests {
         assert!(!subnets.aggregates(7, 2));
         assert!(subnets.aggregates(8, 5));
         assert_eq!(subnets.take_unscheduled(8).len(), 1);
+    }
+
+    #[test]
+    fn aggregate_all_takes_every_subnet_of_each_slot_once() {
+        let mut subnets = AggregatorSubnets::default();
+        subnets.on_slot(7);
+        assert!(subnets.take_unscheduled(7).is_empty(), "off until asked");
+
+        subnets.record(&encoded(&[aggregating(8, 5, 0)]));
+        subnets.aggregate_all();
+        subnets.on_slot(8);
+        subnets.on_slot(8);
+        let every: Vec<_> = (0..u64::BITS as u64).collect();
+        let taken = |duties: Vec<SubscribedDuty>| {
+            let mut subnets: Vec<_> = duties.iter().map(|duty| duty.subnet).collect();
+            subnets.sort();
+            subnets
+        };
+        assert_eq!(taken(subnets.take_unscheduled(8)), every, "each subnet of slot 8 once");
+        assert!(every.iter().all(|&subnet| subnets.aggregates(8, subnet)));
+        assert_eq!(subnets.last_position(8, 9), Some(SlotSubnets::POSITIONS_PER_SUBNET - 1));
+
+        assert!(every.iter().all(|&subnet| subnets.aggregates(9, subnet)), "early votes prove");
+        subnets.on_slot(9);
+        assert_eq!(taken(subnets.take_unscheduled(9)), every, "slot 9's duties at its tick, once");
     }
 }

@@ -64,7 +64,7 @@ enum Strategy {
     /// Forecast vote arrivals and replan a chain of rate-2 proofs.
     Rolling,
     /// Start on the first vote and add votes whenever the prover is free.
-    Eager,
+    Greedy,
     /// Wait for the latest planned start and prove a single rate-2 batch.
     OneShot,
 }
@@ -74,7 +74,7 @@ impl Strategy {
         match self {
             Self::ReserveTopUp => MergePolicy::reserve_top_up(),
             Self::Rolling => MergePolicy::rolling(),
-            Self::Eager => MergePolicy::default(),
+            Self::Greedy => MergePolicy::default(),
             Self::OneShot => MergePolicy::one_shot(),
         }
     }

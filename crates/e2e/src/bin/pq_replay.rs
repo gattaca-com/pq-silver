@@ -58,7 +58,7 @@ const USAGE: &str = "\
 pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--flag value]..
 
   --fixture DIR         fixture from `pq_fixtures synth`
-  --arrivals CURVE      ms:percent points, or @FILE containing the curve (see crates/e2e/data/pq/arrivals)
+  --arrivals CURVE      ms:percent points, or @FILE with one curve for all slots or one per slot
   --votes N             votes per slot                                  [1548]
   --slots N             fixture slots to replay, 1 to the fixture's     [2]
   --positions P,..      local aggregator positions in the committee     [3]
@@ -157,7 +157,6 @@ fn run() -> Result<String, String> {
     } else {
         arrivals.as_str()
     };
-    let curve: ArrivalCurve = points.parse().map_err(|error| format!("--arrivals: {error}"))?;
     let vote_count = args.get("votes", Some(1548))?;
     let slot_count: usize = args.get("slots", Some(2))?;
     let positions = args.list("positions", "3")?;
@@ -171,6 +170,19 @@ fn run() -> Result<String, String> {
     let available = fixture.slots.len();
     if !(1..=available).contains(&slot_count) {
         return Err(format!("--slots: 1 to {available}, got {slot_count}"));
+    }
+    let curves = points
+        .lines()
+        .enumerate()
+        .map(|(line, points)| {
+            points
+                .trim()
+                .parse::<ArrivalCurve>()
+                .map_err(|error| format!("--arrivals line {}: {error}", line + 1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if curves.len() != 1 && curves.len() != slot_count {
+        return Err(format!("--arrivals expects 1 or {slot_count} curves, got {}", curves.len()));
     }
     let slots: Vec<_> =
         fixture.slots[available - slot_count..].iter().map(|votes| votes.slot).collect();
@@ -223,7 +235,7 @@ fn run() -> Result<String, String> {
     let genesis = first_start_secs - first_slot * slot_secs;
     let ticker = SlotTicker::new(genesis, &spec, Duration::from_secs(4));
     let mut votes = Vec::new();
-    for &slot in &slots {
+    for (&slot, curve) in slots.iter().zip(curves.iter().cycle()) {
         let start = ticker.slot_start(slot);
         votes.extend(curve.offsets_ms(vote_count).enumerate().map(|(position, ms)| DueVote {
             at: start + Nanos::from_millis(ms),

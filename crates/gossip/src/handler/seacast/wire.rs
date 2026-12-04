@@ -3,11 +3,12 @@
 //! (`seacast-bindings.md` §3).
 
 use seacast_codec::ChunkBytes;
-use seacast_core::{ChunkMsg, GroupId, TypeId};
+use seacast_core::{ChunkMsg, GroupId, Have, TypeId};
 use seacast_gossipsub::{Layout, PayloadCatalog};
 use seacast_waggle::{
     ControlMessage, FrameOut, WireTypes, chunk_frame_len, write_chunk, write_entry,
 };
+use seacast_woof::{Metadata, chunk_bits, have_bits, message_len, write_message};
 use silver_common::{
     Error, GossipTraffic, TCacheProducer, TCacheRead, TCacheReader, TProducer, waggle_control_topic,
 };
@@ -16,6 +17,7 @@ use super::{
     Topic,
     host::Host,
     store::{Buf, StoreCodec},
+    woof,
 };
 use crate::GossipHandlerEvent;
 
@@ -26,6 +28,9 @@ pub(super) struct Scratch {
     encoder: snap::raw::Encoder,
     /// A chunk's claim.
     claim: Vec<u8>,
+    /// A HAVE of an aggregate in EIP-8529's messages, taken for the peer
+    /// being written to and not written yet (`Out::flush_have`).
+    have: Option<Have>,
 }
 
 impl Default for Scratch {
@@ -35,6 +40,7 @@ impl Default for Scratch {
             snappy: Vec::new(),
             encoder: snap::raw::Encoder::new(),
             claim: Vec::new(),
+            have: None,
         }
     }
 }
@@ -85,6 +91,9 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
     /// An aggregate's goes with its claim to a peer that is not known to have
     /// it, and that message is the peer's alone.
     fn chunk_message(&mut self, t: usize, frame: &Buf) -> Option<TCacheRead> {
+        if self.types[t].codec.woof.is_some() {
+            return self.woof_chunk(t, frame);
+        }
         let store = &mut self.types[t].codec.store;
         let key = store.key(frame)?;
         let attached = store.layout(frame) == Some(Layout::Attached);
@@ -115,20 +124,112 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         Some(read)
     }
 
-    /// Our mode for type `t`, to the peer: this node takes no chunk it has
-    /// not asked for.
-    #[cfg(feature = "seacast-pull-only")]
-    pub(super) fn mode(&mut self, t: usize) {
-        let mut frame = [0u8; seacast_waggle::MAX_CONTROL_FRAME];
-        let len = seacast_waggle::write_mode(TypeId(t as u8), &self.wire, true, &mut frame);
-        let written = to_tcache(self.producer, len, |out| {
-            out.copy_from_slice(&frame[..len]);
-            len
-        });
-        if let Ok(read) = written {
-            let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
-            self.send(topic, read, GossipTraffic::CONTROL);
+    /// The chunk's message, of an aggregate in EIP-8529's messages: its
+    /// `AggregatePiece`, with the header to a peer that is not known to hold
+    /// it. Without one it is written once and pinned.
+    fn woof_chunk(&mut self, t: usize, frame: &Buf) -> Option<TCacheRead> {
+        let store = &mut self.types[t].codec.store;
+        let named = store.id_of(&store.key(frame)?)?;
+        let id = named.to_bytes();
+        let s = &mut *self.scratch;
+        s.claim.clear();
+        if let Some(header) = store.header_for(frame, self.peer) {
+            s.claim.extend_from_slice(header);
         }
+        let with_header = !s.claim.is_empty();
+        let (peer, index, bytes) = (self.peer, frame.index(), frame.tail().len());
+        if !with_header && let Some(pinned) = store.wire(frame) {
+            silver_log::debug!(target: "woof", peer, id = %named, index, header = false, len = bytes, "tx chunk");
+            return Some(pinned.to_read());
+        }
+        s.frame.clear();
+        woof::write_piece(&s.claim, frame.as_bytes(), frame.tail(), &mut s.frame);
+        s.snappy.resize(snap::raw::max_compress_len(s.frame.len()), 0);
+        let len = s.encoder.compress(&s.frame, &mut s.snappy).ok()?;
+        let snappy = &s.snappy[..len];
+        let frame_len = message_len(id.len(), false, snappy.len());
+        let read = to_tcache(self.producer, frame_len, |out| write_message(&id, None, snappy, out))
+            .ok()?;
+        if !with_header {
+            *store.wire(frame) = Some(self.reader.acquire(read));
+        }
+        silver_log::debug!(target: "woof", peer, id = %named, index, header = with_header, len = bytes, "tx chunk");
+        Some(read)
+    }
+
+    /// A HAVE or a WANT of an aggregate in EIP-8529's messages, as a
+    /// `ProofChunkMetadata`: its `have` is all that was told to the peer of
+    /// the aggregate, the message's bits among them, and a WANT's `request`
+    /// names none of those. `None`: nothing to write.
+    fn woof_control(&mut self, t: usize, message: &ControlMessage) -> Option<TCacheRead> {
+        let store = &mut self.types[t].codec.store;
+        let (group, have, request) = match message {
+            ControlMessage::Have(have) => (have.group, have_bits(have)?, 0),
+            ControlMessage::Want(want) => (want.group, 0, chunk_bits(&want.bits)?),
+            _ => return None,
+        };
+        let have = match store.find(&group.key) {
+            Some(at) => store.announce(at, self.peer, have),
+            // Nothing is held of a group known by its peers' word.
+            None => 0,
+        };
+        let metadata = Metadata { have, request: request & !have };
+        let empty = match message {
+            ControlMessage::Want(_) => metadata.request == 0,
+            _ => metadata.have == 0,
+        };
+        if empty {
+            return None;
+        }
+        let named = store.id_of(&group.key)?;
+        let id = named.to_bytes();
+        let len = message_len(id.len(), true, 0);
+        let read =
+            to_tcache(self.producer, len, |out| write_message(&id, Some(&metadata), &[], out))
+                .ok()?;
+        silver_log::debug!(
+            target: "woof",
+            peer = self.peer,
+            id = %named,
+            have = %format_args!("{:016x}", metadata.have),
+            request = %format_args!("{:016x}", metadata.request),
+            "tx metadata"
+        );
+        // The message has all that the peer is told of the aggregate.
+        if self.scratch.have.is_some_and(|held| held.group == group) {
+            self.scratch.have = None;
+        }
+        Some(read)
+    }
+
+    /// A HAVE of an aggregate in EIP-8529's messages: added to what the peer
+    /// is told, and written as one `have` with the HAVEs of the aggregate
+    /// queued behind it. It is the EIP's batching (`ANNOUNCE_INTERVAL`)
+    /// without its wait.
+    fn woof_have(&mut self, t: usize, have: &Have) {
+        if self.scratch.have.is_some_and(|held| held.group != have.group) {
+            self.flush_have();
+        }
+        let store = &mut self.types[t].codec.store;
+        if let (Some(at), Some(bits)) = (store.find(&have.group.key), have_bits(have)) {
+            store.announce(at, self.peer, bits);
+            self.scratch.have = Some(*have);
+        }
+    }
+
+    /// Writes the `have` that waited. Called before the writes to another
+    /// peer.
+    pub(super) fn flush_have(&mut self) {
+        let Some(have) = self.scratch.have else {
+            return;
+        };
+        let t = have.group.type_id.0 as usize;
+        let traffic = if have.offer { GossipTraffic::IHAVE } else { GossipTraffic::IDONTWANT };
+        if let Some(read) = self.woof_control(t, &ControlMessage::Have(have)) {
+            let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
+            self.send(topic, read, traffic);
+        }
+        self.scratch.have = None;
     }
 
     /// The chunk `frame` of type `t`, to the peer.
@@ -146,10 +247,13 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
         if t >= self.topics.len() {
             return;
         }
-        // A group that is held is not offered.
+        // A group that is held is not offered. In EIP-8529's messages a
+        // holding is a `have` too, which its reader takes as an offer, and a
+        // peer told of the group before is owed every change of it.
         if let ControlMessage::Have(have) = message &&
-            have.offer &&
-            self.types[t].codec.store.held(&have.group.key) == Some(true)
+            (have.offer || self.types[t].codec.woof.is_some()) &&
+            self.types[t].codec.store.held(&have.group.key) == Some(true) &&
+            !self.types[t].codec.store.announced(&have.group.key, self.peer)
         {
             return;
         }
@@ -159,11 +263,30 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
             ControlMessage::Want(_) => GossipTraffic::IWANT,
             _ => GossipTraffic::CONTROL,
         };
-        let written = to_tcache(self.producer, frame.len(), |out| {
-            out.copy_from_slice(frame);
-            frame.len()
-        });
-        if let Ok(read) = written {
+        let woof = self.types[t].codec.woof.is_some();
+        // In EIP-8529's messages our stream of the topic is our JOIN and our
+        // GRAFT: it is opened, and neither is written.
+        if woof && let ControlMessage::Join(_) = message {
+            (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id: self.peer, topic: t as u8 });
+            silver_log::debug!(target: "woof", peer = self.peer, "tx open");
+            return;
+        }
+        let named = matches!(message, ControlMessage::Have(_) | ControlMessage::Want(_));
+        if woof && !named {
+            return;
+        }
+        if woof && let ControlMessage::Have(have) = message {
+            return self.woof_have(t, have);
+        }
+        let written = match woof {
+            true => self.woof_control(t, message),
+            false => to_tcache(self.producer, frame.len(), |out| {
+                out.copy_from_slice(frame);
+                frame.len()
+            })
+            .ok(),
+        };
+        if let Some(read) = written {
             let topic = if self.control_stream { waggle_control_topic(t) } else { t as u8 };
             self.send(topic, read, traffic);
         }
@@ -178,7 +301,8 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
         if !store.live(&chunk.frame) {
             return;
         }
-        if store.withheld(&chunk.frame) {
+        // A held group is not pushed. A chunk the peer requested is sent.
+        if store.withheld(&chunk.frame) && !store.asked(&chunk.frame, self.peer) {
             store.defer(&chunk.frame, self.peer);
             return;
         }

@@ -986,7 +986,8 @@ mod tests {
             GossipHandlerEvent::PartialMetadata(_) |
             GossipHandlerEvent::PeerEvent(_) |
             GossipHandlerEvent::SendGossip(_) |
-            GossipHandlerEvent::SendWaggle { .. } => {
+            GossipHandlerEvent::SendWaggle { .. } |
+            GossipHandlerEvent::OpenWaggle { .. } => {
                 panic!("unexpected local injection event")
             }
         };
@@ -1011,7 +1012,8 @@ mod tests {
             GossipHandlerEvent::PartialMetadata(_) |
             GossipHandlerEvent::PeerEvent(_) |
             GossipHandlerEvent::SendGossip(_) |
-            GossipHandlerEvent::SendWaggle { .. } => {
+            GossipHandlerEvent::SendWaggle { .. } |
+            GossipHandlerEvent::OpenWaggle { .. } => {
                 panic!("unexpected duplicate local injection event")
             }
         };

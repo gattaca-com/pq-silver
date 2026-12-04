@@ -637,6 +637,57 @@ impl SignedAggregateAndProofPqView {
     }
 }
 
+// -- SignedAggregateHeader (EIP-8529) --------------------------------
+//
+//   [0..4)       offset: message (== 2408)
+//   [4..2408)    signature
+//   [2408..2416) aggregator_index
+//   [2416..2420) offset: aggregate (== 44)
+//   [2420..2452) proof_chunks_root
+//   [2452..)     aggregate (Attestation)
+
+const AGGREGATE_HEADER_PQ_FIXED: usize = 8 + 4 + 32;
+const HEADER_AGGREGATE_PQ_START: usize = SIGNED_PQ_FIXED + AGGREGATE_HEADER_PQ_FIXED;
+pub const SIGNED_AGG_HEADER_PQ_MIN: usize = HEADER_AGGREGATE_PQ_START + ATTESTATION_PQ_FIXED + 1;
+pub const SIGNED_AGG_HEADER_PQ_MAX: usize = SIGNED_AGG_HEADER_PQ_MIN + MAX_ATTESTING_INDICES_PQ / 8;
+const _: () = assert!(SIGNED_AGG_HEADER_PQ_MAX == 6683, "MAX_SIGNED_AGGREGATE_HEADER_SIZE");
+
+/// An `AggregateAndProof` with the root of its proof's chunks in place of
+/// the proof.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct SignedAggregateHeaderPqView;
+
+impl SignedAggregateHeaderPqView {
+    #[inline]
+    pub fn signature(buf: &[u8]) -> &XMSSSignature {
+        fixed(buf, 4)
+    }
+    #[inline]
+    pub fn aggregator_index(buf: &[u8]) -> u64 {
+        u64_le(buf, SIGNED_PQ_FIXED)
+    }
+    #[inline]
+    pub fn proof_chunks_root(buf: &[u8]) -> &[u8; 32] {
+        fixed(buf, SIGNED_PQ_FIXED + 12)
+    }
+    /// Serialized `Attestation`.
+    #[inline]
+    pub fn aggregate(buf: &[u8]) -> &[u8] {
+        &buf[HEADER_AGGREGATE_PQ_START..]
+    }
+
+    /// Pins every offset the accessors hardcode and checks the aggregate is
+    /// canonical.
+    pub fn check_size(buf: &[u8]) -> bool {
+        buf.len() >= SIGNED_AGG_HEADER_PQ_MIN &&
+            buf.len() <= SIGNED_AGG_HEADER_PQ_MAX &&
+            u32_le(buf, 0) as usize == SIGNED_PQ_FIXED &&
+            u32_le(buf, SIGNED_PQ_FIXED + 8) as usize == AGGREGATE_HEADER_PQ_FIXED &&
+            AttestationPqView::check_canonical(&buf[HEADER_AGGREGATE_PQ_START..])
+    }
+}
+
 // -- SignedExecutionPayloadBid (execution_payload_bid) ----------------
 //
 //   [0..4)    offset: message (== 2408)

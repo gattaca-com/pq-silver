@@ -7,7 +7,7 @@ use crate::{
         AttesterSlashingPqView, BeaconBlockBodyPqView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
         PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationMessagePqView,
         SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView,
-        SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
+        SignedAggregateHeaderPqView, SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
         SignedExecutionPayloadEnvelopePqView,
     },
 };
@@ -33,6 +33,9 @@ impl GossipTopic {
             }
             Self::BeaconAttestation(_) => bytes.len() == SINGLE_ATT_PQ_SIZE,
             Self::BeaconAggregateAndProof => SignedAggregateAndProofPqView::check_size(bytes),
+            // The header of an aggregate in EIP-8529's messages, which its
+            // chunk topic hands on for the level 1 of its group.
+            Self::BeaconAggregateAndProofSegment => SignedAggregateHeaderPqView::check_size(bytes),
             Self::AttesterSlashing => AttesterSlashingPqView::check_size(bytes),
             Self::ProposerSlashing => bytes.len() == PROPOSER_SLASHING_PQ_SIZE,
             Self::ExecutionPayloadBid => SignedExecutionPayloadBidPqView::check_canonical(bytes),

@@ -29,12 +29,25 @@
 //! (`set_delay_scale`) each takes `DELAY_STEP_DOWN` off the window. Under
 //! `DELAY_CLEAR` of that the window gains `DELAY_STEP_UP`, while it has data to
 //! send or not, and CUBIC grows it as before. Between the two it holds.
+//!
+//! A queue at the node's own uplink delays every connection that sends, and
+//! each would answer for it as for its own path. With `set_delay_common` a
+//! connection's delay over base is taken in two parts: the least such delay
+//! of the connections sending then (`CommonDelay`), and the rest, its own.
+//! Each part is held to a mark of its own and scales the window by itself.
+//! The common part is a queue's length in time, whatever a path's base, so
+//! its mark is one delay, `COMMON_DELAY`. The least of several reads is not
+//! raised by one path's jitter, so `COMMON_ROUNDS` in a row are fewer than a
+//! path's. It is the same to every sending connection, so all scale by it
+//! alike. `DELAY_FLOOR` holds for it on each connection as for a path's own
+//! delay, though the floors of several sum to more than a slow uplink carries
+//! in a round trip: under it a receiver's stall timer closes the connection.
 
 use std::{
     any::Any,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -81,6 +94,66 @@ pub fn set_delay_scale(scale: bool) {
     DELAY_SCALE.store(scale, Ordering::Relaxed);
 }
 
+/// A connection follows its own part of the delay, not the part common to the
+/// node's sending connections. Set once at start, read by each controller as
+/// it is built.
+static DELAY_COMMON: AtomicBool = AtomicBool::new(false);
+
+pub fn set_delay_common(common: bool) {
+    DELAY_COMMON.store(common, Ordering::Relaxed);
+}
+
+/// The common part of the delay past this is a queue at the node's uplink.
+const COMMON_DELAY: Duration = Duration::from_millis(20);
+/// Round trips in a row over it before the window scales down.
+const COMMON_ROUNDS: u32 = 2;
+/// The connections read against each other. One past these shares a slot, and
+/// its read replaces the other's.
+const COMMON_SLOTS: usize = 128;
+/// The node's connections.
+static NODE_DELAY: CommonDelay = CommonDelay::new();
+static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// The delay over base each sending connection last read. The least of them is
+/// carried by all: a queue at the node's uplink, not on a path.
+#[derive(Debug)]
+struct CommonDelay {
+    epoch: OnceLock<Instant>,
+    /// A read in microseconds, and until when it stands, from `epoch`.
+    slots: [(AtomicU64, AtomicU64); COMMON_SLOTS],
+}
+
+impl CommonDelay {
+    const fn new() -> Self {
+        Self {
+            epoch: OnceLock::new(),
+            slots: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; COMMON_SLOTS],
+        }
+    }
+
+    /// Records `excess` of connection `id`, to stand for two of its round
+    /// trips: it reads once in each while acknowledgements come, so the read
+    /// of one that sends no more lapses. Returns the least read standing,
+    /// zero with no other connection's.
+    fn read(&self, id: usize, now: Instant, excess: Duration, srtt: Duration) -> Duration {
+        let at = now.saturating_duration_since(*self.epoch.get_or_init(|| now)).as_micros() as u64;
+        let (own, until) = &self.slots[id % COMMON_SLOTS];
+        own.store(excess.as_micros() as u64, Ordering::Relaxed);
+        until.store(at + 2 * srtt.as_micros() as u64, Ordering::Relaxed);
+        let (mut least, mut standing) = (u64::MAX, 0);
+        for (excess, until) in &self.slots {
+            if until.load(Ordering::Relaxed) > at {
+                standing += 1;
+                least = least.min(excess.load(Ordering::Relaxed));
+            }
+        }
+        if standing < 2 {
+            return Duration::ZERO;
+        }
+        Duration::from_micros(least)
+    }
+}
+
 /// The flight a loss is counted against.
 #[derive(Debug, Clone, Copy)]
 struct Flight {
@@ -115,8 +188,14 @@ pub(super) struct TolerantCubic {
     /// Round trips in a row over the threshold, and how many step down.
     over: u32,
     delay_rounds: u32,
+    /// As `over`, of the part of the delay common to the node's connections.
+    common_over: u32,
     /// `DELAY_SCALE`.
     delay_scale: bool,
+    /// `DELAY_COMMON`: the connections this one's delay is read against, and
+    /// its slot among them.
+    common: Option<&'static CommonDelay>,
+    id: usize,
 }
 
 impl TolerantCubic {
@@ -134,8 +213,11 @@ impl TolerantCubic {
             base_rtt: None,
             held: false,
             over: 0,
+            common_over: 0,
             delay_rounds: DELAY_ROUNDS.load(Ordering::Relaxed),
             delay_scale: DELAY_SCALE.load(Ordering::Relaxed),
+            common: DELAY_COMMON.load(Ordering::Relaxed).then_some(&NODE_DELAY),
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -194,27 +276,41 @@ impl TolerantCubic {
         }
         self.delay_checked = Some(now);
         let base = *self.base_rtt.insert(self.base_rtt.map_or(srtt, |base| base.min(srtt)));
-        let (srtt, base) = (srtt.as_secs_f64(), base.as_secs_f64());
+        let queue = match self.common {
+            Some(common) => common.read(self.id, now, srtt - base, srtt),
+            None => Duration::ZERO,
+        };
+        // The delay with its own part alone and with the common part alone.
+        // The least read is at most this connection's: neither is under the
+        // base.
+        let (own, common) = ((srtt - queue).as_secs_f64(), (base + queue).as_secs_f64());
+        let base = base.as_secs_f64();
         let trigger = base * DELAY_THRESHOLD;
-        self.held = srtt >= trigger * DELAY_CLEAR;
-        if srtt <= trigger {
-            self.over = 0;
+        self.held = own >= trigger * DELAY_CLEAR || queue >= COMMON_DELAY.mul_f64(DELAY_CLEAR);
+        self.over = if own > trigger { self.over.saturating_add(1) } else { 0 };
+        self.common_over =
+            if queue > COMMON_DELAY { self.common_over.saturating_add(1) } else { 0 };
+        if self.over == 0 && self.common_over == 0 {
             if !self.held {
                 self.window += DELAY_STEP_UP;
             }
             return;
         }
-        self.over = self.over.saturating_add(1);
-        if self.over < self.delay_rounds {
+        let due = [self.over >= self.delay_rounds, self.common_over >= COMMON_ROUNDS];
+        if due == [false; 2] {
             return;
         }
         // Loss alone takes it lower.
-        let floor = DELAY_FLOOR.min(self.window);
-        let down = match self.delay_scale {
-            true => (self.window as f64 * base / srtt) as u64,
-            false => self.window.saturating_sub(DELAY_STEP_DOWN),
-        };
-        self.window = down.max(floor);
+        for (srtt, due) in [(own, due[0]), (common, due[1])] {
+            if !due {
+                continue;
+            }
+            let down = match self.delay_scale {
+                true => (self.window as f64 * base / srtt) as u64,
+                false => self.window.saturating_sub(DELAY_STEP_DOWN),
+            };
+            self.window = down.max(DELAY_FLOOR.min(self.window));
+        }
         // CUBIC resumes from this window, not from the one it had.
         self.ssthresh = self.window;
         self.w_max = self.window as f64;
@@ -522,5 +618,99 @@ mod tests {
         assert_eq!(cubic.base_rtt, Some(RTT * 2));
         cubic.follow_delay(now + RTT * 2, RTT);
         assert_eq!(cubic.base_rtt, Some(RTT));
+    }
+
+    /// Two connections of one node at `window`, their base read, and the time.
+    fn pair(window: u64, rounds: u32) -> ([TolerantCubic; 2], Instant) {
+        let common: &'static CommonDelay = Box::leak(Box::new(CommonDelay::new()));
+        let now = Instant::now();
+        let pair = [0, 1].map(|id| {
+            let (mut cubic, _) = at(window);
+            (cubic.delay_rounds, cubic.delay_scale) = (rounds, true);
+            (cubic.common, cubic.id) = (Some(common), id);
+            cubic.follow_delay(now, RTT);
+            cubic
+        });
+        (pair, now)
+    }
+
+    /// Each part of the delay is held to its own mark: a connection over the
+    /// threshold by the two together keeps its window, and gains nothing.
+    #[test]
+    fn a_delay_under_the_mark_in_each_part_cuts_nothing() {
+        let ([mut a, mut b], now) = pair(200 * MTU, 1);
+        let window = a.window;
+        let mut t = now;
+        for _ in 0..4 {
+            t += RTT * 7 / 5;
+            b.follow_delay(t, RTT * 6 / 5);
+            a.follow_delay(t, RTT * 7 / 5);
+        }
+        assert_eq!(a.window, window);
+    }
+
+    /// Delay both sending connections carry is the node's: each scales by it,
+    /// to the floor of a path. The first to read
+    /// it finds the other's read of the round trip before, and takes it for
+    /// its own that once.
+    #[test]
+    fn a_delay_common_to_the_connections_scales_both() {
+        let ([mut a, mut b], now) = pair(200 * MTU, 2);
+        let (window, srtt) = (a.window, RTT * 3 / 2);
+        let mut t = now;
+        for _ in 0..2 {
+            t += srtt;
+            a.follow_delay(t, srtt);
+            b.follow_delay(t, srtt);
+        }
+        assert_eq!((a.window, b.window), (window, window * 2 / 3));
+        for _ in 0..20 {
+            t += srtt;
+            a.follow_delay(t, srtt);
+            b.follow_delay(t, srtt);
+        }
+        assert_eq!((a.window, b.window), (DELAY_FLOOR, DELAY_FLOOR));
+    }
+
+    /// The common part is held to `COMMON_DELAY` for `COMMON_ROUNDS`, under
+    /// the threshold and the round trips of a path.
+    #[test]
+    fn the_common_part_has_its_own_mark() {
+        let ([mut a, mut b], now) = pair(200 * MTU, 3);
+        let (window, srtt) = (a.window, RTT + COMMON_DELAY + Duration::from_millis(2));
+        assert!(srtt.as_secs_f64() < RTT.as_secs_f64() * DELAY_THRESHOLD);
+        let mut t = now;
+        for _ in 0..COMMON_ROUNDS + 1 {
+            t += srtt;
+            a.follow_delay(t, srtt);
+            b.follow_delay(t, srtt);
+        }
+        assert!(a.window < window && b.window < window);
+    }
+
+    /// A connection delayed past the other scales by its own part.
+    #[test]
+    fn a_connection_follows_its_own_part_of_the_delay() {
+        let ([mut a, mut b], now) = pair(200 * MTU, 1);
+        let window = a.window;
+        b.follow_delay(now + RTT * 6 / 5, RTT * 6 / 5);
+        a.follow_delay(now + RTT * 17 / 10, RTT * 17 / 10);
+        assert_eq!(a.window, window * 2 / 3);
+    }
+
+    /// The read of a connection that sends no more lapses: the other then
+    /// takes all of its delay for its own.
+    #[test]
+    fn alone_a_connection_follows_all_of_its_delay() {
+        let ([mut a, mut b], now) = pair(200 * MTU, 2);
+        let (window, srtt) = (a.window, RTT * 7 / 5);
+        b.follow_delay(now + RTT * 6 / 5, RTT * 6 / 5);
+        a.follow_delay(now + srtt, srtt);
+        a.follow_delay(now + srtt * 2, srtt);
+        assert_eq!(a.window, window);
+        for round in 3..7 {
+            a.follow_delay(now + srtt * round, srtt);
+        }
+        assert!(a.window < window);
     }
 }

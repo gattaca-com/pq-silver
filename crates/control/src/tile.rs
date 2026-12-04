@@ -789,12 +789,19 @@ impl Tile<SilverSpine> for Controller {
             if let BeaconStateEvent::LocalGossipVerdict { hash, result, standing, .. } =
                 beacon_event
             {
-                match standing {
-                    VerdictStanding::Final => {
-                        self.gossip_handler.seacast_verdict(hash, result.is_ok())
+                let verdict = match (standing, result) {
+                    (VerdictStanding::Parked, _) => None,
+                    (VerdictStanding::Seen, _) => Some(silver_gossip::SeacastVerdict::Seen),
+                    (VerdictStanding::Final, Ok(())) => Some(silver_gossip::SeacastVerdict::Passed),
+                    (VerdictStanding::Final, Err(LocalGossipFailure::Invalid)) => {
+                        Some(silver_gossip::SeacastVerdict::Rejected)
                     }
-                    VerdictStanding::Seen => self.gossip_handler.seacast_verdict(hash, false),
-                    VerdictStanding::Parked => {}
+                    (VerdictStanding::Final, Err(_)) => {
+                        Some(silver_gossip::SeacastVerdict::Unverifiable)
+                    }
+                };
+                if let Some(verdict) = verdict {
+                    self.gossip_handler.seacast_verdict(hash, verdict);
                 }
             }
 
@@ -1172,6 +1179,9 @@ impl Tile<SilverSpine> for Controller {
                 }
                 GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, traffic } => {
                     adapter.produce(P2pSend::Waggle { peer_id, topic, tcache, traffic })
+                }
+                GossipHandlerEvent::OpenWaggle { peer_id, topic } => {
+                    adapter.produce(P2pSend::WaggleOpen { peer_id, topic })
                 }
             }
         }

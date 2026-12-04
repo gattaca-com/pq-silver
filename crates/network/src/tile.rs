@@ -274,6 +274,9 @@ impl NetworkTile {
                     NetEvent::StreamClosed { stream } => {
                         adapter.produce(PeerEvent::P2pStreamClosed { stream_id: stream });
                     }
+                    NetEvent::StreamSubscribed { stream } => {
+                        adapter.produce(PeerEvent::P2pStreamSubscribed { stream_id: stream });
+                    }
                     NetEvent::RpcInbound(rpc_inbound) => {
                         adapter.produce(rpc_inbound);
                     }
@@ -370,6 +373,9 @@ impl NetworkTile {
                         self.inner.p2p_endpoint.enqueue_waggle(
                             peer_id, topic, tcache, traffic, &mut self.inner.context, now,
                         )
+                    }
+                    P2pSend::WaggleOpen { peer_id, topic } => {
+                        self.inner.p2p_endpoint.open_waggle(peer_id, topic)
                     }
                 };
                 let dropped = match result {

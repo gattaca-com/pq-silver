@@ -239,9 +239,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     if config.seacast_segments_only() &&
         GossipTopic::BeaconAggregateAndProofSegment.supports_format(boot_format)
     {
-        let aggregates = config.seacast_aggregates();
+        let (aggregates, payloads) = (config.seacast_aggregates(), config.seacast_payloads());
         gossip_topics.retain(|&topic| {
-            topic != GossipTopic::ExecutionPayload &&
+            (topic != GossipTopic::ExecutionPayload || !payloads) &&
                 (topic != GossipTopic::BeaconAggregateAndProof || !aggregates)
         });
     }
@@ -288,6 +288,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     silver_network::set_delay_rounds(config.congestion_delay_rounds());
     silver_network::set_delay_scale(config.congestion_delay_scale());
+    silver_network::set_delay_common(config.congestion_delay_common());
     let (backlog_high_ms, backlog_low_ms) = config.gossip_backlog_waits_ms();
     silver_network::set_backlog_waits(backlog_high_ms, backlog_low_ms);
     let server_config = silver_network::create_server_config(&keypair)?;
@@ -375,6 +376,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "seacast")]
     gossip_handler.set_seacast_aggregates(config.seacast_aggregates());
     #[cfg(feature = "seacast")]
+    gossip_handler.set_seacast_payloads(config.seacast_payloads());
+    #[cfg(feature = "seacast")]
     {
         // The exporter looks for new counter files once an epoch: make this
         // one before it first looks.
@@ -387,6 +390,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             r: s.r,
             r_fast: s.r_fast,
             slow_push_pct: s.slow_push_pct,
+            fast_push_pct: s.fast_push_pct,
             slow_offer_pct: s.slow_offer_pct,
             slow_ask_pct: s.slow_ask_pct,
             offer_peers: s.offer_peers,
@@ -396,6 +400,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             fast_uplink_bps: f64::from(s.fast_uplink_mbps) * 1e6,
             stripe_uplink_bps: f64::from(s.stripe_uplink_mbps) * 1e6,
             waggle_control_stream: s.waggle_control_stream,
+            woof: s.woof,
+            woof_coded: s.woof_coded,
+            woof_rules: s.woof_rules,
+            retention_slots: s.retention_slots,
         });
     }
 
@@ -445,7 +453,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
     control_tile
         .set_gossip_clock(ticker.clone(), &checkpoint.state().immutable.genesis_validators_root);
-    let beacon_state_tile = BeaconStateTile::new(
+    let mut beacon_state_tile = BeaconStateTile::new(
         ticker,
         spec.clone(),
         &config.syncing_config(),
@@ -459,6 +467,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.surround_epochs(),
     )
     .with_merge_policy(config.pq_aggregator_strategy.into());
+    beacon_state_tile.set_aggregate_coverage_check(config.aggregate_coverage_check());
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

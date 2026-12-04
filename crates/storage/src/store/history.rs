@@ -6,9 +6,10 @@ use silver_common::{
     DataKind, PREFILL_SLOTS, PeerEvent, Prefill, RpcOffence, RpcSeverity, SignedBlockLayout,
     SyncNeed, TRead, merkle::B256, ssz_view::MAX_PAYLOAD_SIZE,
 };
+use silver_config::RetentionConfig;
 
 use super::{
-    COLUMN_SLOTS_RETAINED, Head, Payload, PendingWrite, WriteQueue,
+    Head, Payload, PendingWrite, WriteQueue,
     backfill::{self, BlockFacts, Pending, VerifiedColumns},
     coverage::{self, Block, Floors},
     finalized::Finalized,
@@ -56,6 +57,7 @@ impl Linker {
 
 pub(super) struct History {
     spec: Arc<SpecConfig>,
+    pub(super) retention: RetentionConfig,
     linker: Linker,
     pending: Pending,
     /// (coverage version, finalized slot, following) of the last step. Nothing
@@ -73,6 +75,7 @@ impl History {
     pub(super) fn new(spec: Arc<SpecConfig>) -> Self {
         Self {
             spec,
+            retention: RetentionConfig::default(),
             linker: Linker::default(),
             pending: Pending::new(),
             walked: None,
@@ -86,9 +89,11 @@ impl History {
         let epoch = finalized_slot / SLOTS_PER_EPOCH;
         Floors {
             blocks: finalized_slot
-                .saturating_sub(Payload::Block.slots_retained(&self.spec, epoch))
+                .saturating_sub(Payload::Block.slots_retained(&self.retention, &self.spec, epoch))
                 .max(1),
-            columns: finalized_slot.saturating_sub(COLUMN_SLOTS_RETAINED).max(1),
+            columns: finalized_slot
+                .saturating_sub(Payload::Column.slots_retained(&self.retention, &self.spec, epoch))
+                .max(1),
             envelopes: self.spec.gloas_fork_slot(),
         }
     }
@@ -160,10 +165,11 @@ impl History {
         missing_from: u64,
     ) -> Option<u64> {
         let epoch = finalized_slot / SLOTS_PER_EPOCH;
-        let retained = match finalized.custody() {
-            0 => Payload::Block.slots_retained(&self.spec, epoch),
-            _ => COLUMN_SLOTS_RETAINED,
+        let payload = match finalized.custody() {
+            0 => Payload::Block,
+            _ => Payload::Column,
         };
+        let retained = payload.slots_retained(&self.retention, &self.spec, epoch);
         let floor = finalized_slot.saturating_sub(retained).max(1);
         let claim = finalized.coverage().claim(finalized_slot, floor, missing_from);
         (self.claimed != Some(claim)).then(|| {

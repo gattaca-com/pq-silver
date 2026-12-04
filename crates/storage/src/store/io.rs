@@ -102,8 +102,11 @@ impl Store {
                 }
                 PendingWrite::TruncateHistory { payload, finalized_slot } => {
                     let epoch = finalized_slot / SLOTS_PER_EPOCH;
-                    let earliest_slot =
-                        finalized_slot.saturating_sub(payload.slots_retained(&self.spec, epoch));
+                    let earliest_slot = finalized_slot.saturating_sub(payload.slots_retained(
+                        &self.retention,
+                        &self.spec,
+                        epoch,
+                    ));
                     let dir =
                         PathBuf::new().join(&self.store_dir).join(payload.finalized_dir_name());
                     remove_subdirs(dir, first_retained_slot(earliest_slot))?;

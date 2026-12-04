@@ -18,6 +18,7 @@ use silver_common::{
     ssz_view::{SignedBeaconBlockView, StatusView},
     wake_within,
 };
+use silver_config::RetentionConfig;
 
 use crate::{
     StorageCounters,
@@ -148,6 +149,11 @@ impl StorageTile {
             reader: TCacheReader::new(tcaches),
             persist_reader: TCacheReader::new(tcaches),
         }
+    }
+
+    pub fn with_retention(mut self, retention: RetentionConfig) -> Self {
+        self.store.set_retention(retention);
+        self
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {

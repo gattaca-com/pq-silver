@@ -404,7 +404,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         spec.clone(),
         chain_config.data_dir.clone(),
         booting_from_local_checkpoint,
-    );
+    )
+    .with_retention(config.retention());
 
     let state_reader = beacon_state_tile.reader();
     let data_columns_tile = DataColumnsTile::new(

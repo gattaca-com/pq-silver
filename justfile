@@ -140,7 +140,7 @@ pq-aggregator *args='':
   RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+avx2,+pclmulqdq" RUSTC_WRAPPER="$wrapper" cargo build --profile release-prod --locked \
     -p silver_e2e --features silver_e2e/pq-replay,silver_e2e/leanvm_cpu_tiers --bin pq_replay
   # Mainnet slot 15560256's vote arrivals, as teku saw them.
-  arrivals=2838:0,3036:5,3122:10,3524:20,3572:30,4025:40,4272:50,4670:60,5005:70,5236:80,5804:90,6326:95,7610:99,9365:100
+  arrivals=@crates/e2e/data/pq/arrivals/mainnet.curve
   LEANVM_TIER=${LEANVM_TIER:-x86v4} RUST_LOG=${RUST_LOG:-warn} target/release-prod/pq_replay \
     --fixture crates/e2e/data/pq/fixture --arrivals $arrivals --positions 0 \
     --reads 7200 --leanvm-cores 1 --leanvm-version "${leanvm%%#*} @ ${rev:0:7}" \

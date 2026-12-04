@@ -58,7 +58,7 @@ const USAGE: &str = "\
 pq_replay --fixture DIR --arrivals T_MS:PERCENT,.. [--flag value]..
 
   --fixture DIR         fixture from `pq_fixtures synth`
-  --arrivals CURVE      ms into the slot : percent of votes arrived, e.g. 2838:0,..,9365:100
+  --arrivals CURVE      ms:percent points, or @FILE containing the curve (see crates/e2e/data/pq/arrivals)
   --votes N             votes per slot                                  [1548]
   --slots N             fixture slots to replay, 1 to the fixture's     [2]
   --positions P,..      local aggregator positions in the committee     [3]
@@ -148,9 +148,16 @@ fn run() -> Result<String, String> {
     }
     let args = Args::parse()?;
     let fixture = PqFixture::load(&args.get::<PathBuf>("fixture", None)?)?;
-    let curve: ArrivalCurve = (args.flags.get("arrivals").ok_or("--arrivals is required")?)
-        .parse()
-        .map_err(|error| format!("--arrivals: {error}"))?;
+    let arrivals = args.flags.get("arrivals").ok_or("--arrivals is required")?;
+    let file;
+    let points = if let Some(path) = arrivals.strip_prefix('@') {
+        file =
+            std::fs::read_to_string(path).map_err(|error| format!("--arrivals {path}: {error}"))?;
+        file.trim()
+    } else {
+        arrivals.as_str()
+    };
+    let curve: ArrivalCurve = points.parse().map_err(|error| format!("--arrivals: {error}"))?;
     let vote_count = args.get("votes", Some(1548))?;
     let slot_count: usize = args.get("slots", Some(2))?;
     let positions = args.list("positions", "3")?;

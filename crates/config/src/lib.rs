@@ -12,6 +12,7 @@ pub use genesis::Genesis;
 pub use network::Network;
 pub use pbs_config::PbsConfig;
 pub use peer_score_params::ScoreParams;
+pub use retention_config::RetentionConfig;
 use serde::{Deserialize, Serialize};
 pub use silver_common::cell_store::PartialColumnsMode;
 use silver_common::{
@@ -29,6 +30,7 @@ mod genesis;
 mod network;
 mod pbs_config;
 mod peer_score_params;
+mod retention_config;
 mod syncing_config;
 
 const fn default_usize<const N: usize>() -> usize {
@@ -252,6 +254,8 @@ pub struct Config {
     peer_score_params: ScoreParams,
     #[serde(default)]
     syncing: SyncingConfig,
+    #[serde(default)]
+    retention: RetentionConfig,
     #[serde(default = "default_usize::<67108864>")] // 2 << 25
     incoming_gossip_tcache_size: usize,
     #[serde(default = "default_usize::<134217728>")] // 2 << 26
@@ -546,6 +550,10 @@ impl Config {
         self.syncing.clone()
     }
 
+    pub fn retention(&self) -> RetentionConfig {
+        self.retention
+    }
+
     pub fn discovery_bind_addr(&self) -> Option<SocketAddr> {
         self.discovery_port.map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))
     }
@@ -716,6 +724,15 @@ mod tests {
         let partial = Config::from_toml("[tile_cores]\nlog = 9", Overrides::default()).unwrap();
         assert_eq!(partial.tile_cores, TileCores { log: 9, ..TileCores::default() });
         assert!(Config::from_toml("[tile_cores]\nleanvm = 1", Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn retention_defaults_to_the_chain_minimum_and_4096_column_epochs() {
+        let default = Config::from_toml("", Overrides::default()).unwrap().retention();
+        assert_eq!(default, RetentionConfig { block_epochs: None, column_epochs: 4096 });
+        let toml = "[retention]\nblock_epochs = 64";
+        let short = Config::from_toml(toml, Overrides::default()).unwrap().retention();
+        assert_eq!(short, RetentionConfig { block_epochs: Some(64), column_epochs: 4096 });
     }
 
     #[test]

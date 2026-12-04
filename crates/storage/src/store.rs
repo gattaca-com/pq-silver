@@ -21,6 +21,7 @@ use silver_common::{
         ExecutionPayloadEnvelopesByRootRequestView, MAX_REQUEST_BLOCKS_DENEB,
     },
 };
+use silver_config::RetentionConfig;
 
 use crate::{StorageCounters, tile::IoEvent};
 
@@ -63,8 +64,6 @@ const SLOTS_PER_DIR: u64 = 128;
 
 const PEERS_DIR: &str = "peers";
 
-const COLUMN_SLOTS_RETAINED: u64 = 4096 * 32;
-
 const ALL_PAYLOADS: [Payload; 3] = [Payload::Block, Payload::Column, Payload::Envelope];
 
 #[derive(Clone, Copy, Debug)]
@@ -91,13 +90,14 @@ impl Payload {
         }
     }
 
-    fn slots_retained(self, spec: &SpecConfig, epoch: u64) -> u64 {
-        match self {
+    fn slots_retained(self, retention: &RetentionConfig, spec: &SpecConfig, epoch: u64) -> u64 {
+        let epochs = match self {
             Payload::Block | Payload::Envelope => {
-                spec.min_epochs_for_block_requests(epoch) * SLOTS_PER_EPOCH
+                retention.block_epochs.unwrap_or_else(|| spec.min_epochs_for_block_requests(epoch))
             }
-            Payload::Column => COLUMN_SLOTS_RETAINED,
-        }
+            Payload::Column => retention.column_epochs,
+        };
+        epochs.saturating_mul(SLOTS_PER_EPOCH)
     }
 
     fn record_written(self) {
@@ -428,6 +428,7 @@ pub(super) struct Head {
 /// Unified blocks and data columns disk store.
 pub(super) struct Store {
     spec: Arc<SpecConfig>,
+    retention: RetentionConfig,
     store_dir: String,
     finalized: Finalized,
 
@@ -448,6 +449,11 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn set_retention(&mut self, retention: RetentionConfig) {
+        self.retention = retention;
+        self.history.retention = retention;
+    }
+
     pub(super) fn load(
         store_dir: String,
         spec: Arc<SpecConfig>,
@@ -476,6 +482,7 @@ impl Store {
         Ok(Self {
             history: History::new(spec.clone()),
             spec,
+            retention: RetentionConfig::default(),
             store_dir,
             finalized,
             unfinalized,

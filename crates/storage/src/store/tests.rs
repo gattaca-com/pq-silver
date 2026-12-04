@@ -8,9 +8,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_common::{
     PayloadResolution, Prefill, SyncNeed, SyncUpdate, TCacheId, TCacheReader, TReadMode,
 };
+use silver_config::RetentionConfig;
 use tempfile::TempDir;
 
 use super::{column_path, envelope_path, slot_dir};
@@ -1552,11 +1554,33 @@ fn backfilled_blob_block_under_the_column_floor_owes_no_columns() {
     let mut staged = stage("below_column_floor", &block, 1);
 
     // Finality far enough above that the block is past column retention.
-    store.head.finalized_slot = slot + super::COLUMN_SLOTS_RETAINED + 32;
+    store.head.finalized_slot = slot + store.retention.column_epochs * SLOTS_PER_EPOCH + 32;
     store.head.finalized_root = root;
     store.backfill_block(staged.consumer.acquire(staged.reads[0]));
     drain(&mut store).unwrap();
 
     assert_eq!(store.finalized.slot_of(&root), Some(slot), "the block landed");
     assert_eq!(store.finalized.coverage().columns_missing(slot), 0);
+}
+
+#[test]
+fn column_floor_follows_the_configured_retention() {
+    let slot = 64u64;
+    let columns_owed = |name, retention| {
+        let temp = TempDir::new().unwrap();
+        let mut store = load_fulu_custodying(temp.path().to_str().unwrap().to_owned(), 0b1);
+        store.set_retention(retention);
+        let block = blob_block(slot, [0x42; 32]);
+        let mut staged = stage(name, &block, 1);
+
+        store.head.finalized_slot = slot + 2 * SLOTS_PER_EPOCH;
+        store.head.finalized_root = block_root_fulu(&block);
+        store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+        drain(&mut store).unwrap();
+        store.finalized.coverage().columns_missing(slot)
+    };
+
+    assert_ne!(columns_owed("default_column_retention", RetentionConfig::default()), 0);
+    let one_epoch = RetentionConfig { column_epochs: 1, ..RetentionConfig::default() };
+    assert_eq!(columns_owed("short_column_retention", one_epoch), 0);
 }

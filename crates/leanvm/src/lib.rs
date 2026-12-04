@@ -38,8 +38,8 @@ use silver_common::{
 /// keeps one in flight, so a full queue means it lost track; past it each
 /// request is answered with `NoAnswer`.
 const MAX_QUEUED_AGGREGATES: usize = 16;
-/// The rates the aggregator asks for.
-const AGGREGATION_RATES: [usize; 2] = [1, 2];
+/// Rate used by the final proof.
+pub const LOG_INV_RATE: usize = 2;
 
 const _: () = {
     assert!(
@@ -91,9 +91,9 @@ impl Tile<SilverSpine> for LeanVmTile {
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
         self.start_prover();
-        if let Prover::Warm(_) = self.prover {
+        if let Prover::Warm(prover) = &self.prover {
             adapter.set_ingestion_time(IngestionTime::now());
-            adapter.produce(LeanVmReady);
+            adapter.produce(LeanVmReady { allows_rate_1: prover.limits().rates.contains(&1) });
         }
         true
     }
@@ -292,8 +292,8 @@ fn read_request(reader: &mut TCacheReader, req: LeanVmReq) -> Result<Aggregation
     aggregation
 }
 
-/// The aggregate planner uses both rates. Smaller size limits still allow
-/// the tile to prove requests that fit.
+/// The final aggregate proof needs `LOG_INV_RATE`. Smaller size limits still
+/// allow the tile to prove requests that fit.
 #[timed]
 fn start_prover(config: ProverConfig, cores: &[usize]) -> shimvm::Prover {
     let prover = shimvm::Prover::new(config, cores)
@@ -328,10 +328,10 @@ fn start_prover(config: ProverConfig, cores: &[usize]) -> shimvm::Prover {
 }
 
 fn check_limits(limits: &Limits) -> Result<(), String> {
-    if AGGREGATION_RATES.iter().all(|rate| limits.rates.contains(rate)) {
+    if limits.rates.contains(&LOG_INV_RATE) {
         Ok(())
     } else {
-        Err(format!("the leanvm prover allows rates {:?}, the planner needs {AGGREGATION_RATES:?}", limits.rates))
+        Err(format!("the leanvm prover allows rates {:?}, not {LOG_INV_RATE}", limits.rates))
     }
 }
 

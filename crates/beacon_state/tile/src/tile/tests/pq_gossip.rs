@@ -396,7 +396,7 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     }
     .encode(&mut subscription);
     tile.aggregator_subnets.record(&subscription);
-    tile.pq_aggregator.on_prover_ready();
+    tile.pq_aggregator.on_prover_ready(true);
 
     let msg = pq_gossip_msg(&tile, &mut gossip, &bytes, GossipTopic::BeaconAttestation(subnet));
     tile.on_gossip(msg, &mut adapter.producers);
@@ -621,7 +621,7 @@ fn a_proven_aggregate_serves_a_local_proposal() {
         tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
         adapter.consume(|_: LeanVmReq, _| {});
 
-        tile.pq_aggregator.on_prover_ready();
+        tile.pq_aggregator.on_prover_ready(true);
         let tcache = &mut tile.events_producer;
         tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut adapter.producers);
         let mut requests = 0;
@@ -813,7 +813,7 @@ impl GapVote {
         let tile = &mut self.tile;
         let gate = tile.ticker.pq_aggregate_due(Self::SLOT, AGGREGATORS_PER_COMMITTEE as u64 - 1);
         tile.ticker.set_since_genesis_ms(gate.as_millis_u64());
-        tile.pq_aggregator.on_prover_ready();
+        tile.pq_aggregator.on_prover_ready(true);
         let tcache = &mut tile.events_producer;
         tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut self.adapter.producers);
         let mut requests = 0;

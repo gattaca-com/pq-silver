@@ -1287,7 +1287,9 @@ impl BeaconStateTile {
             self.handle_engine_response(eng_resp, producers);
         });
 
-        adapter.consume(|_: LeanVmReady, _| self.pq_aggregator.on_prover_ready());
+        adapter.consume(|ready: LeanVmReady, _| {
+            self.pq_aggregator.on_prover_ready(ready.allows_rate_1)
+        });
         adapter.consume(|resp: LeanVmResp, producers| {
             let now = self.ticker.since_genesis();
             self.pq_aggregator.on_response(resp, now, &mut self.reader, producers);

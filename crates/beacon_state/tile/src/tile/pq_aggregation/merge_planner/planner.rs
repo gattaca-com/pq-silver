@@ -34,6 +34,10 @@ impl Planner {
         Self { policy, ..Self::default() }
     }
 
+    pub(in super::super) fn use_rate_2_only(&mut self) {
+        self.policy.rate_1_from_mu = None;
+    }
+
     pub(in super::super) fn mark(&mut self) {
         self.due = true;
     }

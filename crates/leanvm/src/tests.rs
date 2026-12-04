@@ -22,7 +22,7 @@ use silver_common::{
 };
 
 use super::{
-    LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, ProverConfig, check_limits,
+    LOG_INV_RATE, LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, ProverConfig, check_limits,
     decode_claim, read_request, refusal_code,
 };
 
@@ -344,10 +344,10 @@ fn output_outside_the_response_format_is_refused() {
 #[test]
 fn limits_must_allow_the_rate_in_use() {
     let limits = |rates| Limits { leaf_cap: None, fan_in: MAX_PROOFS, rates };
-    assert!(check_limits(&limits(1..=2)).is_ok());
+    assert!(check_limits(&limits(LOG_INV_RATE..=LOG_INV_RATE)).is_ok());
     assert!(check_limits(&limits(1..=4)).is_ok());
-    assert!(check_limits(&limits(1..=1)).is_err());
-    assert!(check_limits(&limits(2..=4)).is_err());
+    assert!(check_limits(&limits(1..=LOG_INV_RATE - 1)).is_err());
+    assert!(check_limits(&limits(LOG_INV_RATE + 1..=4)).is_err());
 }
 
 #[test]

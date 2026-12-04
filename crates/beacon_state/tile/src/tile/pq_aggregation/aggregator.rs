@@ -272,7 +272,10 @@ impl PqAggregator {
         self.planner.mark();
     }
 
-    pub fn on_prover_ready(&mut self) {
+    pub fn on_prover_ready(&mut self, allows_rate_1: bool) {
+        if !allows_rate_1 {
+            self.planner.use_rate_2_only();
+        }
         self.prover.ready();
         self.planner.mark();
     }

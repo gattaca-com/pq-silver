@@ -7826,7 +7826,7 @@ mod pq_aggregator {
         }
 
         fn ready(&mut self) {
-            self.tile.pq_aggregator.on_prover_ready();
+            self.tile.pq_aggregator.on_prover_ready(true);
             self.send_next();
         }
 
@@ -8035,6 +8035,21 @@ mod pq_aggregator {
             }
         });
         assert_eq!(served, [(SLOT, 0xdddddddd), (SLOT, 0x04030201), (SLOT + 1, 0x04030201)]);
+    }
+
+    #[test]
+    fn the_prover_rate_range_controls_intermediate_aggregate_requests() {
+        for (allows_rate_1, expected_rate) in [(false, 2), (true, 1)] {
+            let mut rig = Rig::new();
+            rig.tile = rig.tile.with_merge_policy(MergePolicy {
+                rate_1_from_mu: Some(0),
+                ..MergePolicy::default()
+            });
+            rig.sink.produce(LeanVmReady { allows_rate_1 });
+            rig.tile.consume_shared(&mut rig.adapter);
+            rig.vote(1);
+            assert_eq!(rig.request().log_inv_rate, expected_rate);
+        }
     }
 
     #[test]

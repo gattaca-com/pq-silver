@@ -61,8 +61,8 @@ const PQ_DATA: &str = "crates/e2e/data/pq";
 enum Strategy {
     /// Budget proving time for a first batch and an equally large top-up.
     PredictTime,
-    /// Forecast vote arrivals and replan a chain of rate-2 proofs.
-    PredictArrivals,
+    /// Forecast vote arrival times and replan a chain of rate-2 proofs.
+    PredictDistribution,
     /// Start on the first vote and add votes whenever the prover is free.
     Greedy,
     /// Wait for the latest planned start and prove a single rate-2 batch.
@@ -73,7 +73,7 @@ impl Strategy {
     fn policy(self) -> MergePolicy {
         match self {
             Self::PredictTime => MergePolicy::reserve_top_up(),
-            Self::PredictArrivals => MergePolicy::rolling(),
+            Self::PredictDistribution => MergePolicy::rolling(),
             Self::Greedy => MergePolicy::default(),
             Self::OneShot => MergePolicy::one_shot(),
         }

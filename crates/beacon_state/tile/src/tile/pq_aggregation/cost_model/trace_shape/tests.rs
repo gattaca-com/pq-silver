@@ -79,3 +79,18 @@ fn rate_two_top_ups_cross_the_measured_keccak_steps() {
         assert_eq!(on(child, last + 1).keccak_padded, padded * 2.0);
     }
 }
+
+#[test]
+fn closing_prices_both_sides_of_a_measured_recursive_padding_boundary() {
+    for claims in [789, 791] {
+        let child = ChildProof { mu: 24, log_inv_rate: 2, claims };
+        let mut rows = TableRows::default();
+        rows.add_child(child);
+        let smaller = rows.trace(319, 1);
+        let edge = rows.trace(320, 1);
+        assert_eq!(smaller.closing(Some(child)).keccak_padded, 65_536.0);
+        assert_eq!(edge.keccak_padded, 65_536.0);
+        assert_eq!(edge.closing(Some(child)).keccak_padded, 131_072.0);
+        assert_eq!(edge.closing(Some(child)).keccak_rows, edge.keccak_rows);
+    }
+}

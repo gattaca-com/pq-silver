@@ -90,7 +90,10 @@ impl MergeShape {
     }
 
     fn features(&self) -> [f64; TERMS] {
-        let trace = self.children.trace(self.signatures, self.proofs);
+        self.trace_features(self.children.trace(self.signatures, self.proofs))
+    }
+
+    fn trace_features(&self, trace: trace_shape::TraceShape) -> [f64; TERMS] {
         let codeword = 2f64.powi(i32::from(trace.mu + self.log_inv_rate));
         let (keccak, other) = (trace.keccak_padded, trace.other_words);
         [1.0, keccak, other, trace.cycles, trace.keccak_rows, codeword]
@@ -194,6 +197,13 @@ impl CostModel {
 
     pub(super) fn seconds(&self, shape: &MergeShape) -> f64 {
         self.scale.at(shape.proofs > 0) * dot(&self.scales, &self.terms(shape))
+    }
+
+    pub(super) fn closing_seconds(&self, shape: &MergeShape, child: Option<ChildProof>) -> f64 {
+        let trace = shape.children.trace(shape.signatures, shape.proofs).closing(child);
+        let features = shape.trace_features(trace);
+        let terms = array::from_fn(|term| self.defaults[term] * features[term]);
+        self.scale.at(shape.proofs > 0) * dot(&self.scales, &terms)
     }
 
     fn terms(&self, shape: &MergeShape) -> [f64; TERMS] {

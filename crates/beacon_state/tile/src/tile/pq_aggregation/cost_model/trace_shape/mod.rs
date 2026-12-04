@@ -150,6 +150,22 @@ pub(in super::super) struct TraceShape {
     pub mu: u8,
 }
 
+impl TraceShape {
+    /// Independent guest calibration measured up to 24.53 extra Keccak rows
+    /// for a rate-2 child. Price the next table size when it lies within that
+    /// observed range. Only the padded work changes; the fitted row count
+    /// stays.
+    pub(super) fn closing(mut self, child: Option<ChildProof>) -> Self {
+        let calibrated = child.is_some_and(|c| c.log_inv_rate == 2 && (20..=27).contains(&c.mu));
+        if calibrated && self.keccak_rows + 25.0 > self.keccak_padded {
+            self.keccak_padded *= 2.0;
+            let words = self.other_words + TABLE_WIDTHS[0].1 * self.keccak_padded;
+            self.mu = (log2_ceil(words) as u8).max(MIN_MU);
+        }
+        self
+    }
+}
+
 fn log2_ceil(value: f64) -> i32 {
     value.max(1.0).log2().ceil() as i32
 }

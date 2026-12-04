@@ -41,7 +41,8 @@ impl Chain<'_> {
         let fits = |votes| {
             let t = start(votes);
             t < self.left &&
-                t + self.stretch.factor * self.model.seconds(&shape(votes, child)) <= self.left
+                t + self.stretch.factor * self.model.closing_seconds(&shape(votes, child), child) <=
+                    self.left
         };
         let limit = self.forecast.count_at(self.left).saturating_sub(hand).min(MAX_SIGNATURES);
         if limit == 0 || !fits(1) {
@@ -145,7 +146,7 @@ impl Chain<'_> {
             return Decision::Send(votes);
         }
         let latest = self.left -
-            self.stretch.factor * self.model.seconds(&shape(floor, child)) -
+            self.stretch.factor * self.model.closing_seconds(&shape(floor, child), child) -
             WAKE_SLACK.as_secs();
         if latest <= 0.0 {
             return Decision::Send(floor);

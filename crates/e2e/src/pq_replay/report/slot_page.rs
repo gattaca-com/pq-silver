@@ -15,6 +15,7 @@ pub struct SlotPage<'a> {
     pub slot: Slot,
     pub record: &'a SlotRecord,
     pub starts: SlotStarts,
+    pub votes_per_slot: usize,
 }
 
 impl SlotPage<'_> {
@@ -56,11 +57,7 @@ impl SlotPage<'_> {
 
     /// Its merges in the order sent, with each read where it fell.
     fn target(&self, target: &Target, out: &mut String) {
-        let size = match target.target {
-            PqTarget::Aggregate { committee, .. } => self.record.committees.get(&committee),
-            PqTarget::Block { .. } => None,
-        }
-        .map(|held| held.size);
+        let aggregate = matches!(target.target, PqTarget::Aggregate { .. });
         let mut table = Table::new(vec![
             Column::left("proof"),
             Column::right("start"),
@@ -75,11 +72,11 @@ impl SlotPage<'_> {
         let mut reads = target.reads.iter().peekable();
         for job in &target.jobs {
             while let Some(read) = reads.next_if(|read| read.at <= job.sent) {
-                table.row(self.read_row(read, size));
+                table.row(self.read_row(read, aggregate));
             }
             table.row(self.job_row(job, &target.reads));
         }
-        reads.for_each(|read| table.row(self.read_row(read, size)));
+        reads.for_each(|read| table.row(self.read_row(read, aggregate)));
         let _ = write!(out, "\n{}", table.render());
     }
 
@@ -111,10 +108,14 @@ impl SlotPage<'_> {
         ]
     }
 
-    fn read_row(&self, read: &Read, size: Option<u16>) -> Vec<String> {
-        let served = size.map_or("served".into(), |size| {
-            format!("served, {} of the committee", share(read.claims, size))
-        });
+    fn read_row(&self, read: &Read, aggregate: bool) -> Vec<String> {
+        let served = if aggregate {
+            let total = self.votes_per_slot;
+            let percent = 100.0 * f64::from(read.claims) / total as f64;
+            format!("served {}/{total} distribution votes ({percent:.1}%)", read.claims)
+        } else {
+            "served".into()
+        };
         let mut row = vec![String::new(); 9];
         row[0] = "▼ read".into();
         row[1] = self.secs(read.at);
@@ -126,8 +127,4 @@ impl SlotPage<'_> {
 
 fn ms(duration: Nanos) -> String {
     format!("{:.0}ms", duration.as_millis())
-}
-
-fn share(claims: u32, of: u16) -> String {
-    format!("{:.1}%", f64::from(claims) * 100.0 / f64::from(of.max(1)))
 }

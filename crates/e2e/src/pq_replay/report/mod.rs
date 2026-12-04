@@ -24,6 +24,7 @@ mod slot_record;
 pub struct Report {
     log: BufWriter<File>,
     slot_starts: SlotStarts,
+    votes_per_slot: usize,
     slots: BTreeMap<Slot, SlotRecord>,
     merge_slots: HashMap<u64, Slot>,
 }
@@ -47,10 +48,11 @@ impl SlotStarts {
 }
 
 impl Report {
-    pub fn new(log: File, slot_starts: SlotStarts) -> Self {
+    pub fn new(log: File, slot_starts: SlotStarts, votes_per_slot: usize) -> Self {
         Self {
             log: BufWriter::new(log),
             slot_starts,
+            votes_per_slot,
             slots: BTreeMap::new(),
             merge_slots: HashMap::new(),
         }
@@ -60,9 +62,9 @@ impl Report {
         self.slots.entry(slot).or_default().written.push(at);
     }
 
-    pub fn consume(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
+    pub fn consume(&mut self, adapter: &mut SpineAdapter<SilverSpine>, skipped: Nanos) {
         adapter.consume_internal_message(|message: &mut InternalMessage<PqEvent>, _| {
-            let at = message.publish_t();
+            let at = message.publish_t() + skipped;
             let event = *message.data();
             let _ = writeln!(self.log, "{} E {event:?}", at.0);
             self.on_event(event, at);
@@ -72,15 +74,15 @@ impl Report {
             let votes = message.data();
             let count: u32 = votes.positions.iter().map(|word| word.count_ones()).sum();
             let (request_id, slot, committee) = (votes.request_id, votes.slot, votes.committee);
-            let at = message.publish_t().0;
+            let at = (message.publish_t() + skipped).0;
             let _ = writeln!(log, "{at} V {request_id} {slot} {committee} {count}");
         });
     }
 
     fn on_event(&mut self, event: PqEvent, at: Nanos) {
         match event {
-            PqEvent::Vote { slot, committee, committee_len, .. } => {
-                self.slots.entry(slot).or_default().on_vote(committee, committee_len, at);
+            PqEvent::Vote { slot, .. } => {
+                self.slots.entry(slot).or_default().verified.push(at);
             }
             PqEvent::AggregateDuty { slot, committee, data, .. } => {
                 self.target(PqTarget::Aggregate { slot, committee, data });
@@ -127,6 +129,10 @@ impl Report {
         }
     }
 
+    pub fn can_skip_idle(&self) -> bool {
+        self.slots.values().all(SlotRecord::can_skip_idle)
+    }
+
     pub fn merges_settled(&self) -> bool {
         self.slots.values().all(SlotRecord::merges_settled)
     }
@@ -145,7 +151,13 @@ impl Report {
             record.sort_times();
             problems.extend(record.problems(slot));
             if i >= warm_up {
-                SlotPage { slot, record, starts: self.slot_starts }.render(&mut rendered);
+                SlotPage {
+                    slot,
+                    record,
+                    starts: self.slot_starts,
+                    votes_per_slot: self.votes_per_slot,
+                }
+                .render(&mut rendered);
             }
         }
         if problems.is_empty() {

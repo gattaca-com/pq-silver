@@ -24,7 +24,7 @@ use silver_beacon_state_data::{CheckpointState, SLOTS_PER_EPOCH};
 use silver_common::{
     Nanos, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
     test_util::ShmemDir,
-    ticker::{BASIS_POINTS, SlotTicker, attestation_due_bps},
+    ticker::{BASIS_POINTS, ReplayClock, SlotTicker, attestation_due_bps},
 };
 use silver_config::{EngineConfig, SyncingConfig};
 use silver_e2e::pq_replay::{
@@ -85,10 +85,12 @@ impl Strategy {
 }
 
 #[derive(Parser)]
-#[command(about = "Replay PQ vote arrivals through the beacon tile and leanVM prover")]
+#[command(
+    about = "Replay PQ votes through the beacon tile and leanVM to measure how many a proof covers by the deadline"
+)]
 struct Args {
-    /// Distribution name or @FILE (mainnet-late, early-tight, early-wide,
-    /// two-waves, late-tight, late-wide)
+    /// Vote count per slot and arrival times. Choose mainnet-late, early-tight,
+    /// early-wide, two-waves, late-tight, late-wide, or @FILE.
     #[arg(long, value_name = "NAME|@FILE", default_value = "mainnet-late")]
     distribution: String,
     /// Aggregate proof deadline and read time in milliseconds from slot start
@@ -205,6 +207,8 @@ fn run(args: Args) -> Result<String, String> {
     let first_start_secs = (ready + START_MARGIN).as_millis().div_ceil(1000) as u64;
     let genesis = first_start_secs - first_slot * slot_secs;
     let mut ticker = SlotTicker::new(genesis, &spec, Duration::from_secs(4));
+    let replay_clock = Arc::new(ReplayClock::default());
+    ticker.set_replay_clock(replay_clock.clone());
     ticker.set_replay_aggregate_deadline_ms(deadline);
     let mut votes = Vec::new();
     for (&slot, curve) in slots.iter().zip(curves.iter().cycle()) {
@@ -258,7 +262,8 @@ fn run(args: Args) -> Result<String, String> {
         builder,
         GossipWriter::new(gossip, fork_digest),
         ApiStandIn::new(boundary, &slots, &[0], reads),
-        Report::new(log, slot_starts),
+        Report::new(log, slot_starts, vote_count),
+        replay_clock.clone(),
         slot_count - 1,
         outcome,
     );
@@ -283,5 +288,9 @@ fn run(args: Args) -> Result<String, String> {
         run_leanvm();
     });
     let summary = result.recv().map_err(|_| "the replay ended without a report".to_owned())??;
-    Ok(setup.render() + &summary)
+    Ok(format!(
+        "{}skipped  {:.3}s of idle replay time\n{summary}",
+        setup.render(),
+        replay_clock.skipped().as_secs()
+    ))
 }

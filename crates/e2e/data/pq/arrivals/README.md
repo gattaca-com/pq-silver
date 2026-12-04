@@ -8,6 +8,10 @@ just pq-aggregator --distribution late-tight --deadline 7200 --strategy one-shot
 
 The defaults are `mainnet-late`, a 7,200 ms deadline, `predict-merge-time` strategy and one prover core. The deadline measures milliseconds from slot start and controls both the planner and the proof read for aggregator position 0. CPU placement and the event log path are reported for each run.
 
+The warm-up slots and the measured slot use the same logical 12-second clock. After a read, the replay skips idle time up to the next vote or read once outstanding proofs and queued votes have finished. Slot transitions and later votes still run at their scheduled replay times. The summary shows the wall time skipped, and event log timestamps include that offset.
+
+The distribution sets the number of scheduled votes per slot. The beacon state fixture supplies their signers and signatures. Its 50,000 validators form one committee per slot across a 32-slot epoch, so each committee has 1,562 or 1,563 members. For `two-waves`, the replay sends 1,500 votes. Coverage at the deadline is the number of votes in the returned proof divided by the distribution's total, so a proof containing all 1,500 scores 100%.
+
 | File | Source and intended load |
 | --- | --- |
 | `mainnet-late.curve` | Original Teku observations for mainnet slot 15560256 |

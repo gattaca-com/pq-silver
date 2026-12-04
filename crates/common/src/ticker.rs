@@ -1,8 +1,32 @@
+#[cfg(any(test, feature = "test-util"))]
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use silver_chain_spec::SpecConfig;
 
 use crate::Nanos;
+
+/// The replay driver grants idle time; only the beacon ticker advances it.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+pub struct ReplayClock {
+    until_ms: AtomicU64,
+    skipped_ms: AtomicU64,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl ReplayClock {
+    pub fn idle_until(&self, at: Nanos) {
+        self.until_ms.store(at.as_millis_u64(), Ordering::Relaxed);
+    }
+
+    pub fn skipped(&self) -> Nanos {
+        Nanos::from_millis(self.skipped_ms.load(Ordering::Relaxed))
+    }
+}
 
 type Slot = u64;
 
@@ -76,6 +100,8 @@ impl Phase {
 
 #[derive(Clone)]
 pub struct SlotTicker {
+    #[cfg(any(test, feature = "test-util"))]
+    replay: Option<Arc<ReplayClock>>,
     anchor: Instant,
     /// Negative while the anchor precedes genesis.
     anchor_genesis_ms: i64,
@@ -109,6 +135,8 @@ impl SlotTicker {
         };
 
         let ticker = Self {
+            #[cfg(any(test, feature = "test-util"))]
+            replay: None,
             anchor: Instant::now(),
             anchor_genesis_ms,
             frozen: false,
@@ -148,6 +176,13 @@ impl SlotTicker {
 
     /// `None` before genesis.
     fn duration_since_genesis(&self, elapsed: Duration) -> Option<Duration> {
+        #[cfg(any(test, feature = "test-util"))]
+        let elapsed = match &self.replay {
+            Some(clock) => {
+                elapsed + Duration::from_millis(clock.skipped_ms.load(Ordering::Relaxed))
+            }
+            None => elapsed,
+        };
         let offset = Duration::from_millis(self.anchor_genesis_ms.unsigned_abs());
         if self.anchor_genesis_ms >= 0 {
             Some(offset + elapsed)
@@ -243,6 +278,11 @@ impl SlotTicker {
         self.slot_start(slot) + Nanos::from_millis(self.pq_aggregate_due_ms + delay_ms)
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_replay_clock(&mut self, clock: Arc<ReplayClock>) {
+        self.replay = Some(clock);
+    }
+
     /// Override the position-zero aggregate deadline for replay experiments.
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_replay_aggregate_deadline_ms(&mut self, deadline_ms: u64) {
@@ -284,6 +324,17 @@ impl SlotTicker {
     }
 
     pub fn tick(&mut self) -> TickEvent {
+        // Stop at each normal tick so state advance, fork choice and slot
+        // transitions still run in order before the next replay input.
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(clock) = &self.replay {
+            let left =
+                clock.until_ms.load(Ordering::Relaxed).saturating_sub(self.millis_since_genesis());
+            if left > 0 {
+                let skip = left.min(self.until_next_tick().as_millis() as u64);
+                clock.skipped_ms.fetch_add(skip, Ordering::Relaxed);
+            }
+        }
         let Some(since_genesis) = self.duration_since_genesis(self.elapsed()) else {
             return TickEvent::None;
         };
@@ -334,6 +385,31 @@ mod tests {
 
     fn genesis_secs_ago(secs: u64) -> u64 {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - secs
+    }
+
+    #[test]
+    fn replay_idle_time_advances_each_tick_and_stops_at_the_next_input() {
+        let mut ticker = SlotTicker::new(0, &spec(12_000, 0), Duration::from_secs(4));
+        ticker.set_since_genesis_ms(12_000 + 7200);
+        let clock = Arc::new(ReplayClock::default());
+        ticker.set_replay_clock(clock.clone());
+        let observer = ticker.clone();
+        assert_eq!(ticker.tick(), TickEvent::SlotStart(1));
+        assert_eq!(ticker.tick(), TickEvent::None);
+
+        clock.idle_until(Nanos::from_millis(24_273));
+        for (event, ms) in [
+            (TickEvent::PreparePayload(1), 20_000),
+            (TickEvent::StateAdvance(1), 21_000),
+            (TickEvent::ForkChoiceLookahead(1), 23_500),
+            (TickEvent::SlotStart(2), 24_000),
+            (TickEvent::None, 24_273),
+        ] {
+            assert_eq!(ticker.tick(), event);
+            assert_eq!(observer.millis_since_genesis(), ms);
+        }
+        assert_eq!(ticker.tick(), TickEvent::None);
+        assert_eq!(clock.skipped(), Nanos::from_millis(5073));
     }
 
     #[test]

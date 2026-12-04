@@ -20,8 +20,8 @@ use mio::{Poll, net::UdpSocket};
 use quic::SegmentedGossipLimits;
 pub(crate) use quic::{Peer, create_client_config};
 pub use quic::{
-    SendResult, create_endpoint, create_server_config, set_backlog_waits, set_delay_rounds,
-    set_delay_scale,
+    SendResult, create_endpoint, create_server_config, set_backlog_waits, set_delay_common,
+    set_delay_rounds, set_delay_scale,
 };
 use quinn_proto::{ConnectionHandle, DatagramEvent, Endpoint, Incoming};
 use silver_common::{
@@ -99,6 +99,10 @@ pub enum NetEvent {
     },
     /// A stream was closed or rejected.
     StreamClosed {
+        stream: P2pStreamId,
+    },
+    /// The `TopicSubscription` of an inbound Waggle stream was read.
+    StreamSubscribed {
         stream: P2pStreamId,
     },
     /// A complete inbound RPC chunk has been decoded into a typed
@@ -551,6 +555,15 @@ impl P2p {
         result.map_dropped(|dropped| {
             dropped.map_or(P2pSend::Gossip(msg), |old| old.into_message(msg.peer_id))
         })
+    }
+
+    /// Opens the Waggle stream for `topic` to `peer_id`, if there is none.
+    pub fn open_waggle(&mut self, peer_id: usize, topic: u8) -> SendResult {
+        let result = match self.peers.get_mut(&ConnectionHandle(peer_id)) {
+            Some(peer) => peer.open_waggle(topic),
+            None => SendResult::UnknownPeer,
+        };
+        result.map_dropped(|_| P2pSend::WaggleOpen { peer_id, topic })
     }
 
     /// A framed Waggle message to `peer_id`, on its stream for `topic`.

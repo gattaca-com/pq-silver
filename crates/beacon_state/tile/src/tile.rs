@@ -246,6 +246,9 @@ pub struct BeaconStateTile {
     seen_attesters: SeenValidators,
     seen_aggregators: SeenValidators,
     seen_aggregates: SeenAggregates,
+    /// Off: an aggregate whose bits one recorded aggregate holds is not
+    /// refused (`unseen_aggregate_coverage`).
+    aggregate_coverage_check: bool,
     attestation_pool: AttestationPool,
     unknown_root_votes: UnknownRootVotes,
     unknown_root_pq_votes: UnknownRootPqVotes,
@@ -389,6 +392,7 @@ impl BeaconStateTile {
             seen_attesters: SeenValidators::new(val_cap),
             seen_aggregators: SeenValidators::new(val_cap),
             seen_aggregates: SeenAggregates::new(),
+            aggregate_coverage_check: true,
             attestation_pool: AttestationPool::new(),
             unknown_root_votes: UnknownRootVotes::new(),
             unknown_root_pq_votes: UnknownRootPqVotes::new(),
@@ -486,6 +490,12 @@ impl BeaconStateTile {
             .find_node_idx(&state.latest_block_root)
             .ok_or_else(|| std::io::Error::other("missing genesis anchor"))?;
         crate::genesis::signed_genesis_block(state, self.fork_choice.node(idx).state_root).map(Some)
+    }
+
+    /// Before the tile runs. Off departs from the gossip rule that ignores
+    /// an aggregate with no vote beyond one seen.
+    pub fn set_aggregate_coverage_check(&mut self, on: bool) {
+        self.aggregate_coverage_check = on;
     }
 
     pub fn head_block_root(&self) -> B256 {

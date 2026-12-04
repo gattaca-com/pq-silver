@@ -37,9 +37,9 @@ use silver_common::{
 };
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::{
-    PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView,
-    SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView, SingleAttestationPqView,
-    XMSSPubkey, bitvector_word,
+    AttestationPqView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
+    SignedAggregateAndProofPqView, SignedAggregateHeaderPqView, SignedExecutionPayloadBidPqView,
+    SignedExecutionPayloadBidView, SingleAttestationPqView, XMSSPubkey, bitvector_word,
 };
 
 use super::{
@@ -1776,6 +1776,7 @@ impl BeaconStateTile {
             parsed.aggregation_bits,
         );
         self.seen_aggregators.mark(parsed.att_epoch, parsed.aggregator_index);
+        BeaconStateCounters::AggregatesAccepted.inc();
         if !attested.is_ready() {
             let new_data = self.unknown_root_votes.insert(
                 parsed.agg_data,
@@ -2207,7 +2208,13 @@ impl BeaconStateTile {
             return Err(Feedback::AlreadySeen);
         }
         match self.seen_aggregates.coverage(slot, committee_index, data_root, bits) {
-            Coverage::BySuperset => Err(Feedback::AlreadySeen),
+            Coverage::BySuperset if self.aggregate_coverage_check => {
+                BeaconStateCounters::AggregatesCovered.inc();
+                Err(Feedback::AlreadySeen)
+            }
+            // Check off: taken as one covered by the union, which is
+            // accepted with its votes not recorded again.
+            Coverage::BySuperset => Ok(Coverage::ByUnion),
             coverage => Ok(coverage),
         }
     }
@@ -2504,6 +2511,16 @@ impl BeaconStateTile {
                     return Err(Feedback::reject("aggregate committee bits"));
                 }
             }
+            GossipTopic::BeaconAggregateAndProofSegment => {
+                let aggregate = SignedAggregateHeaderPqView::aggregate(bytes);
+                if AttestationPqView::data(aggregate).index() > 1 {
+                    return Err(Feedback::reject("aggregate data index"));
+                }
+                let committees = bitvector_word(AttestationPqView::committee_bits(aggregate));
+                if committees.count_ones() != 1 {
+                    return Err(Feedback::reject("aggregate committee bits"));
+                }
+            }
             GossipTopic::ProposerSlashing => {
                 let slashing = bytes.try_into().expect("checked PQ slashing size");
                 let a = Slashing::header_1(slashing);
@@ -2557,6 +2574,7 @@ impl BeaconStateTile {
                 BlockSource::Gossip,
                 producers,
             ),
+            GossipTopic::BeaconAggregateAndProofSegment => self.handle_pq_aggregate_header(data),
             GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(m.stream_id, data),
             _ => Feedback::Ignore,
         }
@@ -2569,6 +2587,25 @@ impl BeaconStateTile {
             self.epoch_start_state(head, slot)
         } else {
             head
+        }
+    }
+
+    /// Level 1 of an aggregate in EIP-8529's messages, on its
+    /// `SignedAggregateHeader` alone: what `handle_pq_aggregate` checks of an
+    /// aggregate before its signature and its proof. Nothing is recorded,
+    /// and nothing relayed: the verdict lets the group's chunks be forwarded.
+    /// The signature is the aggregate's own, over its `AggregateAndProof`,
+    /// so it is verified with the proof, at level 2.
+    fn handle_pq_aggregate_header(&mut self, header: &[u8]) -> Feedback {
+        let aggregator_index = SignedAggregateHeaderPqView::aggregator_index(header);
+        let aggregate = SignedAggregateHeaderPqView::aggregate(header);
+        let (state_id, votes, _) = match self.check_pq_aggregate(aggregator_index, aggregate) {
+            Ok(checked) => checked,
+            Err(feedback) => return feedback,
+        };
+        match self.check_pq_aggregator(state_id, &votes) {
+            Ok(_) => Feedback::Accept,
+            Err(feedback) => feedback,
         }
     }
 
@@ -2641,7 +2678,10 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) -> Feedback {
         sample.started = Some(IngestionTime::now());
-        let (state_id, votes, coverage) = match self.check_pq_aggregate(signed) {
+        let (state_id, votes, coverage) = match self.check_pq_aggregate(
+            SignedAggregateAndProofPqView::aggregator_index(signed),
+            SignedAggregateAndProofPqView::aggregate(signed),
+        ) {
             Ok(checked) => checked,
             Err(feedback) => return feedback,
         };
@@ -2683,11 +2723,14 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
+    /// The checks of an aggregate that need its `Attestation` and its
+    /// aggregator alone.
     fn check_pq_aggregate(
         &mut self,
-        signed: &[u8],
+        aggregator_index: u64,
+        aggregate: &[u8],
     ) -> Result<(StateId, PqAggregateVotes, Coverage), Feedback> {
-        let data = SignedAggregateAndProofPqView::agg_data(signed);
+        let data = AttestationPqView::data(aggregate);
         let slot = data.slot();
         let target_epoch = data.target_epoch();
         if !self.spec.is_pq_at_slot(slot) {
@@ -2700,12 +2743,11 @@ impl BeaconStateTile {
             return Err(self.slot_window_miss(slot));
         }
 
-        let committee_bits =
-            bitvector_word(SignedAggregateAndProofPqView::agg_committee_bits(signed));
+        let committee_bits = bitvector_word(AttestationPqView::committee_bits(aggregate));
         let committee_index = committee_bits.trailing_zeros() as usize;
-        let bits = SignedAggregateAndProofPqView::agg_aggregation_bits(signed);
+        let bits = AttestationPqView::aggregation_bits(aggregate);
         let data_root = self.attestation_root_memo.data_root(data.as_bytes());
-        let aggregator_index = SignedAggregateAndProofPqView::aggregator_index(signed) as usize;
+        let aggregator_index = aggregator_index as usize;
         let coverage = self.unseen_aggregate_coverage(
             slot,
             target_epoch,
@@ -2738,7 +2780,6 @@ impl BeaconStateTile {
             return Err(Feedback::reject("aggregate bits do not match committee size"));
         }
         let attesters = &mut self.stf_scratch.active;
-        let aggregate = SignedAggregateAndProofPqView::aggregate(signed);
         if stf::AttestedCommittees::new(aggregate, true, &shuffling)
             .and_then(|committees| committees.attesters_into(count, attesters))
             .is_err() ||
@@ -2759,6 +2800,24 @@ impl BeaconStateTile {
             aggregator_index,
         };
         Ok((state_id, votes, coverage))
+    }
+
+    /// Whether the aggregator is one of its committee's.
+    fn check_pq_aggregator(
+        &self,
+        state_id: StateId,
+        aggregate: &PqAggregateVotes,
+    ) -> Result<(), Feedback> {
+        let view = self.state.read_view(state_id);
+        match view.is_aggregator(
+            aggregate.target.attestation_slot,
+            aggregate.committee_index as usize,
+            aggregate.aggregator_index as u64,
+        ) {
+            Some(true) => Ok(()),
+            Some(false) => Err(Feedback::reject("aggregator not selected")),
+            None => Err(Feedback::Ignore),
+        }
     }
 
     fn verify_pq_aggregator(
@@ -2883,6 +2942,7 @@ impl BeaconStateTile {
         let bits = SignedAggregateAndProofPqView::agg_aggregation_bits(signed);
         self.seen_aggregates.record(slot, committee_index, aggregate.data_root, bits);
         self.seen_aggregators.mark(target.target_epoch, aggregate.aggregator_index);
+        BeaconStateCounters::AggregatesAccepted.inc();
 
         if coverage != Coverage::ByUnion {
             self.fork_choice.record_or_defer_votes(

@@ -71,6 +71,8 @@ data lives in `~/.local/silver/<network>`.
 
 ### Devnet
 
+On `pq-devnet-2-waggle`, default builds include SEACAST, metrics and support for pull-only nodes. PQ aggregates use WOOF over Waggle with 64 plain chunks. Set `woof = false` under `[seacast]` to use SEACAST aggregate frames instead. Every peer using the aggregate segment topic must use the same wire format.
+
 Point `--network` at the devnet's published metadata directory:
 
 ```bash

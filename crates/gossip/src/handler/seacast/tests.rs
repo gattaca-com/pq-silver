@@ -1490,6 +1490,72 @@ fn an_aggregate_whose_votes_are_seen_is_served() {
     assert_eq!(served(SeacastVerdict::Rejected), 0);
 }
 
+/// An aggregate held from its first chunk tells a peer nothing. Once it
+/// passes level 2 with no other of its votes passed it is forwarded, and the
+/// peer is told all the node has of it: its `have` changes no more.
+#[test]
+fn a_held_aggregate_that_passes_is_told() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let [first, late] = [0b011, 0b110]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let (id, ..) = woof_message(&late.0[0]).unwrap();
+    // Of `late`: the `have` the node wrote.
+    let told = |node: &mut Node| {
+        let of = |f: &Vec<u8>| woof_message(f).filter(|m| m.0 == id)?.1;
+        node.frames().iter().filter_map(of).fold(0, |have, m| have | m.have)
+    };
+    node.receive(&first.0[0], start);
+    for frame in &late.0 {
+        node.receive(frame, start);
+    }
+    node.tick(start + Duration::from_millis(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 2);
+    node.tick(start + Duration::from_millis(100));
+    assert_eq!(held(&node, &late.1), Some(true));
+    assert_eq!(told(&mut node), 0);
+
+    assert_eq!(node.delivered(topic).len(), 1);
+    node.verdict(true);
+    assert_eq!(held(&node, &late.1), Some(false));
+    node.tick(start + Duration::from_millis(150));
+    assert_eq!(told(&mut node), u64::MAX);
+}
+
+/// The aggregate forwarded fails level 2: the held one that takes its place
+/// is told to a peer, with the chunks the node has of it.
+#[test]
+fn a_held_aggregate_is_told_when_it_takes_the_place_of_one_that_failed() {
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let [first, late] = [0b011, 0b110]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let (id, ..) = woof_message(&late.0[0]).unwrap();
+    let mut has = 0u64;
+    for frame in &first.0 {
+        node.receive(frame, start);
+    }
+    for frame in &late.0[..8] {
+        let (_, _, piece) = woof_message(frame).unwrap();
+        has |= 1 << woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap().1.index;
+        node.receive(frame, start);
+    }
+    node.tick(start + Duration::from_millis(50));
+    assert_eq!(node.level1(SeacastVerdict::Passed), 2);
+    node.tick(start + Duration::from_millis(100));
+    assert_eq!(held(&node, &late.1), Some(true));
+    node.frames();
+
+    assert_eq!(node.delivered(topic).len(), 1);
+    node.verdict(false);
+    assert_eq!(held(&node, &late.1), Some(false));
+    node.tick(start + Duration::from_millis(150));
+    let of = |f: &Vec<u8>| woof_message(f).filter(|m| m.0 == id)?.1;
+    assert_eq!(node.frames().iter().filter_map(of).fold(0, |have, m| have | m.have), has);
+}
+
 /// The HAVEs of an aggregate that are queued together are one `have`: a
 /// source tells a peer of all its chunks in one message.
 #[test]

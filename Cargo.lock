@@ -6364,7 +6364,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "seacast-codec"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=b6a7a31601c201a7d553ab339168edc968896329#b6a7a31601c201a7d553ab339168edc968896329"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=93308e55c14906025d65fb593b88263cf841f152#93308e55c14906025d65fb593b88263cf841f152"
 dependencies = [
  "seacast-core",
 ]
@@ -6372,7 +6372,7 @@ dependencies = [
 [[package]]
 name = "seacast-core"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=b6a7a31601c201a7d553ab339168edc968896329#b6a7a31601c201a7d553ab339168edc968896329"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=93308e55c14906025d65fb593b88263cf841f152#93308e55c14906025d65fb593b88263cf841f152"
 dependencies = [
  "fxhash",
 ]
@@ -6380,7 +6380,7 @@ dependencies = [
 [[package]]
 name = "seacast-gossipsub"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=b6a7a31601c201a7d553ab339168edc968896329#b6a7a31601c201a7d553ab339168edc968896329"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=93308e55c14906025d65fb593b88263cf841f152#93308e55c14906025d65fb593b88263cf841f152"
 dependencies = [
  "seacast-codec",
  "seacast-core",
@@ -6389,11 +6389,20 @@ dependencies = [
 [[package]]
 name = "seacast-waggle"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=b6a7a31601c201a7d553ab339168edc968896329#b6a7a31601c201a7d553ab339168edc968896329"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=93308e55c14906025d65fb593b88263cf841f152#93308e55c14906025d65fb593b88263cf841f152"
 dependencies = [
  "seacast-codec",
  "seacast-core",
  "seacast-gossipsub",
+]
+
+[[package]]
+name = "seacast-woof"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=93308e55c14906025d65fb593b88263cf841f152#93308e55c14906025d65fb593b88263cf841f152"
+dependencies = [
+ "seacast-core",
+ "seacast-waggle",
 ]
 
 [[package]]
@@ -7125,6 +7134,7 @@ dependencies = [
  "seacast-core",
  "seacast-gossipsub",
  "seacast-waggle",
+ "seacast-woof",
  "silver_common",
  "silver_log",
  "snap 1.1.2",

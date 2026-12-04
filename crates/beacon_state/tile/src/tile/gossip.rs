@@ -2752,14 +2752,16 @@ impl BeaconStateTile {
         aggregate: &PqAggregateVotes,
     ) -> Result<(), Feedback> {
         let view = self.state.read_view(state_id);
-        match view.is_aggregator(
-            aggregate.target.attestation_slot,
-            aggregate.committee_index as usize,
-            aggregate.aggregator_index as u64,
-        ) {
-            Some(true) => Ok(()),
-            Some(false) => Err(Feedback::reject("aggregator not selected")),
-            None => Err(Feedback::Ignore),
+        let committee_index = aggregate.committee_index as usize;
+        let Some(mut aggregators) =
+            view.aggregators(aggregate.target.attestation_slot, committee_index)
+        else {
+            return Err(Feedback::Ignore);
+        };
+        let aggregator = aggregate.aggregator_index as u64;
+        match aggregators.any(|selected| selected == aggregator) {
+            true => Ok(()),
+            false => Err(Feedback::reject("aggregator not selected")),
         }
     }
 
@@ -3072,13 +3074,16 @@ impl BeaconStateTile {
             Feedback::Reject { .. } => ClOutcome::Rejected,
             Feedback::AlreadySeen | Feedback::BlockKnown(_) => ClOutcome::Duplicate,
             Feedback::RequestParent { .. } => ClOutcome::UnknownParent,
-            Feedback::AwaitParentPayload { .. } | Feedback::Request(_) => ClOutcome::Deferred,
+            Feedback::AwaitParentPayload { .. } |
+            Feedback::Request(_) |
+            Feedback::AwaitBlock(_) => ClOutcome::Deferred,
             Feedback::Ignore | Feedback::TooOld | Feedback::Future => ClOutcome::Ignored,
         };
         let beacon_block_root = match *feedback {
             Feedback::BlockImported(block_root) |
             Feedback::AwaitData(block_root) |
             Feedback::BlockKnown(block_root) |
+            Feedback::AwaitBlock(block_root) |
             Feedback::RequestParent { block_root, .. } |
             Feedback::AwaitParentPayload { block_root, .. } => Some(block_root),
             Feedback::Reject { block_root, .. } => block_root,

@@ -14,8 +14,9 @@ use quinn_proto::{
     VarInt,
 };
 use silver_common::{
-    CacheFrameRef, ClusterLinkStats, GossipPayloadCopies, GossipTraffic, P2pConnectionStats, P2pStreamId, PeerId,
-    RpcOffence, RpcSeverity, StreamProtocol, TRead, WAGGLE_TOPICS, WAGGLE_TYPES, waggle_type,
+    CacheFrameRef, ClusterLinkStats, GossipPayloadCopies, GossipTraffic, P2pConnectionStats,
+    P2pStreamId, PeerId, RpcOffence, RpcSeverity, StreamProtocol, TRead, WAGGLE_TOPICS,
+    WAGGLE_TYPES, waggle_type,
 };
 
 use crate::{
@@ -298,29 +299,44 @@ impl Peer {
         if self.check_outbound_delivery_timeout(now, rpc_codec_pool) {
             return SendResult::ConnectionClosing;
         }
-        let Some(slot) = self.outbound_waggle.get(topic as usize).copied() else {
+        let Some(stream_id) = self.waggle_stream(topic) else {
             return SendResult::StreamCreationError;
-        };
-        let stream_id = match slot {
-            Some(id) => id,
-            None => {
-                let Some(id) = self.open_stream(StreamProtocol::Waggle) else {
-                    return SendResult::StreamCreationError;
-                };
-                if let Some(stream) = self.streams.get_mut(&id) {
-                    stream.p2p_id.set_topic(topic);
-                }
-                // A control topic's frames go ahead of chunks queued on the
-                // connection.
-                if waggle_type(topic).is_some_and(|(_, control)| control) {
-                    let _ = self.connection.send_stream(id).set_priority(1);
-                }
-                self.outbound_waggle[topic as usize] = Some(id);
-                id
-            }
         };
         let msg = OutboundGossip::Contiguous(self.outbound_lease_wheel.leased(msg, now), traffic);
         self.queue_on(stream_id, msg)
+    }
+
+    /// Opens the Waggle stream for `topic` if there is none: its
+    /// subscription is written, and no message.
+    pub(crate) fn open_waggle(&mut self, topic: u8) -> SendResult<OutboundGossip> {
+        if self.connection.is_closed() {
+            return SendResult::ConnectionClosing;
+        }
+        match self.waggle_stream(topic) {
+            Some(_) => {
+                self.dirty = true;
+                SendResult::Ok
+            }
+            None => SendResult::StreamCreationError,
+        }
+    }
+
+    /// The outbound Waggle stream for `topic`, opened if there is none.
+    fn waggle_stream(&mut self, topic: u8) -> Option<StreamId> {
+        if let Some(id) = *self.outbound_waggle.get(topic as usize)? {
+            return Some(id);
+        }
+        let id = self.open_stream(StreamProtocol::Waggle)?;
+        if let Some(stream) = self.streams.get_mut(&id) {
+            stream.p2p_id.set_topic(topic);
+        }
+        // A control topic's frames go ahead of chunks queued on the
+        // connection.
+        if waggle_type(topic).is_some_and(|(_, control)| control) {
+            let _ = self.connection.send_stream(id).set_priority(1);
+        }
+        self.outbound_waggle[topic as usize] = Some(id);
+        Some(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2231,6 +2247,41 @@ mod tests {
 
         assert!(pair.client_peer.connection.is_closed());
         assert!(!pair.client_peer.streams.contains_key(&stream));
+    }
+
+    /// A Waggle stream opened without a message has its subscription
+    /// written, and the peer that reads it is told the stream's topic.
+    /// Opening it again opens none.
+    #[test]
+    fn a_waggle_stream_opened_tells_its_topic() {
+        let (mut client_h, mut server_h) = (PeerHarness::new(), PeerHarness::new());
+        client_h.context.waggle.set_digest([7; 4]);
+        server_h.context.waggle.set_digest([7; 4]);
+        let mut pair = PeerPair::new();
+        let topic = 1;
+        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        let stream = pair.client_peer.outbound_waggle[topic as usize];
+        assert!(stream.is_some());
+
+        let mut subscribed = Vec::new();
+        let t0 = Instant::now();
+        for i in 0..200 {
+            let mut on_client = |_: NetEvent| {};
+            let mut on_server = |event: NetEvent| {
+                if let NetEvent::StreamSubscribed { stream } = event {
+                    subscribed.push(stream);
+                }
+            };
+            let now = t0 + Duration::from_millis(i);
+            pair.step(now, &mut client_h, &mut server_h, &mut on_client, &mut on_server);
+        }
+        assert_eq!(subscribed.len(), 1);
+        let read = subscribed[0];
+        assert!(read.protocol().is_waggle() && read.is_incoming());
+        assert_eq!(read.topic(), topic);
+
+        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        assert_eq!(pair.client_peer.outbound_waggle[topic as usize], stream);
     }
 
     #[test]

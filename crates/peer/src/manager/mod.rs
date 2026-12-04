@@ -599,6 +599,8 @@ impl PeerManager {
             PeerEvent::EarliestSlot(slot) => {
                 self.earliest_available_slot = slot;
             }
+            // The gossip handler's: a Waggle topic joined.
+            PeerEvent::P2pStreamSubscribed { .. } => {}
         }
     }
 

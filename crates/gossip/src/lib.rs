@@ -27,6 +27,19 @@ pub use partial::{
 use silver_common::{GossipMsgOut, GossipTraffic, NewGossipMsg, PeerEvent, TCacheRead};
 
 /// Events emitted by the GossipHandler.
+/// Beacon State's word on what the SEACAST handler handed it: a body decoded,
+/// or the header of an aggregate in EIP-8529's messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeacastVerdict {
+    /// Verified and accepted.
+    Passed,
+    /// Valid, and nothing new: already seen, or covered by what was.
+    Seen,
+    /// Not tellable now, and no fault of a sender.
+    Unverifiable,
+    Rejected,
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum GossipHandlerEvent {
     PartialMetadata(PartialMetadataReceived),
@@ -40,5 +53,11 @@ pub enum GossipHandlerEvent {
         topic: u8,
         tcache: TCacheRead,
         traffic: GossipTraffic,
+    },
+    /// The Waggle stream for `topic` to a peer is opened if there is none:
+    /// its subscription is all that is written.
+    OpenWaggle {
+        peer_id: usize,
+        topic: u8,
     },
 }

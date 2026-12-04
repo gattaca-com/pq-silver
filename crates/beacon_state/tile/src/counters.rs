@@ -44,5 +44,12 @@ silver_common::declare_counters! {
         // last updated.
         PqMergeClaimsOffered,
         PqMergedClaims: gauge,
+        // Aggregates. Accepted: verified and recorded. Covered: refused
+        // because recorded aggregates of the same committee and vote hold
+        // every bit of it, at the header's check or the whole aggregate's;
+        // none with `aggregate_coverage_check` off. One refused for its
+        // aggregator alone is in neither.
+        AggregatesAccepted,
+        AggregatesCovered,
     }
 }

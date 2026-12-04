@@ -5062,6 +5062,26 @@ fn agg_subset_from_other_aggregator_ignored() {
     );
 }
 
+/// With the coverage check off both are accepted: the first-seen rule by
+/// aggregator is all that is left.
+#[test]
+fn agg_subset_accepted_with_the_coverage_check_off() {
+    let mut tile = make_tile_at_wall_slot(31);
+    tile.set_aggregate_coverage_check(false);
+    seed_tile_with_keys(&mut tile, 128, 0);
+    let imm = seed_immutable(&tile);
+    let (slot, ci, vi_a, vi_b) = find_committee_with_two_signers(&tile);
+
+    let agg_one = pool_single_then_aggregate(&mut tile, vi_a, slot, ci);
+    let agg_two = pool_single_then_aggregate(&mut tile, vi_b, slot, ci);
+    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two)), Feedback::Accept);
+    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one)), Feedback::Accept);
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_two)),
+        Feedback::AlreadySeen
+    );
+}
+
 /// The superset gate fires before signature verification: a covered
 /// message with a corrupted outer signature probes Ignore instead of
 /// reaching the Reject the signature would earn. Skipping that ~1 ms

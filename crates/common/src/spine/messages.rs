@@ -759,6 +759,11 @@ pub enum PeerEvent {
     P2pStreamClosed {
         stream_id: P2pStreamId,
     },
+    /// The `TopicSubscription` of a peer's Waggle stream was read: the
+    /// stream has its topic.
+    P2pStreamSubscribed {
+        stream_id: P2pStreamId,
+    },
     /// Storage tile finished (or aborted) serving an inbound RPC request;
     /// the PM logs it with peer identity.
     RpcServeOutcome {
@@ -1210,6 +1215,12 @@ pub enum P2pSend {
         tcache: TCacheRead,
         traffic: GossipTraffic,
     },
+    /// The Waggle stream of topic `topic` to `peer_id` is opened, with its
+    /// `TopicSubscription`, if there is none. No message is written.
+    WaggleOpen {
+        peer_id: usize,
+        topic: u8,
+    },
 }
 
 impl P2pSend {
@@ -1219,7 +1230,7 @@ impl P2pSend {
             P2pSend::SegmentedGossip { peer_id, .. } => *peer_id,
             P2pSend::Identify(peer) => *peer,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.peer_id(),
-            P2pSend::Waggle { peer_id, .. } => *peer_id,
+            P2pSend::Waggle { peer_id, .. } | P2pSend::WaggleOpen { peer_id, .. } => *peer_id,
         }
     }
 
@@ -1228,7 +1239,7 @@ impl P2pSend {
             P2pSend::Gossip(_) | P2pSend::SegmentedGossip { .. } => StreamProtocol::GossipSub,
             P2pSend::Identify(_) => StreamProtocol::Identity,
             P2pSend::Rpc(rpc_outbound) => rpc_outbound.protocol(),
-            P2pSend::Waggle { .. } => StreamProtocol::Waggle,
+            P2pSend::Waggle { .. } | P2pSend::WaggleOpen { .. } => StreamProtocol::Waggle,
         }
     }
 }

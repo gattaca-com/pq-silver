@@ -19,7 +19,7 @@ pub(super) struct Finalized {
 impl Finalized {
     pub(super) fn load(store_dir: &str, custody: u128, spec: &SpecConfig) -> Result<Self, Error> {
         let blocks_dir = Path::new(store_dir).join(Payload::Block.finalized_dir_name());
-        let blocks = BlockIndex::load(&blocks_dir)?;
+        let blocks = BlockIndex::load(&blocks_dir, spec)?;
         let coverage = match Coverage::load(store_dir, custody)? {
             Some(coverage) => coverage,
             None => {

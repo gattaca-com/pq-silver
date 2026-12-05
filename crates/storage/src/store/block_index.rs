@@ -4,12 +4,20 @@ use std::{
 };
 
 use fxhash::FxHashMap;
+use silver_beacon_state_data::SpecConfig;
 use silver_common::merkle::B256;
 
-use crate::store::io::{open_file_read, open_file_write};
+use crate::store::{
+    SLOTS_PER_DIR,
+    backfill::BlockFacts,
+    io::{open_file_read, open_file_write},
+};
 
 const RECORD_LEN: usize = 32 + 8;
 const FILE_NAME: &str = "block_index.bin";
+const TMP_NAME: &str = "block_index.bin.tmp";
+
+const _: () = assert!(SLOTS_PER_DIR <= 128, "a group's block files are kept in one u128");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Record {
@@ -39,6 +47,7 @@ pub(super) fn append(dir: &Path, record: Record) -> Result<(), Error> {
     open_file_write(dir.join(FILE_NAME), true)?.write_all(&record.encode())
 }
 
+#[cfg(test)]
 pub(super) fn load_dir(dir: &Path, sink: &mut impl FnMut(Record)) -> Result<(), Error> {
     let mut file = match open_file_read(dir.join(FILE_NAME)) {
         Ok(file) => file,
@@ -50,6 +59,86 @@ pub(super) fn load_dir(dir: &Path, sink: &mut impl FnMut(Record)) -> Result<(), 
         sink(Record::decode(&bytes));
     }
     Ok(())
+}
+
+/// The first slot of a group directory, from its name.
+fn group_first_slot(dir: &Path) -> Option<u64> {
+    let first = dir.file_name()?.to_str()?.parse::<u64>().ok()?;
+    (first % SLOTS_PER_DIR == 0).then_some(first)
+}
+
+/// The slots of a group with a block file, as bits from `first`.
+fn block_files(dir: &Path, first: u64) -> Result<u128, Error> {
+    let mut files = 0u128;
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let slot =
+            name.to_str().and_then(|name| name.strip_suffix("_block.ssz")?.parse::<u64>().ok());
+        if let Some(offset) =
+            slot.map(|slot| slot.wrapping_sub(first)).filter(|&o| o < SLOTS_PER_DIR)
+        {
+            files |= 1u128 << offset;
+        }
+    }
+    Ok(files)
+}
+
+/// The records of the group directory `dir`, whose first slot is `first`.
+/// An index file that is missing, torn, or disagrees with the block files is
+/// rebuilt from them: a torn append misaligns every record after it, and a
+/// misaligned record's slot is bytes of a root.
+fn load_group(dir: &Path, first: u64, spec: &SpecConfig) -> Result<Vec<Record>, Error> {
+    let files = block_files(dir, first)?;
+    let mut bytes = Vec::new();
+    let present = match open_file_read(dir.join(FILE_NAME)) {
+        Ok(mut file) => file.read_to_end(&mut bytes).map(|_| true)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let mut records = Vec::with_capacity(bytes.len() / RECORD_LEN);
+    let mut indexed = 0u128;
+    let mut sound = bytes.len() % RECORD_LEN == 0;
+    for record in bytes.as_chunks::<RECORD_LEN>().0 {
+        let record = Record::decode(record);
+        let offset = record.slot.wrapping_sub(first);
+        if offset >= SLOTS_PER_DIR || files >> offset & 1 == 0 {
+            sound = false;
+            break;
+        }
+        indexed |= 1u128 << offset;
+        records.push(record);
+    }
+    if sound && indexed == files {
+        return Ok(records);
+    }
+
+    records.clear();
+    let mut out = Vec::with_capacity(files.count_ones() as usize * RECORD_LEN);
+    for offset in (0..SLOTS_PER_DIR).filter(|&offset| files >> offset & 1 == 1) {
+        let slot = first + offset;
+        let block = std::fs::read(dir.join(format!("{slot}_block.ssz")))?;
+        match BlockFacts::of(&block, spec) {
+            Some(facts) if facts.slot == slot => {
+                let record = Record { block_root: facts.block_root, slot };
+                out.extend_from_slice(&record.encode());
+                records.push(record);
+            }
+            // Not held: coverage sees the hole and backfill writes it again.
+            _ => silver_log::warn!(slot, "block file unreadable; left out of the index"),
+        }
+    }
+    let tmp = dir.join(TMP_NAME);
+    open_file_write(&tmp, false)?.write_all(&out)?;
+    std::fs::rename(&tmp, dir.join(FILE_NAME))?;
+    silver_log::warn!(
+        group = first,
+        present,
+        index_bytes = bytes.len(),
+        files = files.count_ones(),
+        indexed = records.len(),
+        "block index rebuilt from the block files"
+    );
+    Ok(records)
 }
 
 /// Finalized block files by slot. The root map cannot answer by slot.
@@ -135,10 +224,14 @@ impl Default for BlockIndex {
 }
 
 impl BlockIndex {
-    pub(super) fn load(blocks_dir: &Path) -> Result<Self, Error> {
+    pub(super) fn load(blocks_dir: &Path, spec: &SpecConfig) -> Result<Self, Error> {
         let mut index = Self::default();
         for group in std::fs::read_dir(blocks_dir)? {
-            load_dir(&group?.path(), &mut |record| index.hold(record.block_root, record.slot))?;
+            let dir = group?.path();
+            let Some(first) = group_first_slot(&dir) else { continue };
+            for record in load_group(&dir, first, spec)? {
+                index.hold(record.block_root, record.slot);
+            }
         }
         Ok(index)
     }
@@ -299,5 +392,67 @@ mod tests {
         }
         assert_eq!(held.bits(160), 1 << 30, "190 alone, from the last word");
         assert_eq!(held.bits(192), 0, "past the map");
+    }
+
+    /// A group directory with block files at `slots`, and their records.
+    fn group_with_blocks(name: &str, slots: &[u64]) -> (std::path::PathBuf, Vec<Record>) {
+        let spec = crate::store::test_spec(u64::MAX);
+        let dir = scratch(name).join("128");
+        std::fs::create_dir_all(&dir).unwrap();
+        let records = slots
+            .iter()
+            .map(|&slot| {
+                let block = crate::store::backfill::fixtures::block_bytes(slot, [0x11; 32]);
+                std::fs::write(dir.join(format!("{slot}_block.ssz")), &block).unwrap();
+                let root = BlockFacts::of(&block, &spec).unwrap().block_root;
+                Record { block_root: root, slot }
+            })
+            .collect();
+        (dir, records)
+    }
+
+    #[test]
+    fn a_torn_index_is_rebuilt_from_the_block_files() {
+        let (dir, records) = group_with_blocks("torn", &[130, 131]);
+        append(&dir, records[0]).unwrap();
+        open_file_write(dir.join(FILE_NAME), true).unwrap().write_all(&[0xAB; 7]).unwrap();
+        append(&dir, records[1]).unwrap();
+
+        let spec = crate::store::test_spec(u64::MAX);
+        assert_eq!(load_group(&dir, 128, &spec).unwrap(), records);
+        assert_eq!(load(&dir), records, "the file was rewritten whole");
+        assert!(!dir.join(TMP_NAME).exists());
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_index_is_rebuilt_and_a_sound_one_is_kept() {
+        let (dir, records) = group_with_blocks("missing", &[128, 200, 255]);
+        let spec = crate::store::test_spec(u64::MAX);
+        assert_eq!(load_group(&dir, 128, &spec).unwrap(), records);
+        assert_eq!(load(&dir), records);
+
+        // A sound index is read as it is, in its own order.
+        std::fs::remove_file(dir.join(FILE_NAME)).unwrap();
+        for record in records.iter().rev() {
+            append(&dir, *record).unwrap();
+        }
+        let reversed = records.iter().rev().copied().collect::<Vec<_>>();
+        assert_eq!(load_group(&dir, 128, &spec).unwrap(), reversed);
+        assert_eq!(load(&dir), reversed);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_record_outside_its_group_is_never_held() {
+        let (dir, records) = group_with_blocks("outside", &[130]);
+        append(&dir, records[0]).unwrap();
+        append(&dir, Record { block_root: [9; 32], slot: 0x6fd6_6aaf_40ea_bf40 }).unwrap();
+
+        let index =
+            BlockIndex::load(dir.parent().unwrap(), &crate::store::test_spec(u64::MAX)).unwrap();
+        assert_eq!(index.held_descending().collect::<Vec<_>>(), vec![130]);
+        assert_eq!(load(&dir), records);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 }

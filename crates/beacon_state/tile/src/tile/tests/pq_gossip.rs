@@ -12,9 +12,10 @@ use silver_common::{
     ssz_hash::hash_attestation_data,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
-        SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE, SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
+        INDEXED_ATTESTATION_PQ_FIXED, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+        PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE, SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE,
+        SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
+        XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
 };
 use silver_crypto_simd::xmss::SecretKey;
@@ -365,6 +366,45 @@ fn proposer_slashing_needs_both_signatures() {
     let mut selection = Selection::default();
     tile.slashing_pool.select(&tile.state.read_view(tile.canonical_state_id()), &mut selection);
     assert_eq!(selection.proposer_slashings(), slashing, "pooled for a block");
+}
+
+#[test]
+fn attester_slashing_is_pooled_for_a_block() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&XMSSPubkey::default(), 0, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+
+    // Two votes at one target for different blocks; only validator 2 is in both.
+    let indexed = |block_root: u8, signers: [u64; 2]| {
+        let mut attestation = vec![0; INDEXED_ATTESTATION_PQ_FIXED];
+        let proof_offset = INDEXED_ATTESTATION_PQ_FIXED as u32 + 2 * 8;
+        attestation[..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        attestation[20] = block_root;
+        attestation[132..136].copy_from_slice(&proof_offset.to_le_bytes());
+        for index in signers {
+            attestation.extend_from_slice(&index.to_le_bytes());
+        }
+        attestation.push(0xaa);
+        attestation
+    };
+    let (first, second) = (indexed(1, [1, 2]), indexed(2, [2, 3]));
+    let mut slashing = Vec::new();
+    slashing.extend_from_slice(&8u32.to_le_bytes());
+    slashing.extend_from_slice(&(8 + first.len() as u32).to_le_bytes());
+    slashing.extend(first);
+    slashing.extend(second);
+
+    let msg = pq_gossip_msg(&tile, &mut gossip, &slashing, GossipTopic::AttesterSlashing);
+    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    assert_eq!(gossip_verdicts(&mut adapter), (1, 0));
+    let seen = [1, 2, 3].map(|index| tile.seen_attester_slashed.contains(index));
+    assert_eq!(seen, [false, true, false]);
+
+    let mut selection = Selection::default();
+    tile.slashing_pool.select(&tile.state.read_view(tile.canonical_state_id()), &mut selection);
+    let listed = selection.attester_slashings().get(size_of::<u32>()..);
+    assert_eq!(listed, Some(&slashing[..]), "pooled for a block");
+    assert_eq!(selection.offenders(), [2]);
 }
 
 /// A vote for a block not yet seen waits for it unrelayed, then counts in

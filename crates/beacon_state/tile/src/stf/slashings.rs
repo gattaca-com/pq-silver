@@ -8,7 +8,7 @@ use silver_beacon_state_data::{
     bls::{self, SigBatch},
     hash_tree_root_block_header,
     pq::xmss_pubkey,
-    xmss::SignatureCheck,
+    xmss::{SignatureCheck, XMSS_RESERVED_LEAVES},
 };
 use silver_common::ssz_view::{
     ATTESTATION_DATA_SIZE, AttestationDataView, AttesterSlashingPqView, BEACON_BLOCK_HEADER_SIZE,
@@ -390,19 +390,30 @@ impl<'a> SlashedAttestation<'a> {
         validator_count: usize,
     ) -> std::result::Result<[Self; 2], AttesterSlashingError> {
         let pair = Self::pair(slashing, is_pq)?;
-        Self::check_pair(&pair, validator_count)?;
+        Self::check_pair(&pair, validator_count, is_pq)?;
         Ok(pair)
     }
 
     fn check_pair(
         [first, second]: &[Self; 2],
         validator_count: usize,
+        is_pq: bool,
     ) -> std::result::Result<(), AttesterSlashingError> {
         if !is_slashable_attestation_data(first.data.as_bytes(), second.data.as_bytes()) {
             return Err(AttesterSlashingError::NotSlashableData);
         }
         check_attesting_indices(first.indices, validator_count)?;
-        check_attesting_indices(second.indices, validator_count)
+        check_attesting_indices(second.indices, validator_count)?;
+        if is_pq {
+            // The aggregate proof verifier does not derive the XMSS leaf.
+            for attestation in [first, second] {
+                let epoch = attestation.data.target_epoch();
+                XMSS_RESERVED_LEAVES
+                    .checked_add(epoch)
+                    .ok_or(AttesterSlashingError::AttestationLeafOverflow { epoch })?;
+            }
+        }
+        Ok(())
     }
 
     /// Spec `is_valid_indexed_attestation`'s `stark.VerifyAggregates` call:
@@ -428,8 +439,20 @@ pub fn attester_slashing_names_unseen(
     sort_buf: &mut Vec<u64>,
 ) -> Option<bool> {
     let (off1, off2) = attester_slashing_inner_offsets(slashing).ok()?;
-    let i1 = attesting_indices_bytes(slashing, off1, off2);
-    let i2 = attesting_indices_bytes(slashing, off2, slashing.len());
+    Some(attesting_indices_name_unseen(
+        attesting_indices_bytes(slashing, off1, off2),
+        attesting_indices_bytes(slashing, off2, slashing.len()),
+        seen,
+        sort_buf,
+    ))
+}
+
+fn attesting_indices_name_unseen(
+    i1: &[u8],
+    i2: &[u8],
+    seen: impl Fn(usize) -> bool,
+    sort_buf: &mut Vec<u64>,
+) -> bool {
     let mut unseen = false;
     let mut check = |vi| {
         unseen = !seen(vi);
@@ -447,26 +470,22 @@ pub fn attester_slashing_names_unseen(
         let (s1, s2) = sort_buf.split_at(n1);
         for_each_sorted_intersection(s1.iter().copied(), s2.iter().copied(), &mut check);
     }
-    Some(unseen)
+    unseen
 }
 
 pub fn validate_pq_attester_slashing_for_gossip(
     view: &StateReadView,
     slashing: &[u8],
     seen: impl Fn(usize) -> bool,
+    sort_buf: &mut Vec<u64>,
     claims: &mut StarkClaims,
 ) -> std::result::Result<bool, AttesterSlashingError> {
     let pair = SlashedAttestation::pair(slashing, true)?;
     let [first, second] = &pair;
-    let mut unseen = false;
-    for_each_sorted_intersection(index_values(first.indices), index_values(second.indices), |vi| {
-        unseen = !seen(vi);
-        unseen
-    });
-    if !unseen {
+    if !attesting_indices_name_unseen(first.indices, second.indices, seen, sort_buf) {
         return Ok(false);
     }
-    SlashedAttestation::check_pair(&pair, view.validators.count())?;
+    SlashedAttestation::check_pair(&pair, view.validators.count(), true)?;
 
     let current_epoch = view.slot.current_epoch();
     let mut slashable = false;

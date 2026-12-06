@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fmt::Debug,
     os::fd::RawFd,
     sync::Arc,
@@ -19,12 +20,12 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, LeanVmReady,
-    LeanVmResp, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PqMeasurement,
-    ProduceBlockFailure, PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse,
-    RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError,
-    TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
-    compute_subnet_for_attestation, hex32,
+    DataColumnsEvent, DataKind, EngineResp, ForkName, GossipTopic, HeadChange, HeadRoots,
+    LeanVmReady, LeanVmResp, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus,
+    PqMeasurement, ProduceBlockFailure, PtcObservation, ReplayBlock, RequestId, RpcInbound,
+    RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate,
+    TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TRead,
+    TReadMode, TileId, compute_subnet_for_attestation, hex32,
     leanvm::MAX_REQUEST_LEN,
     ssz_view::{
         MAX_ATTESTING_INDICES, MAX_VALIDATORS_PER_COMMITTEE, STATUS_V2_SIZE,
@@ -108,6 +109,10 @@ pub use validator_custody::ValidatorCustody;
 /// Longest idle park. Payload, bid and aggregation deadlines are not slot
 /// phases, so the ticker does not bound them.
 const IDLE_WAKE: Duration = Duration::from_millis(5);
+const GOSSIP_PER_TURN: usize = 256;
+const MAX_PARKED_PQ_SLASHINGS: usize = 8;
+const PARKED_SLASHING_TTL: Duration = Duration::from_millis(500);
+const SLASHING_TICK_HEADROOM: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feedback {
@@ -227,6 +232,12 @@ impl Votes {
     }
 }
 
+struct ParkedPqSlashing {
+    message: NewGossipMsg,
+    pin: TRead,
+    expires_at: Instant,
+}
+
 pub struct BeaconStateTile {
     sync_target: SyncUpdate,
     ticker: SlotTicker,
@@ -258,6 +269,7 @@ pub struct BeaconStateTile {
     seen_proposer_slashings: SeenIndices,
     seen_attester_slashed: SeenIndices,
     attester_slashing_sort_buf: Vec<u64>,
+    parked_pq_slashings: VecDeque<ParkedPqSlashing>,
     slashing_pool: SlashingPool,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
@@ -395,6 +407,7 @@ impl BeaconStateTile {
             seen_proposer_slashings: SeenIndices::new(val_cap),
             seen_attester_slashed: SeenIndices::new(val_cap),
             attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
+            parked_pq_slashings: VecDeque::with_capacity(MAX_PARKED_PQ_SLASHINGS),
             slashing_pool: SlashingPool::default(),
             detection,
             proof_handoff_stalled: false,
@@ -1195,7 +1208,11 @@ impl BeaconStateTile {
     fn following_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.consume_shared(adapter);
 
-        match self.ticker.tick() {
+        let tick = self.ticker.tick();
+        if !matches!(tick, TickEvent::None) {
+            adapter.mark_work();
+        }
+        match tick {
             TickEvent::SlotStart(slot) => {
                 self.expire_orphans(slot, &mut adapter.producers);
                 self.pending_envelopes
@@ -1297,10 +1314,16 @@ impl BeaconStateTile {
             _ => {}
         });
 
-        adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
+        let drained = (0..GOSSIP_PER_TURN).any(|_| {
+            !adapter.consume_one(|m: NewGossipMsg, producers| self.on_gossip(m, producers))
+        });
         self.flush_votes(&mut adapter.producers);
         self.publish_slashings(&mut adapter.producers);
-        self.reader.free();
+        if drained {
+            self.reader.free();
+        } else {
+            self.reader.free_undrained();
+        }
 
         self.post_shufflings(|event| adapter.producers.produce(event));
     }
@@ -1320,7 +1343,33 @@ impl BeaconStateTile {
             return;
         }
         self.flush_votes(producers);
+        if m.topic == GossipTopic::AttesterSlashing && m.domain.format() == ForkName::Pq {
+            self.park_pq_slashing(m, producers);
+            return;
+        }
         self.handle_gossip(m.ssz, m, false, producers);
+    }
+
+    fn verify_parked_pq_slashing(&mut self, adapter: &mut SpineAdapter<SilverSpine>, now: Instant) {
+        while self
+            .parked_pq_slashings
+            .front()
+            .is_some_and(|item| self.sync_target.is_syncing() || item.expires_at <= now)
+        {
+            let item = self.parked_pq_slashings.pop_front().unwrap();
+            Self::local_verdict(&item.message, Feedback::Ignore, &mut adapter.producers);
+        }
+        if adapter.did_work() ||
+            self.ticker.next_tick_at().saturating_duration_since(now) < SLASHING_TICK_HEADROOM
+        {
+            return;
+        }
+        if let Some(ParkedPqSlashing { message, pin, .. }) = self.parked_pq_slashings.pop_front() {
+            adapter.mark_work();
+            if !self.handle_gossip(pin.to_read(), message, false, &mut adapter.producers) {
+                Self::local_verdict(&message, Feedback::Ignore, &mut adapter.producers);
+            }
+        }
     }
 
     fn consume_shared(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
@@ -1761,6 +1810,7 @@ impl Tile<SilverSpine> for BeaconStateTile {
             self.syncing_loop(adapter)
         }
         if self.fork_choice.take_head_moved() {
+            adapter.mark_work();
             self.announce_head_change(&mut adapter.producers);
             self.set_pq_local_proposals(&mut adapter.producers);
         }
@@ -1768,6 +1818,9 @@ impl Tile<SilverSpine> for BeaconStateTile {
         // After every event, so a request goes out in the iteration that unlocked it.
         let tcache = &mut self.events_producer;
         self.pq_aggregator.send_next(&self.ticker, tcache, &mut adapter.producers);
+        if !self.parked_pq_slashings.is_empty() {
+            self.verify_parked_pq_slashing(adapter, Instant::now());
+        }
     }
 }
 

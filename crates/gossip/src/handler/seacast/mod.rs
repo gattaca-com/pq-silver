@@ -42,8 +42,8 @@ use seacast_waggle::{
 };
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
-    Nanos, NewGossipMsg, PeerEvent, SszCache, TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC,
-    msg_id_valid_snappy,
+    Nanos, NewGossipMsg, PeerEvent, SeacastPolicy, SszCache, TCacheId, TCacheProducer,
+    WAGGLE_AGGREGATE_TOPIC, msg_id_valid_snappy,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, COMMITTEE_BITS_SIZE_PQ,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
@@ -270,7 +270,7 @@ pub(super) struct Seacast {
 /// config. Read when the node is made.
 #[derive(Clone, Copy, Debug)]
 pub struct SeacastTuning {
-    pub eager: bool,
+    pub policy: SeacastPolicy,
     pub r: usize,
     pub r_fast: usize,
     pub slow_push_pct: u8,
@@ -278,7 +278,6 @@ pub struct SeacastTuning {
     pub slow_offer_pct: u8,
     pub slow_ask_pct: u8,
     pub offer_peers: usize,
-    pub pull_only: bool,
     /// A link is slow from its gossip falling behind until it has caught up
     /// and this long has passed since it last fell behind.
     pub link_slow_for: Duration,
@@ -299,20 +298,20 @@ pub struct SeacastTuning {
     /// With `woof`: the 64 chunks are 32 of the proof and 32 of parity, in
     /// place of the EIP's 64 slices.
     pub woof_coded: bool,
-    /// With `woof`: an aggregate is disseminated as the EIP recommends
-    /// (`TypeParams::woof`), the default. Off: by SEACAST's rules and this
-    /// tuning, in the EIP's messages.
-    pub woof_rules: bool,
     /// Whole slots a group is kept after its own, and where any, the
     /// disparity of the clocks past the last. `None`, the default: none, and
-    /// for an aggregate by `woof_rules` the EIP's tracking window.
+    /// for an aggregate under a WOOF policy the EIP's tracking window.
     pub retention_slots: Option<u64>,
+    /// Off, an aggregate whose votes another of its slot and committee has
+    /// is forwarded all the same: the store ranks none and holds none back.
+    /// A source skips its own so covered either way.
+    pub aggregate_coverage_check: bool,
 }
 
 impl Default for SeacastTuning {
     fn default() -> Self {
         Self {
-            eager: true,
+            policy: SeacastPolicy::Woof,
             r: 2,
             r_fast: 6,
             slow_push_pct: 100,
@@ -320,7 +319,6 @@ impl Default for SeacastTuning {
             slow_offer_pct: 50,
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
-            pull_only: false,
             link_slow_for: Duration::from_secs(24),
             uplink_bps: 50e6,
             fast_uplink_bps: 500e6,
@@ -328,8 +326,8 @@ impl Default for SeacastTuning {
             waggle_control_stream: false,
             woof: false,
             woof_coded: false,
-            woof_rules: true,
             retention_slots: None,
+            aggregate_coverage_check: true,
         }
     }
 }
@@ -450,8 +448,6 @@ impl Core {
             uplink_bps: tuning.uplink_bps,
             fast_uplink_bps: tuning.fast_uplink_bps,
             stripe_uplink_bps: tuning.stripe_uplink_bps,
-            #[cfg(feature = "seacast-pull-only")]
-            pull_only: tuning.pull_only,
             ..NodeConfig::default()
         };
         config.capacities.max_peers = MAX_PEERS;
@@ -473,8 +469,13 @@ impl Core {
             .collect();
         let of = |(t, topic): (usize, &Topic)| {
             let (object_type, kind) = (TypeId(t as u8), topic.kind);
-            let eip = woof.is_some() && t == AGGREGATES && tuning.woof_rules;
-            let kept = tuning.retention_slots.unwrap_or(if eip { woof::TRACKED_SLOTS } else { 0 });
+            let is_woof_wire = woof.is_some() && t == AGGREGATES;
+            let kept =
+                tuning.retention_slots.unwrap_or(if is_woof_wire && tuning.policy.is_woof() {
+                    woof::TRACKED_SLOTS
+                } else {
+                    0
+                });
             let codec = StoreCodec {
                 inner: PayloadCodec::with_layout(
                     object_type,
@@ -487,7 +488,7 @@ impl Core {
                     kind.store_bytes,
                     kind.groups_per_slot + 1,
                     2 + kept as usize,
-                    kind.covers,
+                    kind.covers && tuning.aggregate_coverage_check,
                 ),
                 object_type,
                 woof: woof.filter(|_| t == AGGREGATES),
@@ -496,46 +497,41 @@ impl Core {
             host.kept = kept;
             // The header of an aggregate in EIP-8529's messages is Beacon
             // State's to check before a chunk of it is forwarded.
-            host.by_header = woof.is_some() && t == AGGREGATES;
-            // A group may be asked for on an offer alone where a node may
-            // push none of it: this one, or a pull-only peer, which tells
-            // nobody. Not a group its header admits.
-            host.any_group =
-                !tuning.eager || cfg!(feature = "seacast-pull-only") && !host.by_header;
-            let rules = woof.filter(|_| host.by_header && tuning.woof_rules);
+            host.by_header = is_woof_wire;
+            // A pull-only source pushes nothing, so a peer asks on offers alone
+            // when its policy is pull-only or the type has no header gate.
+            host.any_group = tuning.policy.is_pull_only() || !host.by_header;
             let mut catalog = PayloadCatalog::of(object_type, host, codec, domain.digest());
             let params = &mut catalog.params;
-            if let Some(chunking) = rules {
-                // The EIP's rules with its messages: the node's tuning and
-                // its reading of the links are SEACAST's and stay out.
-                *params = TypeParams {
-                    m: params.m,
-                    symmetric: params.symmetric,
-                    ..TypeParams::woof(chunking.max_chunk())
-                };
-            } else {
-                params.r = tuning.r;
-                params.r_fast = tuning.r_fast;
-                params.slow_push_pct = tuning.slow_push_pct;
-                params.fast_push_pct = tuning.fast_push_pct;
-                params.slow_offer_pct = tuning.slow_offer_pct;
-                params.slow_ask_pct = tuning.slow_ask_pct;
-                params.offer_peers = tuning.offer_peers;
-                // The node pushes wider to the links that keep up, and asks
-                // less of and offers less to those that do not
-                // (`Core::backlog`).
-                params.link_adaptive = true;
-            }
+            let (m, symmetric) = (params.relations.m, params.relations.symmetric);
+            let max_chunk =
+                woof.filter(|_| is_woof_wire).map_or(MAX_CHUNK_BYTES, Chunking::max_chunk);
+            *params = match tuning.policy {
+                SeacastPolicy::Woof => TypeParams::woof(max_chunk),
+                SeacastPolicy::WoofPullOnly => TypeParams::woof_pull_only(max_chunk),
+                SeacastPolicy::Seacast | SeacastPolicy::PullOnly => {
+                    let mut p = match tuning.policy {
+                        SeacastPolicy::PullOnly => TypeParams::pull_only(),
+                        _ => TypeParams::seacast(),
+                    };
+                    p.push.r = tuning.r;
+                    p.push.r_fast = tuning.r_fast;
+                    p.push.slow_push_pct = tuning.slow_push_pct;
+                    p.push.fast_push_pct = tuning.fast_push_pct;
+                    p.availability.slow_offer_pct = tuning.slow_offer_pct;
+                    p.availability.offer_peers = tuning.offer_peers;
+                    p.pull.slow_ask_pct = tuning.slow_ask_pct;
+                    p.set_link_adaptive(true);
+                    p
+                }
+            };
+            params.relations.m = m;
+            params.relations.symmetric = symmetric;
+            // On Waggle there is no mesh: the node keeps its relations with
+            // GRAFT/PRUNE. On WOOF wire, a peer's stream is the relation.
+            params.relations.host_relations = is_woof_wire;
             // No write is acknowledged to this tile.
-            params.source_offers = SourceOffers::Publish;
-            // Off: no chunk is pushed, at publish, forward or rebuild; every
-            // one is offered.
-            catalog.params.eager = tuning.eager;
-            // On Waggle there is no mesh: the node keeps its relations, with
-            // its own GRAFT and PRUNE. In EIP-8529's messages there is none
-            // of the two: a peer on the topic is in the relation
-            // (`Core::subscribed`).
-            catalog.params.host_relations = woof.is_some() && t == AGGREGATES;
+            params.availability.source_offers = SourceOffers::Publish;
             // Off, the payloads' type keeps its id and is not run: no JOIN
             // of it is written, and nothing of it is taken.
             catalog.joined = payloads || t != PAYLOADS;

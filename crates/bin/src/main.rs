@@ -239,6 +239,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut gossip_topics = config.gossip_topics()?;
     let woof_aggregates =
         cfg!(feature = "seacast") && config.seacast_aggregates() && config.seacast.woof;
+    // EIP-8529 announces every aggregate a node holds; a covered one ignored
+    // or held back would not be. So under the WOOF preset the check is off
+    // unless set.
+    let woof_preset = woof_aggregates && config.seacast.policy.is_woof();
+    let aggregate_coverage_check = config.aggregate_coverage_check().unwrap_or(!woof_preset);
     // Bodies of a segmented kind come as segments, where the boot fork has the
     // segment topics.
     #[cfg(feature = "seacast")]
@@ -400,7 +405,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let s = config.seacast;
         gossip_handler.set_seacast_tuning(silver_gossip::SeacastTuning {
-            eager: s.eager,
+            policy: s.policy,
             r: s.r,
             r_fast: s.r_fast,
             slow_push_pct: s.slow_push_pct,
@@ -408,7 +413,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             slow_offer_pct: s.slow_offer_pct,
             slow_ask_pct: s.slow_ask_pct,
             offer_peers: s.offer_peers,
-            pull_only: s.pull_only,
             link_slow_for: Duration::from_millis(s.link_slow_ms),
             uplink_bps: f64::from(s.uplink_mbps) * 1e6,
             fast_uplink_bps: f64::from(s.fast_uplink_mbps) * 1e6,
@@ -416,8 +420,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             waggle_control_stream: s.waggle_control_stream,
             woof: s.woof,
             woof_coded: s.woof_coded,
-            woof_rules: s.woof_rules,
             retention_slots: s.retention_slots,
+            aggregate_coverage_check,
         });
     }
 
@@ -481,7 +485,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.surround_epochs(),
     )
     .with_merge_policy(config.pq_aggregator_strategy.into());
-    beacon_state_tile.set_aggregate_coverage_check(config.aggregate_coverage_check());
+    beacon_state_tile.set_aggregate_coverage_check(aggregate_coverage_check);
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

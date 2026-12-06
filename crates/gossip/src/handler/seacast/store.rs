@@ -334,6 +334,14 @@ pub(super) struct Store {
     told_at: usize,
 }
 
+#[cfg(test)]
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.slots.clear();
+        unsafe { self.producer.reclaim() };
+    }
+}
+
 impl Store {
     /// Room for the groups of `slots` slots: those a group is held in, and
     /// one more, as an assembly is freed at the first clock reading past its
@@ -599,9 +607,15 @@ impl Store {
     }
 
     fn ranked(&self, claim: &Claim) -> impl Iterator<Item = (usize, &Assembly)> {
+        self.alike(claim).filter(move |_| self.ranked)
+    }
+
+    /// The authentic groups of the slot and committee of `claim`, ranked or
+    /// not.
+    fn alike(&self, claim: &Claim) -> impl Iterator<Item = (usize, &Assembly)> {
         let held = self.slots.iter().enumerate();
         let assemblies = held.filter_map(|(at, slot)| Some((at, slot.assembly.as_ref()?)));
-        assemblies.filter(move |(_, a)| self.ranked && a.authentic && a.ranks_with(claim))
+        assemblies.filter(move |(_, a)| a.authentic && a.ranks_with(claim))
     }
 
     fn assembly_mut(&mut self, at: usize) -> Option<&mut Assembly> {
@@ -613,8 +627,11 @@ impl Store {
     /// group forwarded so far, which is then held, or if there is none and
     /// no group that passed level 2 has its votes. Otherwise it is held.
     pub(super) fn rank(&mut self, at: usize) {
+        let ranked = self.ranked;
         let Some(new) = self.assembly_mut(at).map(|a| {
             a.authentic = true;
+            // Unranked, every group that passed level 1 is forwarded.
+            a.held &= ranked;
             a.claim
         }) else {
             return;
@@ -624,10 +641,16 @@ impl Store {
         }
         let others = || self.ranked(&new).filter(|&(other, _)| other != at);
         let primary = others().find(|(_, a)| a.primary()).map(|(at, a)| (at, a.claim));
-        let (held, demoted) = match primary {
-            Some((primary, of)) if covers(&new, &of) && new != of => (false, Some(primary)),
-            Some(_) => (true, None),
-            None => (others().any(|(_, a)| a.passed() && covers(&a.claim, &new)), None),
+        let covering = || others().find(|(_, a)| a.passed() && covers(&a.claim, &new));
+        let (held, demoted, by) = match primary {
+            Some((primary, of)) if covers(&new, &of) && new != of => {
+                (false, Some(primary), Some(primary))
+            }
+            Some((primary, _)) => (true, None, Some(primary)),
+            None => match covering() {
+                Some((by, _)) => (true, None, Some(by)),
+                None => (false, None, None),
+            },
         };
         if let Some(a) = demoted.and_then(|demoted| self.assembly_mut(demoted)) {
             a.held = true;
@@ -635,12 +658,42 @@ impl Store {
         if let Some(a) = self.assembly_mut(at) {
             a.held = held;
         }
+        match (held, demoted, by) {
+            (true, _, Some(by)) if primary.is_some() => {
+                self.log_hold(at, by, "not a strict superset of the forwarded")
+            }
+            (true, _, Some(by)) => self.log_hold(at, by, "covered by a decoded"),
+            (false, Some(demoted), _) => self.log_hold(demoted, at, "demoted by a strict superset"),
+            _ => {}
+        }
+    }
+
+    /// Diagnostics: the group at `at` is held, not forwarded, for `reason`,
+    /// weighed against the group at `by`.
+    fn log_hold(&self, at: usize, by: usize, reason: &'static str) {
+        let (Some(a), Some(b)) = (self.assembly(at), self.assembly(by)) else {
+            return;
+        };
+        silver_log::info!(
+            group = %format_args!("{:016x}", a.key8()),
+            slot = a.slot,
+            votes = a.votes(),
+            settled = a.settled,
+            by = %format_args!("{:016x}", b.key8()),
+            by_votes = b.votes(),
+            by_settled = b.settled,
+            by_held = b.held,
+            reason = ?reason,
+            "seacast group held"
+        );
     }
 
     /// Whether a group that passed level 2 has every vote of `claim`. WOOF
     /// publications also match the attestation data of the covering header.
+    /// A source skips its own aggregate so covered whether or not the store
+    /// ranks what it relays.
     pub(super) fn covered(&self, claim: &Claim, data: Option<AttestationDataView<'_>>) -> bool {
-        self.ranked(claim).any(|(_, a)| {
+        self.alike(claim).any(|(_, a)| {
             a.passed() &&
                 covers(&a.claim, claim) &&
                 data.is_none_or(|data| {
@@ -676,7 +729,11 @@ impl Store {
         let covering = |&(other, by): &(usize, &Assembly)| {
             other != at && by.passed() && covers(&by.claim, &of)
         };
-        let held = !passed || self.ranked(&of).any(|other| covering(&other));
+        let by = self.ranked(&of).find(covering).map(|(by, _)| by);
+        let held = !passed || by.is_some();
+        if let Some(by) = by.filter(|_| passed) {
+            self.log_hold(at, by, "covered by a decoded at level 2");
+        }
         if let Some(a) = self.assembly_mut(at) {
             (a.settled, a.held) = (true, held);
             a.log(match (passed, seen) {
@@ -713,6 +770,7 @@ impl Store {
         let next = waiting.max_by_key(|(_, a)| a.votes()).map(|(next, _)| next);
         let a = self.assembly_mut(next?)?;
         a.held = false;
+        a.log("seacast group promoted");
         Some(a.key)
     }
 

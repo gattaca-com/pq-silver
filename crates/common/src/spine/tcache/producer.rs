@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::{io::Write, mem, ptr};
 
 use super::*;
 
@@ -85,6 +85,18 @@ impl Producer {
 
     pub fn next_seq(&self) -> u64 {
         self.state.seq
+    }
+
+    /// Deallocates the backing `TCache` when no consumer, reader, or
+    /// reservation still references it.
+    ///
+    /// # Safety
+    /// Every reference derived from this producer must have been dropped.
+    pub unsafe fn reclaim(&mut self) {
+        if !self.cache.is_null() {
+            let ptr = mem::replace(&mut self.cache, ptr::null());
+            drop(unsafe { Box::from_raw(ptr as *mut TCache) });
+        }
     }
 
     /// Everything below `seq` may be reclaimed once consumers follow the

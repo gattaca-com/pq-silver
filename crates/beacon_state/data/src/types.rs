@@ -522,6 +522,7 @@ pub struct Withdrawals(pub B256);
 
 impl Withdrawals {
     pub const ZERO: Self = Self([0u8; 32]);
+    pub const BLS_PREFIX: u8 = 0x00;
     pub const ETH1_ADDRESS_PREFIX: u8 = 0x01;
     pub const COMPOUNDING_PREFIX: u8 = 0x02;
     /// Gloas `BUILDER_WITHDRAWAL_PREFIX` (0xB0 since spec v1.7.0-alpha.12).

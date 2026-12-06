@@ -1,17 +1,18 @@
 use flux_profiler::timed;
 use silver_ssz::ssz_view::BEACON_BLOCK_HEADER_SIZE;
 
-use super::heze;
+use super::{gloas::GLOAS_FIXED_PART, heze};
 use crate::{
     BalancesGroup, BeaconState, BlockRootsGroup, BuildersGroup, CurrentParticipationGroup,
     EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EpochGroup, EpochStateFinalized,
-    Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators, InactivityScoresGroup,
-    LongtailGroup, LongtailState, PendingGroup, PreviousParticipationGroup, QueueItem,
-    RandaoMixesGroup, SLOTS_PER_HISTORICAL_ROOT, SlashingsGroup, SlotStateFinalized,
-    SlotStateGroup, SpecConfig, StateRootsGroup, TreeLenMismatch, ValidatorsDecodeError,
-    ValidatorsGroup,
+    Eth1Group, Eth1Votes, FinalizedBuilders, FinalizedValidators, ForkName, InactivityScoresGroup,
+    LongtailGroup, LongtailState, PendingGroup, Preregistrations, PreregistrationsGroup,
+    PreviousParticipationGroup, QueueItem, RandaoMixesGroup, SLOTS_PER_HISTORICAL_ROOT,
+    SlashingsGroup, SlotStateFinalized, SlotStateGroup, SpecConfig, StateRootsGroup,
+    TreeLenMismatch, ValidatorsDecodeError, ValidatorsGroup,
     gloas::BuilderPendingWithdrawal,
     merkle,
+    pq::KeyScheme,
     types::{
         self, B256, BLSPubkey, Checkpoint, HISTORICAL_ROOTS_LIMIT, HashFormat, Immutable,
         PROPOSER_LOOKAHEAD_SIZE, PendingConsolidation, PendingDeposit, PendingPartialWithdrawal,
@@ -133,6 +134,8 @@ pub enum DecomposeError {
     GloasOffset { field: &'static str, off: usize, fixed: usize },
     #[error("too many gloas {field}: {n} > {max}")]
     GloasTooMany { field: &'static str, n: usize, max: usize },
+    #[error("aggregation_committee_window malformed: {0}")]
+    AggregationCommitteeWindow(&'static str),
     #[error("{field} {index} out of range: count {count}")]
     IndexOutOfRange { field: &'static str, index: u64, count: usize },
 }
@@ -168,20 +171,48 @@ pub(crate) fn read_fork(s: &[u8]) -> types::Fork {
 pub(crate) enum StateLayout {
     Fulu,
     Gloas,
+    Pq,
     Heze,
 }
+
+/// PQ drops both sync committees, which precede every Gloas-only field.
+const PQ_SYNC_COMMITTEES: usize = F24_OFF - F22;
 
 impl StateLayout {
     /// Fixed-part position of a field, given its Gloas position.
     pub(crate) const fn at(self, gloas_pos: usize) -> usize {
         match self {
             Self::Fulu | Self::Gloas => gloas_pos,
+            Self::Pq => {
+                assert!(
+                    gloas_pos < F22 || gloas_pos >= F24_OFF,
+                    "sync committees have no PQ position"
+                );
+                if gloas_pos >= F24_OFF { gloas_pos - PQ_SYNC_COMMITTEES } else { gloas_pos }
+            }
             Self::Heze => heze::position(gloas_pos),
+        }
+    }
+
+    /// PQ appends three offsets to the Gloas-shaped fixed part.
+    pub(crate) const fn fixed_part(self) -> usize {
+        match self {
+            Self::Fulu => FULU_FIXED_PART,
+            Self::Gloas | Self::Heze => self.at(GLOAS_FIXED_PART),
+            Self::Pq => self.at(GLOAS_FIXED_PART) + 3 * OFFSET,
         }
     }
 
     pub(crate) const fn has_eth1(self) -> bool {
         !matches!(self, Self::Heze)
+    }
+
+    pub(crate) const fn has_sync_committees(self) -> bool {
+        !matches!(self, Self::Pq)
+    }
+
+    pub(crate) const fn key_scheme(self) -> KeyScheme {
+        if matches!(self, Self::Pq) { KeyScheme::Xmss } else { KeyScheme::Bls }
     }
 }
 
@@ -252,19 +283,26 @@ impl BeaconState {
         epoch: EpochStateFinalized,
         slot: SlotStateFinalized,
         builders: FinalizedBuilders,
+        preregistrations: Preregistrations,
         cfg: &SpecConfig,
     ) -> Result<Self, DecomposeError> {
         let mut immutable = Immutable::default();
         immutable.fill_from_ssz(ssz, cfg);
         immutable.fill_historical_roots_hash(ssz, offsets)?;
-        let is_gloas = immutable.fork_name(epoch.state().fork.current_version).since_gloas();
+        let fork = immutable.fork_name(epoch.state().fork.current_version);
+        let is_pq = fork == ForkName::Pq;
+        let is_gloas = fork.since_gloas();
         let format = if is_gloas { HashFormat::Progressive } else { HashFormat::Fixed };
 
         let eth1 = Eth1Group::new(Eth1Votes::from_ssz(ssz, offsets)?);
 
         let val_bytes = &ssz[offsets.validators..offsets.balances];
-        let validators =
-            ValidatorsGroup::new(FinalizedValidators::try_new(val_bytes, pubkeys)?, format);
+        let finalized_validators = if is_pq {
+            FinalizedValidators::try_new_xmss(val_bytes)?
+        } else {
+            FinalizedValidators::try_new(val_bytes, pubkeys)?
+        };
+        let validators = ValidatorsGroup::new(finalized_validators, format);
 
         // Per-validator columns size to the validators' capacity/count; each
         // constructor length-checks against the count (construction =
@@ -324,6 +362,7 @@ impl BeaconState {
             epoch: EpochGroup::new(epoch),
             longtail,
             builders: BuildersGroup::new(builders),
+            preregistrations: PreregistrationsGroup::new(preregistrations),
         };
         debug_assert_eq!(state.is_finalized_post_gloas(), is_gloas);
         Ok(state)
@@ -339,6 +378,10 @@ impl Immutable {
         self.capella_fork_version = cfg.capella_fork_version;
         self.gloas_fork_version = cfg.gloas_fork_version;
         self.heze_fork_version = cfg.heze_fork_version;
+        self.pq_fork_version = cfg.pq_fork_version;
+        self.pq_fork_epoch = cfg.pq_fork_epoch;
+        self.x_max_committee_count_per_slot = cfg.x_max_committee_count_per_slot as usize;
+        self.x_committee_counts = cfg.x_committee_counts.as_slice().into();
     }
 
     #[timed]
@@ -420,4 +463,21 @@ fn validate_queue<Q: QueueItem>(
         return Err(many_err(n, Q::SSZ_LIMIT));
     }
     Ok(bytes)
+}
+
+/// List length / cap check shared by the Gloas variable-list readers.
+pub(crate) fn checked_count(
+    bytes: usize,
+    size: usize,
+    field: &'static str,
+    limit: usize,
+) -> Result<usize, DecomposeError> {
+    if !bytes.is_multiple_of(size) {
+        return Err(DecomposeError::GloasFieldLen { field, len: bytes, size });
+    }
+    let n = bytes / size;
+    if n > limit {
+        return Err(DecomposeError::GloasTooMany { field, n, max: limit });
+    }
+    Ok(n)
 }

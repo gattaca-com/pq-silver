@@ -4,6 +4,7 @@ use super::{BuildersGroup, builder_hash, finalized::FinalizedBuilders};
 use crate::{
     B256,
     gloas::{BUILDER_REGISTRY_LIMIT, Builder},
+    pq::KeyScheme,
     ring::{Reset, Slot},
     sparse::Edits,
     tree::{BuildersHash, TreeView, TreeWriteView},
@@ -103,6 +104,11 @@ impl<'a> BuildersView<'a> {
     }
 
     #[inline]
+    pub fn scheme(&self) -> KeyScheme {
+        self.base.scheme()
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.delta.base_count + self.delta.appended.len()
     }
@@ -146,7 +152,7 @@ impl<'a> BuildersView<'a> {
 
     #[inline]
     fn recompute_leaf(&self, i: usize) -> B256 {
-        builder_hash(self.get(i).unwrap())
+        builder_hash(self.get(i).unwrap(), self.base.scheme())
     }
 }
 

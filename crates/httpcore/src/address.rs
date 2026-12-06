@@ -10,7 +10,7 @@ use crate::Stream;
 
 /// Where a pool connects. A host name resolves on its own thread, as
 /// `getaddrinfo` blocks for as long as DNS takes.
-pub(crate) enum Address {
+pub enum Address {
     Uds(PathBuf),
     /// An IP literal, never looked up.
     Tcp(SocketAddr),
@@ -26,7 +26,7 @@ pub(crate) enum Address {
 }
 
 impl Address {
-    pub(crate) fn of_host_port(host_port: String) -> Self {
+    pub fn of_host_port(host_port: String) -> Self {
         match host_port.parse() {
             Ok(addr) => Self::Tcp(addr),
             Err(_) => Self::Unresolved(host_port),
@@ -34,7 +34,7 @@ impl Address {
     }
 
     /// `None` while the host name resolves.
-    pub(crate) fn connect(&mut self) -> Option<io::Result<Stream>> {
+    pub fn connect(&mut self) -> Option<io::Result<Stream>> {
         match self {
             Self::Uds(path) => Some(Stream::connect_uds(path)),
             Self::Tcp(addr) | Self::Resolved { addr, .. } => Some(Stream::connect_tcp(*addr)),
@@ -59,7 +59,7 @@ impl Address {
 
     /// The resolution's outcome once, when it finishes; a failure leaves the
     /// name to resolve again on the next connect.
-    pub(crate) fn poll_resolved(&mut self) -> Option<io::Result<()>> {
+    pub fn poll_resolved(&mut self) -> Option<io::Result<()>> {
         let Self::Resolving { host_port, answer } = self else { return None };
         let resolved = match answer.try_recv() {
             Ok(resolved) => resolved,
@@ -76,7 +76,7 @@ impl Address {
         Some(Ok(()))
     }
 
-    pub(crate) fn forget_resolved(&mut self) {
+    pub fn forget_resolved(&mut self) {
         if let Self::Resolved { host_port, addr } = self {
             silver_log::info!(host_port, %addr, "failed before a response; resolving again");
             *self = Self::Unresolved(mem::take(host_port));

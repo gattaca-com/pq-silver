@@ -8,10 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_common::{
     BeaconApiResponse, BlockLookup, CustodyChange, PayloadResolution, PeerConnectionId, Prefill,
     ServedBlock, SyncNeed, SyncUpdate, TCacheId, TCacheReader, TReadMode,
 };
+use silver_config::RetentionConfig;
 use tempfile::TempDir;
 
 use super::{column_path, envelope_path, slot_dir};
@@ -329,7 +331,7 @@ fn api_envelopes<const N: usize>(
 // store on finalization, prune the orphan, and rebuild the index on reload.
 #[test]
 fn envelope_persist_promote_prune() {
-    use silver_common::{TCache, TCacheProducer};
+    use silver_common::{BlockLookup, TCache, TCacheProducer};
 
     let dir = TempDir::new().unwrap();
     let store_path = dir.path().to_str().unwrap().to_owned();
@@ -1730,6 +1732,55 @@ fn rebuild_across_the_fork_misses_envelopes_only_above_it() {
     let _ = std::fs::remove_dir_all(&store_path);
 }
 
+/// PQ blocks are read at their XMSS offsets: 34's parent root links the chain
+/// over the hole at 33, and only the PQ block without its XMSS-signed envelope
+/// misses one.
+#[test]
+fn rebuild_reads_pq_blocks_and_envelopes_across_a_hole() {
+    use silver_beacon_state_data::SpecConfig;
+    use silver_common::block_root_pq;
+
+    use super::backfill::fixtures::{envelope_for, gloas_chain_block, pq_chain_block, xmss_signed};
+
+    let store_path = format!("/tmp/test_store_rebuild_pq_{}", rand::random::<u32>());
+    let _ = std::fs::remove_dir_all(&store_path);
+    let spec = std::sync::Arc::new(SpecConfig {
+        gloas_fork_epoch: 0,
+        pq_fork_epoch: 1,
+        ..SpecConfig::mainnet()
+    });
+
+    let gloas = gloas_chain_block(31, [0x31; 32], &[]);
+    let root_gloas = block_root(&gloas, BodyFork::Gloas);
+    let pq_a = pq_chain_block(32, root_gloas, &[]);
+    let root_a = block_root_pq(&pq_a);
+    let pq_b = pq_chain_block(34, root_a, &[]);
+    let root_b = block_root_pq(&pq_b);
+    for (slot, block, root) in [(31, &gloas, root_gloas), (32, &pq_a, root_a), (34, &pq_b, root_b)]
+    {
+        place_block(&store_path, slot, block, root);
+    }
+    for (slot, envelope) in
+        [(31, envelope_for(root_gloas)), (34, xmss_signed(&envelope_for(root_b)))]
+    {
+        let path = envelope_path(&store_path, slot);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, envelope).unwrap();
+    }
+
+    let mut store =
+        super::Store::load(store_path.clone(), spec, CustodyChange::from_genesis(0)).unwrap();
+    following(&mut store, 34, root_b);
+    assert_eq!(store.finalized.coverage().wanted_parent(34), Some([0x31; 32]), "one chain");
+    let prefill = first_prefill(&mut store);
+
+    let coverage = store.finalized.coverage();
+    assert!(coverage.envelope_missing(32), "a PQ block without its envelope");
+    assert!(!coverage.envelope_missing(34) && !coverage.envelope_missing(31));
+    assert_eq!(prefill.start + 31, 32, "the window ends at the missing envelope");
+    let _ = std::fs::remove_dir_all(&store_path);
+}
+
 /// A blob block backfilled under the column floor owes no columns. If it did,
 /// the walk would wait on the window it sits in until finality moved.
 #[test]
@@ -1750,6 +1801,28 @@ fn backfilled_blob_block_under_the_column_floor_owes_no_columns() {
 
     assert_eq!(store.finalized.slot_of(&root), Some(slot), "the block landed");
     assert_eq!(store.finalized.coverage().columns_missing(slot), 0);
+}
+
+#[test]
+fn column_floor_follows_the_configured_retention() {
+    let slot = 64u64;
+    let columns_owed = |name, retention| {
+        let temp = TempDir::new().unwrap();
+        let mut store = load_fulu_custodying(temp.path().to_str().unwrap().to_owned(), 0b1);
+        store.set_retention(retention);
+        let block = blob_block(slot, [0x42; 32]);
+        let mut staged = stage(name, &block, 1);
+
+        store.head.finalized_slot = slot + 2 * SLOTS_PER_EPOCH;
+        store.head.finalized_root = block_root_fulu(&block);
+        store.backfill_block(staged.consumer.acquire(staged.reads[0]));
+        drain(&mut store).unwrap();
+        store.finalized.coverage().columns_missing(slot)
+    };
+
+    assert_ne!(columns_owed("default_column_retention", RetentionConfig::default()), 0);
+    let one_epoch = RetentionConfig { column_epochs: Some(1), ..RetentionConfig::default() };
+    assert_eq!(columns_owed("short_column_retention", one_epoch), 0);
 }
 
 /// A write on a file with one in flight waits in place, behind it on that

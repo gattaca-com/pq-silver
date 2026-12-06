@@ -1,9 +1,10 @@
 use serde::{Deserialize, Deserializer, Serialize};
-use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH};
+use silver_preset::{PRESET_BASE, SLOTS_PER_EPOCH, TARGET_COMMITTEE_SIZE};
 use silver_ssz::{
     body_offsets::BodyFork,
     merkle::{B256, sha256},
     ssz_hash::hash_tree_root_fork_data,
+    ssz_view::MAX_VALIDATORS_PER_COMMITTEE,
 };
 use type_hash_derive::TypeHash;
 
@@ -22,6 +23,8 @@ const fn default_fork_version<const V: u32>() -> [u8; 4] {
 const fn unscheduled() -> u64 {
     u64::MAX
 }
+
+pub const X_COMMITTEE_COUNT_STAGE_EPOCHS: u64 = 8;
 
 /// A consensus-specs preset, as a config file's `PRESET_BASE` names it.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -71,13 +74,15 @@ pub enum ForkName {
     Electra,
     Fulu,
     Gloas,
+    Eip8483,
+    Pq,
     Heze,
 }
 
 impl ForkName {
     /// Activation order: every cascade over the fork table walks it from the
     /// end, and the beacon-API fork schedule is served in this order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Phase0,
         Self::Altair,
         Self::Bellatrix,
@@ -86,6 +91,8 @@ impl ForkName {
         Self::Electra,
         Self::Fulu,
         Self::Gloas,
+        Self::Eip8483,
+        Self::Pq,
         Self::Heze,
     ];
 
@@ -102,6 +109,8 @@ impl ForkName {
             Self::Electra => "electra",
             Self::Fulu => "fulu",
             Self::Gloas => "gloas",
+            Self::Eip8483 => "eip8483",
+            Self::Pq => "pq",
             Self::Heze => "heze",
         }
     }
@@ -116,7 +125,8 @@ impl From<ForkName> for BodyFork {
     fn from(fork: ForkName) -> Self {
         match fork {
             ForkName::Heze => Self::Heze,
-            ForkName::Gloas => Self::Gloas,
+            ForkName::Pq => Self::Pq,
+            ForkName::Gloas | ForkName::Eip8483 => Self::Gloas,
             _ => Self::Fulu,
         }
     }
@@ -205,10 +215,30 @@ pub struct SpecConfig {
     /// Gloas activation epoch.
     #[serde(default = "unscheduled")]
     pub gloas_fork_epoch: u64,
+    #[serde(default = "default_fork_version::<0xe8483000>", with = "hex_0x")]
+    pub eip8483_fork_version: [u8; 4],
+    #[serde(default = "unscheduled")]
+    pub eip8483_fork_epoch: u64,
+    #[serde(default = "default_fork_version::<0xe0000000>", with = "hex_0x")]
+    pub pq_fork_version: [u8; 4],
+    #[serde(default = "unscheduled")]
+    pub pq_fork_epoch: u64,
     #[serde(default = "default_fork_version::<0x08000000>", with = "hex_0x")]
     pub heze_fork_version: [u8; 4],
     #[serde(default = "unscheduled")]
     pub heze_fork_epoch: u64,
+    /// Caps the PQ committees of a slot. A devnet lowers it for larger
+    /// committees; at most `MAX_COMMITTEES_PER_SLOT_PQ`.
+    #[serde(default = "default_u64::<16>")]
+    pub x_max_committee_count_per_slot: u64,
+    /// PQ committees of a slot by rotation stage, each stage
+    /// `X_COMMITTEE_COUNT_STAGE_EPOCHS` long from genesis. Empty: no rotation,
+    /// the cap decides.
+    #[serde(default)]
+    pub x_committee_counts: Vec<u64>,
+    /// A power of two, at most 16.
+    #[serde(default = "default_u64::<16>")]
+    pub attestation_subnet_count_pq: u64,
     /// Per-epoch override on `max_blobs_per_block` (EIP-7892). Sorted by
     /// `epoch`; the active entry is the highest-epoch entry whose epoch
     /// <= the queried epoch. Empty ⇒ always fall back to the Electra
@@ -435,6 +465,32 @@ impl SpecConfig {
             .fold(self.max_blobs_per_block_electra, u64::max)
     }
 
+    /// The first `X_COMMITTEE_COUNTS` entry that is not a power of two, is
+    /// above the cap, or repeats an earlier one.
+    pub fn invalid_committee_count(&self) -> Option<u64> {
+        let counts = &self.x_committee_counts;
+        let valid = |at: usize, count: u64| {
+            count.is_power_of_two() &&
+                count <= self.x_max_committee_count_per_slot &&
+                !counts[..at].contains(&count)
+        };
+        counts.iter().enumerate().find(|&(at, &count)| !valid(at, count)).map(|(_, &count)| count)
+    }
+
+    /// The first `X_COMMITTEE_COUNTS` entry a genesis of `active_validators`
+    /// cannot run: its committees would be empty, under
+    /// `TARGET_COMMITTEE_SIZE`, or over `MAX_VALIDATORS_PER_COMMITTEE`.
+    pub fn unfit_committee_count(&self, active_validators: u64) -> Option<u64> {
+        let per_slot = active_validators / SLOTS_PER_EPOCH;
+        let fits = |count: u64| {
+            (1..=per_slot).contains(&count) &&
+                count <= (per_slot / TARGET_COMMITTEE_SIZE as u64).max(1) &&
+                active_validators.div_ceil(SLOTS_PER_EPOCH * count) <=
+                    MAX_VALIDATORS_PER_COMMITTEE as u64
+        };
+        self.x_committee_counts.iter().copied().find(|&count| !fits(count))
+    }
+
     /// Spec `get_blob_parameters`.
     pub fn blob_params_at(&self, epoch: u64) -> BlobParameters {
         for entry in self.blob_schedule.iter().rev() {
@@ -459,6 +515,19 @@ impl SpecConfig {
             .map(|entry| entry.gas_limit)
     }
 
+    /// Epochs at which the wire format or its blob-parameter digest may change.
+    pub fn digest_transition_epochs(&self) -> Vec<u64> {
+        let mut epochs: Vec<_> = ForkName::ALL
+            .into_iter()
+            .map(|fork| self.fork_epoch(fork))
+            .chain(self.blob_schedule.iter().map(|entry| entry.epoch))
+            .filter(|epoch| *epoch != u64::MAX)
+            .collect();
+        epochs.sort_unstable();
+        epochs.dedup();
+        epochs
+    }
+
     /// Spec `compute_fork_digest`, including the Fulu EIP-7892 mix of the
     /// active `BLOB_SCHEDULE` entry.
     pub fn fork_digest_at(&self, epoch: u64, genesis_validators_root: &B256) -> [u8; 4] {
@@ -478,6 +547,10 @@ impl SpecConfig {
     pub fn fork_at(&self, epoch: u64) -> ForkName {
         if epoch >= self.heze_fork_epoch {
             ForkName::Heze
+        } else if epoch >= self.pq_fork_epoch {
+            ForkName::Pq
+        } else if epoch >= self.eip8483_fork_epoch {
+            ForkName::Eip8483
         } else if epoch >= self.gloas_fork_epoch {
             ForkName::Gloas
         } else if epoch >= self.fulu_fork_epoch {
@@ -517,6 +590,8 @@ impl SpecConfig {
             ForkName::Electra => self.electra_fork_version,
             ForkName::Fulu => self.fulu_fork_version,
             ForkName::Gloas => self.gloas_fork_version,
+            ForkName::Eip8483 => self.eip8483_fork_version,
+            ForkName::Pq => self.pq_fork_version,
             ForkName::Heze => self.heze_fork_version,
         }
     }
@@ -532,6 +607,8 @@ impl SpecConfig {
             ForkName::Electra => self.electra_fork_epoch,
             ForkName::Fulu => self.fulu_fork_epoch,
             ForkName::Gloas => self.gloas_fork_epoch,
+            ForkName::Eip8483 => self.eip8483_fork_epoch,
+            ForkName::Pq => self.pq_fork_epoch,
             ForkName::Heze => self.heze_fork_epoch,
         }
     }
@@ -545,6 +622,16 @@ impl SpecConfig {
     #[inline]
     pub fn gloas_active_at_slot(&self, slot: u64) -> bool {
         self.gloas_active_at(slot / SLOTS_PER_EPOCH)
+    }
+
+    #[inline]
+    pub fn is_pq_at(&self, epoch: u64) -> bool {
+        epoch >= self.pq_fork_epoch
+    }
+
+    #[inline]
+    pub fn is_pq_at_slot(&self, slot: u64) -> bool {
+        self.is_pq_at(slot / SLOTS_PER_EPOCH)
     }
 
     #[inline]
@@ -578,6 +665,31 @@ impl SpecConfig {
     #[inline]
     pub fn fork_version_at(&self, epoch: u64) -> [u8; 4] {
         self.fork_version(self.fork_at(epoch))
+    }
+
+    /// The first adjacent pair of forks from Fulu on whose activation epochs
+    /// decrease. Forks are cumulative, so code may test a fork's epoch alone to
+    /// mean "this fork or later", which only holds when this is `None`. Earlier
+    /// forks are not checked: silver runs from Fulu.
+    ///
+    /// An unscheduled EIP-8483 or PQ is left out: a network may go from Gloas
+    /// to PQ directly, or to Heze without PQ.
+    pub fn misordered_forks(&self) -> Option<(ForkName, ForkName)> {
+        let mut previous: Option<ForkName> = None;
+        for &fork in ForkName::ALL.iter().filter(|&&fork| fork >= ForkName::Fulu) {
+            if matches!(fork, ForkName::Eip8483 | ForkName::Pq) &&
+                self.fork_epoch(fork) == unscheduled()
+            {
+                continue;
+            }
+            if let Some(previous) = previous &&
+                self.fork_epoch(previous) > self.fork_epoch(fork)
+            {
+                return Some((previous, fork));
+            }
+            previous = Some(fork);
+        }
+        None
     }
 
     /// `(next_fork_version, next_fork_epoch)` for the ENR `eth2` field at
@@ -674,8 +786,15 @@ impl SpecConfig {
             fulu_fork_epoch: 50688,
             gloas_fork_version: default_fork_version::<0x80000910>(),
             gloas_fork_epoch: 143616,
+            eip8483_fork_version: default_fork_version::<0xe8483000>(),
+            eip8483_fork_epoch: unscheduled(),
+            pq_fork_version: default_fork_version::<0xe0000000>(),
+            pq_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x90000910>(),
             heze_fork_epoch: unscheduled(),
+            x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
+            attestation_subnet_count_pq: 16,
             blob_schedule: vec![
                 BlobParameters { epoch: 52480, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 54016, max_blobs_per_block: 21 },
@@ -748,8 +867,15 @@ impl SpecConfig {
             fulu_fork_epoch: 272640,
             gloas_fork_version: default_fork_version::<0x90000076>(),
             gloas_fork_epoch: 353024,
+            eip8483_fork_version: default_fork_version::<0xe8483000>(),
+            eip8483_fork_epoch: unscheduled(),
+            pq_fork_version: default_fork_version::<0xe0000000>(),
+            pq_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x90000077>(),
             heze_fork_epoch: unscheduled(),
+            x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
+            attestation_subnet_count_pq: 16,
             blob_schedule: vec![
                 BlobParameters { epoch: 274176, max_blobs_per_block: 15 },
                 BlobParameters { epoch: 275712, max_blobs_per_block: 21 },
@@ -820,8 +946,15 @@ impl SpecConfig {
             fulu_fork_epoch: 411392,
             gloas_fork_version: default_fork_version::<0x07000000>(),
             gloas_fork_epoch: unscheduled(),
+            eip8483_fork_version: default_fork_version::<0xe8483000>(),
+            eip8483_fork_epoch: unscheduled(),
+            pq_fork_version: default_fork_version::<0xe0000000>(),
+            pq_fork_epoch: unscheduled(),
             heze_fork_version: default_fork_version::<0x08000000>(),
             heze_fork_epoch: unscheduled(),
+            x_max_committee_count_per_slot: 16,
+            x_committee_counts: vec![],
+            attestation_subnet_count_pq: 16,
             blob_schedule: default_blob_schedule(),
             gas_limit_schedule: Vec::new(),
             max_blobs_per_block_electra: 9,
@@ -895,6 +1028,10 @@ impl SpecConfig {
             fulu_fork_epoch: unscheduled(),
             gloas_fork_version: fork_version(0x07),
             gloas_fork_epoch: unscheduled(),
+            eip8483_fork_version: [0xe8, 0x48, 0x30, 0x01],
+            eip8483_fork_epoch: unscheduled(),
+            pq_fork_version: [0xe0, 0x00, 0x00, 0x01],
+            pq_fork_epoch: unscheduled(),
             heze_fork_version: fork_version(0x08),
             heze_fork_epoch: unscheduled(),
             blob_schedule: Vec::new(),
@@ -948,6 +1085,8 @@ mod tests {
         assert_eq!(spec.electra_fork_epoch, 364032);
         assert_eq!(spec.fulu_fork_epoch, 411392);
         assert_eq!(spec.gloas_fork_epoch, u64::MAX);
+        assert_eq!(spec.pq_fork_version, [0xe0, 0x00, 0x00, 0x00]);
+        assert_eq!(spec.pq_fork_epoch, u64::MAX);
         assert_eq!(spec.deposit_chain_id, 1);
         assert_eq!(spec.deposit_network_id, 1);
         assert_eq!(spec.network_name(), "mainnet");
@@ -957,6 +1096,25 @@ mod tests {
         assert_eq!(spec.terminal_total_difficulty, 58_750_000_000_000_000_000_000);
         assert_eq!(spec.terminal_block_hash, [0; 32]);
         assert_eq!(spec.terminal_block_hash_activation_epoch, u64::MAX);
+    }
+
+    #[test]
+    fn committee_counts_must_fit_the_genesis_active_set() {
+        let filling = |committees: u64| committees * SLOTS_PER_EPOCH * TARGET_COMMITTEE_SIZE as u64;
+        let largest = SLOTS_PER_EPOCH * MAX_VALIDATORS_PER_COMMITTEE as u64;
+        for (counts, active_validators, unfit) in [
+            (&[16, 8, 4, 2, 1][..], filling(16), None),
+            (&[2, 1], filling(3), None),
+            (&[2, 4, 1], filling(3), Some(4)),
+            (&[1], SLOTS_PER_EPOCH, None),
+            (&[1], SLOTS_PER_EPOCH - 1, Some(1)),
+            (&[1], largest, None),
+            (&[1], largest + 1, Some(1)),
+            (&[0], filling(1), Some(0)),
+        ] {
+            let spec = SpecConfig { x_committee_counts: counts.to_vec(), ..SpecConfig::mainnet() };
+            assert_eq!(spec.unfit_committee_count(active_validators), unfit, "{counts:?}");
+        }
     }
 
     /// `TERMINAL_TOTAL_DIFFICULTY` outgrows the `i64` a TOML integer holds, so
@@ -1128,7 +1286,6 @@ mod tests {
             (spec.fulu_fork_epoch - 1, spec.electra_fork_version),
             (spec.fulu_fork_epoch, spec.fulu_fork_version),
             (spec.gloas_fork_epoch - 1, spec.fulu_fork_version),
-            (spec.gloas_fork_epoch, spec.gloas_fork_version),
         ] {
             assert_eq!(spec.fork_version_at(epoch), version, "epoch {epoch}");
         }
@@ -1146,6 +1303,8 @@ mod tests {
             spec.electra_fork_version,
             spec.fulu_fork_version,
             spec.gloas_fork_version,
+            spec.eip8483_fork_version,
+            spec.pq_fork_version,
             spec.heze_fork_version,
         ]);
         assert_eq!(ForkName::ALL.map(|fork| spec.fork_epoch(fork)), [
@@ -1158,8 +1317,31 @@ mod tests {
             spec.fulu_fork_epoch,
             u64::MAX,
             u64::MAX,
+            u64::MAX,
+            u64::MAX,
         ]);
         assert!(ForkName::ALL.is_sorted(), "ALL is in activation order");
+    }
+
+    #[test]
+    fn a_fork_scheduled_before_its_predecessor_is_misordered() {
+        assert_eq!(SpecConfig::mainnet().misordered_forks(), None);
+        let pq_without_gloas = SpecConfig { pq_fork_epoch: 0, ..SpecConfig::mainnet() };
+        assert_eq!(pq_without_gloas.misordered_forks(), Some((ForkName::Gloas, ForkName::Pq)));
+        let pq_from_gloas =
+            SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..pq_without_gloas.clone() };
+        assert_eq!(pq_from_gloas.misordered_forks(), None, "EIP-8483 is not scheduled");
+        let eip8483_after_pq = SpecConfig { eip8483_fork_epoch: 1, ..pq_from_gloas };
+        assert_eq!(eip8483_after_pq.misordered_forks(), Some((ForkName::Eip8483, ForkName::Pq)));
+        let heze_without_pq = SpecConfig {
+            fulu_fork_epoch: 0,
+            gloas_fork_epoch: 100,
+            heze_fork_epoch: 200,
+            ..SpecConfig::mainnet()
+        };
+        assert_eq!(heze_without_pq.misordered_forks(), None, "PQ is not scheduled");
+        let fulu_without_deneb = SpecConfig { fulu_fork_epoch: 0, ..SpecConfig::mainnet() };
+        assert_eq!(fulu_without_deneb.misordered_forks(), None);
     }
 
     #[test]
@@ -1195,6 +1377,48 @@ mod tests {
         assert_eq!(spec.fork_at_slot(first_gloas_slot), ForkName::Gloas);
     }
 
+    #[test]
+    fn fork_at_switches_to_pq_on_its_activation_epoch() {
+        let spec = SpecConfig {
+            gloas_fork_epoch: 500_000,
+            pq_fork_epoch: 600_000,
+            ..SpecConfig::mainnet()
+        };
+        assert_eq!(spec.fork_at(599_999), ForkName::Gloas);
+        assert_eq!(spec.fork_at(600_000), ForkName::Pq);
+        assert_eq!(spec.fork_version_at(600_000), [0xe0, 0x00, 0x00, 0x00]);
+        assert_eq!(spec.next_fork(599_999), (spec.pq_fork_version, 600_000));
+        assert_eq!(spec.next_fork(600_000), (spec.pq_fork_version, u64::MAX));
+    }
+
+    #[test]
+    fn scheduled_eip8483_has_its_own_digest_before_pq() {
+        let spec = SpecConfig {
+            gloas_fork_epoch: 500_000,
+            eip8483_fork_epoch: 500_010,
+            pq_fork_epoch: 500_020,
+            ..SpecConfig::mainnet()
+        };
+        assert_eq!(spec.fork_at(500_009), ForkName::Gloas);
+        assert_eq!(spec.fork_at(500_010), ForkName::Eip8483);
+        assert_eq!(spec.fork_at(500_020), ForkName::Pq);
+        assert_eq!(spec.next_fork(500_009), ([0xe8, 0x48, 0x30, 0], 500_010));
+        let digest = spec.fork_digest_at(500_010, &MAINNET_GVR);
+        assert_ne!(digest, spec.fork_digest_at(500_009, &MAINNET_GVR));
+        assert_ne!(digest, spec.fork_digest_at(500_020, &MAINNET_GVR));
+        assert_eq!(spec.next_fork(500_019), (spec.pq_fork_version, 500_020));
+    }
+
+    /// EIP-7892's blob mix carries on past Gloas.
+    #[test]
+    fn pq_fork_digest_keeps_the_blob_mix() {
+        let spec = SpecConfig { gloas_fork_epoch: 10, pq_fork_epoch: 20, ..SpecConfig::mainnet() };
+        let bare: [u8; 4] =
+            hash_tree_root_fork_data(spec.pq_fork_version, &MAINNET_GVR)[..4].try_into().unwrap();
+        assert_ne!(spec.fork_digest_at(20, &MAINNET_GVR), bare);
+        assert_ne!(spec.fork_digest_at(19, &MAINNET_GVR), spec.fork_digest_at(20, &MAINNET_GVR));
+    }
+
     /// These strings go on the wire in `Eth-Consensus-Version` and in the
     /// `version` field of every versioned beacon-API body.
     #[test]
@@ -1209,9 +1433,24 @@ mod tests {
                 ForkName::Electra,
                 ForkName::Fulu,
                 ForkName::Gloas,
+                ForkName::Eip8483,
+                ForkName::Pq,
+                ForkName::Heze,
             ]
             .map(ForkName::name),
-            ["phase0", "altair", "bellatrix", "capella", "deneb", "electra", "fulu", "gloas"]
+            [
+                "phase0",
+                "altair",
+                "bellatrix",
+                "capella",
+                "deneb",
+                "electra",
+                "fulu",
+                "gloas",
+                "eip8483",
+                "pq",
+                "heze"
+            ]
         );
     }
 

@@ -286,3 +286,10 @@ fn heze_rewards_leak() {
 fn heze_rewards_random() {
     run_rewards_handler_fork("heze", "random");
 }
+
+#[test]
+fn pq_rewards() {
+    for handler_name in ["basic", "leak", "random", "inactivity_scores"] {
+        run_rewards_handler_fork("pq", handler_name);
+    }
+}

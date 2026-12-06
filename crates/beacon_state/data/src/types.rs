@@ -4,16 +4,19 @@ use flux_profiler::timed;
 pub use silver_preset::{
     EPOCHS_PER_ETH1_VOTING_PERIOD, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR,
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, MAX_WITHDRAWALS_PER_PAYLOAD, PENDING_CONSOLIDATIONS_LIMIT,
-    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT,
-    SYNC_COMMITTEE_SIZE, TARGET_COMMITTEE_SIZE,
+    PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS, PREREGISTRATIONS_LIMIT,
+    PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
+    TARGET_COMMITTEE_SIZE,
 };
+use silver_ssz::ssz_view::{MAX_COMMITTEES_PER_SLOT, MAX_COMMITTEES_PER_SLOT_PQ};
 pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
 pub use silver_state_hashing::HashFormat;
 
 use crate::{
-    BalancesId, BlockRootsId, BuildersId, CurrentParticipationId, DecomposeError, EpochId, Eth1Id,
-    ForkName, InactivityId, LongtailId, PayloadWithdrawals, PendingId, PreviousParticipationId,
-    RandaoMixesId, SlashingsId, SlotStateId, StateRootsId, ValidatorsId,
+    BalancesId, BlockRootsId, BuildersId, CommitteeCount, CurrentParticipationId, DecomposeError,
+    EpochId, Eth1Id, ForkName, InactivityId, LongtailId, PayloadWithdrawals, PendingId,
+    PreregistrationsId, PreviousParticipationId, RandaoMixesId, SlashingsId, SlotStateId,
+    StateRootsId, ValidatorsId, X_COMMITTEE_COUNT_STAGE_EPOCHS,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -23,6 +26,7 @@ use crate::{
         MerkleStack, ZERO_HASHES, const_hash_concat, hash_concat, hash_fixed_bytes, hash_vector,
         merkleize, uint64_chunk,
     },
+    pq::PQ_FORK_VERSION,
 };
 
 const EPH_FIXED_PART: usize = 584;
@@ -57,6 +61,7 @@ pub const HISTORICAL_ROOTS_LIMIT: usize = 1 << 24;
 
 pub const PENDING_DEPOSITS_LIMIT: usize = 1 << 27;
 
+pub const MIN_ATTESTATION_INCLUSION_DELAY: Slot = 1;
 pub const EFFECTIVE_BALANCE_INCREMENT: u64 = 1_000_000_000;
 pub(crate) const MAX_EFFECTIVE_BALANCE_COMPOUNDING: u64 = 2048 * EFFECTIVE_BALANCE_INCREMENT;
 pub const TIMELY_SOURCE_FLAG: u8 = 1 << 0;
@@ -101,6 +106,8 @@ pub struct StateId {
     pub slot_idx: SlotStateId,
     /// Empty until the Gloas fork.
     pub builders_idx: BuildersId,
+    /// Empty until the PQ fork.
+    pub preregistrations_idx: PreregistrationsId,
 }
 
 // size: ~5.5 KB of plain data — the vote list lives in its own tier
@@ -229,6 +236,42 @@ pub struct Immutable {
     pub capella_fork_version: Version,
     pub gloas_fork_version: Version,
     pub heze_fork_version: Version,
+    pub pq_fork_version: Version,
+    pub pq_fork_epoch: Epoch,
+    pub x_max_committee_count_per_slot: usize,
+    pub x_committee_counts: Box<[u64]>,
+}
+
+impl Immutable {
+    pub fn fork_name(&self, version: Version) -> ForkName {
+        if version == self.heze_fork_version {
+            ForkName::Heze
+        } else if version == self.pq_fork_version {
+            ForkName::Pq
+        } else if version == self.gloas_fork_version {
+            ForkName::Gloas
+        } else {
+            ForkName::Fulu
+        }
+    }
+
+    #[inline]
+    pub fn is_pq(&self, current_version: Version) -> bool {
+        current_version == self.pq_fork_version
+    }
+
+    #[inline]
+    pub fn committee_count(&self, epoch: Epoch) -> CommitteeCount {
+        if epoch < self.pq_fork_epoch {
+            return CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64);
+        }
+        let stages = &self.x_committee_counts;
+        if stages.is_empty() {
+            return CommitteeCount::Capped(self.x_max_committee_count_per_slot as u64);
+        }
+        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
+        CommitteeCount::Exact(stages[stage as usize])
+    }
 }
 
 impl Default for Immutable {
@@ -242,18 +285,10 @@ impl Default for Immutable {
             capella_fork_version: Version::default(),
             gloas_fork_version: GLOAS_FORK_VERSION,
             heze_fork_version: HEZE_FORK_VERSION,
-        }
-    }
-}
-
-impl Immutable {
-    pub fn fork_name(&self, version: Version) -> ForkName {
-        if version == self.heze_fork_version {
-            ForkName::Heze
-        } else if version == self.gloas_fork_version {
-            ForkName::Gloas
-        } else {
-            ForkName::Fulu
+            pq_fork_version: PQ_FORK_VERSION,
+            pq_fork_epoch: FAR_FUTURE_EPOCH,
+            x_max_committee_count_per_slot: MAX_COMMITTEES_PER_SLOT_PQ,
+            x_committee_counts: Box::default(),
         }
     }
 }

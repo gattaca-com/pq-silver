@@ -4,7 +4,9 @@ use std::fs;
 
 mod ef_common;
 
-use ef_common::{compare_states, iter_test_cases, loader_for, preset_tests_dir, snappy_decode};
+use ef_common::{
+    compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir, snappy_decode,
+};
 use silver_beacon_state_data::SpecConfig;
 
 #[test]
@@ -26,6 +28,11 @@ fn heze_finality() {
     cfg.gloas_fork_epoch = 0;
     cfg.heze_fork_epoch = 0;
     finality_fork("heze", cfg);
+}
+
+#[test]
+fn pq_finality() {
+    finality_fork("pq", pq_config());
 }
 
 fn finality_fork(fork: &str, cfg: SpecConfig) {

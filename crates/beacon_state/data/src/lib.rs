@@ -5,14 +5,16 @@ pub use builder_registry::{
 pub use builders::{BuildersGroup, BuildersId, BuildersView, BuildersWriteView, FinalizedBuilders};
 pub use checkpoint_state::CheckpointState;
 pub use committee::{
-    CommitteeSlot, ShufflingId, committee_at_position, committee_range, committees_per_slot,
+    CommitteeCount, CommitteeSlot, ShufflingId, committee_at_position, committee_range,
+    committees_per_slot,
 };
-pub use decompose::DecomposeError;
+pub use decompose::{DecomposeError, pq_validator_keys};
 pub use delta_view::{StateView, StateWriterView};
 pub use encode::{FULU_CHECKPOINT_SECTIONS, PubkeysDecodeError, decode_checkpoint_pubkeys};
 pub use epoch::{
-    EffectiveIncrements, EpochGroup, EpochId, EpochReadView, EpochStateFinalized, EpochView,
-    EpochWriteView, PtcWindow,
+    AGGREGATION_COMMITTEE_WINDOW_LEN, AGGREGATORS_PER_COMMITTEE, AggregationCommittee,
+    AggregationCommitteeWindow, EffectiveIncrements, EpochGroup, EpochId, EpochReadView,
+    EpochStateFinalized, EpochView, EpochWriteView, PtcWindow,
 };
 pub use eth1::{Eth1Group, Eth1Id, Eth1View, Eth1Votes, Eth1WriteView};
 pub use fork_writer::ForkWriter;
@@ -28,7 +30,14 @@ pub use parsed::ParsedAggregateAndProof;
 pub use pending::{
     PendingGroup, PendingId, PendingView, PendingWriteView, QueueItem, QueueView, QueueWriteView,
 };
-pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
+pub use preregistrations::{
+    BuilderPreregistration, FinalizedList, ListView, ListWriter, Preregistration, Preregistrations,
+    PreregistrationsGroup, PreregistrationsId, PreregistrationsView, PreregistrationsWriteView,
+    ValidatorPreregistration,
+};
+pub use silver_chain_spec::{
+    BlobParameters, ForkName, ScheduledGasLimit, SpecConfig, X_COMMITTEE_COUNT_STAGE_EPOCHS,
+};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
 pub use slot_state::{
@@ -64,6 +73,8 @@ pub mod gloas;
 mod longtail;
 mod parsed;
 mod pending;
+pub mod pq;
+mod preregistrations;
 mod reanchor;
 pub mod ring;
 mod slot_state;
@@ -73,6 +84,7 @@ mod tree;
 pub mod types;
 mod validators;
 mod view;
+pub mod xmss;
 
 pub struct BeaconState {
     /// Chain constants fixed at genesis/fork boundaries (fork versions,
@@ -114,6 +126,8 @@ pub struct BeaconState {
     pub longtail: LongtailGroup,
     /// Gloas builder registry — own ring, rolled every slot.
     pub builders: BuildersGroup,
+    /// Empty before PQ.
+    pub preregistrations: PreregistrationsGroup,
 }
 
 impl BeaconState {
@@ -123,6 +137,10 @@ impl BeaconState {
 
     pub fn is_finalized_post_gloas(&self) -> bool {
         self.finalized_fork().since_gloas()
+    }
+
+    pub fn is_finalized_pq(&self) -> bool {
+        self.finalized_fork() == ForkName::Pq
     }
 
     /// Anchor a fresh per-fork delta on every always-rolled tier (epoch/
@@ -148,6 +166,7 @@ impl BeaconState {
             slot: self.slot_states.roll_fresh(),
             validators: self.validators.roll_fresh(),
             builders: self.builders.roll_fresh(),
+            preregistrations: self.preregistrations.roll_fresh(),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -178,6 +197,7 @@ impl BeaconState {
             slot: self.slot_states.roll_from(parent.slot_idx),
             validators: self.validators.roll_from(parent.validators_idx),
             builders: self.builders.roll_from(parent.builders_idx),
+            preregistrations: self.preregistrations.roll_from(parent.preregistrations_idx),
         };
         (view, &mut self.epoch, &mut self.longtail)
     }
@@ -190,6 +210,7 @@ impl BeaconState {
             read,
             eth1: self.eth1.view(state_id.eth1_idx),
             pending: self.pending.view(state_id.pending_idx),
+            preregistrations: self.preregistrations.view(state_id.preregistrations_idx),
         }
     }
 
@@ -270,6 +291,7 @@ impl BeaconState {
             epoch: EpochGroup::new(epoch_base),
             longtail: LongtailGroup::new(LongtailState::default()),
             builders: BuildersGroup::new(FinalizedBuilders::default()),
+            preregistrations: PreregistrationsGroup::new(Preregistrations::default()),
         }
     }
 

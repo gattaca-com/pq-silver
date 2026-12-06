@@ -2,7 +2,7 @@ use silver_common::{
     body_offsets::BodyFork,
     merkle::{B256, merkleize, uint64_chunk},
     ssz_hash::{hash_tree_root_body, hash_tree_root_body_fulu},
-    ssz_view::SignedBeaconBlockView,
+    ssz_view::{BeaconBlockBodyPqView, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
 
 /// SSZ `body_root` of a `BeaconBlockBody` given its raw SSZ bytes.
@@ -26,18 +26,47 @@ pub fn block_root_fulu(signed_block: &[u8]) -> B256 {
 }
 
 pub fn block_root(signed_block: &[u8], fork: BodyFork) -> B256 {
+    if fork == BodyFork::Pq {
+        return block_root_pq(signed_block);
+    }
     block_root_from_body(
         signed_block,
         hash_tree_root_body(SignedBeaconBlockView::body(signed_block), fork),
     )
 }
 
+pub fn block_root_pq(signed_block: &[u8]) -> B256 {
+    header_root(
+        SignedBeaconBlockPqView::slot(signed_block),
+        SignedBeaconBlockPqView::proposer_index(signed_block),
+        SignedBeaconBlockPqView::parent_root(signed_block),
+        SignedBeaconBlockPqView::state_root(signed_block),
+        BeaconBlockBodyPqView::hash_tree_root(SignedBeaconBlockPqView::body(signed_block)),
+    )
+}
+
 fn block_root_from_body(signed_block: &[u8], body_root: B256) -> B256 {
+    header_root(
+        SignedBeaconBlockView::slot(signed_block),
+        SignedBeaconBlockView::proposer_index(signed_block),
+        SignedBeaconBlockView::parent_root(signed_block),
+        SignedBeaconBlockView::state_root(signed_block),
+        body_root,
+    )
+}
+
+fn header_root(
+    slot: u64,
+    proposer_index: u64,
+    parent_root: &B256,
+    state_root: &B256,
+    body_root: B256,
+) -> B256 {
     merkleize(&[
-        uint64_chunk(SignedBeaconBlockView::slot(signed_block)),
-        uint64_chunk(SignedBeaconBlockView::proposer_index(signed_block)),
-        *SignedBeaconBlockView::parent_root(signed_block),
-        *SignedBeaconBlockView::state_root(signed_block),
+        uint64_chunk(slot),
+        uint64_chunk(proposer_index),
+        *parent_root,
+        *state_root,
         body_root,
     ])
 }

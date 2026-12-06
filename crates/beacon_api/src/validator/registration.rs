@@ -55,14 +55,15 @@ pub(crate) fn post_prepare_beacon_proposer(
         registered = records.len(),
         "proposer preparations received"
     );
+    resp.ok();
     if records.is_empty() {
-        return resp.ok();
+        return;
     }
-
     resp.submit(
         records.len() * PreparationRecord::SIZE,
         |out| {
-            for (chunk, record) in out.chunks_exact_mut(PreparationRecord::SIZE).zip(&records) {
+            let chunks = out.as_chunks_mut::<{ PreparationRecord::SIZE }>().0;
+            for (chunk, record) in chunks.iter_mut().zip(&records) {
                 record.encode(chunk);
             }
         },

@@ -1,14 +1,18 @@
 use std::ops::Deref;
 
 use super::{
-    EpochGroup, EpochId, effective_increments::EffectiveIncrements, finalized::EpochStateFinalized,
+    EpochGroup, EpochId,
+    aggregation_committee_window::{AggregationCommittee, AggregationCommitteeWindow},
+    effective_increments::EffectiveIncrements,
+    finalized::EpochStateFinalized,
     ptc_window::PtcWindow,
 };
 use crate::{
     ForkName,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
+    pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
     ring::{Reset, Slot as RingSlot},
-    types::{Epoch, EpochState, Fork, Immutable, Version},
+    types::{Epoch, EpochState, Fork, Immutable, MIN_ATTESTATION_INCLUSION_DELAY, Slot, Version},
 };
 
 #[derive(Clone, Default)]
@@ -17,12 +21,14 @@ pub(crate) struct EpochStateDelta {
     // [New in Gloas]
     pub(super) ptc_window: PtcWindow,
     pub(super) increments: EffectiveIncrements,
+    // [New in PQ]
+    pub(super) aggregation_committee_window: AggregationCommitteeWindow,
 }
 
 impl Reset for EpochStateDelta {
     fn reset(&mut self) {
         self.state = Default::default();
-        // `ptc_window` and `increments` are left as-is: every roll overwrites
+        // The windows and `increments` are left as-is: every roll overwrites
         // them (`fresh` copies the base's, `reset_from` the parent's), so
         // zeroing their buffers here would be redundant work.
     }
@@ -31,6 +37,7 @@ impl Reset for EpochStateDelta {
         self.state = other.state;
         self.ptc_window.clone_from(&other.ptc_window);
         self.increments.clone_from(&other.increments);
+        self.aggregation_committee_window.clone_from(&other.aggregation_committee_window);
     }
 }
 
@@ -79,6 +86,12 @@ impl<'a> EpochReadView<'a> {
         self.delta.map_or(&self.base.ptc_window, |d| &d.ptc_window)
     }
 
+    #[inline]
+    pub fn aggregation_committee_window(&self) -> &'a AggregationCommitteeWindow {
+        self.delta
+            .map_or(&self.base.aggregation_committee_window, |d| &d.aggregation_committee_window)
+    }
+
     /// Expected proposer at `lookahead_idx` (slots since the lookahead's
     /// anchor epoch start; the window covers current + next epoch), `None`
     /// outside the window.
@@ -108,6 +121,20 @@ impl<'a> EpochReadView<'a> {
     }
 
     #[inline]
+    pub fn is_pq(&self, imm: &Immutable) -> bool {
+        imm.is_pq(self.state().fork.current_version)
+    }
+
+    #[inline]
+    pub fn min_attestation_inclusion_delay(&self, imm: &Immutable) -> Slot {
+        if self.is_pq(imm) {
+            MIN_ATTESTATION_INCLUSION_DELAY_PQ
+        } else {
+            MIN_ATTESTATION_INCLUSION_DELAY
+        }
+    }
+
+    #[inline]
     pub fn fork_version_at(&self, block_epoch: Epoch) -> Version {
         let f = &self.state().fork;
         if block_epoch >= f.epoch { f.current_version } else { f.previous_version }
@@ -132,6 +159,7 @@ impl<'a> EpochWriteView<'a> {
         fork.state = base.state;
         fork.ptc_window.clone_from(&base.ptc_window);
         fork.increments.clone_from(&base.increments);
+        fork.aggregation_committee_window.clone_from(&base.aggregation_committee_window);
         Self { base, fork }
     }
 
@@ -168,5 +196,13 @@ impl<'a> EpochWriteView<'a> {
     #[inline]
     pub fn rotate_ptc_window(&mut self, new_last_epoch: &[PtcCommittee]) {
         self.fork.ptc_window.rotate(new_last_epoch);
+    }
+
+    pub fn rotate_aggregation_committee_window(
+        &mut self,
+        committees_per_slot: usize,
+        committee: impl FnMut(usize, usize) -> AggregationCommittee,
+    ) {
+        self.fork.aggregation_committee_window.rotate(committees_per_slot, committee);
     }
 }

@@ -1,6 +1,4 @@
-use silver_beacon_state_data::{
-    Epoch, ShufflingId, Slot, StateReadView, committee_range, committees_per_slot,
-};
+use silver_beacon_state_data::{Epoch, ShufflingId, Slot, StateReadView, committee_range};
 
 /// The epoch shufflings Beacon State posts for its head: the current and next
 /// epoch, and the previous one while it is still held.
@@ -64,11 +62,7 @@ impl Shuffling {
     fn fill(&mut self, id: ShufflingId, bytes: &[u8]) {
         self.id = Some(id);
         self.order.clear();
-        self.order.extend(
-            bytes
-                .chunks_exact(size_of::<u32>())
-                .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes"))),
-        );
+        self.order.extend(bytes.as_chunks().0.iter().copied().map(u32::from_le_bytes));
         self.position_of.clear();
         for (position, &validator_index) in self.order.iter().enumerate() {
             let ix = validator_index as usize;
@@ -84,7 +78,7 @@ impl Shuffling {
     }
 
     pub(crate) fn committees_per_slot(&self) -> usize {
-        committees_per_slot(self.order.len())
+        self.id.map(|id| id.committee_count).unwrap_or_default().per_slot(self.order.len())
     }
 
     pub(crate) fn position(&self, validator_index: u64) -> Option<u32> {
@@ -102,14 +96,20 @@ impl Shuffling {
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::SLOTS_PER_EPOCH;
+    use silver_beacon_state_data::{CommitteeCount, SLOTS_PER_EPOCH};
+    use silver_common::ssz_view::MAX_COMMITTEES_PER_SLOT;
 
     use super::*;
 
     const ACTIVE: u32 = 8192;
 
     fn id(epoch: Epoch) -> ShufflingId {
-        ShufflingId { epoch, dependent_root: [0; 32] }
+        ShufflingId {
+            epoch,
+            dependent_root: [0; 32],
+            is_pq: false,
+            committee_count: CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64),
+        }
     }
 
     /// The active set reversed and rotated by `epoch`, so epochs differ.

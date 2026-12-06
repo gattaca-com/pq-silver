@@ -53,6 +53,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "aggregation"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "claims",
+ "fiat_shamir_prover",
+ "isa",
+ "keccak256",
+ "lean_da",
+ "lean_sphincs",
+ "lean_xmss",
+ "stable_lean_vm_core",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+ "zkdsl_compiler",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -893,6 +913,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93a719913643003b84bd13022b4b7e703c09342cd03b679c4641c7d2e50dc34d"
 
 [[package]]
+name = "claims"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "lean_sphincs",
+ "lean_xmss",
+]
+
+[[package]]
 name = "clap"
 version = "4.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1526,7 +1555,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1554,6 +1583,431 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener 5.4.1",
  "pin-project-lite",
+]
+
+[[package]]
+name = "experimental_dispatch"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_lean_vm_core",
+ "experimental_lean_vm_core_armaes",
+ "experimental_lean_vm_core_armsha3",
+ "experimental_lean_vm_core_x86avx2",
+ "experimental_lean_vm_core_x86v3clmul",
+ "experimental_lean_vm_core_x86v3gfni",
+ "experimental_lean_vm_core_x86v4",
+ "experimental_lean_vm_core_x86v4gfni",
+ "isa",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs",
+ "experimental_primitives",
+ "fiat_shamir_prover",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_armaes"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_armaes",
+ "experimental_primitives_armaes",
+ "fiat_shamir_prover_armaes",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_armsha3"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_armsha3",
+ "experimental_primitives_armsha3",
+ "fiat_shamir_prover_armsha3",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_x86avx2"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_x86avx2",
+ "experimental_primitives_x86avx2",
+ "fiat_shamir_prover_x86avx2",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_x86v3clmul"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_x86v3clmul",
+ "experimental_primitives_x86v3clmul",
+ "fiat_shamir_prover_x86v3clmul",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_x86v3gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_x86v3gfni",
+ "experimental_primitives_x86v3gfni",
+ "fiat_shamir_prover_x86v3gfni",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_x86v4"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_x86v4",
+ "experimental_primitives_x86v4",
+ "fiat_shamir_prover_x86v4",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_keccak_gkr_x86v4gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_pcs_x86v4gfni",
+ "experimental_primitives_x86v4gfni",
+ "fiat_shamir_prover_x86v4gfni",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr",
+ "experimental_parallel",
+ "experimental_pcs",
+ "experimental_primitives",
+ "fiat_shamir_prover",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_armaes"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_armaes",
+ "experimental_parallel",
+ "experimental_pcs_armaes",
+ "experimental_primitives_armaes",
+ "fiat_shamir_prover_armaes",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_armsha3"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_armsha3",
+ "experimental_parallel",
+ "experimental_pcs_armsha3",
+ "experimental_primitives_armsha3",
+ "fiat_shamir_prover_armsha3",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_x86avx2"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_x86avx2",
+ "experimental_parallel",
+ "experimental_pcs_x86avx2",
+ "experimental_primitives_x86avx2",
+ "fiat_shamir_prover_x86avx2",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_x86v3clmul"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_x86v3clmul",
+ "experimental_parallel",
+ "experimental_pcs_x86v3clmul",
+ "experimental_primitives_x86v3clmul",
+ "fiat_shamir_prover_x86v3clmul",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_x86v3gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_x86v3gfni",
+ "experimental_parallel",
+ "experimental_pcs_x86v3gfni",
+ "experimental_primitives_x86v3gfni",
+ "fiat_shamir_prover_x86v3gfni",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_x86v4"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_x86v4",
+ "experimental_parallel",
+ "experimental_pcs_x86v4",
+ "experimental_primitives_x86v4",
+ "fiat_shamir_prover_x86v4",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_lean_vm_core_x86v4gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_keccak_gkr_x86v4gfni",
+ "experimental_parallel",
+ "experimental_pcs_x86v4gfni",
+ "experimental_primitives_x86v4gfni",
+ "fiat_shamir_prover_x86v4gfni",
+ "isa",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_parallel"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "experimental_pcs"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives",
+ "fiat_shamir_prover",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_armaes"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_armaes",
+ "fiat_shamir_prover_armaes",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_armsha3"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_armsha3",
+ "fiat_shamir_prover_armsha3",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_x86avx2"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_x86avx2",
+ "fiat_shamir_prover_x86avx2",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_x86v3clmul"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_x86v3clmul",
+ "fiat_shamir_prover_x86v3clmul",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_x86v3gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_x86v3gfni",
+ "fiat_shamir_prover_x86v3gfni",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_x86v4"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_x86v4",
+ "fiat_shamir_prover_x86v4",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_pcs_x86v4gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "experimental_primitives_x86v4gfni",
+ "fiat_shamir_prover_x86v4gfni",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "experimental_primitives"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover",
+ "keccak256",
+]
+
+[[package]]
+name = "experimental_primitives_armaes"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_armaes",
+ "keccak256_armaes",
+]
+
+[[package]]
+name = "experimental_primitives_armsha3"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_armsha3",
+ "keccak256_armsha3",
+]
+
+[[package]]
+name = "experimental_primitives_x86avx2"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_x86avx2",
+ "keccak256_x86avx2",
+]
+
+[[package]]
+name = "experimental_primitives_x86v3clmul"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_x86v3clmul",
+ "keccak256_x86v3clmul",
+]
+
+[[package]]
+name = "experimental_primitives_x86v3gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_x86v3gfni",
+ "keccak256_x86v3gfni",
+]
+
+[[package]]
+name = "experimental_primitives_x86v4"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_x86v4",
+ "keccak256_x86v4",
+]
+
+[[package]]
+name = "experimental_primitives_x86v4gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "experimental_parallel",
+ "fiat_shamir_prover_x86v4gfni",
+ "keccak256_x86v4gfni",
 ]
 
 [[package]]
@@ -1589,6 +2043,78 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "fiat_shamir_prover"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_armaes"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_armaes",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_armsha3"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_armsha3",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_x86avx2"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_x86avx2",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_x86v3clmul"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_x86v3clmul",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_x86v3gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_x86v3gfni",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_x86v4"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_x86v4",
+ "verifier",
+]
+
+[[package]]
+name = "fiat_shamir_prover_x86v4gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256_x86v4gfni",
+ "verifier",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -1721,9 +2247,11 @@ dependencies = [
  "mio",
  "rand 0.9.4",
  "rustc-hash",
+ "rustls",
  "serde",
  "sha1",
  "tracing",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -1754,6 +2282,15 @@ source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac
 dependencies = [
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "flux-sse"
+version = "0.13.4"
+source = "git+https://github.com/gattaca-com/flux?rev=9a4f07c5750005385a93ec66ac485b452f285fd3#9a4f07c5750005385a93ec66ac485b452f285fd3"
+dependencies = [
+ "flux-network",
+ "flux-timing",
 ]
 
 [[package]]
@@ -2728,7 +3265,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2736,6 +3273,14 @@ name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
+
+[[package]]
+name = "isa"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "verifier",
+]
 
 [[package]]
 name = "itertools"
@@ -2815,6 +3360,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_armaes"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_armsha3"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_x86avx2"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_x86v3clmul"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_x86v3gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_x86v4"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "keccak256_x86v4gfni"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
 name = "kv-log-macro"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2834,6 +3419,59 @@ name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+
+[[package]]
+name = "lean_da"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "lean_sphincs"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
+name = "lean_vm"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "aggregation",
+ "claims",
+ "experimental_dispatch",
+ "isa",
+ "lean_da",
+ "lean_sphincs",
+ "lean_vrf",
+ "lean_xmss",
+ "stable_lean_vm_core",
+ "verifier",
+]
+
+[[package]]
+name = "lean_vrf"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "libc"
@@ -3568,7 +4206,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4124,7 +4762,7 @@ dependencies = [
  "once_cell",
  "socket2 0.6.4",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4519,7 +5157,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4770,6 +5408,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "shimvm"
+version = "0.1.1"
+source = "git+https://github.com/gattaca-com/shimvm?tag=v0.1.1#61a62fd78138b5866b7d7fb05ce73436cb7573d0"
+dependencies = [
+ "experimental_dispatch",
+ "lean_vm",
+ "serde",
+ "shimvm_api",
+ "tracing",
+]
+
+[[package]]
+name = "shimvm_api"
+version = "0.1.1"
+source = "git+https://github.com/gattaca-com/shimvm?tag=v0.1.1#61a62fd78138b5866b7d7fb05ce73436cb7573d0"
+dependencies = [
+ "libc",
+ "tracing",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4839,12 +5498,14 @@ dependencies = [
  "silver_discovery",
  "silver_gossip",
  "silver_httpcore",
+ "silver_leanvm",
  "silver_log",
  "silver_network",
  "silver_peer",
  "silver_preset",
  "silver_storage",
  "tempfile",
+ "toml",
  "ureq",
 ]
 
@@ -4900,11 +5561,13 @@ dependencies = [
  "criterion",
  "flux",
  "flux-profiler",
+ "hex",
  "rand 0.8.6",
  "ring",
  "rustc-hash",
  "serde",
  "serde_yml",
+ "shimvm",
  "silver_beacon_state_data",
  "silver_columns",
  "silver_common",
@@ -5031,6 +5694,7 @@ dependencies = [
 name = "silver_config"
 version = "0.1.0-alpha.27"
 dependencies = [
+ "clap",
  "hex",
  "serde",
  "serde_yml",
@@ -5072,6 +5736,7 @@ dependencies = [
  "c-kzg",
  "rand 0.8.6",
  "rand_chacha 0.3.1",
+ "sha3",
 ]
 
 [[package]]
@@ -5111,7 +5776,6 @@ dependencies = [
  "silver_config",
  "silver_log",
  "thiserror 1.0.69",
- "uint",
 ]
 
 [[package]]
@@ -5122,10 +5786,13 @@ dependencies = [
  "blst",
  "buffa",
  "c-kzg",
+ "clap",
+ "experimental_dispatch",
  "flux",
  "futures",
  "hdrhistogram",
  "hex",
+ "lean_xmss",
  "libp2p",
  "mimalloc",
  "quinn-proto",
@@ -5141,6 +5808,7 @@ dependencies = [
  "silver_crypto_simd",
  "silver_discovery",
  "silver_gossip",
+ "silver_leanvm",
  "silver_log",
  "silver_metrics",
  "silver_network",
@@ -5207,6 +5875,17 @@ dependencies = [
  "silver_log",
  "tempfile",
  "webpki-roots 1.0.9",
+]
+
+[[package]]
+name = "silver_leanvm"
+version = "0.1.0-alpha.27"
+dependencies = [
+ "flux",
+ "flux-profiler",
+ "shimvm",
+ "silver_common",
+ "silver_log",
 ]
 
 [[package]]
@@ -5398,7 +6077,9 @@ dependencies = [
  "rand 0.8.6",
  "silver_beacon_state_data",
  "silver_common",
+ "silver_config",
  "silver_log",
+ "snap 1.1.2",
  "tempfile",
 ]
 
@@ -5442,6 +6123,36 @@ dependencies = [
  "silver_stages",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "silver_vc"
+version = "0.1.0-alpha.27"
+dependencies = [
+ "aes",
+ "clap",
+ "ctr",
+ "flux",
+ "flux-dns",
+ "flux-network",
+ "flux-sse",
+ "hex",
+ "hmac",
+ "lean_xmss",
+ "mio",
+ "serde",
+ "serde_json",
+ "sha2",
+ "silver_beacon_state_data",
+ "silver_chain_spec",
+ "silver_common",
+ "silver_config",
+ "silver_crypto_simd",
+ "silver_log",
+ "tempfile",
+ "unicode-normalization",
+ "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -5644,6 +6355,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stable_keccak_gkr"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "fiat_shamir_prover",
+ "stable_parallel",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "stable_lean_vm_core"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "fiat_shamir_prover",
+ "isa",
+ "stable_keccak_gkr",
+ "stable_parallel",
+ "stable_pcs",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "stable_parallel"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+
+[[package]]
+name = "stable_pcs"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "fiat_shamir_prover",
+ "stable_parallel",
+ "stable_primitives",
+ "tracing",
+ "verifier",
+]
+
+[[package]]
+name = "stable_primitives"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "fiat_shamir_prover",
+ "isa",
+ "keccak256",
+ "stable_parallel",
+]
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5794,7 +6561,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5803,7 +6570,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6155,22 +6922,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
-name = "uint"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76f64bba2c53b04fcab63c01a7d7427eadc821e3bc48c34dc9ba29c501164b52"
-dependencies = [
- "byteorder 1.5.0",
- "crunchy",
- "hex",
- "static_assertions",
-]
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"
@@ -6314,6 +7078,11 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "verifier"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
 
 [[package]]
 name = "version_check"
@@ -6491,7 +7260,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7048,6 +7817,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "zkdsl_compiler"
+version = "0.1.0"
+source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.2#b51748eb97fd5509cb60d492223f5973b1b150e3"
+dependencies = [
+ "isa",
+ "keccak256",
+ "verifier",
 ]
 
 [[package]]

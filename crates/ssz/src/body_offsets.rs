@@ -1,14 +1,16 @@
 use crate::{
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds, gloas_body_canonical},
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BYTES_PER_KZG_COMMITMENT,
-        BeaconBlockBodyFuluView, BeaconBlockBodyHezeView, DEPOSIT_SIZE, ETH1_DATA_SIZE,
-        EXECUTION_PAYLOAD_FIXED, EXECUTION_PAYLOAD_HEADER_FIXED, ExecutionPayloadBidView,
-        MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLOB_COMMITMENTS_PER_BLOCK,
+        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_BODY_PQ_FIXED,
+        BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyFuluView, BeaconBlockBodyHezeView,
+        BeaconBlockBodyPqView, DEPOSIT_SIZE, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_FIXED,
+        EXECUTION_PAYLOAD_HEADER_FIXED, ExecutionPayloadBidView, MAX_ATTESTATIONS_ELECTRA,
+        MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLOB_COMMITMENTS_PER_BLOCK,
         MAX_BLS_TO_EXECUTION_CHANGES, MAX_PAYLOAD_ATTESTATIONS, MAX_PROPOSER_SLASHINGS,
         MAX_VOLUNTARY_EXITS, PAYLOAD_ATTESTATION_SIZE, PROPOSER_SLASHING_SIZE,
         SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SYNC_AGGREGATE_SIZE,
-        SignedExecutionPayloadBidView, fixed_list_ok,
+        SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView, fixed_list_ok,
+        variable_list_len,
     },
 };
 
@@ -21,6 +23,16 @@ pub enum OperationKind {
     VoluntaryExits,
     BlsToExecutionChanges,
     PayloadAttestations,
+}
+
+impl OperationKind {
+    pub(crate) fn check_count(self, count: usize, max: usize) -> Result<(), BlockBodyError> {
+        if count > max {
+            Err(BlockBodyError::OperationCountOutOfBounds { op: self, count, max })
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl core::fmt::Display for OperationKind {
@@ -60,6 +72,8 @@ pub enum BlockBodyError {
         next_off: Option<usize>,
         body_len: usize,
     },
+    #[error("{fork:?} body is not canonical SSZ (len {len})")]
+    NotCanonical { fork: BodyFork, len: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,25 +81,28 @@ pub enum BodyFork {
     Fulu,
     FuluBlinded,
     Gloas,
+    Pq,
     Heze,
 }
 
 impl BodyFork {
     #[inline]
     pub fn since_gloas(self) -> bool {
-        matches!(self, Self::Gloas | Self::Heze)
+        matches!(self, Self::Gloas | Self::Pq | Self::Heze)
     }
 
     pub fn check_canonical(self, body: &[u8]) -> bool {
         match self {
             Self::Fulu | Self::FuluBlinded => BeaconBlockBodyFuluView::check_canonical(body),
             Self::Gloas | Self::Heze => gloas_body_canonical(body, self),
+            Self::Pq => BeaconBlockBodyPqView::check_canonical(body),
         }
     }
 
     fn fixed_len(self) -> usize {
         match self {
             Self::Heze => BEACON_BLOCK_BODY_HEZE_FIXED,
+            Self::Pq => BEACON_BLOCK_BODY_PQ_FIXED,
             Self::Fulu | Self::FuluBlinded | Self::Gloas => BEACON_BLOCK_BODY_FIXED,
         }
     }
@@ -96,6 +113,7 @@ impl BodyFork {
             Self::Fulu => &FULU_FIELDS,
             Self::FuluBlinded => &FULU_BLINDED_FIELDS,
             Self::Gloas => &GLOAS_FIELDS,
+            Self::Pq => &PQ_FIELDS,
             Self::Heze => &HEZE_FIELDS,
         }
     }
@@ -113,8 +131,12 @@ const fn field(name: &'static str, slot: usize, offset_at: usize) -> VariableFie
     VariableField { name, slot, offset_at }
 }
 
+const PROOF_SLOT: usize = 9;
+const FIELD_SLOTS: usize = PROOF_SLOT + 1;
+
 const FULU_AT: [usize; 9] = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
 const HEZE_AT: [usize; 8] = BeaconBlockBodyHezeView::VARIABLE_OFFSETS;
+const PQ_AT: [usize; 7] = BeaconBlockBodyPqView::VARIABLE_OFFSETS;
 
 const FULU_FIELDS: [VariableField; 9] = [
     field("proposer_slashings", 0, FULU_AT[0]),
@@ -144,6 +166,18 @@ const GLOAS_FIELDS: [VariableField; 9] = [
     field("signed_execution_payload_bid", 6, FULU_AT[6]),
     field("payload_attestations", 7, FULU_AT[7]),
     field("parent_execution_requests", 8, FULU_AT[8]),
+];
+
+/// PQ drops `voluntary_exits`, `bls_to_execution_changes` and
+/// `payload_attestations`, so slots 4, 5 and 7 stay empty.
+const PQ_FIELDS: [VariableField; 7] = [
+    field("proposer_slashings", 0, PQ_AT[0]),
+    field("attester_slashings", 1, PQ_AT[1]),
+    field("attestations", 2, PQ_AT[2]),
+    field("deposits", 3, PQ_AT[3]),
+    field("signed_execution_payload_bid", 6, PQ_AT[4]),
+    field("parent_execution_requests", 8, PQ_AT[5]),
+    field("proof", PROOF_SLOT, PQ_AT[6]),
 ];
 
 /// EIP-8015 drops `deposits`, so slot 3 stays empty.
@@ -192,8 +226,9 @@ impl<'a> Payload<'a> {
 pub struct BodyOffsets<'a> {
     fork: BodyFork,
     fixed: &'a [u8],
-    /// `None` for a field whose offsets do not bound a slice of the body.
-    fields: [Option<&'a [u8]>; 9],
+    /// `None` for a field whose offsets do not bound a slice of the body, or
+    /// that the fork does not have.
+    fields: [Option<&'a [u8]>; FIELD_SLOTS],
     len: usize,
     serialized: Option<&'a [u8]>,
 }
@@ -206,7 +241,7 @@ impl<'a> BodyOffsets<'a> {
         }
         let fixed = &body[..fixed_len];
         let variable = fork.variable_fields();
-        let mut fields = [None; 9];
+        let mut fields = [None; FIELD_SLOTS];
         for (i, field) in variable.iter().enumerate() {
             let start = read_offset(fixed, field.offset_at);
             let end =
@@ -227,25 +262,29 @@ impl<'a> BodyOffsets<'a> {
         fork: BodyFork,
     ) -> Result<Self, BlockBodyError> {
         assert_eq!(fixed.len(), BEACON_BLOCK_BODY_FIXED, "the fixed part is exactly fixed-size");
-        assert!(!fork.since_gloas(), "a Gloas body is parsed whole");
+        assert!(!fork.since_gloas(), "a post-Gloas body is parsed whole");
         let len = BEACON_BLOCK_BODY_FIXED + fields.iter().map(|field| field.len()).sum::<usize>();
-        let offsets = Self { fork, fixed, fields: fields.map(Some), len, serialized: None };
+        let fields = std::array::from_fn(|slot| fields.get(slot).copied());
+        let offsets = Self { fork, fixed, fields, len, serialized: None };
         offsets.check_execution_field()?;
         Ok(offsets)
     }
 
     /// Bounds every fixed-offset accessor of field 5's view.
     fn check_execution_field(&self) -> Result<(), BlockBodyError> {
-        let len = self.execution_field().len();
         match self.fork {
             BodyFork::Fulu => Payload::new(self.execution_field()).map(|_| ()),
-            BodyFork::FuluBlinded if len < EXECUTION_PAYLOAD_HEADER_FIXED => {
-                Err(BlockBodyError::PayloadHeaderTooShort {
-                    len,
-                    min: EXECUTION_PAYLOAD_HEADER_FIXED,
-                })
+            BodyFork::FuluBlinded => {
+                let len = self.execution_field().len();
+                if len < EXECUTION_PAYLOAD_HEADER_FIXED {
+                    return Err(BlockBodyError::PayloadHeaderTooShort {
+                        len,
+                        min: EXECUTION_PAYLOAD_HEADER_FIXED,
+                    });
+                }
+                Ok(())
             }
-            BodyFork::FuluBlinded | BodyFork::Gloas | BodyFork::Heze => Ok(()),
+            BodyFork::Gloas | BodyFork::Pq | BodyFork::Heze => Ok(()),
         }
     }
 
@@ -260,7 +299,7 @@ impl<'a> BodyOffsets<'a> {
         self.fork
     }
 
-    /// `randao_reveal`, `eth1_data`, `graffiti`, the offsets and
+    /// `randao_reveal`, `eth1_data`, `graffiti`, the offsets and, before PQ,
     /// `sync_aggregate`.
     #[inline]
     pub fn fixed(&self) -> &'a [u8] {
@@ -269,19 +308,27 @@ impl<'a> BodyOffsets<'a> {
 
     #[inline]
     pub fn randao_reveal(&self) -> &'a [u8; 96] {
+        debug_assert_ne!(self.fork, BodyFork::Pq, "a PQ randao reveal is a VRF proof");
         BeaconBlockBodyFuluView::randao_reveal(self.fixed)
     }
 
     /// `None` from Heze (EIP-8015).
     #[inline]
     pub fn eth1_data(&self) -> Option<&'a [u8; ETH1_DATA_SIZE]> {
-        (self.fork != BodyFork::Heze).then(|| BeaconBlockBodyFuluView::eth1_data(self.fixed))
+        match self.fork {
+            BodyFork::Heze => None,
+            BodyFork::Pq => Some(BeaconBlockBodyPqView::eth1_data(self.fixed)),
+            BodyFork::Fulu | BodyFork::FuluBlinded | BodyFork::Gloas => {
+                Some(BeaconBlockBodyFuluView::eth1_data(self.fixed))
+            }
+        }
     }
 
     #[inline]
     pub fn graffiti(&self) -> &'a [u8; 32] {
         match self.fork {
             BodyFork::Heze => BeaconBlockBodyHezeView::graffiti(self.fixed),
+            BodyFork::Pq => BeaconBlockBodyPqView::graffiti(self.fixed),
             _ => BeaconBlockBodyFuluView::graffiti(self.fixed),
         }
     }
@@ -321,14 +368,18 @@ impl<'a> BodyOffsets<'a> {
     pub fn bls_changes(&self) -> Option<&'a [u8]> {
         match self.fork {
             BodyFork::Fulu | BodyFork::FuluBlinded => self.fields[6],
-            BodyFork::Gloas | BodyFork::Heze => self.fields[5],
+            BodyFork::Gloas | BodyFork::Pq | BodyFork::Heze => self.fields[5],
         }
     }
+    /// `None` from PQ, whose body drops it.
     #[inline]
-    pub fn sync_aggregate(&self) -> &'a [u8; SYNC_AGGREGATE_SIZE] {
+    pub fn sync_aggregate(&self) -> Option<&'a [u8; SYNC_AGGREGATE_SIZE]> {
         match self.fork {
-            BodyFork::Heze => BeaconBlockBodyHezeView::sync_aggregate(self.fixed),
-            _ => BeaconBlockBodyFuluView::sync_aggregate(self.fixed),
+            BodyFork::Pq => None,
+            BodyFork::Heze => Some(BeaconBlockBodyHezeView::sync_aggregate(self.fixed)),
+            BodyFork::Fulu | BodyFork::FuluBlinded | BodyFork::Gloas => {
+                Some(BeaconBlockBodyFuluView::sync_aggregate(self.fixed))
+            }
         }
     }
 
@@ -345,16 +396,19 @@ impl<'a> BodyOffsets<'a> {
     }
 
     fn execution_field(&self) -> &'a [u8] {
+        debug_assert!(matches!(self.fork, BodyFork::Fulu | BodyFork::FuluBlinded));
         self.fields[5].unwrap_or(&[])
     }
 
     #[inline]
     pub fn blob_commitments_fulu(&self) -> &'a [u8] {
+        debug_assert!(matches!(self.fork, BodyFork::Fulu | BodyFork::FuluBlinded));
         self.fields[7].unwrap_or(&[])
     }
 
     #[inline]
     pub fn execution_requests(&self) -> &'a [u8] {
+        debug_assert!(matches!(self.fork, BodyFork::Fulu | BodyFork::FuluBlinded));
         self.fields[8].unwrap_or(&[])
     }
 
@@ -365,10 +419,14 @@ impl<'a> BodyOffsets<'a> {
 
     /// The bid message, when every accessor of its view is in bounds.
     pub fn bid(&self) -> Option<&'a [u8]> {
-        let signed_bid =
-            self.signed_bid().filter(|bid| SignedExecutionPayloadBidView::check_size(bid))?;
-        Some(SignedExecutionPayloadBidView::message(signed_bid))
-            .filter(|bid| ExecutionPayloadBidView::check_size(bid))
+        let signed_bid = self.signed_bid()?;
+        let bid = match self.fork {
+            BodyFork::Pq => SignedExecutionPayloadBidPqView::check_size(signed_bid)
+                .then(|| SignedExecutionPayloadBidPqView::message(signed_bid)),
+            _ => SignedExecutionPayloadBidView::check_size(signed_bid)
+                .then(|| SignedExecutionPayloadBidView::message(signed_bid)),
+        };
+        bid.filter(|bid| ExecutionPayloadBidView::check_size(bid))
     }
 
     pub fn blob_commitments(&self) -> Option<&'a [u8]> {
@@ -399,6 +457,11 @@ impl<'a> BodyOffsets<'a> {
         self.fields[8].unwrap_or(&[])
     }
 
+    #[inline]
+    pub fn proof(&self) -> &'a [u8] {
+        self.fields[PROOF_SLOT].unwrap_or(&[])
+    }
+
     /// The first offset ends the fixed part; none decreases or passes the end.
     pub(crate) fn offsets_canonical(&self) -> bool {
         let mut prev = self.fixed.len();
@@ -411,9 +474,18 @@ impl<'a> BodyOffsets<'a> {
     }
 
     /// Offset-table (in-bounds + monotone) and operation-count validation. The
-    /// structural and shared-cap checks run for both forks; Gloas additionally
-    /// caps payload attestations.
+    /// structural and shared-cap checks run for every pre-PQ fork; Gloas and
+    /// Heze additionally cap payload attestations. A PQ body is checked whole,
+    /// down to its operations' layouts and the proof's size limit.
     pub fn validate(&self) -> Result<(), BlockBodyError> {
+        if self.fork == BodyFork::Pq {
+            let body = self.serialized.expect("a PQ body is parsed whole");
+            if !self.fork.check_canonical(body) {
+                return Err(BlockBodyError::NotCanonical { fork: self.fork, len: body.len() });
+            }
+            return BeaconBlockBodyPqView::check_operation_limits(body);
+        }
+
         let body_len = self.len;
         let variable = self.fork.variable_fields();
         for (i, field) in variable.iter().enumerate() {
@@ -429,47 +501,22 @@ impl<'a> BodyOffsets<'a> {
             }
         }
 
-        let check = |op: OperationKind, count: usize, max: usize| -> Result<(), BlockBodyError> {
-            if count > max {
-                Err(BlockBodyError::OperationCountOutOfBounds { op, count, max })
-            } else {
-                Ok(())
-            }
-        };
         let fixed_count = |s: Option<&[u8]>, elem: usize| s.map_or(0, |s| s.len() / elem);
-        // Variable-size list count read from its offset table: first entry / 4.
-        let var_count = |s: Option<&[u8]>| {
-            s.map_or(0, |s| {
-                if s.len() < 4 {
-                    return 0;
-                }
-                let first = u32::from_le_bytes(s[..4].try_into().unwrap()) as usize;
-                if first > 0 && first.is_multiple_of(4) { first / 4 } else { 0 }
-            })
-        };
+        let var_count = |s: Option<&[u8]>| s.map_or(0, variable_list_len);
 
-        check(
-            OperationKind::ProposerSlashings,
+        OperationKind::ProposerSlashings.check_count(
             fixed_count(self.proposer_slashings(), PROPOSER_SLASHING_SIZE),
             MAX_PROPOSER_SLASHINGS,
         )?;
-        check(
-            OperationKind::AttesterSlashings,
-            var_count(self.attester_slashings()),
-            MAX_ATTESTER_SLASHINGS_ELECTRA,
-        )?;
-        check(
-            OperationKind::Attestations,
-            var_count(self.attestations()),
-            MAX_ATTESTATIONS_ELECTRA,
-        )?;
-        check(
-            OperationKind::VoluntaryExits,
+        OperationKind::AttesterSlashings
+            .check_count(var_count(self.attester_slashings()), MAX_ATTESTER_SLASHINGS_ELECTRA)?;
+        OperationKind::Attestations
+            .check_count(var_count(self.attestations()), MAX_ATTESTATIONS_ELECTRA)?;
+        OperationKind::VoluntaryExits.check_count(
             fixed_count(self.voluntary_exits(), SIGNED_VOLUNTARY_EXIT_SIZE),
             MAX_VOLUNTARY_EXITS,
         )?;
-        check(
-            OperationKind::BlsToExecutionChanges,
+        OperationKind::BlsToExecutionChanges.check_count(
             fixed_count(self.bls_changes(), SIGNED_BLS_CHANGE_SIZE),
             MAX_BLS_TO_EXECUTION_CHANGES,
         )?;
@@ -477,8 +524,7 @@ impl<'a> BodyOffsets<'a> {
         if self.fork.since_gloas() {
             // Fulu leaves deposits to the state transition, not to gossip.
             self.check_no_deposits()?;
-            check(
-                OperationKind::PayloadAttestations,
+            OperationKind::PayloadAttestations.check_count(
                 fixed_count(self.payload_attestations(), PAYLOAD_ATTESTATION_SIZE),
                 MAX_PAYLOAD_ATTESTATIONS,
             )?;

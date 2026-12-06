@@ -1,14 +1,19 @@
-use flux::spine::SpineProducers;
+use flux::{
+    spine::SpineProducers,
+    timing::{IngestionTime, Nanos},
+};
 use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
     Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
+    xmss::{LeafOffset, SignatureCheck, compute_xmss_leaf_index},
 };
 use silver_common::{
-    BeaconStateEvent, BlockSource, BlockStage, EngineFcuReq, EngineNewPayloadReq, EngineReq,
-    SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
+    BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, EngineFcuReq,
+    EngineNewPayloadReq, EngineReq, PqMeasurement, SignedBlockLayout, StfGate, StfStamp, SyncNeed,
+    SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{self, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView},
+    ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
 
 use super::{
@@ -31,6 +36,7 @@ pub(super) fn lookahead_proposer(rv: &StateView<'_>, block_slot: Slot) -> Option
 }
 
 pub(super) struct ParsedBlock {
+    pub(super) layout: SignedBlockLayout,
     pub(super) header: BeaconBlockHeader,
     pub(super) block_root: B256,
     pub(super) has_data_columns: bool,
@@ -123,11 +129,31 @@ impl StagedBlock {
     }
 }
 
+/// What an applied block waits on before it enters fork choice. The pin keeps
+/// the bytes of a block that waits.
+pub(super) enum ImportGate {
+    Now,
+    DataColumns(TRead, BlockSource),
+}
+
+/// When a block's transition passed, and what its import waited on.
+pub(super) struct StfDone {
+    at: Nanos,
+    gate: StfGate,
+}
+
 impl BeaconStateTile {
     pub fn try_apply_block(&mut self, data: &[u8], emit: impl FnMut(BeaconStateEvent)) -> Feedback {
         match self.admit_block(data, BlockSource::Rpc, false) {
             Ok(parsed) => {
-                let feedback = self.apply_and_import(parsed, data, None, emit);
+                let feedback = match self.apply_or_reject(&parsed, data) {
+                    Ok((applied, _)) => {
+                        let block_root = parsed.block_root;
+                        self.import_block(parsed, applied, data, emit);
+                        Feedback::BlockImported(block_root)
+                    }
+                    Err(feedback) => feedback,
+                };
                 self.maybe_finalize();
                 feedback
             }
@@ -147,28 +173,24 @@ impl BeaconStateTile {
         producers: &mut Producers,
         mut send_gossip: impl FnMut(B256, &mut Producers),
     ) -> Feedback {
-        if let Err(e) = Self::check_block_size(data) {
-            silver_log::warn!(?source, "{e}");
-            return e.feedback();
-        }
+        let layout = match self.block_layout(data) {
+            Ok(layout) => layout,
+            Err(e) => {
+                silver_log::warn!(?source, "{e}");
+                return e.feedback();
+            }
+        };
 
-        let slot = SignedBeaconBlockView::slot(data);
+        let slot = layout.slot(data);
+        let validated_at;
         let parsed = match self.admit_block(data, source, pre_verified) {
             Ok(parsed) => {
+                validated_at = Nanos::now();
                 send_gossip(parsed.block_root, producers);
                 parsed
             }
             Err(PrecheckError::AwaitingData { block_root }) => {
-                if matches!(source, BlockSource::Rpc) {
-                    self.emit_block_received(
-                        data,
-                        block_root,
-                        BlockStage::AwaitData,
-                        source,
-                        producers,
-                    );
-                }
-                return Feedback::AwaitData(block_root);
+                return self.still_held(data, block_root, source, producers);
             }
             Err(e) => {
                 let f = e.feedback();
@@ -178,6 +200,7 @@ impl BeaconStateTile {
                         block_root,
                         BlockStage::AlreadyKnown,
                         source,
+                        None,
                         producers,
                     );
                     producers.produce(BeaconStateEvent::PersistBlock {
@@ -191,14 +214,14 @@ impl BeaconStateTile {
             }
         };
 
-        let waits_for_columns = self.waits_for_columns(&parsed);
-        if waits_for_columns && self.pending_blocks.staged_len() >= self.pending_bounds.max_dc {
-            silver_log::warn!(
-                block = hex32(&parsed.block_root),
-                "too many blocks awaiting data availability; dropped"
-            );
-            return Feedback::Ignore;
-        }
+        let gate = if self.waits_for_columns(&parsed) {
+            if self.held_is_full(self.pending_blocks.staged_len()) {
+                return Feedback::Ignore;
+            }
+            ImportGate::DataColumns(ssz.clone(), source)
+        } else {
+            ImportGate::Now
+        };
 
         if !parsed.fork.since_gloas() {
             producers.produce(EngineReq::NewPayload(EngineNewPayloadReq {
@@ -210,20 +233,25 @@ impl BeaconStateTile {
         }
 
         let block_root = parsed.block_root;
-        let hold = waits_for_columns.then(|| (ssz.clone(), source));
-        let f = self.apply_and_import(parsed, data, hold, |event| producers.produce(event));
-        match f {
-            Feedback::BlockImported(_) => {
-                self.announce_imported(block_root, slot, data, ssz.to_read(), source, producers)
+        let f = match self.apply_and_import(parsed, data, gate, producers) {
+            Ok(StfDone { at, gate: StfGate::Data }) => {
+                let stf = Some(StfStamp { validated_at, applied_at: at, gate: StfGate::Data });
+                let stage = BlockStage::AwaitData;
+                self.emit_block_received(data, block_root, stage, source, stf, producers);
+                Feedback::AwaitData(block_root)
             }
-            Feedback::AwaitData(_) => {
-                self.emit_block_received(data, block_root, BlockStage::AwaitData, source, producers)
+            Ok(StfDone { at, gate }) => {
+                let stf = Some(StfStamp { validated_at, applied_at: at, gate });
+                let stage = BlockStage::Applied;
+                self.emit_block_received(data, block_root, stage, source, stf, producers);
+                self.announce_imported(block_root, slot, ssz.to_read(), source, producers);
+                Feedback::BlockImported(block_root)
             }
-            Feedback::Reject { .. } => {
-                producers.produce(BeaconStateEvent::BlockRejected { block_root, source })
+            Err(feedback) => {
+                producers.produce(BeaconStateEvent::BlockRejected { block_root, source });
+                feedback
             }
-            _ => {}
-        }
+        };
         silver_log::info!(
             ?source,
             head_slot = self.head_state_slot(),
@@ -236,24 +264,45 @@ impl BeaconStateTile {
         f
     }
 
-    /// Everything the rest of the node learns from an import, in the order it
-    /// needs it: the stage, the bytes to persist, the FCU, the head, the
-    /// storage rebase onto new finality (before any other block imports, so
-    /// pruned branches can no longer be built on), the blocks that waited on
-    /// this one, and last the work the next block would otherwise do inline.
-    /// A parked envelope decides the head's payload
+    fn held_is_full(&self, held: usize) -> bool {
+        if held < self.pending_bounds.max_dc {
+            return false;
+        }
+        silver_log::warn!(held, "too many blocks held before import; dropped");
+        true
+    }
+
+    /// A re-fetch of a staged block: sync learns its transition ran.
+    fn still_held(
+        &self,
+        data: &[u8],
+        block_root: B256,
+        source: BlockSource,
+        producers: &mut Producers,
+    ) -> Feedback {
+        if source == BlockSource::Rpc {
+            let stage = BlockStage::AwaitData;
+            self.emit_block_received(data, block_root, stage, source, None, producers);
+        }
+        Feedback::AwaitData(block_root)
+    }
+
+    /// Everything the rest of the node learns from an import after its
+    /// `Applied` stage, in the order it needs it: the bytes to persist, the
+    /// FCU, the head, the storage rebase onto new finality (before any other
+    /// block imports, so pruned branches can no longer be built on), the
+    /// blocks that waited on this one, and last the work the next block would
+    /// otherwise do inline. A parked envelope decides the head's payload
     /// resolution, so it is applied before the Status that carries it; orphans
     /// only extend beyond the head, so they follow it.
     fn announce_imported(
         &mut self,
         block_root: B256,
         slot: Slot,
-        data: &[u8],
         ssz: TCacheRead,
         source: BlockSource,
         producers: &mut Producers,
     ) {
-        self.emit_block_received(data, block_root, BlockStage::Applied, source, producers);
         producers.produce(BeaconStateEvent::PersistBlock { ssz, source, slot, block_root });
 
         self.send_fcu(producers);
@@ -341,12 +390,12 @@ impl BeaconStateTile {
             return;
         };
 
-        if !SignedBeaconBlockView::check_size(data) {
+        let Ok(layout) = self.block_layout(data) else {
             silver_log::error!(len = data.len(), "replayed on-disk block malformed");
             return;
-        }
+        };
 
-        let block_slot = SignedBeaconBlockView::slot(data);
+        let block_slot = layout.slot(data);
         let feedback = self.try_apply_block(data, emit);
 
         match feedback {
@@ -393,12 +442,13 @@ impl BeaconStateTile {
                     block = hex32(&block_root),
                     "replayed envelope parked until its block imports"
                 );
-                if !SignedExecutionPayloadEnvelopeView::check_canonical(data) {
+                let Some(layout) = stf::envelope_layout(data) else {
                     silver_log::warn!("replayed on-disk envelope rejected");
                     return;
-                }
+                };
+                let envelope = layout.envelope_message(data).expect("a canonical envelope");
                 let arrival = EnvelopeArrival::Disk;
-                self.park_unchecked_envelope(block_root, acquired.clone(), data, arrival);
+                self.park_unchecked_envelope(block_root, acquired.clone(), envelope, arrival);
             }
             EnvelopeCheck::Ignore | EnvelopeCheck::Reject => {
                 silver_log::warn!("replayed on-disk envelope rejected")
@@ -422,7 +472,12 @@ impl BeaconStateTile {
         };
 
         if !pre_verified &&
-            !self.verify_block_signature(data, parsed.parent_state_id, &parsed.block_root)
+            !self.verify_block_signature(
+                parsed.layout,
+                data,
+                parsed.parent_state_id,
+                &parsed.block_root,
+            )
         {
             silver_log::warn!(
                 head_slot = self.head_state_slot(),
@@ -459,31 +514,26 @@ impl BeaconStateTile {
         Ok(())
     }
 
-    /// The STF, then the fork-choice import, unless the block still waits for
-    /// its data columns: then its applied state is staged under `hold` until
-    /// they arrive.
+    /// The STF, then the fork-choice import, unless `gate` holds the applied
+    /// block back.
     #[timed]
-    pub(super) fn apply_and_import(
+    fn apply_and_import(
         &mut self,
         parsed: ParsedBlock,
         data: &[u8],
-        hold: Option<(TRead, BlockSource)>,
-        emit: impl FnMut(BeaconStateEvent),
-    ) -> Feedback {
-        let applied = match self.apply_or_reject(&parsed, data) {
-            Ok(applied) => applied,
-            Err(feedback) => return feedback,
-        };
-        let block_root = parsed.block_root;
-        match hold {
-            Some((ssz, source)) => {
+        gate: ImportGate,
+        producers: &mut Producers,
+    ) -> Result<StfDone, Feedback> {
+        let (applied, done) = self.apply_or_reject(&parsed, data)?;
+        match gate {
+            ImportGate::Now => {
+                self.import_measured(parsed, applied, data, producers);
+                Ok(done)
+            }
+            ImportGate::DataColumns(ssz, source) => {
                 let staged = StagedBlock { parsed, applied, ssz, source, el_valid: false };
                 self.pending_blocks.stage(staged);
-                Feedback::AwaitData(block_root)
-            }
-            None => {
-                self.import_block(parsed, applied, data, emit);
-                Feedback::BlockImported(block_root)
+                Ok(StfDone { gate: StfGate::Data, ..done })
             }
         }
     }
@@ -493,7 +543,7 @@ impl BeaconStateTile {
         &mut self,
         parsed: &ParsedBlock,
         data: &[u8],
-    ) -> Result<AppliedBlock, Feedback> {
+    ) -> Result<(AppliedBlock, StfDone), Feedback> {
         match self.apply_stf_and_commit(parsed, data) {
             Ok(applied) => Ok(applied),
             Err(e) => {
@@ -525,39 +575,47 @@ impl BeaconStateTile {
             self.publish_status(producers);
             return;
         };
-        let StagedBlock { parsed, applied, ssz, source, el_valid } = staged;
+        self.import_held(staged, producers);
+    }
+
+    fn import_held(&mut self, held: StagedBlock, producers: &mut Producers) {
+        let StagedBlock { parsed, applied, ssz, source, el_valid } = held;
+        let (block_root, slot) = (parsed.block_root, parsed.header.slot);
 
         // Only lag eviction of the pin can lose the bytes; counted as a fault.
         let Ok((data, _)) = ssz.buffer() else {
             silver_log::error!(
                 block = hex32(&block_root),
                 slot,
-                "staged block evicted from the tcache before its data columns arrived; re-requesting"
+                "held block evicted from the tcache before its import; re-requesting"
             );
             producers.produce(SyncNeed::missing_block(block_root, slot));
             self.stf_scratch.votes.recycle(applied.votes);
             return;
         };
 
-        self.import_block(parsed, applied, data, |event| producers.produce(event));
+        self.import_measured(parsed, applied, data, producers);
         if el_valid {
             self.fork_choice.on_payload_valid(&block_root);
         }
-        self.announce_imported(block_root, slot, data, ssz.to_read(), source, producers);
+        self.emit_block_received(data, block_root, BlockStage::Applied, source, None, producers);
+        self.announce_imported(block_root, slot, ssz.to_read(), source, producers);
     }
 
-    /// Run the per-block STF against a COW child of the parent post-state and
-    /// commit it. Holds the `&mut self.state` borrow for the whole transition
-    /// (ending at `commit`), then returns the committed `StateId`, the post-
-    /// state justified checkpoint, and the execution block hash.
+    /// Run the per-block STF against a COW child of the parent post-state,
+    /// verify the block's STARK proofs, and commit it. Holds the `&mut
+    /// self.state` borrow for the whole transition (ending at `commit`).
     #[timed]
     fn apply_stf_and_commit(
         &mut self,
         parsed: &ParsedBlock,
         data: &[u8],
-    ) -> crate::Result<AppliedBlock> {
+    ) -> crate::Result<(AppliedBlock, StfDone)> {
+        let pq = parsed.fork == BlockFork::Pq;
         if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
-            return Ok(applied);
+            // Its proofs are this node's own, so none is verified.
+            let gate = if pq { StfGate::OwnBlock } else { StfGate::Now };
+            return Ok((applied, StfDone { at: Nanos::now(), gate }));
         }
         let block_epoch = parsed.header.slot / SLOTS_PER_EPOCH;
 
@@ -585,9 +643,8 @@ impl BeaconStateTile {
             })?
         };
 
-        let body =
-            BodyOffsets::validated(SignedBeaconBlockView::body(data), parsed.fork.body_fork())
-                .map_err(|e| Error::invalid_block(parsed.header.state_root, e.into()))?;
+        let body = BodyOffsets::validated(parsed.layout.body(data), parsed.fork.body_fork())
+            .map_err(|e| Error::invalid_block(parsed.header.state_root, e.into()))?;
         let mut fork = self.state.apply_block_view(parent);
         let mut votes = self.stf_scratch.votes.take();
         let input = BlockInput {
@@ -602,27 +659,69 @@ impl BeaconStateTile {
             &mut fork,
             &input,
             &mut self.stf_scratch,
-            &mut self.sig_batch,
+            Some(&mut self.sig_batch),
             &mut votes,
         );
         if let Err(e) = transition {
             self.stf_scratch.votes.recycle(votes);
             return Err(e);
         }
+        let at = Nanos::now();
 
-        Ok(AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes))
+        let gate = if !pq {
+            StfGate::Now
+        } else {
+            let validators = &fork.read().validators;
+            match self.leanvm_verifier.stark_proofs_valid(&self.stf_scratch.stark, data, validators)
+            {
+                Some(0) => StfGate::NoAttestations,
+                Some(_) => StfGate::Verify,
+                None => {
+                    silver_log::warn!(
+                        block = hex32(&parsed.block_root),
+                        "leanVM rejected the block's STARK proofs"
+                    );
+                    self.stf_scratch.votes.recycle(votes);
+                    return Err(Error::StarkProofInvalid);
+                }
+            }
+        };
+
+        let applied = AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes);
+        Ok((applied, StfDone { at, gate }))
     }
 
     /// Fork-choice import and head publish; the tick-to-attestable window
     /// ends when this returns.
     #[timed]
+    fn import_measured(
+        &mut self,
+        parsed: ParsedBlock,
+        applied: AppliedBlock,
+        data: &[u8],
+        producers: &mut Producers,
+    ) {
+        let object = ClObject {
+            kind: ClObjectKind::BeaconBlock,
+            slot: parsed.header.slot,
+            beacon_block_root: Some(parsed.block_root),
+            index: parsed.header.proposer_index,
+            execution_block_hash: None,
+        };
+        let imported = self.import_block(parsed, applied, data, |event| producers.produce(event));
+        if let Some(at) = imported {
+            producers.produce(PqMeasurement::BlockImported { object, at });
+        }
+    }
+
+    /// The import time, when measuring.
     fn import_block(
         &mut self,
         parsed: ParsedBlock,
         applied: AppliedBlock,
         block_data: &[u8],
         mut emit: impl FnMut(BeaconStateEvent),
-    ) {
+    ) -> Option<IngestionTime> {
         let AppliedBlock {
             id: new_id,
             justified,
@@ -632,6 +731,7 @@ impl BeaconStateTile {
             votes,
         } = applied;
 
+        self.pq_aggregator.on_block_imported(parsed.header.slot);
         let is_gloas = parsed.fork.since_gloas();
         let (parent_payload_status, bid_block_hash, payload_verified) = if is_gloas {
             (parsed.parent_payload_status, bid_block_hash, false)
@@ -651,6 +751,7 @@ impl BeaconStateTile {
             if self.fork_choice.is_consistent_vote(vote) {
                 self.fork_choice.record_votes(&vote.target, validators, n);
             }
+            self.pq_aggregator.on_chain(vote.target.attestation_slot, validators);
         }
 
         // Spec `on_block` takes the head before the new block joins the store.
@@ -702,8 +803,9 @@ impl BeaconStateTile {
         // lands this import, not one recompute later. Recompute moves
         // `last_applied` back to the head if this block lost.
         self.last_applied = new_id;
+        let imported = ClObjectKind::measuring().then(IngestionTime::now);
 
-        if is_gloas {
+        if matches!(parsed.fork, BlockFork::Gloas | BlockFork::Heze) {
             self.notify_ptc_from_block(block_data);
         }
 
@@ -712,11 +814,22 @@ impl BeaconStateTile {
             self.publish_head_state(emit);
         }
         self.fork_choice.lift_finalized(self.head_finalized_checkpoint());
+        imported
     }
 
-    fn check_block_size(data: &[u8]) -> Result<(), PrecheckError> {
+    pub(super) fn block_layout(&self, data: &[u8]) -> Result<SignedBlockLayout, PrecheckError> {
+        if let Some(layout) = SignedBlockLayout::of(&self.spec, data) {
+            return Ok(layout);
+        }
         if SignedBeaconBlockView::check_size(data) {
-            return Ok(());
+            return Err(PrecheckError::SignatureForkMismatch {
+                slot: SignedBeaconBlockView::slot(data),
+            });
+        }
+        if SignedBeaconBlockPqView::check_size(data) {
+            return Err(PrecheckError::SignatureForkMismatch {
+                slot: SignedBeaconBlockPqView::slot(data),
+            });
         }
         Err(PrecheckError::SizeMismatch {
             expected_min: ssz_view::SIGNED_BEACON_BLOCK_MIN,
@@ -725,10 +838,13 @@ impl BeaconStateTile {
         })
     }
 
-    pub(super) fn decode_body<'a>(&self, data: &'a [u8]) -> Result<BodyOffsets<'a>, PrecheckError> {
-        debug_assert!(SignedBeaconBlockView::check_size(data));
-        let block_slot = SignedBeaconBlockView::slot(data);
-        let body = SignedBeaconBlockView::body(data);
+    pub(super) fn decode_body<'a>(
+        &self,
+        layout: SignedBlockLayout,
+        data: &'a [u8],
+    ) -> Result<BodyOffsets<'a>, PrecheckError> {
+        let block_slot = layout.slot(data);
+        let body = layout.body(data);
         let body_fork = self.spec.body_fork_at_slot(block_slot);
         if !body_fork.check_canonical(body) {
             return Err(PrecheckError::NonCanonicalBody { block_slot, body_len: body.len() });
@@ -739,16 +855,16 @@ impl BeaconStateTile {
     }
 
     fn precheck_block(&mut self, data: &[u8]) -> Result<ParsedBlock, PrecheckError> {
-        Self::check_block_size(data)?;
+        let layout = self.block_layout(data)?;
 
-        let block_slot = SignedBeaconBlockView::slot(data);
+        let block_slot = layout.slot(data);
         let block_epoch = block_slot / SLOTS_PER_EPOCH;
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
-        let parent_root = *SignedBeaconBlockView::parent_root(data);
-        let state_root = *SignedBeaconBlockView::state_root(data);
+        let proposer_index = layout.proposer_index(data);
+        let parent_root = layout.parent_root(data);
+        let state_root = layout.state_root(data);
 
-        let body = SignedBeaconBlockView::body(data);
-        let offsets = self.decode_body(data)?;
+        let body = layout.body(data);
+        let offsets = self.decode_body(layout, data)?;
         let is_gloas = self.spec.gloas_active_at(block_epoch);
         let HashedBody { root: body_root, fork } =
             self.built_body_hash(block_slot, body).unwrap_or_else(|| HashedBody::of(&offsets));
@@ -865,6 +981,7 @@ impl BeaconStateTile {
         let has_data_columns = offsets.has_blob_commitments();
 
         Ok(ParsedBlock {
+            layout,
             header: block_header,
             block_root,
             has_data_columns,
@@ -904,19 +1021,39 @@ impl BeaconStateTile {
     }
 
     /// The proposer's key is read from `state_id`, where its index must exist.
-    fn verify_block_signature(&self, data: &[u8], state_id: StateId, block_root: &B256) -> bool {
-        let block_epoch = SignedBeaconBlockView::slot(data) / SLOTS_PER_EPOCH;
+    fn verify_block_signature(
+        &self,
+        layout: SignedBlockLayout,
+        data: &[u8],
+        state_id: StateId,
+        block_root: &B256,
+    ) -> bool {
+        let block_slot = layout.slot(data);
         let rv = self.state.read_view(state_id);
-        let fork_version = self.spec.fork_version_at(block_epoch);
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
-        let proposer_pubkey = rv.validators.pubkey_decompressed(proposer_index as usize);
+        let fork_version = self.spec.fork_version_at(block_slot / SLOTS_PER_EPOCH);
+        let proposer_index = layout.proposer_index(data) as usize;
         let domain = bls::compute_domain(
             bls::DOMAIN_BEACON_PROPOSER,
             fork_version,
             &rv.imm.genesis_validators_root,
         );
         let signing_root = bls::compute_signing_root(block_root, &domain);
-        bls::verify_one(proposer_pubkey, SignedBeaconBlockView::signature(data), &signing_root)
+        if layout != SignedBlockLayout::Pq {
+            let proposer_pubkey = rv.validators.pubkey_decompressed(proposer_index);
+            return bls::verify_one(
+                proposer_pubkey,
+                SignedBeaconBlockView::signature(data),
+                &signing_root,
+            );
+        }
+        let Some(public_key) = rv.validator_xmss_pubkey(proposer_index) else { return false };
+        SignatureCheck {
+            public_key,
+            leaf_index: compute_xmss_leaf_index(block_slot, LeafOffset::BeaconProposer),
+            signing_root,
+            signature: SignedBeaconBlockPqView::signature(data),
+        }
+        .verify()
     }
 
     /// A block that parks on `err` pins its bytes, and precheck returned before
@@ -930,16 +1067,17 @@ impl BeaconStateTile {
         else {
             return err;
         };
-        let parent_root = SignedBeaconBlockView::parent_root(data);
+        let Ok(layout) = self.block_layout(data) else { return err };
+        let parent_root = layout.parent_root(data);
         let parent_state_id = self
             .fork_choice
-            .find_node_idx(parent_root)
+            .find_node_idx(&parent_root)
             .map(|idx| self.fork_choice.node(idx).state_id);
         let state_id = parent_state_id.unwrap_or(self.last_applied);
         let rv = self.state.read_view(state_id);
 
-        let block_slot = SignedBeaconBlockView::slot(data);
-        let proposer_index = SignedBeaconBlockView::proposer_index(data);
+        let block_slot = layout.slot(data);
+        let proposer_index = layout.proposer_index(data);
         let unconfirmed = PrecheckError::UnconfirmedProposer { proposer_index, block_root };
         if proposer_index as usize >= rv.validators.count() {
             return unconfirmed;
@@ -951,7 +1089,7 @@ impl BeaconStateTile {
             return unconfirmed;
         }
 
-        if !self.verify_block_signature(data, state_id, &block_root) {
+        if !self.verify_block_signature(layout, data, state_id, &block_root) {
             return PrecheckError::InvalidSignature { block_root };
         }
         err
@@ -960,7 +1098,6 @@ impl BeaconStateTile {
     /// The Gloas gossip rules on the bid: blob count, parent root, and, for a
     /// block declaring its parent EMPTY, that it builds on the parent's
     /// execution head. Returns the parent payload status the bid declares.
-    #[allow(clippy::too_many_arguments)]
     fn precheck_gloas_bid(
         &self,
         body: &BodyOffsets<'_>,

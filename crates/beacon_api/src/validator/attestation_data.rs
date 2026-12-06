@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use silver_beacon_state_data::{B256, Checkpoint, Epoch, SLOTS_PER_EPOCH, Slot, StateReadView};
 use silver_common::{
-    PayloadResolution,
+    BeaconApiRequest, PayloadResolution,
     json_fields::{bytes, parse_uint64, uint64},
     ssz_hash::hash_attestation_data,
     ssz_view::{ATTESTATION_DATA_SIZE, AttestationDataView},
@@ -72,7 +72,16 @@ pub(crate) fn attestation_data(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     match ctx
         .read_state(|view| AttestationData::read(&view, slot, head_root, head_payload, is_gloas))
     {
-        Ok(data) => resp.json_body(|json| json.data_envelope(|json| json.attestation_data(&data))),
+        Ok(data) => {
+            silver_log::info!(slot, ?head_root, "attestation: returning data");
+            if ctx.spec.is_pq_at_slot(slot) {
+                resp.notify(BeaconApiRequest::AttestationDataServed {
+                    slot,
+                    data_root: data.hash_tree_root(),
+                });
+            }
+            resp.json_body(|json| json.data_envelope(|json| json.attestation_data(&data)))
+        }
         Err(Unserved { code, message }) => resp.error(code, message),
     }
 }
@@ -188,7 +197,8 @@ mod tests {
     use crate::{
         HeadStatus,
         ctx::test_ctx,
-        testing::{answer, block_roots_ring, json, request, ring_root, status_code},
+        http::router::Outcome,
+        testing::{answer, block_roots_ring, dispatch, json, request, ring_root, status_code},
         validator::shufflings::PostedShufflings,
     };
 
@@ -247,6 +257,24 @@ mod tests {
 
     fn hex_root(root: &B256) -> String {
         format!("0x{}", hex::encode(root))
+    }
+
+    #[test]
+    fn pq_response_reports_the_root_of_its_json_data() {
+        let ctx = ctx_at(STATE_SLOT, &SpecConfig { pq_fork_epoch: 0, ..SpecConfig::mainnet() });
+        let query = format!("slot={STATE_SLOT}&committee_index=0");
+        let (outcome, out) = dispatch(&ctx, &ParsedRequest {
+            query: &query,
+            ..request("GET", "/eth/v1/validator/attestation_data")
+        });
+        let data = AttestationData::deserialize(&json(&out)["data"]).unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Response(Some(BeaconApiRequest::AttestationDataServed {
+                slot: STATE_SLOT,
+                data_root: data.hash_tree_root()
+            }))
+        );
     }
 
     #[test]

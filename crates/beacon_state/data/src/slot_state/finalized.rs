@@ -3,7 +3,8 @@ use crate::{
     DecomposeError, PayloadWithdrawals,
     decompose::{
         common::{
-            F2, F4, F8, F10, F25, F26, F28, F30, F31, F32, F33, Offsets, StateLayout, b256, u64_le,
+            F2, F4, F8, F10, F25, F26, F28, F30, F31, F32, F33, Offsets, StateLayout, b256,
+            checked_count, u64_le,
         },
         gloas::{
             G_BUILDER_PENDING_PAYMENTS, G_CONSOLIDATION_BALANCE_TO_CONSUME,
@@ -112,7 +113,7 @@ impl SlotStateFinalized {
         if layout.has_eth1() {
             slot.eth1_data = Eth1Data::from_ssz(&ssz[F8..]);
             slot.eth1_deposit_index = u64_le(ssz, F10);
-            slot.deposit_requests_start_index = u64_le(ssz, G_DEPOSIT_REQUESTS_START_INDEX);
+            slot.deposit_requests_start_index = u64_at(G_DEPOSIT_REQUESTS_START_INDEX);
         }
 
         Ok(Self::new(slot))
@@ -124,9 +125,7 @@ fn read_availability(
     layout: StateLayout,
 ) -> [u8; EXECUTION_PAYLOAD_AVAILABILITY_BYTES] {
     let at = layout.at(G_EXECUTION_PAYLOAD_AVAILABILITY);
-    let mut bits = [0u8; EXECUTION_PAYLOAD_AVAILABILITY_BYTES];
-    bits.copy_from_slice(&ssz[at..at + EXECUTION_PAYLOAD_AVAILABILITY_BYTES]);
-    bits
+    ssz[at..at + EXECUTION_PAYLOAD_AVAILABILITY_BYTES].try_into().unwrap()
 }
 
 fn read_pending_payments(
@@ -134,19 +133,16 @@ fn read_pending_payments(
     layout: StateLayout,
 ) -> [BuilderPendingPayment; BUILDER_PENDING_PAYMENTS_LEN] {
     let at = layout.at(G_BUILDER_PENDING_PAYMENTS);
-    let mut payments = [BuilderPendingPayment::default(); BUILDER_PENDING_PAYMENTS_LEN];
-    for (i, p) in payments.iter_mut().enumerate() {
-        *p = BuilderPendingPayment::from_ssz(&ssz[at + i * BUILDER_PENDING_PAYMENT_SSZ..]);
-    }
-    payments
+    std::array::from_fn(|i| {
+        BuilderPendingPayment::from_ssz(&ssz[at + i * BUILDER_PENDING_PAYMENT_SSZ..])
+    })
 }
 
 fn read_expected_withdrawals(
     ssz: &[u8],
     off: &GloasOffsets,
 ) -> Result<PayloadWithdrawals, DecomposeError> {
-    // payload_expected_withdrawals is the last variable body.
-    let body = &ssz[off.payload_expected_withdrawals..];
+    let body = &ssz[off.payload_expected_withdrawals..off.validator_preregistrations];
     let count = checked_count(
         body.len(),
         WITHDRAWAL_SSZ,
@@ -156,21 +152,4 @@ fn read_expected_withdrawals(
     let mut withdrawals = PayloadWithdrawals::default();
     (0..count).for_each(|i| withdrawals.push(Withdrawal::from_ssz(&body[i * WITHDRAWAL_SSZ..])));
     Ok(withdrawals)
-}
-
-/// List length / cap check shared by the Gloas variable-list readers.
-fn checked_count(
-    bytes: usize,
-    size: usize,
-    field: &'static str,
-    limit: usize,
-) -> Result<usize, DecomposeError> {
-    if !bytes.is_multiple_of(size) {
-        return Err(DecomposeError::GloasFieldLen { field, len: bytes, size });
-    }
-    let n = bytes / size;
-    if n > limit {
-        return Err(DecomposeError::GloasTooMany { field, n, max: limit });
-    }
-    Ok(n)
 }

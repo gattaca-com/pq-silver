@@ -12,16 +12,18 @@ use flux::{
 use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiRequest, BeaconStateEvent, BroadcastValidation, DataColumnsEvent, Error, GossipDomain,
-    GossipTopic, IngestionTime, LocalGossipFailure, Nanos, P2pSend, PeerControl, PeerEvent,
-    PeerStats, RpcInbound, RpcOutbound, RpcRequest, RpcRequestOutbound, RpcResponse,
-    RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine, SilverSpineProducers, SlotSubnets, SyncNeed,
-    SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId,
+    GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, Nanos, P2pSend,
+    PeerControl, PeerEvent, PeerStats, PqMeasurement, RpcInbound, RpcOutbound, RpcRequest,
+    RpcRequestOutbound, RpcResponse, RpcResponseInbound, SLOTS_PER_EPOCH, SilverSpine,
+    SilverSpineProducers, SlotSubnets, SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer,
+    TCacheRead, TCacheReader, TCacheTable, TILE_IDLE_WAIT, TProducer, TRead, TReadMode, TileId,
     cell_store::{CellStoreConfig, CellStoreEvent, PartialColumnsMode, StoreError},
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
-        PayloadAttestationDataView, PayloadAttestationMessageView, ProposerPreferencesView,
-        STATUS_V2_SIZE, SignedAggregateAndProofView, SignedExecutionPayloadEnvelopeView,
+        PayloadAttestationDataView, PayloadAttestationMessagePqView, PayloadAttestationMessageView,
+        ProposerPreferencesView, STATUS_V2_SIZE, SignedAggregateAndProofPqView,
+        SignedAggregateAndProofView, SignedExecutionPayloadEnvelopePqView,
+        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesPqView,
         SignedProposerPreferencesView, SignedSyncCommitteeProofView, StatusView, SyncCommitteeView,
     },
     ticker::SlotTicker,
@@ -198,6 +200,15 @@ impl Controller {
             );
             return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
         };
+        if self
+            .gossip_handler
+            .current_domain()
+            .is_some_and(|domain| domain.format() == silver_common::ForkName::Pq)
+        {
+            return self.on_local_pq_gossip(
+                request_id, topic, acquired, ssz_read, validation, now, producers,
+            );
+        }
         // `slot` only labels the logs.
         let (ssz_read, slot) = match topic {
             GossipTopic::ExecutionPayload => {
@@ -302,6 +313,69 @@ impl Controller {
             GossipTopic::BlsToExecutionChange |
             GossipTopic::ProposerSlashing |
             GossipTopic::AttesterSlashing => (Some(ssz_read), 0),
+            topic => {
+                silver_log::error!(request_id, ?topic, "no local submission path for the topic");
+                return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
+            }
+        };
+        self.local_gossip.submit(
+            LocalMessage { request_id, topic, ssz, ssz_read, slot, validation },
+            now,
+            &mut self.gossip_handler,
+            producers,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_local_pq_gossip(
+        &mut self,
+        request_id: u64,
+        topic: GossipTopic,
+        acquired: TRead,
+        ssz_read: TCacheRead,
+        validation: BroadcastValidation,
+        now: Instant,
+        producers: &mut SilverSpineProducers,
+    ) {
+        let Ok((ssz, _)) = acquired.buffer() else {
+            return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
+        };
+        if let Err(reason) = topic.check_pq_signed_message(ssz) {
+            silver_log::error!(request_id, ?topic, reason, "submitted PQ message is misframed");
+            return produce_response(producers, request_id, Err(LocalGossipFailure::Invalid));
+        }
+        // `slot` only labels the logs.
+        let (ssz_read, slot) = match topic {
+            GossipTopic::BeaconAttestation(subnet) => {
+                return self.slashing_protection.on_local_xmss_attestation(
+                    request_id,
+                    subnet,
+                    ssz.try_into().expect("checked PQ attestation size"),
+                    now,
+                    &mut self.local_gossip,
+                    &mut self.gossip_handler,
+                    producers,
+                );
+            }
+            GossipTopic::ExecutionPayload => {
+                let envelope = SignedExecutionPayloadEnvelopePqView::message(ssz);
+                let payload = ExecutionPayloadEnvelopeView::payload(envelope);
+                (None, ExecutionPayloadView::slot_number(payload))
+            }
+            GossipTopic::BeaconAggregateAndProof => {
+                (Some(ssz_read), SignedAggregateAndProofPqView::agg_data(ssz).slot())
+            }
+            GossipTopic::PayloadAttestationMessage => {
+                let message = ssz.try_into().expect("checked PQ payload attestation size");
+                let data = PayloadAttestationMessagePqView::data(message);
+                (Some(ssz_read), PayloadAttestationDataView::slot(data))
+            }
+            GossipTopic::ProposerPreferences => {
+                let signed = ssz.try_into().expect("checked PQ proposer preferences size");
+                let preferences = SignedProposerPreferencesPqView::message(signed);
+                (Some(ssz_read), ProposerPreferencesView::proposal_slot(preferences))
+            }
+            GossipTopic::ProposerSlashing | GossipTopic::AttesterSlashing => (Some(ssz_read), 0),
             topic => {
                 silver_log::error!(request_id, ?topic, "no local submission path for the topic");
                 return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
@@ -475,15 +549,28 @@ impl Controller {
             handle_peer_control(&mut self.gossip_handler, &mut self.rpc_producer, event, producers)
         });
         if let Some((node, count, configured)) = self.attestation_assignment {
-            let attnets =
-                u64::from_le_bytes(node.attestation_subnets(update.epoch, count)) | configured;
-            if self.subnet_duties.set_long_lived_attnets(attnets, self.long_lived_pending) &&
+            let format = update.current.format();
+            let assigned =
+                |format| u64::from_le_bytes(node.attestation_subnets(format, update.epoch, count));
+            let advertised =
+                (assigned(format) | configured) & silver_common::attestation_subnet_mask(format);
+            // Keep the draining fork's subnets subscribed while its digest is routable.
+            let other = update.other.filter(|domain| {
+                (domain.format() == silver_common::ForkName::Pq) !=
+                    (format == silver_common::ForkName::Pq)
+            });
+            let subscribed = advertised |
+                other.map_or(0, |domain| {
+                    (assigned(domain.format()) | configured) &
+                        silver_common::attestation_subnet_mask(domain.format())
+                });
+            if self.subnet_duties.set_long_lived_attnets(subscribed, self.long_lived_pending) &&
                 !self.long_lived_pending
             {
                 // Once activated, these subscriptions stay live during catch-up.
                 self.advance_duty_subnets(wall_slot, now, producers);
             }
-            self.peer_manager.advertise_attnets(attnets.to_le_bytes(), &mut |event| {
+            self.peer_manager.advertise_attnets(advertised.to_le_bytes(), &mut |event| {
                 handle_peer_control(
                     &mut self.gossip_handler,
                     &mut self.rpc_producer,
@@ -755,6 +842,7 @@ impl Tile<SilverSpine> for Controller {
                     self.subnet_duties.add_sync(until_epochs, wall_slot);
                 }
             }
+            BeaconApiRequest::AttestationDataServed { .. } |
             BeaconApiRequest::AggregateAttestation { .. } |
             BeaconApiRequest::SyncCommitteeContribution { .. } |
             BeaconApiRequest::Block { .. } |
@@ -819,6 +907,18 @@ impl Tile<SilverSpine> for Controller {
                 exchange.validated_sender(originator_stream_id.peer(), column);
             }
             let partial_serving = serving_column.is_some();
+            let local_publication = match event {
+                PeerEvent::SendGossip {
+                    originator_stream_id,
+                    topic: topic @ (GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconBlock),
+                    domain,
+                    msg_hash,
+                    ..
+                } if originator_stream_id == LOCAL_GOSSIP_STREAM_ID => {
+                    Some((topic, msg_hash, domain.digest(), IngestionTime::now()))
+                }
+                _ => None,
+            };
             self.peer_manager.handle_event_with_partial(event, now, partial_serving, &mut |evt| {
                 handle_peer_control(
                     &mut self.gossip_handler,
@@ -827,6 +927,16 @@ impl Tile<SilverSpine> for Controller {
                     producers,
                 )
             });
+            if let Some((topic, message, fork_digest, requested)) = local_publication {
+                let returned = IngestionTime::now();
+                producers.produce(PqMeasurement::LocalSent {
+                    topic,
+                    message,
+                    fork_digest,
+                    requested,
+                    returned,
+                });
+            }
         });
 
         // Consume every validation outcome already queued before expiring
@@ -1011,7 +1121,12 @@ impl Tile<SilverSpine> for Controller {
                         },
                     );
                 }
-                GossipHandlerEvent::NewGossip(new_gossip_msg) => adapter.produce(new_gossip_msg),
+                GossipHandlerEvent::NewGossip(new_gossip_msg) => {
+                    if let Some(received) = PqMeasurement::received(&new_gossip_msg) {
+                        adapter.produce(received);
+                    }
+                    adapter.produce(new_gossip_msg)
+                }
                 GossipHandlerEvent::SendGossip(gossip_msg_out) => {
                     adapter.produce(P2pSend::Gossip(gossip_msg_out))
                 }

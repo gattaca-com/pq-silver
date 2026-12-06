@@ -6,7 +6,7 @@ use silver_beacon_state_data::{
 pub use silver_common::ssz_hash::*;
 use silver_common::{merkle::*, ssz_view::SYNC_SUBCOMMITTEE_BITS_SIZE};
 
-use crate::ssz_hash_gloas::BeaconStateGloas;
+use crate::{ssz_hash_gloas::BeaconStateGloas, ssz_hash_pq::BeaconStatePq};
 
 pub fn hash_tree_root_sync_contribution(
     slot: u64,
@@ -49,7 +49,9 @@ pub fn hash_checkpoint(cp: &Checkpoint) -> B256 {
 #[inline]
 #[timed]
 pub fn hash_tree_root_state(rv: &StateView) -> B256 {
-    if rv.since_gloas() {
+    if rv.is_pq() {
+        BeaconStatePq::hash_tree_root(rv)
+    } else if rv.since_gloas() {
         BeaconStateGloas::hash_tree_root(rv)
     } else {
         hash_tree_root_state_fulu(rv)

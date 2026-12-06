@@ -4,7 +4,7 @@ use std::fs;
 
 mod ef_common;
 
-use ef_common::{compare_states, iter_test_cases, loader_for, preset_tests_dir};
+use ef_common::{compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir};
 use silver_beacon_state::stf;
 use silver_beacon_state_data::SpecConfig;
 
@@ -27,6 +27,11 @@ fn heze_sanity_slots() {
     cfg.gloas_fork_epoch = 0;
     cfg.heze_fork_epoch = 0;
     sanity_slots_fork("heze", cfg);
+}
+
+#[test]
+fn pq_sanity_slots() {
+    sanity_slots_fork("pq", pq_config());
 }
 
 fn sanity_slots_fork(fork: &str, cfg: SpecConfig) {

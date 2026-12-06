@@ -17,7 +17,8 @@ use silver_common::{
     ssz_view::{
         BYTES_PER_BLOB, BYTES_PER_CELL, BYTES_PER_KZG_PROOF, BeaconBlockBodyFuluView,
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, NUMBER_OF_COLUMNS,
-        SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
+        SignedBeaconBlockView, SignedExecutionPayloadEnvelopePqView,
+        SignedExecutionPayloadEnvelopeView,
     },
 };
 
@@ -127,8 +128,8 @@ impl ProposedBlocks {
             }
         }
 
-        for (blob, bytes) in blobs.chunks_exact(BYTES_PER_BLOB).enumerate() {
-            let Some(cells) = self.cells.compute(bytes.try_into().expect("one blob")) else {
+        for (blob, bytes) in blobs.as_chunks::<BYTES_PER_BLOB>().0.iter().enumerate() {
+            let Some(cells) = self.cells.compute(bytes) else {
                 silver_log::error!(slot, blob, "proposed blob has no cells");
                 return Err(LocalGossipFailure::Invalid);
             };
@@ -270,10 +271,13 @@ impl DataColumnsTile {
         if signed_read.buffer().map_err(|_| LocalGossipFailure::Internal)?.0 != signed {
             return Err(LocalGossipFailure::Internal);
         }
-        if !SignedExecutionPayloadEnvelopeView::check_canonical(signed) {
+        let envelope = if SignedExecutionPayloadEnvelopePqView::check_canonical(signed) {
+            SignedExecutionPayloadEnvelopePqView::message(signed)
+        } else if SignedExecutionPayloadEnvelopeView::check_canonical(signed) {
+            SignedExecutionPayloadEnvelopeView::message(signed)
+        } else {
             return Err(LocalGossipFailure::Invalid);
-        }
-        let envelope = SignedExecutionPayloadEnvelopeView::message(signed);
+        };
         let block_root = *ExecutionPayloadEnvelopeView::beacon_block_root(envelope);
         let slot =
             ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope));

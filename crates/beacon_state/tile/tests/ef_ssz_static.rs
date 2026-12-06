@@ -329,7 +329,9 @@ fn heze_beacon_block_body_encodes_from_its_fields() {
             attestations: offsets.attestations().unwrap(),
             deposits: &[],
             voluntary_exits: offsets.voluntary_exits().unwrap(),
-            sync_aggregate: offsets.sync_aggregate(),
+            sync_aggregate: offsets
+                .sync_aggregate()
+                .expect("a Gloas or Heze body has a sync aggregate"),
             bls_to_execution_changes: offsets.bls_changes().unwrap(),
             signed_execution_payload_bid: offsets.signed_bid().unwrap(),
             payload_attestations: offsets.payload_attestations().unwrap(),

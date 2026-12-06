@@ -19,12 +19,17 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, NewGossipMsg,
-    Origin, PayloadResolution, PayloadValidationStatus, PtcObservation, ReplayBlock, RequestId,
-    RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed,
-    SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId, hex32,
-    ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
+    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, LeanVmReady,
+    LeanVmResp, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PqMeasurement,
+    ProduceBlockFailure, PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse,
+    RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError,
+    TCacheId, TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
+    compute_subnet_for_attestation, hex32,
+    leanvm::MAX_REQUEST_LEN,
+    ssz_view::{
+        MAX_ATTESTING_INDICES, MAX_VALIDATORS_PER_COMMITTEE, STATUS_V2_SIZE,
+        SYNC_COMMITTEE_CONTRIBUTION_SIZE,
+    },
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
 };
 use silver_config::{PendingBounds, SyncingConfig};
@@ -35,31 +40,37 @@ use crate::{
     fork_choice::{ExecutionStatus, ForkChoice},
     ssz_hash, stf,
     tile::{
-        attestation_pool::{AttestationPool, UnknownRootVotes},
+        aggregator_subnets::AggregatorSubnets,
+        arrival_timers::ArrivalTimers,
+        attestation_pool::{AttestationPool, UnknownRootPqVotes, UnknownRootVotes},
         attestation_root_memo::AttestationRootMemo,
         bid_pool::BidPool,
-        block_production::{BlockProduction, Proposal},
+        block_production::{BlockProduction, Proposal, Reveal, answer},
         bls_change_pool::BlsChangePool,
         envelope_arrivals::EnvelopeArrivals,
         exit_pool::ExitPool,
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
+        leanvm_verifier::LeanVmVerifier,
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_blocks::{PendingBlocks, StagedVerdict},
         pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeBlocker, PendingEnvelopes},
+        pq_aggregation::{Claim, MergePolicy, PqAggregator},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
         seen_validators::{SeenIndices, SeenValidators},
-        shuffling_cache::ShufflingCache,
+        shuffling_cache::{ShufflingCache, ShufflingRequest},
         sync_contribution_pool::SyncContributionPool,
     },
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
 
+mod aggregator_subnets;
+mod arrival_timers;
 mod attestation_pool;
 mod precomputed_epochs;
 // `pub` for the crate's `attestation_root_memo` criterion bench.
@@ -74,6 +85,7 @@ mod finalize;
 mod fork_choice;
 mod fork_data_roots;
 mod gossip;
+pub mod leanvm_verifier;
 mod orphan_pool;
 mod payload_attestation_pool;
 mod payload_attributes;
@@ -81,6 +93,7 @@ mod payload_execution_requests;
 mod payload_publication;
 mod pending_blocks;
 mod pending_envelopes;
+pub mod pq_aggregation;
 mod proposer_preparations;
 mod seen_aggregates;
 mod seen_proposer_preferences;
@@ -91,6 +104,10 @@ mod sync_contribution_pool;
 mod validator_custody;
 
 pub use validator_custody::ValidatorCustody;
+
+/// Longest idle park. Payload, bid and aggregation deadlines are not slot
+/// phases, so the ticker does not bound them.
+const IDLE_WAKE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feedback {
@@ -190,6 +207,9 @@ struct Votes {
     checker: SignatureChecker,
     checked: Vec<Option<CheckedSignature>>,
     pending: Vec<(NewGossipMsg, gossip::PreparedVote, CheckedSignature)>,
+    pq_batch: Vec<BatchedVote>,
+    pq_prepared: Vec<(NewGossipMsg, gossip::PreparedPqVote)>,
+    pq_valid: Vec<bool>,
 }
 
 impl Votes {
@@ -200,6 +220,9 @@ impl Votes {
             checker: SignatureChecker::with_capacity(gossip::VOTE_BATCH_CAP),
             checked: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
             pending: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            pq_batch: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            pq_prepared: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
+            pq_valid: Vec::with_capacity(gossip::VOTE_BATCH_CAP),
         }
     }
 }
@@ -218,6 +241,7 @@ pub struct BeaconStateTile {
     seen_aggregates: SeenAggregates,
     attestation_pool: AttestationPool,
     unknown_root_votes: UnknownRootVotes,
+    unknown_root_pq_votes: UnknownRootPqVotes,
     attestation_root_memo: AttestationRootMemo,
     votes: Votes,
     seen_sync_msgs: [SeenValidators; silver_common::SYNC_COMMITTEE_SUBNETS],
@@ -259,6 +283,7 @@ pub struct BeaconStateTile {
 
     initial_status_emitted: bool,
     cached_fork_digest: Option<(Epoch, [u8; 4])>,
+    pq_rpc_digests: Vec<[u8; 4]>,
 
     stf_scratch: stf::StfScratch,
     /// Every BLS verification the tile runs, for blocks and for gossip alike.
@@ -273,12 +298,17 @@ pub struct BeaconStateTile {
     /// Gloas: payload envelopes seen before their block entered fork choice.
     pending_envelopes: PendingEnvelopes,
     /// Signature → block root.
-    el_rejected_envelopes: FxHashMap<[u8; 96], B256>,
+    el_rejected_envelopes: FxHashMap<B256, B256>,
     envelope_arrivals: EnvelopeArrivals,
     /// Gload: payload bids for the current slot
     payload_bids_pool: BidPool,
     payload_execution_requests: PayloadExecutionRequests,
     payload_attestation_pool: PayloadAttestationPool,
+    pq_aggregator: PqAggregator,
+    pq_claims: Box<[Claim]>,
+    arrival_timers: ArrivalTimers,
+    aggregator_subnets: AggregatorSubnets,
+    leanvm_verifier: LeanVmVerifier,
     seen_proposer_preferences: SeenProposerPreferences,
     /// Resolved pending-buffer admission / eviction / fallback bounds.
     pending_bounds: PendingBounds,
@@ -328,6 +358,14 @@ impl BeaconStateTile {
             );
         }
         let (anchor, anchor_header) = Self::roll_anchor(&mut owner, expected_root);
+        let pq_rpc_digests = spec
+            .digest_transition_epochs()
+            .into_iter()
+            .filter(|epoch| spec.fork_at(*epoch) == silver_common::ForkName::Pq)
+            .map(|epoch| {
+                spec.fork_digest_at(epoch, &owner.state().immutable.genesis_validators_root)
+            })
+            .collect();
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
             ticker,
@@ -341,6 +379,7 @@ impl BeaconStateTile {
             seen_aggregates: SeenAggregates::new(),
             attestation_pool: AttestationPool::new(),
             unknown_root_votes: UnknownRootVotes::new(),
+            unknown_root_pq_votes: UnknownRootPqVotes::new(),
             votes: Votes::new(),
             seen_sync_msgs: std::array::from_fn(|_| SeenValidators::new(val_cap)),
             sync_contribution_pool: SyncContributionPool::new(),
@@ -371,6 +410,7 @@ impl BeaconStateTile {
             sent_fcu: None,
             initial_status_emitted: false,
             cached_fork_digest: None,
+            pq_rpc_digests,
             stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(&syncing.pending),
@@ -380,6 +420,12 @@ impl BeaconStateTile {
             payload_bids_pool: BidPool::default(),
             payload_execution_requests: PayloadExecutionRequests::default(),
             payload_attestation_pool: PayloadAttestationPool::default(),
+            pq_aggregator: PqAggregator::default(),
+            pq_claims: vec![[0; size_of::<Claim>()]; MAX_VALIDATORS_PER_COMMITTEE]
+                .into_boxed_slice(),
+            arrival_timers: ArrivalTimers::new(),
+            aggregator_subnets: AggregatorSubnets::default(),
+            leanvm_verifier: LeanVmVerifier::default(),
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
             verify_weak_subjectivity,
@@ -388,6 +434,11 @@ impl BeaconStateTile {
         tile.seed_anchor(anchor, anchor_header, val_cap);
         silver_log::info!("created BeaconStateTile: head_state_slot is {}", tile.head_state_slot());
         tile
+    }
+
+    pub fn with_merge_policy(mut self, policy: MergePolicy) -> Self {
+        self.pq_aggregator = self.pq_aggregator.with_merge_policy(policy);
+        self
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
@@ -401,6 +452,7 @@ impl BeaconStateTile {
         )?;
         self.reader.declare(TCacheId::BoundaryProcessing, &[TileId::Control]);
         self.reader.open(TCacheId::StorageDelivery, "bs_storage_delivery", TReadMode::Sliding)?;
+        self.reader.open(TCacheId::LeanVmProcessing, "bs_leanvm_processing", TReadMode::Sliding)?;
         self.reader.open(TCacheId::ControlSlot, "bs_control_slot", TReadMode::Strict)
     }
 
@@ -537,6 +589,7 @@ impl BeaconStateTile {
         self.state.publish_state_id(anchor);
 
         self.assert_within_weak_subjectivity();
+        self.assert_committee_counts_fit_genesis();
 
         // Warm {E-1, E, E+1} shufflings and aggregates before the first
         // message, so no block or attestation pays a shuffle inline.
@@ -590,6 +643,24 @@ impl BeaconStateTile {
              ({ws_period} epochs); wall epoch {current_epoch} — refusing stale anchor \
              (override with `disable_weak_subjectivity_check = true` in the config)",
         );
+    }
+
+    /// Only a genesis state has the active set the stages were chosen for.
+    fn assert_committee_counts_fit_genesis(&mut self) {
+        if self.spec.x_committee_counts.is_empty() || self.head_state_slot() != 0 {
+            return;
+        }
+        let view = self.state.read_view(self.last_applied);
+        let active = &mut self.stf_scratch.active;
+        view.validators.active_indices_into(0, active);
+        if let Some(count) = self.spec.unfit_committee_count(active.len() as u64) {
+            panic!(
+                "X_COMMITTEE_COUNTS {:?}: {count} committees per slot do not fit the {} \
+                 validators active at genesis",
+                self.spec.x_committee_counts,
+                active.len(),
+            );
+        }
     }
 
     fn status_payload(&mut self, head_root: B256, head_idx: usize) -> [u8; STATUS_V2_SIZE] {
@@ -709,20 +780,32 @@ impl BeaconStateTile {
         data_root: B256,
         producers: &mut Producers,
     ) {
-        let aggregate = self.attestation_pool.aggregate(slot, committee_index, data_root);
-        let ssz = aggregate.and_then(|aggregate| {
-            let written = self
-                .events_producer
-                .write_with(aggregate.ssz_len(), |buffer| aggregate.write_ssz(buffer));
-            if written.is_none() {
-                silver_log::error!(
-                    slot,
-                    committee_index,
-                    "beacon_state tcache full; aggregate not served"
-                );
-            }
-            written
-        });
+        let events = &mut self.events_producer;
+        let written = if self.spec.is_pq_at_slot(slot) {
+            let aggregate = self.pq_aggregator.aggregate(
+                slot,
+                committee_index,
+                data_root,
+                &self.ticker,
+                producers,
+            );
+            aggregate.map(|aggregate| {
+                events.write_with(aggregate.ssz_len(), |buffer| aggregate.write_ssz(buffer))
+            })
+        } else {
+            let aggregate = self.attestation_pool.aggregate(slot, committee_index, data_root);
+            aggregate.map(|aggregate| {
+                events.write_with(aggregate.ssz_len(), |buffer| aggregate.write_ssz(buffer))
+            })
+        };
+        if written == Some(None) {
+            silver_log::error!(
+                slot,
+                committee_index,
+                "beacon_state tcache full; aggregate not served"
+            );
+        }
+        let ssz = written.flatten();
         producers.produce(BeaconApiResponse::AggregateAttestation { request_id, ssz });
     }
 
@@ -734,8 +817,16 @@ impl BeaconStateTile {
         beacon_block_root: B256,
         producers: &mut Producers,
     ) {
-        let contribution =
-            self.sync_contribution_pool.contribution(slot, subcommittee_index, beacon_block_root);
+        // PQ has no sync committee.
+        let contribution = (!self.spec.is_pq_at_slot(slot))
+            .then(|| {
+                self.sync_contribution_pool.contribution(
+                    slot,
+                    subcommittee_index,
+                    beacon_block_root,
+                )
+            })
+            .flatten();
         let ssz = contribution.and_then(|contribution| {
             let written =
                 self.events_producer.write_with(SYNC_COMMITTEE_CONTRIBUTION_SIZE, |buffer| {
@@ -770,6 +861,74 @@ impl BeaconStateTile {
         self.proposer_preparations.record(encoded, epoch);
         self.refresh_payload_preparation(producers);
         self.refresh_payload_attributes(producers);
+    }
+
+    fn record_committee_subscriptions(
+        &mut self,
+        subscriptions: TCacheRead,
+        producers: &mut Producers,
+    ) {
+        let acquired = self.reader.acquire(subscriptions);
+        let Ok((encoded, _)) = acquired.buffer() else {
+            silver_log::error!(
+                seq = acquired.seq(),
+                "committee subscriptions overwritten before read"
+            );
+            return;
+        };
+        self.aggregator_subnets.record(encoded);
+        drop(acquired);
+        self.schedule_aggregator_duties(self.ticker.current_slot(), producers);
+    }
+
+    /// Schedules the subscribed aggregator duties of slots up to `slot`. A
+    /// later slot waits for its start, when attestations read its shuffling
+    /// too. A duty whose committee cannot be read is not scheduled.
+    fn schedule_aggregator_duties(&mut self, slot: Slot, producers: &mut Producers) {
+        for duty in self.aggregator_subnets.take_unscheduled(slot) {
+            if self.sync_target.is_syncing() || !self.spec.is_pq_at_slot(duty.slot) {
+                continue;
+            }
+            let canonical = self.epoch_start_state(self.canonical_state_id(), duty.slot);
+            let view = self.state.read_view(canonical);
+            let Some(request) = ShufflingRequest::new(&view, duty.slot / SLOTS_PER_EPOCH) else {
+                continue;
+            };
+            let shuffling = self.shuffling_cache.get(request);
+            let committees_per_slot = shuffling.committees_per_slot;
+            let format = self.spec.fork_at_slot(duty.slot);
+            let on_subnet = |&committee: &usize| {
+                let subnet = compute_subnet_for_attestation(
+                    format,
+                    committees_per_slot as u64,
+                    duty.slot,
+                    committee as u64,
+                );
+                subnet == duty.subnet
+            };
+            let Some(committee) = (0..committees_per_slot).find(on_subnet) else { continue };
+            let Some(last_position) = self.aggregator_subnets.last_position(duty.slot, duty.subnet)
+            else {
+                continue;
+            };
+
+            let due = self.ticker.pq_aggregate_due(duty.slot, last_position);
+            let committee = committee as u16;
+            producers.produce(PqMeasurement::AggregateDuty {
+                slot: duty.slot,
+                committee,
+                known: duty.known,
+                due,
+                collect_until: self.pq_aggregator.open_aggregator_duty(
+                    duty.slot,
+                    committee,
+                    due,
+                    last_position,
+                ),
+                committee_len: shuffling.committee(duty.slot, committee.into()).len() as u16,
+                committees_per_slot: committees_per_slot as u8,
+            });
+        }
     }
 
     fn post_shufflings(&mut self, emit: impl FnMut(BeaconStateEvent)) {
@@ -878,6 +1037,19 @@ impl BeaconStateTile {
         self.shuffling_cache.precompute(&view, epoch + 1);
     }
 
+    /// Proposers are read off the head, so a new head may change them. A
+    /// syncing head may not reach the coming slots.
+    fn set_pq_local_proposals(&mut self, producers: &mut Producers) {
+        if self.sync_target.is_syncing() || !self.has_local_proposers() {
+            return;
+        }
+        let wall_slot = self.ticker.current_slot();
+        let window = PqAggregator::proposal_window(wall_slot);
+        let slots: Vec<_> = window.filter(|&slot| self.proposes_locally(slot)).collect();
+        let is_gloas = self.spec.gloas_active_at_slot(wall_slot);
+        self.pq_aggregator.set_local_proposals(&slots, is_gloas, &self.ticker, producers);
+    }
+
     fn raise_validator_custody(&mut self, from_slot: Slot, producers: &mut Producers) {
         let view = self.state.read_view(self.last_applied);
         let finalized = view.validators.finalized();
@@ -915,10 +1087,15 @@ impl BeaconStateTile {
         // only as their committee's sum.
         self.attestation_pool.collapse_before(floor);
         self.unknown_root_votes.on_slot(slot);
+        self.unknown_root_pq_votes.on_slot(slot);
+        self.schedule_aggregator_duties(slot, producers);
+        self.aggregator_subnets.prune_before(floor);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);
         self.seen_aggregates.prune_before(floor);
         self.attestation_root_memo.prune_before(floor);
+        self.pq_aggregator.prune_before(floor, &self.ticker, producers);
+        self.set_pq_local_proposals(producers);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);
         self.envelope_arrivals.on_slot(slot);
@@ -997,6 +1174,12 @@ impl BeaconStateTile {
         self.consume_shared(adapter);
 
         adapter.consume(|m: NewGossipMsg, producers| {
+            if m.topic == GossipTopic::BeaconBlock &&
+                m.domain.format() == silver_common::ForkName::Pq
+            {
+                self.handle_gossip(m.ssz, m, false, producers);
+                return;
+            }
             silver_log::trace!(
                 topic = ?m.topic,
                 p2p_peer = ?m.stream_id.peer(),
@@ -1054,6 +1237,9 @@ impl BeaconStateTile {
             BeaconApiRequest::PublishBlock { ssz, hashed_body: Some(body), .. } => {
                 self.hold_submitted_body(ssz, body)
             }
+            BeaconApiRequest::AttestationDataServed { slot, data_root } => {
+                self.pq_aggregator.data_served(slot, data_root, &self.ticker, producers)
+            }
             BeaconApiRequest::AggregateAttestation {
                 request_id,
                 slot,
@@ -1075,6 +1261,9 @@ impl BeaconStateTile {
             BeaconApiRequest::ProposerPreparations { preparations } => {
                 self.record_proposer_preparations(preparations, producers)
             }
+            BeaconApiRequest::BeaconCommitteeSubscriptions { subscriptions } => {
+                self.record_committee_subscriptions(subscriptions, producers)
+            }
             BeaconApiRequest::PayloadAttributesWanted(wanted) => {
                 self.set_payload_attributes_wanted(wanted, producers)
             }
@@ -1091,6 +1280,9 @@ impl BeaconStateTile {
                 bid_policy,
                 builder_config_hash,
             } => {
+                let Some(randao_reveal) = Reveal::read(randao_reveal, &mut self.reader) else {
+                    return answer(producers, request_id, Err(ProduceBlockFailure::Internal));
+                };
                 let parent_root = self.head_block_root();
                 let proposal = Proposal {
                     slot,
@@ -1146,6 +1338,14 @@ impl BeaconStateTile {
             self.handle_engine_response(eng_resp, producers);
         });
 
+        adapter.consume(|ready: LeanVmReady, _| {
+            self.pq_aggregator.on_prover_ready(ready.allows_rate_1)
+        });
+        adapter.consume(|resp: LeanVmResp, producers| {
+            let now = self.ticker.since_genesis();
+            self.pq_aggregator.on_response(resp, now, &mut self.reader, producers);
+        });
+
         adapter.consume(|answer: SidecarBidResponse, producers| {
             self.on_sidecar_bid(answer, producers);
         });
@@ -1178,6 +1378,46 @@ impl BeaconStateTile {
         };
 
         let id = RequestId::from(application_id);
+
+        let pq = match response {
+            RpcResponse::BeaconBlock { fork_digest, ssz }
+                if id.is(DataKind::Block, Origin::Live) &&
+                    self.pq_rpc_digests.contains(&fork_digest) =>
+            {
+                Some((GossipTopic::BeaconBlock, ssz))
+            }
+            RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz }
+                if id.is(DataKind::Envelope, Origin::Live) &&
+                    self.pq_rpc_digests.contains(&fork_digest) =>
+            {
+                Some((GossipTopic::ExecutionPayload, ssz))
+            }
+            _ => None,
+        };
+        if let Some((topic, ssz)) = pq {
+            let acquired = self.reader.acquire(ssz);
+            let Ok((data, _)) = acquired.buffer() else { return };
+            if topic.check_pq_signed_message(data).is_err() {
+                producers.produce(silver_common::PeerEvent::RpcMisbehaviour {
+                    p2p_peer: stream_id.peer(),
+                    severity: silver_common::RpcSeverity::LowTolerance,
+                    offence: silver_common::RpcOffence::ChunkFraming,
+                });
+                return;
+            }
+            if topic == GossipTopic::BeaconBlock {
+                silver_log::debug!(?stream_id, "received PQ beacon block over rpc");
+                self.handle_rpc_block(stream_id, ssz, false, producers);
+            } else {
+                self.handle_execution_payload_envelope(
+                    acquired.clone(),
+                    data,
+                    BlockSource::Rpc,
+                    producers,
+                );
+            }
+            return;
+        }
 
         match response {
             RpcResponse::BeaconBlock { fork_digest: _, ssz }
@@ -1236,6 +1476,10 @@ impl BeaconStateTile {
         &self.fork_choice
     }
 
+    pub fn ef_concatenated_proofs(&mut self) {
+        self.leanvm_verifier = LeanVmVerifier::Concatenated;
+    }
+
     pub fn ef_tick(&mut self, since_genesis_ms: u64) {
         self.ticker.set_since_genesis_ms(since_genesis_ms);
         self.fork_choice_tick(|_| {});
@@ -1254,9 +1498,23 @@ impl BeaconStateTile {
     }
 
     pub fn ef_apply_attester_slashing(&mut self, ssz: &[u8]) {
-        if self.handle_attester_slashing(ssz) == Feedback::Accept {
-            self.recompute_head(|_| {});
+        // PQ runs spec `on_attester_slashing`, without the gossip handler's
+        // seen and slashable checks.
+        if !self.state.read_view(self.last_applied).is_pq() {
+            if self.handle_attester_slashing(ssz) == Feedback::Accept {
+                self.recompute_head(|_| {});
+            }
+            return;
         }
+        let n = self.head_validator_count();
+        let equivocators = &mut self.stf_scratch.active;
+        if stf::attester_slashing_equivocators(ssz, n, equivocators).is_err() {
+            return;
+        }
+        for &idx in equivocators.iter() {
+            self.fork_choice.mark_equivocating(idx as usize);
+        }
+        self.recompute_head(|_| {});
     }
 
     pub fn ef_apply_execution_payload(&mut self, ssz: &[u8]) -> bool {
@@ -1279,6 +1537,29 @@ impl BeaconStateTile {
     }
 
     pub fn ef_apply_payload_attestation(&mut self, ssz: &[u8]) -> bool {
+        use silver_beacon_state_data::xmss::SignatureCheck;
+        use silver_common::ssz_view::{
+            PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PayloadAttestationMessagePqView as Message,
+        };
+
+        if let Ok(message) = <&[u8; PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE]>::try_from(ssz) {
+            let resolved =
+                self.resolve_ptc_vote(Message::validator_index(message), Message::data(message));
+            let Ok((vote, state_id)) = resolved else { return false };
+            let rv = self.state.read_view(state_id);
+            let Some(pubkey) = rv.validator_xmss_pubkey(vote.validator as usize) else {
+                return false;
+            };
+            let domain = Self::ptc_domain(&mut self.fork_data_roots, &rv, vote.slot);
+            if !SignatureCheck::payload_attestation_message(message, pubkey, &domain).verify() {
+                return false;
+            }
+            if !self.record_pq_ptc_vote(&vote) {
+                return false;
+            }
+            self.recompute_head(|_| {});
+            return true;
+        }
         match self.prepare_ptc(ssz) {
             Ok(p) => {
                 let Some(signature) = CheckedSignature::parse(&p.signature) else {
@@ -1440,10 +1721,13 @@ impl Tile<SilverSpine> for BeaconStateTile {
         adapter.subscribe_broadcast::<ReplayBlock>();
         // Read only once Following; requests made while syncing must wait.
         adapter.subscribe_broadcast::<BeaconApiRequest>();
+        // Published once, possibly before this tile's first loop. A missed
+        // event would leave the aggregator waiting for the prover.
+        adapter.subscribe_broadcast::<LeanVmReady>();
     }
 
     fn wait_sources(&mut self, _fds: &mut Vec<RawFd>) -> Option<Instant> {
-        let idle = Instant::now() + TILE_IDLE_WAIT;
+        let idle = Instant::now() + IDLE_WAKE;
         // Only `following_loop` ticks the ticker; while syncing its next tick
         // stays in the past.
         if self.sync_target.is_syncing() {
@@ -1455,8 +1739,10 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
     fn try_init(&mut self, adapter: &mut SpineAdapter<SilverSpine>) -> bool {
         self.open_tcaches().expect("tcache wiring");
-        self.bls_change_pool.with_producer(&adapter.producers);
-        self.exit_pool.with_producer(&adapter.producers);
+        assert!(
+            self.events_producer.cache_ref().max_payload_len() >= MAX_REQUEST_LEN,
+            "the beacon_state tcache must hold a leanVM request of {MAX_REQUEST_LEN} bytes"
+        );
         self.slashing_pool.with_producer(adapter.producers.beacon_events);
         true
     }
@@ -1474,10 +1760,14 @@ impl Tile<SilverSpine> for BeaconStateTile {
         } else {
             self.syncing_loop(adapter)
         }
-
         if self.fork_choice.take_head_moved() {
             self.announce_head_change(&mut adapter.producers);
+            self.set_pq_local_proposals(&mut adapter.producers);
         }
+
+        // After every event, so a request goes out in the iteration that unlocked it.
+        let tcache = &mut self.events_producer;
+        self.pq_aggregator.send_next(&self.ticker, tcache, &mut adapter.producers);
     }
 }
 

@@ -5,8 +5,8 @@ use super::common::{
     Offsets, StateLayout, u32_le, validate_offsets,
 };
 use crate::{
-    BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    SlotStateFinalized, SpecConfig,
+    AggregationCommitteeWindow, BeaconState, EpochStateFinalized, FinalizedBuilders,
+    PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE, Preregistrations, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -52,6 +52,29 @@ pub(crate) struct GloasOffsets {
     pub(crate) builder_pending_withdrawals: usize,
     pub(crate) latest_execution_payload_bid: usize,
     pub(crate) payload_expected_withdrawals: usize,
+    /// The PQ fields. Before PQ all three sit at the end of the SSZ.
+    pub(crate) validator_preregistrations: usize,
+    builder_preregistrations: usize,
+    aggregation_committee_window: usize,
+}
+
+impl GloasOffsets {
+    fn preregistrations(&self, ssz: &[u8]) -> Result<Preregistrations, DecomposeError> {
+        Preregistrations::from_ssz(
+            &ssz[self.validator_preregistrations..self.builder_preregistrations],
+            &ssz[self.builder_preregistrations..self.aggregation_committee_window],
+        )
+    }
+
+    fn aggregation_committee_window(
+        &self,
+        ssz: &[u8],
+    ) -> Result<AggregationCommitteeWindow, DecomposeError> {
+        if self.shared.layout != StateLayout::Pq {
+            return Ok(AggregationCommitteeWindow::default());
+        }
+        AggregationCommitteeWindow::from_ssz(&ssz[self.aggregation_committee_window..])
+    }
 }
 
 /// Decodes a state laid out as Gloas, or as a later fork that only drops
@@ -63,15 +86,18 @@ pub(super) fn decompose(
     layout: StateLayout,
 ) -> Result<BeaconState, DecomposeError> {
     debug_assert_ne!(layout, StateLayout::Fulu);
-    let fixed_part = layout.at(GLOAS_FIXED_PART);
+    let fixed_part = layout.fixed_part();
     if ssz.len() < fixed_part {
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: fixed_part });
     }
     let off = read_offsets(ssz, layout)?;
-    let epoch = EpochStateFinalized::from_ssz_gloas(ssz, layout);
+    let epoch =
+        EpochStateFinalized::from_ssz_gloas(ssz, layout, off.aggregation_committee_window(ssz)?);
     let slot = SlotStateFinalized::from_ssz_gloas(ssz, &off)?;
-    let builders =
-        FinalizedBuilders::from_ssz(&ssz[off.builders..off.builder_pending_withdrawals])?;
+    let builders = FinalizedBuilders::from_ssz(
+        &ssz[off.builders..off.builder_pending_withdrawals],
+        layout.key_scheme(),
+    )?;
 
     // The shared tiers (eth1, validators, columns, longtail, pending) are
     // identical to Fulu given the offsets; `builders` bounds the
@@ -86,6 +112,7 @@ pub(super) fn decompose(
         epoch,
         slot,
         builders,
+        off.preregistrations(ssz)?,
         cfg,
     )
 }
@@ -107,6 +134,16 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
     let builder_pending_withdrawals = offset(G_BUILDER_PENDING_WITHDRAWALS_OFF);
     let latest_execution_payload_bid = offset(G_LATEST_EXECUTION_PAYLOAD_BID_OFF);
     let payload_expected_withdrawals = offset(G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF);
+    let [validator_preregistrations, builder_preregistrations, aggregation_committee_window] =
+        if layout == StateLayout::Pq {
+            [
+                offset(GLOAS_FIXED_PART),
+                offset(GLOAS_FIXED_PART + OFFSET),
+                offset(GLOAS_FIXED_PART + 2 * OFFSET),
+            ]
+        } else {
+            [ssz.len(); 3]
+        };
 
     let in_order = [historical_roots].into_iter().chain(eth1_votes).chain([
         validators,
@@ -122,8 +159,11 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
+        validator_preregistrations,
+        builder_preregistrations,
+        aggregation_committee_window,
     ]);
-    validate_offsets(in_order, layout.at(GLOAS_FIXED_PART), ssz.len())?;
+    validate_offsets(in_order, layout.fixed_part(), ssz.len())?;
 
     Ok(GloasOffsets {
         // `eph` (Fulu's EPH offset) is unused in Gloas; set to `hist_summaries`
@@ -148,5 +188,8 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
+        validator_preregistrations,
+        builder_preregistrations,
+        aggregation_committee_window,
     })
 }

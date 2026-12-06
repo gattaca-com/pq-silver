@@ -12,7 +12,8 @@ use blst::min_pk::PublicKey;
 
 use crate::{
     BeaconState, ForkName,
-    decompose::{FULU_FIXED_PART, StateLayout, gloas::GLOAS_FIXED_PART},
+    decompose::{FULU_FIXED_PART, StateLayout},
+    pq::KeyScheme,
     types::{B256, Checkpoint, Eth1Data, SyncCommittee},
 };
 
@@ -42,6 +43,12 @@ pub(crate) const GLOAS_VAR_LEN_SECTIONS: usize = 15;
 /// Number of checkpoint sections for Gloas: the fixed part + the 15 var bodies.
 pub const GLOAS_CHECKPOINT_SECTIONS: usize = 1 + GLOAS_VAR_LEN_SECTIONS;
 
+/// Gloas's variable fields plus the two preregistration lists and the
+/// aggregation committee window.
+pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 3;
+
+pub const PQ_CHECKPOINT_SECTIONS: usize = 1 + PQ_VAR_LEN_SECTIONS;
+
 const BUILDER_PENDING_WITHDRAWAL_SSZ: usize = 36;
 const WITHDRAWAL_SSZ: usize = 44;
 
@@ -64,6 +71,9 @@ pub(crate) enum Section {
     BuilderPendingWithdrawals,
     LatestExecutionPayloadBid,
     PayloadExpectedWithdrawals,
+    ValidatorPreregistrations,
+    BuilderPreregistrations,
+    AggregationCommitteeWindow,
 }
 
 impl Section {
@@ -83,7 +93,7 @@ impl Section {
         Section::PendingConsolidations,
     ];
 
-    pub(crate) const GLOAS: [Section; GLOAS_CHECKPOINT_SECTIONS] = [
+    pub(crate) const PQ: [Section; PQ_CHECKPOINT_SECTIONS] = [
         Section::FixedPart,
         Section::HistoricalRoots,
         Section::Eth1Votes,
@@ -100,6 +110,9 @@ impl Section {
         Section::BuilderPendingWithdrawals,
         Section::LatestExecutionPayloadBid,
         Section::PayloadExpectedWithdrawals,
+        Section::ValidatorPreregistrations,
+        Section::BuilderPreregistrations,
+        Section::AggregationCommitteeWindow,
     ];
 
     /// Gloas without `eth1_data_votes` (EIP-8015). Offsets keep the Gloas
@@ -154,6 +167,7 @@ impl BeaconState {
     fn finalized_layout(&self) -> StateLayout {
         match self.finalized_fork() {
             ForkName::Heze => StateLayout::Heze,
+            ForkName::Pq => StateLayout::Pq,
             ForkName::Gloas => StateLayout::Gloas,
             _ => StateLayout::Fulu,
         }
@@ -183,23 +197,31 @@ impl BeaconState {
         ]
     }
 
-    /// Byte lengths of the 15 Gloas variable-length fields, in SSZ-declared
-    /// order (offset-slot order): the 11 Fulu-shared bodies (no
-    /// `execution_payload_header`) then the four Gloas-only bodies.
-    pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; GLOAS_VAR_LEN_SECTIONS] {
+    /// Byte lengths of the Gloas-shaped variable-length fields, in
+    /// SSZ-declared order (offset-slot order): the 11 Fulu-shared bodies (no
+    /// `execution_payload_header`), the four Gloas-only bodies, then PQ's
+    /// three, which are empty before PQ.
+    pub(crate) fn var_len_section_lens_gloas(&self) -> [usize; PQ_VAR_LEN_SECTIONS] {
+        let layout = self.finalized_layout();
         let eth1_votes = self.eth1.finalized().len() * ETH1_DATA_SSZ;
-        debug_assert!(self.finalized_layout().has_eth1() || eth1_votes == 0);
-        let n = self.validators.finalized().validator_count();
+        debug_assert!(layout.has_eth1() || eth1_votes == 0);
+        let validators = self.validators.finalized();
+        let n = validators.validator_count();
         let dep = self.pending.deposits.with_finalized_locked(|q| q.len());
         let wdr = self.pending.partial_withdrawals.with_finalized_locked(|q| q.len());
         let con = self.pending.consolidations.with_finalized_locked(|q| q.len());
         let bpw = self.pending.builder_withdrawals.with_finalized_locked(|q| q.len());
         let summaries = self.longtail.with_finalized_locked(|lt| lt.historical_summaries_len());
+        let preregistrations = self.preregistrations.finalized();
+        let aggregation_committee_window = match layout {
+            StateLayout::Pq => self.epoch.finalized().aggregation_committee_window.ssz_len(),
+            _ => 0,
+        };
         let sl = self.slot_states.finalized().state();
         [
             self.immutable.historical_roots.len() * 32,
             eth1_votes,
-            n * VALIDATOR_SSZ,
+            n * validators.ssz_record_size(),
             n * 8,
             n,
             n,
@@ -212,6 +234,9 @@ impl BeaconState {
             bpw * BUILDER_PENDING_WITHDRAWAL_SSZ,
             sl.latest_execution_payload_bid.ssz_len(),
             sl.payload_expected_withdrawals.len() * WITHDRAWAL_SSZ,
+            preregistrations.validators.ssz_len(),
+            preregistrations.builders.ssz_len(),
+            aggregation_committee_window,
         ]
     }
 
@@ -224,10 +249,10 @@ impl BeaconState {
     }
 
     fn offsets_from_lens_gloas(
-        lens: &[usize; GLOAS_VAR_LEN_SECTIONS],
+        lens: &[usize; PQ_VAR_LEN_SECTIONS],
         layout: StateLayout,
-    ) -> [u32; GLOAS_VAR_LEN_SECTIONS] {
-        Self::offsets_with_base(lens, layout.at(GLOAS_FIXED_PART))
+    ) -> [u32; PQ_VAR_LEN_SECTIONS] {
+        Self::offsets_with_base(lens, layout.fixed_part())
     }
 
     fn offsets_with_base<const N: usize>(lens: &[usize; N], base: usize) -> [u32; N] {
@@ -244,7 +269,7 @@ impl BeaconState {
     pub fn ssz_len(&self) -> usize {
         let layout = self.finalized_layout();
         if layout != StateLayout::Fulu {
-            layout.at(GLOAS_FIXED_PART) + self.var_len_section_lens_gloas().iter().sum::<usize>()
+            layout.fixed_part() + self.var_len_section_lens_gloas().iter().sum::<usize>()
         } else {
             FULU_FIXED_PART + self.var_len_section_lens_fulu().iter().sum::<usize>()
         }
@@ -254,15 +279,16 @@ impl BeaconState {
     pub(crate) fn checkpoint_sections(&self) -> &'static [Section] {
         match self.finalized_layout() {
             StateLayout::Fulu => &Section::FULU,
-            StateLayout::Gloas => &Section::GLOAS,
+            StateLayout::Gloas => &Section::PQ[..GLOAS_CHECKPOINT_SECTIONS],
+            StateLayout::Pq => &Section::PQ,
             StateLayout::Heze => &Section::HEZE,
         }
     }
 
     /// Variable-body offsets for the streaming checkpoint cursor, widened to
-    /// the Gloas array; Fulu fills only the leading [`VAR_LEN_SECTIONS`].
-    pub(crate) fn checkpoint_offsets(&self) -> [u32; GLOAS_VAR_LEN_SECTIONS] {
-        let mut out = [0u32; GLOAS_VAR_LEN_SECTIONS];
+    /// the PQ array; earlier forks fill a leading prefix.
+    pub(crate) fn checkpoint_offsets(&self) -> [u32; PQ_VAR_LEN_SECTIONS] {
+        let mut out = [0u32; PQ_VAR_LEN_SECTIONS];
         let layout = self.finalized_layout();
         if layout != StateLayout::Fulu {
             out = Self::offsets_from_lens_gloas(&self.var_len_section_lens_gloas(), layout);
@@ -299,7 +325,7 @@ impl BeaconState {
     fn encode_ssz_gloas(&self, w: &mut Vec<u8>) -> io::Result<()> {
         let layout = self.finalized_layout();
         let lens = self.var_len_section_lens_gloas();
-        w.reserve(layout.at(GLOAS_FIXED_PART) + lens.iter().sum::<usize>());
+        w.reserve(layout.fixed_part() + lens.iter().sum::<usize>());
         let offsets = Self::offsets_from_lens_gloas(&lens, layout);
         for &section in self.checkpoint_sections() {
             self.write_section(section, &offsets, w)?;
@@ -357,6 +383,15 @@ impl BeaconState {
                 }
                 Ok(())
             }
+            Section::ValidatorPreregistrations => {
+                self.preregistrations.finalized().validators.write_ssz(w)
+            }
+            Section::BuilderPreregistrations => {
+                self.preregistrations.finalized().builders.write_ssz(w)
+            }
+            Section::AggregationCommitteeWindow => {
+                self.epoch.finalized().aggregation_committee_window.write_ssz(w)
+            }
         }
     }
 
@@ -405,15 +440,14 @@ impl BeaconState {
         Ok(end >= count)
     }
 
-    /// Fixed-part fields F0..F23 (genesis_time through next_sync_committee),
-    /// byte-identical across Fulu and Gloas. `off[0..=6]` are the seven leading
-    /// variable offsets (historical_roots..inactivity_scores).
+    /// Fixed-part fields F0..F21 (genesis_time through inactivity_scores),
+    /// byte-identical across Fulu, Gloas and PQ. `off[0..=6]` are the seven
+    /// leading variable offsets (historical_roots..inactivity_scores).
     fn write_fixed_prefix<W: Write>(&self, w: &mut W, off: &[u32]) -> io::Result<()> {
         let imm = &self.immutable;
         let sl = self.slot_states.finalized().state();
         let epoch_base = self.epoch.finalized();
         let est = epoch_base.state();
-        let lt = self.longtail.finalized();
 
         // F0..F4
         w_u64(w, imm.genesis_time)?;
@@ -462,10 +496,14 @@ impl BeaconState {
         write_checkpoint(w, &est.current_justified_checkpoint)?;
         write_checkpoint(w, &est.finalized_checkpoint)?;
         // F21_OFF inactivity_scores
-        w_u32(w, off[6])?;
-        // F22/F23 sync committees
-        write_sync_committee(w, lt.sync_committees().current())?;
-        write_sync_committee(w, lt.sync_committees().next())
+        w_u32(w, off[6])
+    }
+
+    /// F22/F23, which PQ drops.
+    fn write_sync_committees<W: Write>(&self, w: &mut W) -> io::Result<()> {
+        let committees = self.longtail.finalized().sync_committees();
+        write_sync_committee(w, committees.current())?;
+        write_sync_committee(w, committees.next())
     }
 
     /// Fixed-part fields shared by both forks' tails.
@@ -502,6 +540,7 @@ impl BeaconState {
 
     fn write_fixed_part_fulu<W: Write>(&self, w: &mut W, offs: &[u32]) -> io::Result<()> {
         self.write_fixed_prefix(w, offs)?;
+        self.write_sync_committees(w)?;
         // F24_OFF execution_payload_header
         w_u32(w, offs[7])?;
         // F25/F26 withdrawal indices, F27_OFF historical_summaries, F28..F33
@@ -510,7 +549,11 @@ impl BeaconState {
     }
 
     fn write_fixed_part_gloas<W: Write>(&self, w: &mut W, offs: &[u32]) -> io::Result<()> {
+        let layout = self.finalized_layout();
         self.write_fixed_prefix(w, offs)?;
+        if layout.has_sync_committees() {
+            self.write_sync_committees(w)?;
+        }
         let epoch_base = self.epoch.finalized();
         let sl = self.slot_states.finalized().state();
 
@@ -539,6 +582,13 @@ impl BeaconState {
             for v in committee.iter() {
                 w_u64(w, *v)?;
             }
+        }
+        if layout == StateLayout::Pq {
+            // validator_preregistrations / builder_preregistrations /
+            // aggregation_committee_window offsets
+            w_u32(w, offs[15])?;
+            w_u32(w, offs[16])?;
+            w_u32(w, offs[17])?;
         }
         Ok(())
     }
@@ -577,7 +627,11 @@ impl BeaconState {
         w: &mut W,
     ) -> io::Result<bool> {
         let v = self.validators.finalized();
-        let n = v.validator_count();
+        // XMSS keys need no decompression, so their sidecar is header-only.
+        let n = match v.scheme() {
+            KeyScheme::Bls => v.validator_count(),
+            KeyScheme::Xmss => 0,
+        };
         if chunk == 0 {
             w.write_all(&PUBKEYS_MAGIC)?;
             w_u32(w, PUBKEYS_VERSION)?;

@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
+use flux::spine::SpineProducers;
 use fxhash::FxHashMap;
 use silver_common::{
-    BeaconApiResponse, BroadcastValidation, GossipTopic, LocalGossipFailure, LocalGossipResult,
-    MessageId, Nanos, SilverSpineProducers, TCacheRead,
+    BeaconApiResponse, BroadcastValidation, ClObjectKind, GossipTopic, IngestionTime,
+    LocalGossipFailure, LocalGossipResult, MessageId, Nanos, PqMeasurement, SilverSpineProducers,
+    TCacheRead,
 };
 use silver_gossip::GossipHandler;
 
@@ -36,7 +38,7 @@ impl LocalGossipHandler {
         producers: &mut SilverSpineProducers,
     ) {
         let request_id = message.request_id;
-        let Some(msg_id) = Self::inject(message, gossip_handler) else {
+        let Some(msg_id) = Self::inject(message, gossip_handler, producers) else {
             produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
             return;
         };
@@ -47,20 +49,39 @@ impl LocalGossipHandler {
         self.pending.entry(msg_id).or_default().push(request);
     }
 
-    pub(super) fn publish_unawaited(message: LocalMessage<'_>, gossip_handler: &mut GossipHandler) {
+    pub(super) fn publish_unawaited(
+        message: LocalMessage<'_>,
+        gossip_handler: &mut GossipHandler,
+        producers: &mut SilverSpineProducers,
+    ) {
         silver_log::info!(
             request_id = message.request_id,
             slot = message.slot,
             topic = ?message.topic,
             "publishing a message whose lock committed after its request was answered"
         );
-        Self::inject(message, gossip_handler);
+        Self::inject(message, gossip_handler, producers);
     }
 
-    fn inject(message: LocalMessage<'_>, gossip_handler: &mut GossipHandler) -> Option<MessageId> {
+    fn inject(
+        message: LocalMessage<'_>,
+        gossip_handler: &mut GossipHandler,
+        producers: &mut SilverSpineProducers,
+    ) -> Option<MessageId> {
         let LocalMessage { request_id, topic, ssz, ssz_read, slot, validation } = message;
+        let handoff = IngestionTime::now();
         match gossip_handler.inject_local(topic, ssz, ssz_read, validation, Nanos::now()) {
-            Ok(Some(msg_id)) => Some(msg_id),
+            Ok(Some(message)) => {
+                if let Some(kind) = ClObjectKind::attempted(topic) {
+                    producers.produce(PqMeasurement::LocalSubmitted {
+                        kind,
+                        message,
+                        slot,
+                        handoff,
+                    });
+                }
+                Some(message)
+            }
             Ok(None) => {
                 silver_log::warn!(
                     request_id,
@@ -91,6 +112,10 @@ impl LocalGossipHandler {
         producers: &mut SilverSpineProducers,
     ) {
         if let Some(requests) = self.pending.remove(&msg_id) {
+            if response.is_err() {
+                let at = IngestionTime::now();
+                producers.produce(PqMeasurement::LocalRefused { message: msg_id, at });
+            }
             for request in requests {
                 let request_id = request.request_id;
                 let verdict =
@@ -182,6 +207,10 @@ pub(super) mod tests {
 
     impl Harness {
         pub(in crate::tile) fn new() -> Self {
+            Self::with_format(silver_common::ForkName::Fulu)
+        }
+
+        pub(in crate::tile) fn with_format(format: silver_common::ForkName) -> Self {
             let base = TempDir::new().unwrap();
             let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
             let mut adapter = SpineAdapter::connect_tile(&TestTile, &mut spine);
@@ -193,7 +222,7 @@ pub(super) mod tests {
                 TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
                 TCache::producer(TCacheId::ControlProcessing, 1 << 12),
                 protobuf,
-                Some(silver_common::GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
+                Some(silver_common::GossipDomain::new([1, 2, 3, 4], format)),
                 Duration::from_secs(12),
             )
             .unwrap();

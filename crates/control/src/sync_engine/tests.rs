@@ -1854,6 +1854,7 @@ fn empty_parent_owes_no_envelope() {
         source: BlockSource::Rpc,
         parent_slot: Some(1),
         parent_empty: true,
+        stf: None,
     });
 
     let issued = drive_all(&mut e, now);
@@ -1879,6 +1880,7 @@ fn empty_parent_owes_no_columns() {
         source: BlockSource::Rpc,
         parent_slot: Some(1),
         parent_empty: true,
+        stf: None,
     });
 
     let issued = drive_all(&mut e, now);
@@ -1888,10 +1890,9 @@ fn empty_parent_owes_no_columns() {
 }
 
 /// A withheld payload's child can sit past the fetch window (the chain went
-/// quiet), so no `parent_empty` ever covers it. Two peers holding the span
-/// that serve no envelope prove the payloads withheld, as silence proves
-/// blocks absent; column silence proves nothing, the peer may custody none
-/// of ours.
+/// quiet), so no `parent_empty` ever covers it. A peer holding the span that
+/// serves no envelope proves the payloads withheld, as silence proves blocks
+/// absent; column silence proves nothing, the peer may custody none of ours.
 #[test]
 fn silent_envelope_range_proves_payloads_withheld() {
     let now = Instant::now();
@@ -1910,7 +1911,7 @@ fn silent_envelope_range_proves_payloads_withheld() {
     drive_all(&mut e, now);
     assert_eq!(tail(&e), 0, "column silence leaves slot 1 owed");
 
-    silent(&mut e, erid, 200, now);
+    e.on_terminator(erid, PEER, true, now);
     drive_all(&mut e, now);
     assert_eq!(tail(&e), 1, "no envelope, so no columns either");
 }
@@ -2169,6 +2170,7 @@ fn waiting_report_for_another_root_than_the_seen_block_is_ignored() {
         source: BlockSource::Rpc,
         parent_slot: Some(1),
         parent_empty: false,
+        stf: None,
     });
 
     e.on_sync_need(SyncNeed::columns_waiting([9; 32], 2, 0b111), Instant::now());

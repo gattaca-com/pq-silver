@@ -1,9 +1,12 @@
+use silver_ssz::ssz_view::XMSSPubkey;
+
 use crate::{
     BalancesReader, BlockRoots, BuildersView, Current, EpochReadView, InactivityView,
     LongtailReadView, ParticipationView, Previous, RandaoMixesView, RootsView, SlashingsView,
     SlotStateView, StateRoots, ValidatorsView,
+    pq::xmss_pubkey,
     tree::{BuildersHash, TreeView, ValidatorsHash},
-    types::Immutable,
+    types::{Immutable, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, Slot},
 };
 
 /// The optimistic reader surface excludes collections whose allocations can be
@@ -81,5 +84,30 @@ impl StateReadView<'_> {
     #[inline]
     pub fn since_heze(&self) -> bool {
         self.epoch.since_heze(self.imm)
+    }
+
+    #[inline]
+    pub fn is_pq(&self) -> bool {
+        self.epoch.is_pq(self.imm)
+    }
+
+    /// `None` outside the aggregation committee window.
+    pub fn aggregators(
+        &self,
+        slot: Slot,
+        committee_index: usize,
+    ) -> Option<impl Iterator<Item = u64> + '_> {
+        let window_epoch = (slot / SLOTS_PER_EPOCH + 1).checked_sub(self.slot.current_epoch())?;
+        if window_epoch > MIN_SEED_LOOKAHEAD + 1 {
+            return None;
+        }
+        let window_slot = (window_epoch * SLOTS_PER_EPOCH + slot % SLOTS_PER_EPOCH) as usize;
+        Some(self.epoch.aggregation_committee_window().aggregators(window_slot, committee_index))
+    }
+
+    #[inline]
+    pub fn validator_xmss_pubkey(&self, validator_index: usize) -> Option<&XMSSPubkey> {
+        debug_assert!(validator_index < self.validators.count());
+        self.is_pq().then(|| xmss_pubkey(self.validators.pubkey(validator_index)))
     }
 }

@@ -134,8 +134,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader,
-        TProducer, TRead, TReadMode,
+        GossipCategory, GossipPayloadCopies, GossipTopic, PeerConnectionId, StreamProtocol, TCache,
+        TCacheId, TCacheProducer, TCacheReader, TProducer, TRead, TReadMode,
     };
 
     use super::*;
@@ -207,15 +207,41 @@ mod tests {
     /// the producer's cache: box the consumer so its address survives the
     /// return, and order the tuple so the consumer drops before the producer.
     fn queued_msg(name: &'static str) -> (Box<TCacheReader>, TProducer, TRead) {
+        queued_frame(name, &[0xaa; 100])
+    }
+
+    fn queued_frame(name: &'static str, frame: &[u8]) -> (Box<TCacheReader>, TProducer, TRead) {
         let mut producer = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let mut consumer = Box::new(
             TCacheReader::single(producer.cache_ref(), name, TReadMode::SlidingManualFree).unwrap(),
         );
-        let mut reservation = producer.reserve(100, true).unwrap();
-        reservation.write_all(&[0xaa; 100]).unwrap();
+        let mut reservation = producer.reserve(frame.len(), true).unwrap();
+        reservation.write_all(frame).unwrap();
         reservation.flush().unwrap();
         let read = consumer.acquire(reservation.read());
         (consumer, producer, read)
+    }
+
+    #[test]
+    fn a_queued_publish_frame_counts_its_payload() {
+        // len 10 | publish { data: "abc", topic: "t" }
+        let frame = [0x0a, 0x12, 0x08, 0x12, 0x03, b'a', b'b', b'c', 0x22, 0x01, b't'];
+        let (_consumer, _producer, msg) = queued_frame("test_gossip_counted", &frame);
+        let now = Instant::now();
+        let wheel = Box::new(OutboundLeaseWheel::new(now));
+        // No other test of this crate counts attestations.
+        let queued = || GossipPayloadCopies::Queued.total(GossipCategory::Attestation);
+        let before = queued();
+
+        let topic = GossipTraffic::of(GossipTopic::BeaconAttestation(3));
+        OutboundGossip::Contiguous(wheel.leased(msg.clone(), now), topic).count_queued_payload();
+        assert_eq!(queued().bytes - before.bytes, 3);
+        assert_eq!(queued().copies - before.copies, 1);
+
+        // An IWANT frame names no topic.
+        OutboundGossip::Contiguous(wheel.leased(msg, now), GossipTraffic::IWANT)
+            .count_queued_payload();
+        assert_eq!(queued().copies - before.copies, 1);
     }
 
     #[test]

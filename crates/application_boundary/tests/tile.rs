@@ -19,17 +19,18 @@ use silver_common::APP_NAME;
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockLookup, BlockSource, BlockStage,
     ClientVersion, ColumnOrigin, DataColumnsEvent, ELSyncStatus, EngineFcuReq, EngineGetPayloadReq,
-    EnginePreparePayloadReq, EngineReq, EngineResp, Enr, GossipTopic, HeadChange, HeadRoots,
-    Identify, IpBytes, Keypair, MessageId, P2pStreamId, PayloadResolution, PayloadValidationStatus,
-    PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, SszCache, StreamProtocol, SyncUpdate,
-    TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, block_root_fulu,
+    EnginePreparePayloadReq, EngineReq, EngineResp, Enr, ForkName, GossipTopic, HeadChange,
+    HeadRoots, Identify, IpBytes, Keypair, MessageId, P2pStreamId, PayloadResolution,
+    PayloadValidationStatus, PeerConnectionId, PeerEvent, ServedBlock, SilverSpine, SszCache,
+    StreamProtocol, SyncUpdate, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root_fulu,
     column_util::block_root_from_sidecar,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT, DATA_COLUMN_SIDECAR_GLOAS_MIN,
         DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView, SIGNED_BEACON_BLOCK_MIN,
         STATUS_V2_SIZE,
     },
-    test_util::ShmemDir,
+    test_util::{ShmemDir, SynthBid, SynthBlock},
 };
 use silver_config::EngineConfig;
 use silver_engine_api::test_el::{FCU_VALID_RESULT, FakeEl, write_jwt};
@@ -237,6 +238,7 @@ fn block_received(slot: u64, byte: u8, stage: BlockStage) -> BeaconStateEvent {
         source: BlockSource::Gossip,
         parent_slot: Some(slot - 1),
         parent_empty: false,
+        stf: None,
     }
 }
 
@@ -835,7 +837,7 @@ fn gloas_engine_requests_use_v4_and_v6_through_the_spine() {
     inj.produce(EngineReq::GetPayload(EngineGetPayloadReq {
         id: 8,
         payload_id: payload_id.unwrap(),
-        is_gloas: true,
+        fork: ForkName::Gloas,
     }));
     while el.requests.len() < 6 {
         crank(&mut tile, &mut el);
@@ -1755,7 +1757,7 @@ fn block_by_root_round_trips_over_the_storage_queues() {
     assert_eq!(lookup, BlockLookup::Root([0xab; 32]));
     assert!(!client.is_finished(), "the connection waits on storage");
 
-    let block = block_bytes(10, 0xab);
+    let block = SynthBlock::pq(10, SynthBid::new(&[])).into_bytes();
     let ssz = write_object(&mut served, &block);
     inj.produce(BeaconApiResponse::Block {
         request_id,

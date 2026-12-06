@@ -5,21 +5,35 @@
 //! networking parameters silver fixes in its own tiles.
 
 use silver_beacon_state_data::{
-    BYTES_PER_LOGS_BLOOM, EFFECTIVE_BALANCE_INCREMENT, EPOCHS_PER_HISTORICAL_VECTOR,
-    EPOCHS_PER_SLASHINGS_VECTOR, EPOCHS_PER_SYNC_COMMITTEE_PERIOD, FAR_FUTURE_EPOCH, ForkName,
-    HISTORICAL_ROOTS_LIMIT, MAX_EXTRA_DATA_BYTES, MIN_SEED_LOOKAHEAD, PENDING_CONSOLIDATIONS_LIMIT,
-    PENDING_DEPOSITS_LIMIT, PENDING_PARTIAL_WITHDRAWALS_LIMIT, SLOTS_PER_EPOCH,
-    SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SpecConfig, TARGET_COMMITTEE_SIZE,
-    VALIDATOR_REGISTRY_LIMIT,
+    AGGREGATORS_PER_COMMITTEE, BYTES_PER_LOGS_BLOOM, EFFECTIVE_BALANCE_INCREMENT,
+    EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR, EPOCHS_PER_SYNC_COMMITTEE_PERIOD,
+    FAR_FUTURE_EPOCH, ForkName, HISTORICAL_ROOTS_LIMIT, MAX_EXTRA_DATA_BYTES, MIN_SEED_LOOKAHEAD,
+    PENDING_CONSOLIDATIONS_LIMIT, PENDING_DEPOSITS_LIMIT, PENDING_PARTIAL_WITHDRAWALS_LIMIT,
+    SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SpecConfig,
+    TARGET_COMMITTEE_SIZE, VALIDATOR_REGISTRY_LIMIT,
+    pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
+    xmss::{
+        LeafOffset, XMSS_ATTESTATION_LEAVES, XMSS_BUILDER_BID_LEAVES, XMSS_LEAVES_PER_SLOT,
+        XMSS_RESERVED_LEAVES,
+    },
 };
 use silver_common::{
     BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, EPOCHS_PER_SUBNET_SUBSCRIPTION, NUMBER_OF_CUSTODY_GROUPS,
     SAMPLES_PER_SLOT, SUBNETS_PER_NODE, VALIDATOR_CUSTODY_REQUIREMENT,
     ssz_view::{
-        MAX_BLOB_COMMITMENTS_PER_BLOCK, MAX_COMMITTEES_PER_SLOT, MAX_PAYLOAD_SIZE,
-        MAX_REQUEST_BLOCKS_DENEB, MAX_VALIDATORS_PER_COMMITTEE, NUMBER_OF_COLUMNS,
+        ATTESTER_SLASHING_PQ_MAX, MAX_ATTESTATIONS_PQ, MAX_BLOB_COMMITMENTS_PER_BLOCK,
+        MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_COMMITTEES_PER_SLOT,
+        MAX_COMMITTEES_PER_SLOT_PQ, MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB,
+        MAX_STARK_PROOF_SIZE, MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
+        MAX_VALIDATORS_PER_COMMITTEE, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, NUMBER_OF_COLUMNS,
+        SIGNED_AGG_PROOF_PQ_MAX, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, VRF_TREE_DEPTH,
+        XMSS_SIGNATURE_SIZE,
     },
-    ticker::{ATTESTATION_DUE_BPS, ATTESTATION_DUE_BPS_GLOAS, MAXIMUM_GOSSIP_CLOCK_DISPARITY},
+    ticker::{
+        AGGREGATE_DUE_BPS, AGGREGATE_DUE_BPS_GLOAS, AGGREGATE_DUE_BPS_PQ, AGGREGATION_CUTOFF_BPS,
+        AGGREGATOR_DELAY_BPS, ATTESTATION_DUE_BPS, ATTESTATION_DUE_BPS_GLOAS,
+        MAXIMUM_GOSSIP_CLOCK_DISPARITY,
+    },
 };
 use silver_preset::{
     EPOCHS_PER_ETH1_VOTING_PERIOD, INACTIVITY_PENALTY_QUOTIENT,
@@ -113,6 +127,23 @@ const PRESET: &[(&str, u64)] = &[
     ("KZG_COMMITMENTS_INCLUSION_PROOF_DEPTH", 4),
     ("CELLS_PER_EXT_BLOB", 128),
     ("NUMBER_OF_COLUMNS", NUMBER_OF_COLUMNS as u64),
+    // pq.yaml
+    ("MAX_COMMITTEES_PER_SLOT_PQ", MAX_COMMITTEES_PER_SLOT_PQ as u64),
+    ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", MIN_ATTESTATION_INCLUSION_DELAY_PQ),
+    ("MAX_STARK_PROOF_SIZE", MAX_STARK_PROOF_SIZE as u64),
+    ("MAX_ATTESTATIONS_PQ", MAX_ATTESTATIONS_PQ as u64),
+    (
+        "MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
+        MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD as u64,
+    ),
+    (
+        "MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
+        MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD as u64,
+    ),
+    ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD as u64),
+    ("MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ", SIGNED_AGG_PROOF_PQ_MAX as u64),
+    ("MAX_ATTESTER_SLASHING_SIZE_PQ", ATTESTER_SLASHING_PQ_MAX as u64),
+    ("MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ", SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX as u64),
 ];
 
 /// Spec constants — the values no config file carries because no network may
@@ -138,6 +169,19 @@ const CONSTANTS: &[(&str, u64)] = &[
     ("WEIGHT_DENOMINATOR", 64),
     ("UNSET_DEPOSIT_REQUESTS_START_INDEX", FAR_FUTURE_EPOCH),
     ("FULL_EXIT_REQUEST_AMOUNT", 0),
+    // PQ: what a validator client derives its XMSS leaves and VRF tree from.
+    ("AGGREGATORS_PER_COMMITTEE", AGGREGATORS_PER_COMMITTEE as u64),
+    ("XMSS_SIGNATURE_SIZE", XMSS_SIGNATURE_SIZE as u64),
+    ("XMSS_RESERVED_LEAVES", XMSS_RESERVED_LEAVES),
+    ("XMSS_ATTESTATION_LEAVES", XMSS_ATTESTATION_LEAVES),
+    ("XMSS_BUILDER_BID_LEAVES", XMSS_BUILDER_BID_LEAVES),
+    ("XMSS_LEAVES_PER_SLOT", XMSS_LEAVES_PER_SLOT),
+    ("VRF_TREE_DEPTH", VRF_TREE_DEPTH as u64),
+    ("LEAF_OFFSET_BEACON_PROPOSER", LeafOffset::BeaconProposer as u64),
+    ("LEAF_OFFSET_AGGREGATE_AND_PROOF", LeafOffset::AggregateAndProof as u64),
+    ("LEAF_OFFSET_PTC_ATTESTER", LeafOffset::PtcAttester as u64),
+    ("LEAF_OFFSET_PROPOSER_PREFERENCES", LeafOffset::ProposerPreferences as u64),
+    ("LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE", LeafOffset::ExecutionPayloadEnvelope as u64),
 ];
 
 /// Four-byte constants: the signing-domain types a validator client mixes
@@ -184,11 +228,11 @@ const NETWORK_CONFIG: &[(&str, u64)] = &[
     ("REORG_MAX_EPOCHS_SINCE_FINALIZATION", 2),
     ("PROPOSER_REORG_CUTOFF_BPS", 1667),
     ("ATTESTATION_DUE_BPS", ATTESTATION_DUE_BPS),
-    ("AGGREGATE_DUE_BPS", 6667),
+    ("AGGREGATE_DUE_BPS", AGGREGATE_DUE_BPS),
     ("SYNC_MESSAGE_DUE_BPS", 3333),
     ("CONTRIBUTION_DUE_BPS", 6667),
     ("ATTESTATION_DUE_BPS_GLOAS", ATTESTATION_DUE_BPS_GLOAS),
-    ("AGGREGATE_DUE_BPS_GLOAS", 5000),
+    ("AGGREGATE_DUE_BPS_GLOAS", AGGREGATE_DUE_BPS_GLOAS),
     ("SYNC_MESSAGE_DUE_BPS_GLOAS", 2500),
     ("CONTRIBUTION_DUE_BPS_GLOAS", 5000),
     ("PAYLOAD_DUE_BPS", 5000),
@@ -222,6 +266,10 @@ const NETWORK_CONFIG: &[(&str, u64)] = &[
     // EIP7805
     ("MAX_REQUEST_INCLUSION_LIST", 16),
     ("MAX_BYTES_PER_INCLUSION_LIST", 8192),
+    // pq
+    ("AGGREGATION_CUTOFF_BPS", AGGREGATION_CUTOFF_BPS),
+    ("AGGREGATE_DUE_BPS_PQ", AGGREGATE_DUE_BPS_PQ),
+    ("AGGREGATOR_DELAY_BPS", AGGREGATOR_DELAY_BPS),
 ];
 
 /// `*_FORK_VERSION` stubs the spec mints for EIPs no fork has scheduled.
@@ -312,6 +360,12 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
         json.end_object();
     }
     json.end_array();
+    json.key("X_COMMITTEE_COUNTS");
+    json.begin_array();
+    for count in &spec.x_committee_counts {
+        json.quoted_u64(*count);
+    }
+    json.end_array();
 
     json.end_object();
     json.end_object();
@@ -328,6 +382,8 @@ fn configured(spec: &SpecConfig) -> impl IntoIterator<Item = (&'static str, u64)
         ("MIN_GENESIS_TIME", spec.min_genesis_time),
         ("GENESIS_DELAY", spec.genesis_delay),
         ("TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH", spec.terminal_block_hash_activation_epoch),
+        ("X_MAX_COMMITTEE_COUNT_PER_SLOT", spec.x_max_committee_count_per_slot),
+        ("ATTESTATION_SUBNET_COUNT_PQ", spec.attestation_subnet_count_pq),
         ("SECONDS_PER_SLOT", spec.seconds_per_slot()),
         // Teku and Nimbus reject a body whose two spellings of the slot length
         // disagree, so this is derived rather than a mainnet literal.
@@ -384,6 +440,8 @@ fn fork_version_key(fork: ForkName) -> &'static str {
         ForkName::Electra => "ELECTRA_FORK_VERSION",
         ForkName::Fulu => "FULU_FORK_VERSION",
         ForkName::Gloas => "GLOAS_FORK_VERSION",
+        ForkName::Eip8483 => "EIP8483_FORK_VERSION",
+        ForkName::Pq => "PQ_FORK_VERSION",
         ForkName::Heze => "HEZE_FORK_VERSION",
     }
 }
@@ -398,6 +456,8 @@ fn fork_epoch_key(fork: ForkName) -> &'static str {
         ForkName::Electra => "ELECTRA_FORK_EPOCH",
         ForkName::Fulu => "FULU_FORK_EPOCH",
         ForkName::Gloas => "GLOAS_FORK_EPOCH",
+        ForkName::Eip8483 => "EIP8483_FORK_EPOCH",
+        ForkName::Pq => "PQ_FORK_EPOCH",
         ForkName::Heze => "HEZE_FORK_EPOCH",
     }
 }
@@ -451,7 +511,7 @@ mod tests {
         serde_json::from_slice::<Value>(body).expect("valid JSON")["data"].clone()
     }
 
-    const SCHEDULES: [&str; 2] = ["BLOB_SCHEDULE", "GAS_LIMIT_SCHEDULE"];
+    const ARRAYS: [&str; 3] = ["BLOB_SCHEDULE", "GAS_LIMIT_SCHEDULE", "X_COMMITTEE_COUNTS"];
 
     fn spec_map(spec: &SpecConfig) -> Map<String, Value> {
         data(&spec_body(spec)).as_object().unwrap().clone()
@@ -464,7 +524,7 @@ mod tests {
     #[test]
     fn every_spec_value_is_a_quoted_decimal_or_lowercase_hex_string() {
         for (name, value) in spec_map(&SpecConfig::mainnet()) {
-            if SCHEDULES.contains(&name.as_str()) {
+            if ARRAYS.contains(&name.as_str()) {
                 continue;
             }
             let text = value.as_str().unwrap_or_else(|| panic!("{name} is not a string"));
@@ -492,11 +552,21 @@ mod tests {
         let body = String::from_utf8(spec_body(&SpecConfig::mainnet())).unwrap();
         let flat = &body[..body.find("\"BLOB_SCHEDULE\":").unwrap()];
         for name in spec_map(&SpecConfig::mainnet()).keys() {
-            if SCHEDULES.contains(&name.as_str()) {
+            if ARRAYS.contains(&name.as_str()) {
                 continue;
             }
             assert_eq!(flat.matches(&format!("\"{name}\":")).count(), 1, "{name}");
         }
+    }
+
+    #[test]
+    fn committee_counts_are_an_array_of_quoted_decimals_in_order() {
+        assert_eq!(spec_map(&SpecConfig::mainnet())["X_COMMITTEE_COUNTS"], serde_json::json!([]));
+        let spec = SpecConfig { x_committee_counts: vec![16, 8, 4, 2, 1], ..SpecConfig::mainnet() };
+        assert_eq!(
+            spec_map(&spec)["X_COMMITTEE_COUNTS"],
+            serde_json::json!(["16", "8", "4", "2", "1"])
+        );
     }
 
     /// Vouch derives signing domains, aggregator thresholds and the sync
@@ -541,6 +611,45 @@ mod tests {
             "BLOB_SCHEDULE",
         ] {
             assert!(spec.contains_key(name), "missing {name}");
+        }
+    }
+
+    /// Values transcribed from the `consensus-specs` `pq` branch at
+    /// `b5d422b25`: `presets/mainnet/pq.yaml`, the PQ keys of
+    /// `configs/mainnet.yaml`, and the constants of
+    /// `specs/_features/pq/beacon-chain.md`.
+    #[test]
+    fn pq_keys_match_the_pq_spec_branch() {
+        let spec = spec_map(&SpecConfig::mainnet());
+        for (name, value) in [
+            ("MAX_COMMITTEES_PER_SLOT_PQ", "16"),
+            ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", "2"),
+            ("MAX_STARK_PROOF_SIZE", "1048576"),
+            ("MAX_ATTESTATIONS_PQ", "16"),
+            ("MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "64"),
+            ("MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "4"),
+            ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16"),
+            ("MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ", "1055231"),
+            ("MAX_ATTESTER_SLASHING_SIZE_PQ", "2621720"),
+            ("MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ", "199240"),
+            ("AGGREGATION_CUTOFF_BPS", "4000"),
+            ("AGGREGATE_DUE_BPS_PQ", "6000"),
+            ("AGGREGATOR_DELAY_BPS", "500"),
+            ("ATTESTATION_SUBNET_COUNT_PQ", "16"),
+            ("AGGREGATORS_PER_COMMITTEE", "4"),
+            ("XMSS_SIGNATURE_SIZE", "2404"),
+            ("XMSS_RESERVED_LEAVES", "32768"),
+            ("XMSS_ATTESTATION_LEAVES", "536870912"),
+            ("XMSS_BUILDER_BID_LEAVES", "1073741824"),
+            ("XMSS_LEAVES_PER_SLOT", "8"),
+            ("VRF_TREE_DEPTH", "31"),
+            ("LEAF_OFFSET_BEACON_PROPOSER", "0"),
+            ("LEAF_OFFSET_AGGREGATE_AND_PROOF", "1"),
+            ("LEAF_OFFSET_PTC_ATTESTER", "2"),
+            ("LEAF_OFFSET_PROPOSER_PREFERENCES", "3"),
+            ("LEAF_OFFSET_EXECUTION_PAYLOAD_ENVELOPE", "4"),
+        ] {
+            assert_eq!(spec[name], value, "{name}");
         }
     }
 

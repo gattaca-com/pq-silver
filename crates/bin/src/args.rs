@@ -1,5 +1,5 @@
 use clap::Parser;
-use silver_config::{Config, Network, Overrides};
+use silver_config::{Config, Network, Overrides, TelemetryEvents};
 
 use crate::{BUILD_INFO, cluster_admin::ClusterCommand};
 
@@ -29,6 +29,18 @@ pub struct Args {
     /// Builder API URL of the PBS sidecar, e.g. `http://localhost:18550`.
     #[arg(long)]
     pbs_endpoint: Option<String>,
+    /// How many cores the leanVM prover uses: the first physical cores after
+    /// the config's `tile_cores`. Default: all of them. 0: no prover.
+    #[arg(long)]
+    leanvm_cores: Option<usize>,
+    /// Measurement families to export over OTLP gRPC, comma separated: `pq`,
+    /// `cl`, `bandwidth`. `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`.
+    #[arg(long, value_delimiter = ',')]
+    telemetry_events: Option<Vec<TelemetryEvents>>,
+    /// OTLP gRPC receiver of the events, e.g. `http://xatu-sentry:4317`.
+    /// Default: `http://localhost:4317`.
+    #[arg(long)]
+    telemetry_endpoint: Option<String>,
     /// Beacon API listen addresses, comma-separated, e.g. `0.0.0.0:5051`.
     #[arg(long, env = "SILVER_BEACON_API_BIND", value_delimiter = ',')]
     beacon_api_bind: Option<Vec<String>>,
@@ -44,12 +56,11 @@ impl Args {
             jwt_secret: self.jwt_secret,
             unsafe_no_el: self.unsafe_no_el,
             pbs_endpoint: self.pbs_endpoint,
+            leanvm_cores: self.leanvm_cores,
+            telemetry_events: self.telemetry_events,
+            telemetry_endpoint: self.telemetry_endpoint,
             beacon_api_bind: self.beacon_api_bind,
         };
-        let config = Config::load(self.config.as_deref(), overrides)?;
-
-        silver_log::info!("loaded config: {config:#?}");
-
-        Ok(config)
+        Config::load(self.config.as_deref(), overrides)
     }
 }

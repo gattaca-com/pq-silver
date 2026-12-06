@@ -590,8 +590,7 @@ pub fn process_pending_deposits(
         let is_withdrawn =
             vi.is_some_and(|v| view.validators.withdrawable_epoch(v as usize) < next_epoch);
 
-        // A legacy deposit's validator is never active, so it takes no churn.
-        if is_withdrawn || scheme.is_legacy(&deposit.pubkey) {
+        if is_withdrawn {
             apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi);
         } else if is_exited {
             postponed.push(deposit);
@@ -623,6 +622,13 @@ fn apply_pending_deposit(
 ) {
     let scheme = view.validators.reader().scheme();
     if let Some(v) = registry_index {
+        // Anyone can deposit first for the key derived from a BLS key.
+        // A legacy deposit therefore tops up only a validator with its own credentials.
+        if scheme.is_legacy(&deposit.pubkey) &&
+            *view.validators.credentials(v as usize) != deposit.withdrawal_credentials
+        {
+            return;
+        }
         let balance = view.balances.get(v as usize);
         view.balances.set(v, balance.saturating_add(deposit.amount));
         return;

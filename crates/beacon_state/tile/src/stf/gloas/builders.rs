@@ -122,8 +122,14 @@ pub fn process_builder_deposit_request(
             }
         }
         Some(builder_index) => {
-            // An exited-and-swept builder re-enters the withdrawal sweep.
             let b = *view.builders.reader().get(builder_index).unwrap();
+            // Anyone can deposit first for the key derived from a BLS key.
+            // A legacy deposit therefore tops up only a builder with its own address.
+            if scheme.is_legacy(&pubkey) && b.execution_address != *credentials.execution_address()
+            {
+                return;
+            }
+            // An exited-and-swept builder re-enters the withdrawal sweep.
             if b.withdrawable_epoch != FAR_FUTURE_EPOCH && b.balance == 0 {
                 view.builders.set_withdrawable_epoch(
                     builder_index,

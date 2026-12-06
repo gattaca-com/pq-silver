@@ -14,12 +14,12 @@ pub use pbs_config::PbsConfig;
 pub use peer_score_params::ScoreParams;
 pub use retention_config::RetentionConfig;
 use serde::{Deserialize, Serialize};
-pub use silver_common::cell_store::PartialColumnsMode;
 use silver_common::{
     ATTESTATION_SUBNETS, DEFAULT_GOSSIP_MAX_BYTES_PER_SECOND, Enr, Error, GossipTopic, Identify,
     Keypair, MAX_BLOBS_PER_BLOCK, PeerId, SAMPLES_PER_SLOT, SYNC_COMMITTEE_SUBNETS, StreamProtocol,
     rpc_rate_limit::DEFAULT_MAX_INBOUND_STREAMS_PER_SECOND,
 };
+pub use silver_common::{SeacastPolicy, cell_store::PartialColumnsMode};
 pub use syncing_config::{PendingBounds, SyncingConfig};
 pub use trusted_peer::{DialAddress, TrustedPeer};
 
@@ -155,10 +155,10 @@ pub const MAX_SURROUND_EPOCHS: u8 = 16;
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SeacastConfig {
-    /// Off: no chunk is pushed, at publish, forward or rebuild; every one is
-    /// offered and sent when asked for (`EAGER`).
-    pub eager: bool,
-    /// Peers a chunk is pushed to (`R`).
+    /// Dissemination policy (`woof`, `woof_pull_only`, `seacast`, or
+    /// `pull_only`). Defaults to `woof`.
+    pub policy: SeacastPolicy,
+    /// Peers a chunk is pushed to (`R`) under `seacast` / `pull_only`.
     pub r: usize,
     /// Peers on links not slow a chunk is pushed to, at most (`R_FAST`).
     pub r_fast: usize,
@@ -178,9 +178,6 @@ pub struct SeacastConfig {
     /// The most peers a chunk is offered to as it is forwarded, and a group
     /// as it is published.
     pub offer_peers: usize,
-    /// The node pushes nothing: every chunk is offered. Its peers push to it
-    /// as to any other.
-    pub pull_only: bool,
     /// A link is slow from its gossip falling behind until it has caught up
     /// and this long has passed since it last fell behind, in milliseconds.
     pub link_slow_ms: u64,
@@ -206,21 +203,17 @@ pub struct SeacastConfig {
     /// The experimental coded mode is unavailable with signed WOOF.
     /// Leave off to use the draft EIP's 64 plain slices.
     pub woof_coded: bool,
-    /// With `woof`: an aggregate is disseminated as the EIP recommends, the
-    /// default: two peers pushed to by the source alone, every peer told at
-    /// once, one request of a peer at a time. Off: by SEACAST's rules and
-    /// the settings above, in the EIP's messages.
-    pub woof_rules: bool,
     /// Whole slots a group is kept after its own; where any, it is kept past
     /// the last by the gossip clock disparity. Unset, the default: none, and
-    /// for an aggregate by `woof_rules` the EIP's tracking window, two slots.
+    /// for an aggregate under a WOOF policy the EIP's tracking window, two
+    /// slots.
     pub retention_slots: Option<u64>,
 }
 
 impl Default for SeacastConfig {
     fn default() -> Self {
         Self {
-            eager: true,
+            policy: SeacastPolicy::Woof,
             r: 2,
             r_fast: 6,
             slow_push_pct: 100,
@@ -228,7 +221,6 @@ impl Default for SeacastConfig {
             slow_offer_pct: 50,
             slow_ask_pct: 50,
             offer_peers: usize::MAX,
-            pull_only: false,
             // Two slots: a mark set in one slot's burst holds at the next.
             link_slow_ms: 24_000,
             uplink_mbps: 50,
@@ -237,7 +229,6 @@ impl Default for SeacastConfig {
             waggle_control_stream: false,
             woof: true,
             woof_coded: false,
-            woof_rules: true,
             retention_slots: None,
         }
     }
@@ -335,9 +326,9 @@ pub struct Config {
     /// travel whole only.
     #[serde(default = "default_bool::<true>")]
     seacast_aggregates: bool,
-    /// Read by a build with the `seacast` feature only. Off: envelopes
-    /// travel whole only, on their gossipsub topic.
-    #[serde(default = "default_bool::<true>")]
+    /// Read by a build with the `seacast` feature only. Off, the default:
+    /// envelopes travel whole only, on their gossipsub topic.
+    #[serde(default)]
     seacast_payloads: bool,
     /// Round trips in a row a path's delay must stay over the congestion
     /// controller's threshold before its window steps down.
@@ -432,10 +423,13 @@ pub struct Config {
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
     /// Off: an aggregate is not ignored for having no vote beyond those of
-    /// one aggregate seen, which the gossip rules ask. The first-seen rule by
-    /// aggregator and epoch stays.
-    #[serde(default = "default_bool::<true>")]
-    aggregate_coverage_check: bool,
+    /// one aggregate seen, which the gossip rules ask, and SEACAST holds no
+    /// aggregate back for the votes of another. A source still does not
+    /// publish its own aggregate whose votes one it holds has. The first-seen
+    /// rule by aggregator and epoch stays. Unset: off where the aggregates
+    /// travel by WOOF under a WOOF policy (the WOOF preset), on otherwise.
+    #[serde(default)]
+    aggregate_coverage_check: Option<bool>,
     /// Surround detection requires ~ 0.5GB of memory per epoch for 2.3M
     /// validators + another 0.5GB for the current epoch. Maximum is 16 epochs.
     /// Zero disables surround detection. Default is 1 epoch, i.e. ~ 1GB, when
@@ -839,7 +833,7 @@ impl Config {
         self.partial_columns
     }
 
-    pub fn aggregate_coverage_check(&self) -> bool {
+    pub fn aggregate_coverage_check(&self) -> Option<bool> {
         self.aggregate_coverage_check
     }
 
@@ -1084,19 +1078,38 @@ mod tests {
 
     #[test]
     fn woof_is_on_unless_the_file_says() {
-        let cfg = Config::from_toml("[seacast]\neager = false", Overrides::default()).unwrap();
-        assert!(cfg.seacast_aggregates() && cfg.seacast.woof && cfg.seacast.woof_rules);
-        assert!(!cfg.seacast.woof_coded && !cfg.seacast.pull_only);
+        let cfg = Config::from_toml("", Overrides::default()).unwrap();
+        assert!(cfg.seacast_aggregates() && cfg.seacast.woof && !cfg.seacast_payloads());
+        assert_eq!(cfg.seacast.policy, SeacastPolicy::Woof);
+        assert!(!cfg.seacast.woof_coded);
+
+        for (name, expected) in [
+            ("seacast", SeacastPolicy::Seacast),
+            ("pull_only", SeacastPolicy::PullOnly),
+            ("woof", SeacastPolicy::Woof),
+            ("woof_pull_only", SeacastPolicy::WoofPullOnly),
+        ] {
+            let parsed =
+                Config::from_toml(&format!("[seacast]\npolicy = '{name}'"), Overrides::default())
+                    .unwrap();
+            assert_eq!(parsed.seacast.policy, expected);
+        }
+        assert!(Config::from_toml("[seacast]\npolicy = 'unknown'", Overrides::default()).is_err());
 
         let off = Config::from_toml("[seacast]\nwoof = false", Overrides::default()).unwrap();
         assert!(!off.seacast.woof);
     }
 
     #[test]
-    fn the_aggregate_coverage_check_is_on_unless_the_file_says() {
-        assert!(Config::from_toml("", Overrides::default()).unwrap().aggregate_coverage_check());
+    fn the_aggregate_coverage_check_is_unset_unless_the_file_says() {
+        assert!(
+            Config::from_toml("", Overrides::default())
+                .unwrap()
+                .aggregate_coverage_check()
+                .is_none()
+        );
         let off = Config::from_toml("aggregate_coverage_check = false", Overrides::default());
-        assert!(!off.unwrap().aggregate_coverage_check());
+        assert_eq!(off.unwrap().aggregate_coverage_check(), Some(false));
     }
 
     #[test]

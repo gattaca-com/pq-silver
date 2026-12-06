@@ -30,8 +30,6 @@ seacast = [
   "dep:seacast-woof",
   "silver_common/seacast",
 ]
-# Pull-only nodes (seacast-rs `pull-only`).
-seacast-pull-only = ["seacast", "seacast-core/pull-only"]
 
 [dev-dependencies]
 criterion.workspace = true

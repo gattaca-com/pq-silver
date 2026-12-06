@@ -5,6 +5,7 @@ use std::{
 };
 
 use flux::type_hash_derive::TypeHash;
+use serde::Deserialize;
 pub use silver_beacon_state_data::SYNC_COMMITTEE_SUBNETS;
 use silver_beacon_state_data::{ForkName, SLOTS_PER_EPOCH};
 
@@ -55,6 +56,26 @@ pub const DEFAULT_GOSSIP_MAX_BYTES_PER_SECOND: u64 = 50_000_000;
 /// segment, and that with the longest proof and data this node takes.
 pub const PAYLOAD_SEGMENT_MIN: usize = 135;
 pub const PAYLOAD_SEGMENT_MAX: usize = 33_351;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeacastPolicy {
+    Seacast,
+    PullOnly,
+    #[default]
+    Woof,
+    WoofPullOnly,
+}
+
+impl SeacastPolicy {
+    pub const fn is_pull_only(self) -> bool {
+        matches!(self, Self::PullOnly | Self::WoofPullOnly)
+    }
+
+    pub const fn is_woof(self) -> bool {
+        matches!(self, Self::Woof | Self::WoofPullOnly)
+    }
+}
 
 /// One fork-qualified gossip domain: the digest names the wire topics,
 /// the format fixes every schema decision for messages carrying it. A

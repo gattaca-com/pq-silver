@@ -8,7 +8,8 @@ use seacast_core::GroupState;
 use seacast_gossipsub::{build_chunk, group_key};
 use seacast_woof::Metadata;
 use silver_common::{
-    ForkName, GossipDomain, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheTable, TProducer,
+    ForkName, GossipDomain, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheReader,
+    TCacheTable, TProducer,
     ssz_view::{
         ATTESTATION_PQ_FIXED, EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PQ_FIXED,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView,
@@ -16,6 +17,7 @@ use silver_common::{
 };
 
 use super::*;
+use crate::mcache::MessageCache;
 
 const DOMAIN: GossipDomain = GossipDomain::new([7; 4], ForkName::Pq);
 const PEER: usize = 1;
@@ -29,6 +31,20 @@ struct Node {
     /// The ids of the bodies taken by `delivered`, for `verdict`.
     handed: Vec<MessageId>,
     _incoming: TProducer,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.events.clear();
+        self.handler.seacast.core = None;
+        self.handler.mcache = MessageCache::new();
+        self.handler.reader = TCacheReader::new(TCacheTable::default());
+        unsafe {
+            self.handler.incoming_gossip_publish.reclaim();
+            self.handler.mcache_publish.reclaim();
+            self._incoming.reclaim();
+        }
+    }
 }
 
 impl Node {
@@ -360,14 +376,20 @@ fn crosses(len: usize, keep: impl FnMut(&[u8]) -> bool) {
 
 /// `ssz` of `topic` from one node to the other. `whole`: it is also to be
 /// sent and forwarded whole.
-fn body_crosses(
+fn body_crosses(topic: GossipTopic, ssz: Vec<u8>, whole: bool, keep: impl FnMut(&[u8]) -> bool) {
+    body_crosses_with(topic, ssz, whole, SeacastTuning::default(), keep);
+}
+
+fn body_crosses_with(
     topic: GossipTopic,
     ssz: Vec<u8>,
     whole: bool,
+    tuning: SeacastTuning,
     mut keep: impl FnMut(&[u8]) -> bool,
 ) {
     let start = Instant::now();
-    let (mut a, mut b) = (Node::new(start), Node::new(start));
+    let set = |handler: &mut GossipHandler| handler.set_seacast_tuning(tuning);
+    let (mut a, mut b) = (Node::with(start, set), Node::with(start, set));
     let now = run(&mut a, &mut b, start, |_| true);
 
     assert_eq!(a.handler.seacast_publish(topic, &ssz), !whole);
@@ -485,13 +507,16 @@ fn an_envelope_crosses_with_a_control_stream_a_type() {
     assert!(topics[silver_common::waggle_control_topic(PAYLOADS) as usize] > 0, "{topics:?}");
 }
 
-/// Not eager: the source sends no chunk until asked, and the envelope still
-/// crosses on offers and asks alone.
+/// Pull-only policy: the source sends no chunk until asked, and the envelope
+/// still crosses on offers and asks alone.
 #[test]
 fn a_node_not_eager_pushes_nothing() {
     let start = Instant::now();
     let pull_only = |handler: &mut GossipHandler| {
-        handler.set_seacast_tuning(SeacastTuning { eager: false, ..SeacastTuning::default() })
+        handler.set_seacast_tuning(SeacastTuning {
+            policy: SeacastPolicy::PullOnly,
+            ..SeacastTuning::default()
+        })
     };
     let (mut a, mut b) = (Node::with(start, pull_only), Node::with(start, pull_only));
     let now = run(&mut a, &mut b, start, |_| true);
@@ -512,12 +537,12 @@ fn a_node_not_eager_pushes_nothing() {
 
 /// A pull-only node pushes nothing, and is pushed to as any other: its
 /// envelope crosses on offers and asks alone, its peer's on a push.
-#[cfg(feature = "seacast-pull-only")]
 #[test]
 fn a_pull_only_node_pushes_nothing() {
     for from_a in [false, true] {
         let start = Instant::now();
-        let pull_only = SeacastTuning { pull_only: true, ..SeacastTuning::default() };
+        let pull_only =
+            SeacastTuning { policy: SeacastPolicy::PullOnly, ..SeacastTuning::default() };
         let mut a = Node::with(start, |handler| handler.set_seacast_tuning(pull_only));
         let mut b = Node::new(start);
         let mut now = run(&mut a, &mut b, start, |_| true);
@@ -644,7 +669,13 @@ fn an_envelope_without_its_block_goes_whole() {
 #[test]
 fn two_kinds_cross_in_one_node() {
     let start = Instant::now();
-    let (mut a, mut b) = (Node::new(start), Node::new(start));
+    let seacast = |handler: &mut GossipHandler| {
+        handler.set_seacast_tuning(SeacastTuning {
+            policy: SeacastPolicy::Seacast,
+            ..SeacastTuning::default()
+        });
+    };
+    let (mut a, mut b) = (Node::with(start, seacast), Node::with(start, seacast));
     let now = run(&mut a, &mut b, start, |_| true);
     let (envelope, aggregate) = (envelope(300_000), aggregate(200_000));
     a.handler.seacast_publish(GossipTopic::ExecutionPayload, &envelope);
@@ -676,7 +707,8 @@ fn two_kinds_cross_in_one_node() {
 #[test]
 fn a_coded_envelope_is_decoded_under_loss() {
     let mut seen = 0;
-    crosses(300_000, |frame| {
+    let tuning = SeacastTuning { policy: SeacastPolicy::Seacast, ..SeacastTuning::default() };
+    body_crosses_with(GossipTopic::ExecutionPayload, envelope(300_000), false, tuning, |frame| {
         seen += is_chunk(frame) as usize;
         !is_chunk(frame) || seen % 3 != 0
     });
@@ -1236,7 +1268,11 @@ fn an_aggregate_crosses_in_coded_chunks() {
 #[test]
 fn an_aggregate_in_coded_chunks_is_decoded_under_loss() {
     let mut seen = 0;
-    let tuning = SeacastTuning { woof_coded: true, woof_rules: false, ..SeacastTuning::default() };
+    let tuning = SeacastTuning {
+        woof_coded: true,
+        policy: SeacastPolicy::Seacast,
+        ..SeacastTuning::default()
+    };
     woof_crosses_by(tuning, 200_000, |frame| {
         let chunk = woof_message(frame).is_some_and(|(_, _, piece)| !piece.is_empty());
         seen += chunk as usize;
@@ -1249,7 +1285,7 @@ fn an_aggregate_in_coded_chunks_is_decoded_under_loss() {
 #[test]
 fn a_plain_chunk_lost_is_asked_for() {
     let mut seen = 0;
-    let tuning = SeacastTuning { woof_rules: false, ..SeacastTuning::default() };
+    let tuning = SeacastTuning { policy: SeacastPolicy::Seacast, ..SeacastTuning::default() };
     let [source, other] = woof_crosses_by(tuning, 200_000, |frame| {
         let chunk = woof_message(frame).is_some_and(|(_, _, piece)| !piece.is_empty());
         seen += chunk as usize;
@@ -1257,6 +1293,47 @@ fn a_plain_chunk_lost_is_asked_for() {
     });
     assert_eq!(source.again, 1);
     assert_eq!(other.request.count_ones(), 1);
+}
+
+#[test]
+fn a_woof_pull_only_aggregate_crosses_without_pushes() {
+    let start = Instant::now();
+    let tuning = SeacastTuning { policy: SeacastPolicy::WoofPullOnly, ..SeacastTuning::default() };
+    let (mut a, mut b) = (woof_tuned(start, tuning), woof_tuned(start, tuning));
+    let mut now = run(&mut a, &mut b, start, |_| true);
+    let ssz = aggregate(200_000);
+    assert!(publish_woof_fixture(&mut a, &ssz));
+    now += Duration::from_millis(50);
+    a.tick(now);
+    let first = a.frames();
+    assert!(!first.is_empty());
+    assert!(
+        first.iter().filter_map(|f| woof_message(f)).all(|(_, _, piece)| piece.is_empty()),
+        "woof_pull_only must not push chunks at publish"
+    );
+    for frame in &first {
+        b.receive(frame, now);
+    }
+    let mut delivered = Vec::new();
+    for _ in 0..80 {
+        now += Duration::from_millis(50);
+        a.tick(now);
+        b.tick(now);
+        subscribe(&mut a, &mut b);
+        for frame in a.frames() {
+            b.receive(&frame, now);
+        }
+        for frame in b.frames() {
+            a.receive(&frame, now);
+        }
+        delivered.extend(b.delivered(GossipTopic::BeaconAggregateAndProof));
+        if !delivered.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == ssz);
+    assert_eq!((a.penalties(), b.penalties()), (0, 0));
 }
 
 /// In EIP-8529's messages a peer's stream of the aggregates' topic is its
@@ -1464,6 +1541,33 @@ fn a_held_aggregate_in_the_messages_of_eip_8529_is_not_forwarded() {
     assert_eq!(held(&node, &other.1), Some(true));
 }
 
+/// With the coverage check off, an aggregate whose votes the one forwarded
+/// has is forwarded too, from level 1: nothing is held back.
+#[test]
+fn without_the_coverage_check_no_aggregate_is_held() {
+    let start = Instant::now();
+    let tuning = SeacastTuning { aggregate_coverage_check: false, ..SeacastTuning::default() };
+    let mut node = woof_sink_by(start, tuning);
+    let [first, other] = [0b111, 0b011]
+        .map(|bits| woof_frames(&aggregate_by(200_000 + bits, bits as u8, bits as u64), start));
+    let mut now = start;
+    let mut written = |node: &mut Node, frames: &[Vec<u8>]| {
+        for frame in frames {
+            node.receive(frame, now);
+        }
+        for _ in 0..4 {
+            now += Duration::from_millis(50);
+            node.tick(now);
+            node.level1(SeacastVerdict::Passed);
+        }
+        let of = |frame: &Vec<u8>| woof_message(frame).map(|(id, ..)| id.header_root);
+        node.frames().iter().filter_map(of).collect::<Vec<_>>()
+    };
+    assert!(written(&mut node, &first.0[..8]).contains(&first.1));
+    assert!(written(&mut node, &other.0[..8]).contains(&other.1));
+    assert_eq!([&first, &other].map(|(_, key)| held(&node, key)), [Some(false); 2]);
+}
+
 /// A group is kept to the end of its slot. By the EIP's rules an aggregate is
 /// kept two slots more and the disparity of the clocks, the EIP's tracking
 /// window, and a message about it after that is ignored. `retention_slots`
@@ -1501,7 +1605,7 @@ fn an_aggregate_is_kept_for_its_tracking_window() {
     };
     let eip = SeacastTuning::default();
     kept_to(eip, 36_500);
-    let ours = SeacastTuning { woof_rules: false, ..eip };
+    let ours = SeacastTuning { policy: SeacastPolicy::Seacast, ..eip };
     kept_to(ours, 12_000);
     kept_to(SeacastTuning { retention_slots: Some(1), ..ours }, 24_500);
     kept_to(SeacastTuning { retention_slots: Some(0), ..eip }, 12_000);
@@ -1794,7 +1898,7 @@ fn a_sender_is_held_to_what_it_sent_and_told() {
         (asked, sent)
     };
 
-    let tuning = SeacastTuning { woof_rules: false, ..SeacastTuning::default() };
+    let tuning = SeacastTuning { policy: SeacastPolicy::Seacast, ..SeacastTuning::default() };
     let mut node = woof_sink_by(start, tuning);
     node.receive(&frames[0], start);
     node.receive(&frames[0], start);
@@ -1827,9 +1931,8 @@ fn a_peer_is_asked_for_one_chunk_at_a_time_by_the_rules_of_eip_8529() {
     seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
     have.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
 
-    let asked = |woof_rules: bool| {
-        let mut node =
-            woof_sink_by(start, SeacastTuning { woof_rules, ..SeacastTuning::default() });
+    let asked = |policy: SeacastPolicy| {
+        let mut node = woof_sink_by(start, SeacastTuning { policy, ..SeacastTuning::default() });
         node.receive(&frames[0], start);
         let (mut now, mut asked) = (start, 0);
         for step in 0..8 {
@@ -1845,8 +1948,8 @@ fn a_peer_is_asked_for_one_chunk_at_a_time_by_the_rules_of_eip_8529() {
         }
         asked
     };
-    assert_eq!(asked(true).count_ones(), 1);
-    assert_eq!(asked(false), 0b0110);
+    assert_eq!(asked(SeacastPolicy::Woof).count_ones(), 1);
+    assert_eq!(asked(SeacastPolicy::Seacast), 0b0110);
 }
 
 #[test]
@@ -2201,9 +2304,18 @@ fn a_redundant_woof_submission_succeeds_and_sends_nothing() {
 
 /// A local submission that passed, and whose votes an aggregate that passed
 /// level 2 meanwhile has, is answered as a success and not sent. One Beacon
-/// State did not judge is checked again when it is submitted again.
+/// State did not judge is checked again when it is submitted again. The
+/// source skips it with the coverage check off too, where relays hold none.
 #[test]
 fn a_covered_woof_submission_succeeds_and_one_not_judged_is_checked_again() {
+    covered_woof_submission(SeacastTuning::default());
+    covered_woof_submission(SeacastTuning {
+        aggregate_coverage_check: false,
+        ..SeacastTuning::default()
+    });
+}
+
+fn covered_woof_submission(tuning: SeacastTuning) {
     use silver_common::LocalGossipFailure;
 
     let topic = GossipTopic::BeaconAggregateAndProof;
@@ -2213,7 +2325,7 @@ fn a_covered_woof_submission_succeeds_and_one_not_judged_is_checked_again() {
     let mut covering = committee_aggregate(200_001, 0b111);
     covering[SIGNED_PQ_FIXED..][..8].copy_from_slice(&5u64.to_le_bytes());
     let (frames, _) = woof_frames(&covering, start);
-    let mut node = woof_sink(start);
+    let mut node = woof_sink_by(start, tuning);
     let (id, header) = woof_preparation(&mut node, &committee_aggregate(200_000, 0b011));
     let msg = node.handler.submit_woof_aggregate(1, id, &header).unwrap().unwrap();
     let mut replies = Vec::new();

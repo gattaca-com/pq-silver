@@ -66,6 +66,11 @@ impl Chain {
         (self.with_fork(before), self.with_fork(after))
     }
 
+    /// The fork version stays: no state transition upgrades it to PQ.
+    fn pq_from(&mut self, epoch: Epoch) {
+        self.bs.immutable.pq_fork_epoch = epoch;
+    }
+
     fn view(&self, id: StateId) -> StateReadView<'_> {
         self.bs.read_view(id).read
     }
@@ -451,7 +456,8 @@ fn prune_keeps_proofs_signed_after_the_finalized_state_upgrades() {
 
 #[test]
 fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
-    let chain = Chain::new(&[32, 64, 32]);
+    let mut chain = Chain::new(&[32, 64, 32]);
+    chain.pq_from(EPOCH);
     let head = chain.view(chain.base);
     let mut pool = SlashingPool::default();
     let mut handoff = handoff();
@@ -470,4 +476,79 @@ fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
     assert_eq!(first_offender(proposer_slashings), 1, "the larger balance first");
     assert_eq!(first_offender(&proposer_slashings[PROPOSER_SLASHING_PQ_SIZE..]), 0);
     assert_eq!(selection.attester_slashing(), Some(&attester_slashing[..]), "2 is still slashable");
+}
+
+#[test]
+fn each_fork_kind_selects_only_its_own_proofs() {
+    let mut handoff = handoff();
+    let mut chain = Chain::new(&[32, 32, 32, 32]);
+    let mut pool = SlashingPool::default();
+    let bls_proposer = proposer_proof(0);
+    let bls_attester = double_vote(&[1]);
+    let pq_attester = pq_double_vote(&[3]);
+
+    let bls = chain.view(chain.base);
+    pool.insert_proposer_slashing(&bls_proposer, &bls, &mut handoff);
+    pool.insert_attester_slashing(&bls_attester, &[1], &bls, &mut handoff);
+    pool.insert_proposer_slashing(&pq_proposer_proof(2), &bls, &mut handoff);
+    pool.insert_attester_slashing_pq(&pq_attester, &[3], &bls, &mut handoff);
+    let selection = selected(&pool, &bls);
+    assert_eq!(selection.proposer_slashings(), bls_proposer);
+    assert_eq!(selection.attester_slashing(), Some(&bls_attester[..]));
+    assert_eq!(selection.offenders(), [0, 1]);
+
+    chain.pq_from(EPOCH);
+    let selection = selected(&pool, &chain.view(chain.base));
+    assert_eq!(selection.proposer_slashings(), pq_proposer_proof(2));
+    assert_eq!(selection.attester_slashing(), Some(&pq_attester[..]));
+    assert_eq!(selection.offenders(), [2, 3]);
+}
+
+#[test]
+fn a_head_before_the_fork_still_admits_pq_proofs_into_a_full_pool() {
+    let mut handoff = handoff();
+    let eth: Vec<_> = (1..=PROPOSER_SLASHINGS_CAPACITY as u64 + 1).collect();
+    let richest = eth.len() as u64 - 1;
+    let mut chain = Chain::new(&eth);
+    let mut pool = SlashingPool::default();
+    let head = chain.view(chain.base);
+    for vi in 0..PROPOSER_SLASHINGS_CAPACITY as u64 {
+        pool.insert_proposer_slashing(&proposer_proof(vi), &head, &mut handoff);
+    }
+    let pq_proposer = pq_proposer_proof(richest);
+    assert_eq!(
+        pool.insert_proposer_slashing(&pq_proposer, &head, &mut handoff),
+        Admission::Replaced
+    );
+
+    chain.pq_from(EPOCH);
+    assert_eq!(selected(&pool, &chain.view(chain.base)).proposer_slashings(), pq_proposer);
+}
+
+#[test]
+fn prune_drops_bls_proofs_once_the_finalized_state_is_pq() {
+    let mut handoff = handoff();
+    let mut chain = Chain::new(&[32, 32, 32, 32]);
+    let mut pool = SlashingPool::default();
+    let pq_attester = pq_double_vote(&[3]);
+    let head = chain.view(chain.base);
+    pool.insert_proposer_slashing(&proposer_proof(0), &head, &mut handoff);
+    pool.insert_attester_slashing(&double_vote(&[1]), &[1], &head, &mut handoff);
+    pool.insert_proposer_slashing(&pq_proposer_proof(2), &head, &mut handoff);
+    pool.insert_attester_slashing_pq(&pq_attester, &[3], &head, &mut handoff);
+
+    pool.prune(&chain.view(chain.base));
+    assert_eq!(
+        selected(&pool, &chain.view(chain.base)).offenders(),
+        [0, 1],
+        "kept before the fork"
+    );
+
+    chain.pq_from(EPOCH);
+    pool.prune(&chain.view(chain.base));
+    let selection = selected(&pool, &chain.view(chain.base));
+    assert_eq!(selection.offenders(), [2, 3]);
+    assert_eq!(selection.attester_slashing(), Some(&pq_attester[..]));
+    chain.pq_from(EPOCH + 1);
+    assert!(selected(&pool, &chain.view(chain.base)).offenders().is_empty(), "BLS proofs dropped");
 }

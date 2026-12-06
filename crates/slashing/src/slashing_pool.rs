@@ -21,7 +21,8 @@ const _: () =
 
 /// Accepts proofs already verified on `head`; does not verify signatures or
 /// slashing conditions. Ranks proofs by the effective balance they can slash.
-/// Holds BLS or PQ proofs, as the forks of the blocks it packs for carry.
+/// Holds BLS and PQ proofs, and packs each block with those of its fork's kind.
+/// Admission ignores the kind: the head can still trail the fork.
 pub struct SlashingPool {
     proposer: Bounded<ProposerSlashing, PROPOSER_SLASHINGS_CAPACITY>,
     attester: Bounded<AttesterSlashing, ATTESTER_SLASHINGS_CAPACITY>,
@@ -115,15 +116,7 @@ impl SlashingPool {
         handoff: &mut TProducer,
     ) -> Admission {
         debug_assert!(AttesterSlashingView::check_size(ssz));
-        let signers = [
-            AttesterSlashingView::att1_attesting_indices(ssz),
-            AttesterSlashingView::att2_attesting_indices(ssz),
-        ];
-        let target_epochs = [
-            AttesterSlashingView::att1_target_epoch(ssz),
-            AttesterSlashingView::att2_target_epoch(ssz),
-        ];
-        self.insert_attester(ssz, offenders, signers, target_epochs, head, handoff)
+        self.insert_attester(ssz, Kind::Bls, offenders, head, handoff)
     }
 
     /// [`Self::insert_attester_slashing`] for a PQ `AttesterSlashing`.
@@ -135,26 +128,41 @@ impl SlashingPool {
         handoff: &mut TProducer,
     ) -> Admission {
         debug_assert!(AttesterSlashingPqView::check_size(ssz));
-        let attestations = [
-            AttesterSlashingPqView::attestation_1(ssz),
-            AttesterSlashingPqView::attestation_2(ssz),
-        ];
-        let signers = attestations.map(IndexedAttestationPqView::attesting_indices);
-        let target_epochs = attestations
-            .map(|attestation| IndexedAttestationPqView::data(attestation).target_epoch());
-        self.insert_attester(ssz, offenders, signers, target_epochs, head, handoff)
+        self.insert_attester(ssz, Kind::Pq, offenders, head, handoff)
     }
 
-    /// `signers` are each attestation's `attesting_indices` SSZ.
     fn insert_attester(
         &mut self,
         ssz: &[u8],
+        kind: Kind,
         offenders: &[u32],
-        signers: [&[u8]; 2],
-        target_epochs: [Epoch; 2],
         head: &StateReadView,
         handoff: &mut TProducer,
     ) -> Admission {
+        let (signers, target_epochs) = match kind {
+            Kind::Bls => (
+                [
+                    AttesterSlashingView::att1_attesting_indices(ssz),
+                    AttesterSlashingView::att2_attesting_indices(ssz),
+                ],
+                [
+                    AttesterSlashingView::att1_target_epoch(ssz),
+                    AttesterSlashingView::att2_target_epoch(ssz),
+                ],
+            ),
+            Kind::Pq => {
+                let attestations = [
+                    AttesterSlashingPqView::attestation_1(ssz),
+                    AttesterSlashingPqView::attestation_2(ssz),
+                ];
+                (
+                    attestations.map(IndexedAttestationPqView::attesting_indices),
+                    attestations.map(|attestation| {
+                        IndexedAttestationPqView::data(attestation).target_epoch()
+                    }),
+                )
+            }
+        };
         let finalized = head.validators.finalized().validator_count() as u64;
         // Verified attestations have sorted indices. Finalized keys survive reorgs.
         if signers
@@ -166,7 +174,7 @@ impl SlashingPool {
         }
         let head = ForkFacts::of(head);
         let id = self.next_id;
-        let incoming = AttesterSlashing::new(ssz, offenders, target_epochs, head, id);
+        let incoming = AttesterSlashing::new(ssz, kind, offenders, target_epochs, head, id);
         let (admission, evicted) = self.attester.admit(incoming, |a| a.value(head, &[]));
         if let Some(evicted) = evicted {
             publish(&mut self.events, PoolChange::AttesterSlashingRemoved { id: evicted.id });
@@ -197,6 +205,8 @@ impl SlashingPool {
 
     /// `pre_state` must be the proposal's parent state advanced into its epoch.
     ///
+    /// Only proofs of the block's kind, BLS or PQ, are selected.
+    ///
     /// Proposer slashings apply first. An attester slashing must still slash
     /// someone afterward, or the block is invalid.
     pub fn select(&self, pre_state: &StateReadView, into: &mut Selection) {
@@ -205,7 +215,7 @@ impl SlashingPool {
 
         let mut ranked = [(Reverse(0), 0); PROPOSER_SLASHINGS_CAPACITY];
         let mut ranked_len = 0;
-        for (i, p) in self.proposer.0.iter().enumerate() {
+        for (i, p) in self.proposer.0.iter().enumerate().filter(|(_, p)| p.kind == pre_state.kind) {
             let balance = p.value(pre_state);
             if balance > 0 {
                 ranked[ranked_len] = (Reverse(balance), i);
@@ -236,6 +246,7 @@ impl SlashingPool {
             .attester
             .0
             .iter()
+            .filter(|a| a.kind == pre_state.kind)
             .map(|a| (a.value(pre_state, slashed), a))
             .filter(|&(balance, _)| balance > 0)
             .max_by_key(|&(balance, _)| balance);
@@ -250,22 +261,24 @@ impl SlashingPool {
     /// Retains proofs until all offenders are slashed or withdrawable in
     /// `finalized`. Ignores signing versions: the head may have upgraded
     /// before finalization.
+    ///
+    /// Drops BLS proofs once `finalized` is PQ: no later block can carry them.
     pub fn prune(&mut self, finalized: &StateReadView) {
         let finalized = ForkFacts::of(finalized);
         let Self { proposer, attester, events, .. } = self;
         proposer.0.retain(|p| {
-            let retired = p.is_retired(finalized);
-            if retired {
+            let dropped = p.is_retired(finalized) || finalized.rules_out(p.kind);
+            if dropped {
                 publish(events, PoolChange::ProposerSlashingRemoved { id: p.id });
             }
-            !retired
+            !dropped
         });
         attester.0.retain(|a| {
-            let retired = a.is_retired(finalized);
-            if retired {
+            let dropped = a.is_retired(finalized) || finalized.rules_out(a.kind);
+            if dropped {
                 publish(events, PoolChange::AttesterSlashingRemoved { id: a.id });
             }
-            !retired
+            !dropped
         });
     }
 }
@@ -279,13 +292,19 @@ fn publish(events: &mut Option<SpineProducer<BeaconStateEvent>>, change: PoolCha
 struct ProposerSlashing {
     /// BLS and PQ proofs both open with the first header.
     ssz: Box<[u8]>,
+    kind: Kind,
     signing_version: Version,
     id: u64,
 }
 
 impl ProposerSlashing {
     fn new(ssz: &[u8], head: ForkFacts, id: u64) -> Self {
-        let mut slashing = Self { ssz: ssz.into(), signing_version: Version::default(), id };
+        let mut slashing = Self {
+            ssz: ssz.into(),
+            kind: if ssz.len() == PROPOSER_SLASHING_PQ_SIZE { Kind::Pq } else { Kind::Bls },
+            signing_version: Version::default(),
+            id,
+        };
         slashing.signing_version = head.signing_version(slashing.signing_epoch());
         slashing
     }
@@ -317,6 +336,7 @@ impl ProposerSlashing {
 
 struct AttesterSlashing {
     ssz: Vec<u8>,
+    kind: Kind,
     offenders: Vec<u32>,
     signing_epochs: [Epoch; 2],
     signing_versions: [Version; 2],
@@ -326,6 +346,7 @@ struct AttesterSlashing {
 impl AttesterSlashing {
     fn new(
         ssz: &[u8],
+        kind: Kind,
         offenders: &[u32],
         signing_epochs: [Epoch; 2],
         head: ForkFacts,
@@ -333,6 +354,7 @@ impl AttesterSlashing {
     ) -> Self {
         Self {
             ssz: ssz.to_vec(),
+            kind,
             offenders: offenders.to_vec(),
             signing_epochs,
             signing_versions: signing_epochs.map(|epoch| head.signing_version(epoch)),
@@ -359,6 +381,13 @@ impl AttesterSlashing {
     fn is_retired(&self, fork: ForkFacts) -> bool {
         self.offenders.iter().all(|&vi| fork.is_retired(vi as usize))
     }
+}
+
+/// The signature scheme of a proof, and of the blocks that can carry it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Bls,
+    Pq,
 }
 
 struct Bounded<T, const N: usize>(Vec<T>);
@@ -389,21 +418,27 @@ struct ForkFacts<'a> {
     validators: ValidatorsView<'a>,
     versions: EpochReadView<'a>,
     epoch: Epoch,
+    kind: Kind,
 }
 
 impl<'a> ForkFacts<'a> {
     fn of(state: &StateReadView<'a>) -> Self {
-        Self {
-            validators: state.validators,
-            versions: state.epoch,
-            epoch: state.slot.current_epoch(),
-        }
+        let epoch = state.slot.current_epoch();
+        // By epoch, as block production decides: no state transition upgrades
+        // the fork version to PQ.
+        let kind = if epoch >= state.imm.pq_fork_epoch { Kind::Pq } else { Kind::Bls };
+        Self { validators: state.validators, versions: state.epoch, epoch, kind }
     }
 
     /// A later fork upgrade can change the version for the same message
     /// epoch, and with it the signing domain.
     fn signing_version(self, message_epoch: Epoch) -> Version {
         self.versions.fork_version_at(message_epoch)
+    }
+
+    /// Whether no descendant of this finalized state can carry `kind`.
+    fn rules_out(self, kind: Kind) -> bool {
+        self.kind == Kind::Pq && kind == Kind::Bls
     }
 
     fn slashable_balance(self, vi: usize) -> u64 {

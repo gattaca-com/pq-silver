@@ -80,8 +80,8 @@ fn pq_tile_rotating(
         FinalizedValidators::try_new_xmss(&xmss_validator(pubkey).repeat(VALIDATORS)).unwrap(),
         HashFormat::Progressive,
     );
+    state.immutable.pq_fork_epoch = 0;
     if !committee_counts.is_empty() {
-        state.immutable.pq_fork_epoch = 0;
         state.immutable.x_committee_counts = committee_counts.into();
     }
     arm_tile_state(&mut tile, state, &seeds, slot);

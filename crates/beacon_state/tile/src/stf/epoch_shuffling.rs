@@ -1,7 +1,7 @@
 use blst::min_pk::PublicKey;
 use silver_beacon_state_data::{
-    Epoch, RandaoMixesView, Slot, StateReadView, ValidatorsView, committee_range,
-    committees_per_slot,
+    CommitteeCount, Epoch, MIN_SEED_LOOKAHEAD, RandaoMixesView, Slot, StateReadView,
+    StateWriterView, ValidatorsView, committee_range,
 };
 
 use crate::shuffling::{DOMAIN_BEACON_ATTESTER, Seed};
@@ -21,26 +21,48 @@ pub struct EpochShuffling<'a> {
 impl<'a> EpochShuffling<'a> {
     /// Attester shuffling for `epoch`, seeded from the state's randao ring.
     pub fn from_state(rv: &StateReadView, epoch: Epoch, buf: &'a mut Vec<u32>) -> Self {
-        Self::from_views(&rv.validators, &rv.randao_mixes, epoch, buf)
+        Self::from_views(
+            &rv.validators,
+            &rv.randao_mixes,
+            epoch,
+            rv.imm.committee_count(epoch),
+            buf,
+        )
+    }
+
+    pub fn lookahead(view: &StateWriterView, current_epoch: Epoch, buf: &'a mut Vec<u32>) -> Self {
+        let target_epoch = current_epoch + MIN_SEED_LOOKAHEAD + 1;
+        Self::from_views(
+            &view.validators.reader(),
+            &view.randao_mixes.reader(),
+            target_epoch,
+            view.imm.committee_count(target_epoch),
+            buf,
+        )
     }
 
     pub(super) fn from_views(
         validators: &ValidatorsView,
         randao: &RandaoMixesView,
         epoch: Epoch,
+        committee_count: CommitteeCount,
         buf: &'a mut Vec<u32>,
     ) -> Self {
         let seed = Seed::from_randao(randao, epoch, DOMAIN_BEACON_ATTESTER);
         validators.active_indices_into(epoch, buf);
         let required_validator_count = buf.last().map_or(0, |&i| i as usize + 1);
         seed.shuffle(buf);
-        Self::new(buf, required_validator_count)
+        Self::new(buf, required_validator_count, committee_count)
     }
 
-    pub(crate) fn new(shuffled: &'a [u32], required_validator_count: usize) -> Self {
+    pub(crate) fn new(
+        shuffled: &'a [u32],
+        required_validator_count: usize,
+        committee_count: CommitteeCount,
+    ) -> Self {
         Self {
             shuffled,
-            committees_per_slot: committees_per_slot(shuffled.len()),
+            committees_per_slot: committee_count.per_slot(shuffled.len()),
             required_validator_count,
             committee_aggs: None,
         }

@@ -18,8 +18,8 @@ use crate::{
     events::ChannelSet,
     http::{json::Json, router::Outcome},
     submission::{
-        AcceptedEntry, BuilderForward, EnvelopePublication, Integration, Submission,
-        SubmissionFailure, failure_message,
+        AcceptedEntry, EnvelopePublication, Integration, Submission, SubmissionFailure,
+        failure_message,
     },
 };
 
@@ -78,25 +78,14 @@ impl<'a> Response<'a> {
 
     pub(crate) fn fail_forged(&mut self) {
         let signatures = self.signatures.as_deref_mut().expect("only a handler publishes entries");
-        let Refused { repeated, forged, unchecked } = signatures.verify();
+        let Refused { repeated, forged } = signatures.verify();
         if let Outcome::AwaitingVerdicts(submission) = &mut self.outcome {
             submission.fail_accepted(
                 repeated,
                 "an earlier entry of the body has the same validator and epoch",
             );
             submission.fail_accepted(forged, "invalid signature");
-            submission.fail_accepted(
-                unchecked,
-                "signature not checked: the body holds too many invalid signatures",
-            );
         }
-    }
-
-    /// The block the last [`Self::await_verdicts`] wrote also goes to `url`.
-    pub(crate) fn forward_to_builder(&mut self, url: &str) {
-        let Outcome::AwaitingVerdicts(submission) = &mut self.outcome else { return };
-        let Some(entry) = submission.accepted.last() else { return };
-        submission.forward = Some(BuilderForward { url: url.into(), ssz: entry.ssz });
     }
 
     pub(crate) fn await_payload_envelope(
@@ -169,6 +158,10 @@ impl<'a> Response<'a> {
         self.outcome = Outcome::Download(body.into());
     }
 
+    pub(crate) fn notify(&mut self, request: BeaconApiRequest) {
+        self.outcome = Outcome::Response(Some(request));
+    }
+
     pub(crate) fn defer(&mut self, outcome: Outcome) {
         debug_assert!(self.out.is_empty(), "a deferred answer follows no other response");
         self.outcome = outcome;
@@ -182,14 +175,25 @@ impl<'a> Response<'a> {
     ) {
         match self.submissions.write_with(len, encode) {
             Some(read) => self.notify(request(read)),
-            None => self.error(500, "api submissions cache full"),
+            None => {
+                self.out.clear();
+                self.error(500, "api submissions cache full");
+            }
         }
     }
 
+    /// `bytes`, held for the tile a deferred request names them to.
+    pub(crate) fn hold(&mut self, bytes: &[u8]) -> Option<TCacheRead> {
+        let held = self.submissions.write_with(bytes.len(), |out| out.copy_from_slice(bytes));
+        if held.is_none() {
+            self.error(500, "api submissions cache full");
+        }
+        held
+    }
+
     pub(crate) fn await_blinded_block_lock(&mut self, block: &[u8], block_root: B256) {
-        match self.submissions.write_with(block.len(), |out| out.copy_from_slice(block)) {
-            Some(ssz) => self.outcome = Outcome::AwaitingBlindedBlockLock { ssz, block_root },
-            None => self.error(500, "api submissions cache full"),
+        if let Some(ssz) = self.hold(block) {
+            self.outcome = Outcome::AwaitingBlindedBlockLock { ssz, block_root };
         }
     }
 
@@ -228,15 +232,6 @@ impl<'a> Response<'a> {
         }
     }
 
-    pub(crate) fn notify(&mut self, request: BeaconApiRequest) {
-        self.ok();
-        self.attach_request(request);
-    }
-
-    pub(crate) fn attach_request(&mut self, request: BeaconApiRequest) {
-        self.outcome = Outcome::Response(Some(request));
-    }
-
     pub(crate) fn indexed_failures(&mut self, failures: &[SubmissionFailure]) {
         let failures = failures.iter().map(|failure| (failure.body_index, failure.message));
         self.json_framed(400, &[], |json| {
@@ -266,14 +261,6 @@ impl<'a> Response<'a> {
         self.json_framed(200, &[], render);
     }
 
-    pub(crate) fn json_body_with(
-        &mut self,
-        headers: &[(&str, &str)],
-        render: impl FnOnce(&mut Json<'_>),
-    ) {
-        self.json_framed(200, headers, render);
-    }
-
     /// Discards the frame if rendering fails, including after a state-read
     /// retry.
     pub(crate) fn try_json_body<E>(
@@ -287,6 +274,14 @@ impl<'a> Response<'a> {
             self.out.truncate(start);
         }
         result
+    }
+
+    pub(crate) fn json_with_headers(
+        &mut self,
+        headers: &[(&str, &str)],
+        render: impl FnOnce(&mut Json<'_>),
+    ) {
+        self.json_framed(200, headers, render);
     }
 
     pub(crate) fn versioned_json(&mut self, version: &str, render: impl FnOnce(&mut Json<'_>)) {

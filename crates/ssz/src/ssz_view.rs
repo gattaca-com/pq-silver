@@ -42,6 +42,9 @@ pub enum SszView {
 }
 
 pub mod partial_column;
+mod pq;
+
+pub use pq::*;
 
 #[inline(always)]
 fn u64_le(buf: &[u8], off: usize) -> u64 {
@@ -99,6 +102,27 @@ pub(crate) fn variable_list_ok(data: &[u8], max: usize, elem_ok: impl Fn(&[u8]) 
         start = end;
     }
     true
+}
+
+/// The elements of a `List` of variable-size elements that
+/// [`variable_list_ok`] accepts.
+pub fn variable_list_items(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let count = variable_list_len(data);
+    (0..count).map(move |i| {
+        let start = u32_le(data, i * 4) as usize;
+        let end = if i + 1 < count { u32_le(data, (i + 1) * 4) as usize } else { data.len() };
+        &data[start..end]
+    })
+}
+
+/// Element count of a `List` of variable-size elements, read off its offset
+/// table's first entry.
+pub(crate) fn variable_list_len(data: &[u8]) -> usize {
+    if data.len() < 4 {
+        return 0;
+    }
+    let first = u32_le(data, 0) as usize;
+    if first > 0 && first.is_multiple_of(4) { first / 4 } else { 0 }
 }
 
 /// A container's variable-field offsets, read at `positions` in field order:
@@ -312,17 +336,19 @@ impl AttestationView {
     }
 
     pub fn check_canonical(buf: &[u8]) -> bool {
-        if buf.len() <= ATTESTATION_FIXED ||
-            u32_le(buf, 0) as usize != ATTESTATION_FIXED ||
-            !bitvector_ok(Self::committee_bits(buf), MAX_COMMITTEES_PER_SLOT)
-        {
-            return false;
-        }
-        let bits = &buf[ATTESTATION_FIXED..];
-        let last = bits[bits.len() - 1];
-        last != 0 &&
-            (bits.len() - 1) * 8 + 7 - last.leading_zeros() as usize <= MAX_ATTESTING_INDICES
+        buf.len() >= ATTESTATION_FIXED &&
+            u32_le(buf, 0) as usize == ATTESTATION_FIXED &&
+            bitvector_ok(Self::committee_bits(buf), MAX_COMMITTEES_PER_SLOT) &&
+            bitlist_ok(&buf[ATTESTATION_FIXED..], MAX_ATTESTING_INDICES)
     }
+}
+
+/// `Bitlist[max]`: non-empty, with its length-marking top bit set and at most
+/// `max` bits below it.
+pub(crate) fn bitlist_ok(bits: &[u8], max: usize) -> bool {
+    bits.last().is_some_and(|&last| {
+        last != 0 && (bits.len() - 1) * 8 + 7 - last.leading_zeros() as usize <= max
+    })
 }
 
 /// `Bitvector[len]`: the padding bits of the last byte are zero.
@@ -339,6 +365,7 @@ pub fn bitvector_word<const N: usize>(bits: &[u8; N]) -> u64 {
     word[..N].copy_from_slice(bits);
     u64::from_le_bytes(word)
 }
+
 // -- ProposerSlashing (proposer_slashing) ----------------------------
 //
 // All fixed, exactly 416B. Two SignedBeaconBlockHeaders (208B each).
@@ -358,6 +385,14 @@ pub const PROPOSER_SLASHING_SIZE: usize = 416;
 pub struct ProposerSlashingView;
 
 impl ProposerSlashingView {
+    #[inline]
+    pub fn header_1(buf: &[u8; PROPOSER_SLASHING_SIZE]) -> &[u8; BEACON_BLOCK_HEADER_SIZE] {
+        fixed(buf, 0)
+    }
+    #[inline]
+    pub fn header_2(buf: &[u8; PROPOSER_SLASHING_SIZE]) -> &[u8; BEACON_BLOCK_HEADER_SIZE] {
+        fixed(buf, 208)
+    }
     #[inline]
     pub fn h1_slot(buf: &[u8; PROPOSER_SLASHING_SIZE]) -> u64 {
         u64_le(buf, 0)
@@ -633,6 +668,8 @@ impl SignedBlsToExecutionChangeView {
 //   [184..)    body data
 
 pub const SIGNED_BEACON_BLOCK_MIN: usize = 184;
+/// Fixed part of `{ message: <variable>, signature: BLSSignature }`.
+pub const SIGNED_BLS_FIXED: usize = 4 + 96;
 /// `slot`, `proposer_index`, `parent_root`, `state_root` and the body offset.
 pub const BEACON_BLOCK_FIXED: usize = 8 + 8 + 32 + 32 + 4;
 
@@ -2954,8 +2991,10 @@ impl ExecutionPayloadView {
     pub fn block_access_list_offset(buf: &[u8]) -> u32 {
         u32_le(buf, 528)
     }
+    const OFFSETS_GLOAS: [usize; 4] = [436, 504, 508, 528];
+
     pub fn check_canonical_gloas(buf: &[u8]) -> bool {
-        const OFFSETS: [usize; 4] = [436, 504, 508, 528];
+        const OFFSETS: [usize; 4] = ExecutionPayloadView::OFFSETS_GLOAS;
         buf.len() >= EXECUTION_PAYLOAD_FIXED_GLOAS &&
             offsets_ok(buf, &OFFSETS, EXECUTION_PAYLOAD_FIXED_GLOAS) &&
             variable_field(buf, &OFFSETS, 0).len() <= MAX_EXTRA_DATA_BYTES &&
@@ -2965,6 +3004,18 @@ impl ExecutionPayloadView {
                 WITHDRAWAL_SIZE,
                 MAX_WITHDRAWALS_PER_PAYLOAD,
             )
+    }
+
+    /// From Gloas the block access list follows the withdrawals, so
+    /// [`Self::withdrawals`] would run into it.
+    pub fn withdrawals_gloas(buf: &[u8]) -> &[u8] {
+        debug_assert!(Self::check_canonical_gloas(buf));
+        variable_field(buf, &Self::OFFSETS_GLOAS, 2)
+    }
+
+    pub fn block_access_list(buf: &[u8]) -> &[u8] {
+        debug_assert!(Self::check_canonical_gloas(buf));
+        variable_field(buf, &Self::OFFSETS_GLOAS, 3)
     }
     #[inline]
     pub fn slot_number(buf: &[u8]) -> u64 {

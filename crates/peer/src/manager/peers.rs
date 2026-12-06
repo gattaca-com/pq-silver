@@ -281,13 +281,15 @@ impl PeerManager {
             !waiters.is_empty()
         });
 
-        // Archive counters for reputation persistence.
+        #[expect(
+            clippy::drain_collect,
+            reason = "the connection slot retains its topic map capacity for reuse"
+        )]
+        let topic_stats = state.topic_stats.drain().collect();
         self.archived.insert(peer_id, ArchivedState {
             application_score: state.application_score,
             behaviour_penalty: state.behaviour_penalty,
-            // Drained, not taken: the slot keeps its capacity for the next
-            // connection.
-            topic_stats: state.topic_stats.drain().collect(),
+            topic_stats,
             archived_at: now,
         });
 
@@ -306,6 +308,12 @@ impl PeerManager {
                 user_agent = peer.user_agent.as_str(),
                 "P7 behaviour penalty"
             );
+        }
+    }
+
+    pub(super) fn add_late_attestation(&mut self, conn: usize) {
+        if let Some(peer) = self.peers.get_mut(&conn) {
+            peer.late_attestations += 1;
         }
     }
 
@@ -422,6 +430,7 @@ impl PeerManager {
             }
         }
         self.sweep_work.drop_inactive_subscriptions = true;
+        self.on_subscriptions_changed(emit);
     }
 
     pub fn activate_topics(
@@ -531,8 +540,14 @@ impl PeerManager {
     fn on_subscriptions_changed(&mut self, emit: &mut impl FnMut(PeerControl)) {
         let (attnets, syncnets) = build_subnet_masks(&self.our_topics);
         let attnets = u64::from_le_bytes(attnets) | self.duty_attnets;
-        self.required_attnets = attnets.to_le_bytes();
-        self.required_syncnets = syncnets;
+        let mut active_mask = 0;
+        let mut has_sync = false;
+        for domain in self.active_gossip_domains.into_iter().flatten() {
+            active_mask |= silver_common::attestation_subnet_mask(domain.format());
+            has_sync |= GossipTopic::SyncCommittee(0).supports_format(domain.format());
+        }
+        self.required_attnets = (attnets & active_mask).to_le_bytes();
+        self.required_syncnets = if has_sync { syncnets } else { 0 };
         for (deficit, required) in self.deficit_attnets.iter_mut().zip(self.required_attnets) {
             *deficit &= required;
         }
@@ -540,8 +555,24 @@ impl PeerManager {
         self.advertise_syncnets(emit);
     }
 
+    pub fn advertise_attnets(&mut self, attnets: [u8; 8], emit: &mut impl FnMut(PeerControl)) {
+        if MetadataView::attnets(&self.metadata) == &attnets {
+            return;
+        }
+        let seq = MetadataView::seq_number(&self.metadata) + 1;
+        self.metadata[..8].copy_from_slice(&seq.to_le_bytes());
+        self.metadata[8..16].copy_from_slice(&attnets);
+        emit(PeerControl::UpdateEnrAttnets { attnets });
+    }
+
     fn advertise_syncnets(&mut self, emit: &mut impl FnMut(PeerControl)) {
-        let syncnets = self.long_lived_syncnets | self.required_syncnets;
+        let syncnets = if self.active_gossip_domains[0]
+            .is_some_and(|domain| domain.format() == silver_common::ForkName::Pq)
+        {
+            0
+        } else {
+            self.long_lived_syncnets | self.required_syncnets
+        };
         if syncnets == MetadataView::syncnets(&self.metadata) {
             return;
         }
@@ -1044,7 +1075,11 @@ impl PeerManager {
         let mut deficit_columns = 0u128;
         let mut deficits = 0u64;
         for topic in &our_topics {
-            for digest in self.active_topic_digests(*topic).into_iter().flatten() {
+            let digests = self.active_topic_digests(*topic);
+            if digests == [None, None] {
+                continue;
+            }
+            for digest in digests.into_iter().flatten() {
                 self.prune_negative_mesh_peers(*topic, digest, now, emit);
                 self.ensure_mesh_filled(*topic, digest, now, emit);
                 self.ensure_mesh_capped(*topic, digest, now, emit);
@@ -2394,6 +2429,22 @@ mod tests {
         assert!(mgr.score(1).is_some_and(|score| score >= 0.0), "below the threshold");
         deliver(&mut mgr, 9000, Duration::from_millis(200));
         assert!(mgr.score(1).is_none(), "graylisted and gone");
+    }
+
+    #[test]
+    fn late_attestations_are_counted_per_peer_and_cost_no_score() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect(&mut mgr, &mut cap, 1, 1, now);
+        connect(&mut mgr, &mut cap, 2, 2, now);
+        let before = mgr.score(1);
+        for _ in 0..3 {
+            let event = PeerEvent::LateAttestation { p2p_peer: 1 };
+            mgr.handle_event(event, now, &mut |c| cap.0.push(c));
+        }
+        let late = |mgr: &PeerManager, conn| mgr.peers[&conn].scores(0).late_attestations;
+        assert_eq!((late(&mgr, 1), late(&mgr, 2)), (3, 0));
+        assert_eq!(mgr.score(1), before);
     }
 
     #[test]

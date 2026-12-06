@@ -3,7 +3,7 @@ use silver_beacon_state_data::{
     StateWriterView, Withdrawal, bls,
 };
 use silver_common::{
-    EnginePreparePayloadReq, PreparedPayloadAttributes,
+    EnginePreparePayloadReq, ForkName, PreparedPayloadAttributes,
     ssz_hash_gloas::{EMPTY_EXECUTION_REQUESTS_ROOT, ExecutionRequestsView},
     ssz_view::{
         CONSOLIDATION_REQUEST_SIZE, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_SIZE,
@@ -11,7 +11,7 @@ use silver_common::{
 };
 
 use super::*;
-use crate::tile::seen_proposer_preferences::ProposerPreferences;
+use crate::{stf::RequestsLayout, tile::seen_proposer_preferences::ProposerPreferences};
 
 const FULL_HASH: B256 = [0x22; 32];
 const EMPTY_HASH: B256 = [0x11; 32];
@@ -135,7 +135,7 @@ fn empty_parent_reuses_withdrawals_and_fetches_v6() {
     let [EngineReq::GetPayload(fetch)] = engine_requests(&mut rig.sink)[..] else {
         panic!("expected one fetch");
     };
-    assert!(fetch.is_gloas);
+    assert_eq!(fetch.fork, ForkName::Gloas);
     assert_eq!(fetch.payload_id, [3; 8]);
 }
 
@@ -301,7 +301,7 @@ fn full_parent_applies_deferred_requests_before_withdrawals() {
         let without_requests = stf::get_expected_withdrawals_gloas(&fork.view).withdrawals;
         assert!(without_requests.iter().any(|w| w.validator_index == 0));
     }
-    rig.tile.payload_execution_requests.insert(parent_root, &requests);
+    rig.tile.payload_execution_requests.insert(parent_root, (&requests, RequestsLayout::Gloas));
     let request = rig.prepare(1);
     assert_eq!(request.head_block_hash, FULL_HASH);
     assert!(request.attrs_withdrawals.iter().all(|w| w.validator_index != 0));
@@ -515,7 +515,7 @@ fn first_gloas_slot_prepares_on_the_last_fulu_payload() {
     let mut rig = PreparationRig::new(state, spec, slot);
     let before = rig.state_root();
     let head = rig.tile.state.read_view(rig.tile.last_applied);
-    assert!(!head.is_gloas());
+    assert!(!head.post_gloas_fork());
     let parent = head.slot.state().latest_execution_payload_header.clone();
     rig.register(slot);
     rig.tile.payload_attributes.wanted = true;
@@ -529,7 +529,7 @@ fn first_gloas_slot_prepares_on_the_last_fulu_payload() {
     assert!(request.attrs_withdrawals.is_empty());
     assert!(attributes.withdrawals.is_none());
     let advanced = rig.tile.epoch_start_state(rig.tile.last_applied, slot);
-    assert!(rig.tile.state.read_view(advanced).is_gloas());
+    assert!(rig.tile.state.read_view(advanced).post_gloas_fork());
     assert_eq!(rig.state_root(), before);
 }
 

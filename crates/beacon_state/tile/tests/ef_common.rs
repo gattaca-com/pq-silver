@@ -17,7 +17,17 @@ use silver_common::{NodeId, TCacheId};
 #[path = "support/loaded_state.rs"]
 mod loaded_state;
 #[allow(unused_imports)]
-pub use loaded_state::{LoadedState, load_state, load_state_gloas, snappy_decode};
+pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, snappy_decode};
+
+/// The PQ EF config: mainnet preset with Gloas and PQ active from genesis.
+pub fn pq_config() -> SpecConfig {
+    SpecConfig {
+        gloas_fork_epoch: 0,
+        eip8483_fork_epoch: 0,
+        pq_fork_epoch: 0,
+        ..SpecConfig::reference()
+    }
+}
 
 impl LoadedState {
     /// The loaded state's working slot number (resolved through the slot
@@ -465,6 +475,10 @@ pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile 
     if state.is_finalized_post_gloas() {
         spec.gloas_fork_epoch = 0;
     }
+    if state.is_finalized_pq() {
+        spec.eip8483_fork_epoch = 0;
+        spec.pq_fork_epoch = 0;
+    }
     ef_tile_with_spec(state, spec)
 }
 
@@ -479,22 +493,24 @@ pub fn ef_tile_with_spec(
     use silver_common::{TCache, TCacheProducer, TCacheTable};
     use silver_config::{EngineConfig, SyncingConfig};
 
+    let pq = state.is_finalized_pq();
     let ticker = SlotTicker::new(0, &spec, std::time::Duration::from_secs(4));
     // Producers stay bound through `new`; the tile's consumers keep their caches
     // alive afterward (mirrors the `make_tile` unit-test harness).
-    let (gp, rp, ep, yp, cp) = (
+    let (gp, rp, ep, yp, cp, lp) = (
         TCache::producer(TCacheId::ControlProcessing, 1 << 16),
         TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
         TCache::producer(TCacheId::BoundaryProcessing, 1 << 16),
         TCache::producer(TCacheId::StorageDelivery, 1 << 16),
         TCache::producer(TCacheId::ControlSlot, 1 << 16),
+        TCache::producer(TCacheId::LeanVmProcessing, 1 << 16),
     );
 
     let mut tile = BeaconStateTile::new(
         ticker,
         Arc::new(spec),
         &SyncingConfig::default(),
-        TCacheTable::from_iter([&gp, &rp, &ep, &yp, &cp].map(|p| p.cache_ref())),
+        TCacheTable::from_iter([&gp, &rp, &ep, &yp, &cp, &lp].map(|p| p.cache_ref())),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         false,
         CheckpointState::Trusted(state),
@@ -504,5 +520,8 @@ pub fn ef_tile_with_spec(
         0,
     );
     tile.open_tcaches().unwrap();
+    if pq {
+        tile.ef_concatenated_proofs();
+    }
     tile
 }

@@ -1,5 +1,6 @@
 use std::{
     error::Error,
+    ffi::{c_int, c_long},
     io,
     path::Path,
     sync::Arc,
@@ -7,10 +8,13 @@ use std::{
 };
 
 use clap::Parser;
-use flux::utils::directories::shmem_dir_queues;
+use flux::{
+    tile::{TileConfig, attach_tile},
+    utils::{ThreadNiceness, directories::shmem_dir_queues},
+};
 use mimalloc::MiMalloc;
 use quinn_proto::{Endpoint, EndpointConfig};
-use silver_application_boundary::ApplicationBoundaryTile;
+use silver_application_boundary::{ApplicationBoundaryTile, OtelEnvironment};
 use silver_beacon_state::{BeaconStateTile, SlotTicker, ValidatorCustody};
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
 use silver_columns::tile::DataColumnsTile;
@@ -22,7 +26,9 @@ use silver_common::{
     TCacheReader, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
+    leanvm::MAX_RESPONSE_LEN,
     profiler::enable_profiler,
+    set_attestation_subnets_pq,
     ssz_view::NUMBER_OF_COLUMNS,
     tracing::initialise_tracing_log_on_core,
 };
@@ -31,9 +37,10 @@ use silver_control::{Controller, sync_engine::SyncEngine};
 use silver_discovery::{DiscV5, Discovery};
 use silver_gossip::GossipHandler;
 use silver_httpcore::Bind;
+use silver_leanvm::{LeanVmTile, ProverConfig};
 use silver_network::{ClusterNodes, Context, InboundLimits, NetworkTile, P2p};
 use silver_peer::PeerManager;
-use silver_storage::tile::StorageTile;
+use silver_storage::{latest_local_checkpoint, tile::StorageTile};
 
 use crate::{
     args::Args,
@@ -56,6 +63,19 @@ static GLOBAL: MiMalloc = MiMalloc;
 #[global_allocator]
 static GLOBAL: CountingAllocator<MiMalloc> = CountingAllocator(MiMalloc);
 
+/// By default mimalloc returns memory idle for 10 ms to the OS. Each leanVM
+/// proof then faults its working set back in, which dominated merge time.
+/// leanVM's own bindings keep freed memory the same way, through jemalloc.
+fn keep_freed_memory() {
+    // `mi_option_purge_delay` in mimalloc v2; libmimalloc-sys has no constant.
+    const PURGE_DELAY: c_int = 15;
+    unsafe extern "C" {
+        fn mi_option_set(option: c_int, value: c_long);
+    }
+    // SAFETY: mimalloc is linked as the global allocator, and the option exists.
+    unsafe { mi_option_set(PURGE_DELAY, -1) };
+}
+
 /// Normal Raft protocol messages only.
 const CLUSTER_MESSAGE_TCACHE_SIZE: usize = 1 << 22;
 
@@ -66,6 +86,8 @@ const CONTROL_RPC_TCACHE_SIZE: usize = 1 << 20;
 /// two-million-validator set, so the two the validator API serves never wait
 /// on the one being written.
 const BEACON_STATE_TCACHE_SIZE: usize = 1 << 25;
+const LEANVM_TCACHE_SIZE: usize = 1 << 24;
+const _: () = assert!(MAX_RESPONSE_LEN < LEANVM_TCACHE_SIZE);
 /// Every column of a full block is about 6 MiB.
 const PROPOSED_COLUMNS_TCACHE_SIZE: usize = 1 << 24;
 const _: () = assert!(
@@ -87,6 +109,7 @@ fn publish_build_info() -> io::Result<()> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    keep_freed_memory();
     let mut args = Args::parse();
     if let Some(command) = args.command.take() {
         if let Err(error) = command.run() {
@@ -96,7 +119,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    let config = args.config()?;
+    let mut config = args.config()?;
+    let prover_config = prover_config(config.take_prover())?;
     let cpu_set = CpuSet::of_process()?;
     cpu_set.check(config.tile_cores())?;
     let background_core = cpu_set.background_core(config.tile_cores());
@@ -121,18 +145,30 @@ fn main() -> Result<(), Box<dyn Error>> {
     // `#[timed]` is inert until a process opts in.
     enable_profiler(APP_NAME);
 
+    silver_log::info!("loaded config: {config:#?}");
     #[cfg(not(feature = "metrics"))]
     if config.metrics.enabled {
         return Err("metrics.enabled requires building silver with --features metrics".into());
     }
     let chain_config = config.chain()?;
+    chain_config.require_pq_from_genesis()?;
+    chain_config.require_committee_count_in_range()?;
+    chain_config.require_committee_counts_valid()?;
+    chain_config.require_subnet_count_in_range()?;
+    set_attestation_subnets_pq(chain_config.spec.attestation_subnet_count_pq as usize);
     chain_config.claim_data_dir_preset()?;
+    chain_config.claim_data_dir_committee_counts(
+        latest_local_checkpoint(&chain_config.data_dir).is_some(),
+    )?;
+    if config.pbs().is_some() {
+        return Err("PQ has no PBS: remove the [pbs] table and --pbs-endpoint".into());
+    }
     let io_worker_cores: &'static [usize] = Box::leak(Box::new([background_core]));
 
     let boot_checkpoint = BootCheckpoint::load(&chain_config)
         .inspect_err(|e| silver_log::error!(%e, "no boot checkpoint"))?;
     let booting_from_local_checkpoint = !boot_checkpoint.is_empty();
-    silver_log::info!("booting from local checkpoint: {booting_from_local_checkpoint}");
+    silver_log::info!("boot state loaded: {booting_from_local_checkpoint}");
 
     let genesis = Genesis::from_state(boot_checkpoint.ssz())?;
 
@@ -171,6 +207,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         TCache::producer(TCacheId::BeaconStateHandoff, BEACON_STATE_TCACHE_SIZE);
     let proposed_columns_producer =
         TCache::producer(TCacheId::ProposedColumns, PROPOSED_COLUMNS_TCACHE_SIZE);
+    let leanvm_producer = TCache::producer(TCacheId::LeanVmProcessing, LEANVM_TCACHE_SIZE);
 
     // Tiles.
     let keypair = Keypair::load_or_create(Path::new(&chain_config.data_dir))?;
@@ -192,20 +229,27 @@ fn main() -> Result<(), Box<dyn Error>> {
     let boot_wall_slot = ticker.current_slot();
     let boot_epoch = boot_wall_slot / SLOTS_PER_EPOCH;
     let attnet_count = config.attestation_subnet_count();
-    let subnets = local_enr.node_id().attestation_subnets(boot_epoch, attnet_count);
-    local_enr.set_attnets(subnets, keypair.secret_key())?;
+    let subnets =
+        local_enr.node_id().attestation_subnets(spec.fork_at(boot_epoch), boot_epoch, attnet_count);
+    let boot_format = spec.fork_at(boot_epoch);
     let mut gossip_topics = config.gossip_topics()?;
-    let mut long_lived_attnets = u64::from_le_bytes(subnets);
+    let mut configured_attnets = 0u64;
     let mut long_lived_syncnets = config.sync_committee_subnets().long_lived();
     // Configured subnet topics subscribe at boot, so duties never leave them.
     for topic in &gossip_topics {
         match *topic {
-            GossipTopic::BeaconAttestation(subnet) => long_lived_attnets |= 1 << subnet,
+            GossipTopic::BeaconAttestation(subnet) => configured_attnets |= 1 << subnet,
             GossipTopic::SyncCommittee(subnet) => long_lived_syncnets |= 1 << subnet,
             _ => {}
         }
     }
-    local_enr.set_syncnets(long_lived_syncnets, keypair.secret_key())?;
+    let long_lived_attnets = u64::from_le_bytes(subnets) | configured_attnets;
+    let advertised = long_lived_attnets & silver_common::attestation_subnet_mask(boot_format);
+    local_enr.set_attnets(advertised.to_le_bytes(), keypair.secret_key())?;
+    local_enr.set_syncnets(
+        if boot_format == silver_common::ForkName::Pq { 0 } else { long_lived_syncnets },
+        keypair.secret_key(),
+    )?;
 
     // Cluster configuration
     let data_dir = Path::new(&chain_config.data_dir);
@@ -283,6 +327,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         beacon_state_handoff_producer.cache_ref(),
         control_slot_producer.cache_ref(),
         proposed_columns_producer.cache_ref(),
+        leanvm_producer.cache_ref(),
     ]);
 
     let p2p_context = Context {
@@ -332,6 +377,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         long_lived_attnets,
         long_lived_syncnets,
     )?;
+    control_tile.set_attestation_subnet_assignment(
+        local_enr.node_id(),
+        attnet_count,
+        configured_attnets,
+    );
     control_tile = control_tile
         .with_io_worker_cores(io_worker_cores)
         .with_data_columns_cache(
@@ -359,7 +409,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.engine_config().get_payload_timeout(),
         ValidatorCustody::new(local_enr.node_id(), custody_group_count),
         config.surround_epochs(),
-    );
+    )
+    .with_merge_policy(config.pq_aggregator_strategy.into());
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(
@@ -371,7 +422,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         chain_config.data_dir.clone(),
         booting_from_local_checkpoint,
         io_worker_cores,
-    )?;
+    )?
+    .with_retention(config.retention());
 
     let state_reader = beacon_state_tile.reader();
     let data_columns_tile = DataColumnsTile::new(
@@ -415,6 +467,38 @@ fn main() -> Result<(), Box<dyn Error>> {
         tile
     };
 
+    let highest_taken = config.tile_cores().iter().copied().fold(background_core, usize::max);
+    let mut leanvm_cores = silver_leanvm::physical_cores(highest_taken + 1);
+    if let Some(count) = config.leanvm_cores() {
+        if count > leanvm_cores.len() {
+            let free = leanvm_cores.len();
+            silver_log::warn!(count, free, "leanvm_cores asks for more cores than are free");
+        }
+        leanvm_cores.truncate(count);
+    }
+    if leanvm_cores.is_empty() {
+        silver_log::warn!("no leanVM prover: no free cores, or leanvm_cores = 0");
+    } else {
+        silver_log::info!(?leanvm_cores, "leanVM prover cores");
+    }
+    // Without a prover the tile only answers each request `None`, unpinned.
+    let leanvm_tile_config = match leanvm_cores.first() {
+        Some(&core) => TileConfig::new(core, Some(ThreadNiceness::Highest)),
+        None => TileConfig::background(None, Some(flux::timing::Duration::from_millis(1))),
+    };
+    let mut application_boundary_tile = application_boundary_tile;
+    if !config.telemetry.events.is_empty() {
+        application_boundary_tile.export_telemetry(
+            &config,
+            &OtelEnvironment::read()?,
+            env!("SILVER_BUILD_COMMIT"),
+            leanvm_cores.len(),
+            &spec,
+            beacon_state_tile.reader(),
+        )?;
+    }
+    let leanvm_tile = LeanVmTile::new(leanvm_cores, prover_config, tcaches, leanvm_producer);
+
     let tiles = Tiles {
         network: network_tile,
         control: control_tile,
@@ -423,7 +507,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         storage: storage_tile,
         api: application_boundary_tile,
     };
-    SilverSpine::new(None).start(None, None, |spine| tiles.attach(config.tile_cores(), spine));
+    SilverSpine::new(None).start(None, None, |spine| {
+        tiles.attach(config.tile_cores(), spine);
+        attach_tile(leanvm_tile, spine, leanvm_tile_config);
+    });
 
     Ok(())
+}
+
+fn prover_config(table: toml::Table) -> Result<ProverConfig, String> {
+    table.try_into().map_err(|error: toml::de::Error| {
+        format!("[prover] config: {}", error.to_string().trim_end())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prover_config;
+
+    #[test]
+    fn prover_table_parses_or_names_itself() {
+        assert!(prover_config(toml::Table::new()).is_ok());
+        let Err(error) = prover_config("unknown = 1".parse().unwrap()) else {
+            panic!("an unknown field was accepted");
+        };
+        assert!(error.starts_with("[prover] config: "), "{error}");
+        assert!(error.contains("unknown"), "{error}");
+        assert!(!error.ends_with('\n'), "{error:?}");
+    }
 }

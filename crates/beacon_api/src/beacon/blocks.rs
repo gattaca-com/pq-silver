@@ -2,10 +2,11 @@ use std::slice;
 
 use silver_beacon_state_data::{B256, BeaconBlockHeader, BeaconStateReader, EpochState};
 use silver_common::{
-    BeaconApiRequest, BlockLookup, ServedBlock, TCacheReader, body_root_at,
+    BeaconApiRequest, BlockLookup, ServedBlock, TCacheReader,
     json_fields::parse_uint64,
     ssz_view::{
-        BeaconBlockBodyFuluView, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
+        BeaconBlockBodyPqView, SignedBeaconBlockPqView, SignedExecutionPayloadEnvelopePqView,
+        XMSS_SIGNATURE_SIZE,
     },
 };
 
@@ -22,10 +23,12 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Ssz,
+    Json,
+    EnvelopeSsz,
+    EnvelopeJson,
     Root,
     Header,
     HeaderList,
-    Envelope,
     Attestations,
 }
 
@@ -37,18 +40,15 @@ pub(crate) struct BlockRequest {
 
 pub(crate) fn block(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     let Some(target) = requested_block(req, ctx, resp) else { return };
-    if !req.accepts_ssz() {
-        return resp.error(406, "only application/octet-stream is served");
-    }
-    serve(target, Kind::Ssz, ctx, resp);
+    let kind = if req.accepts_ssz() { Kind::Ssz } else { Kind::Json };
+    serve(target, kind, ctx, resp);
 }
 
+/// The block's stored `SignedExecutionPayloadEnvelope`.
 pub(crate) fn payload_envelope(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
     let Some(target) = requested_block(req, ctx, resp) else { return };
-    if !req.accepts_ssz() {
-        return resp.error(406, "only application/octet-stream is served");
-    }
-    serve(target, Kind::Envelope, ctx, resp);
+    let kind = if req.accepts_ssz() { Kind::EnvelopeSsz } else { Kind::EnvelopeJson };
+    serve(target, kind, ctx, resp);
 }
 
 pub(crate) fn block_attestations(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
@@ -171,8 +171,10 @@ impl GenesisBlock {
                 .json_body(|json| json.flagged_envelope(flags, |json| json.root(&self.root)));
         }
         match kind {
-            Kind::Ssz => return resp.error(404, "genesis block not stored"),
-            Kind::Envelope => return resp.error(404, "execution payload envelope not found"),
+            Kind::Ssz | Kind::Json => return resp.error(404, "genesis block not stored"),
+            Kind::EnvelopeSsz | Kind::EnvelopeJson => {
+                return resp.error(404, "execution payload envelope not found");
+            }
             Kind::Attestations => {
                 return respond_attestations(resp, ctx.spec.fork_at_slot(0).name(), flags, &[]);
             }
@@ -185,7 +187,7 @@ impl GenesisBlock {
             root: self.root,
             canonical: true,
             header: self.header,
-            signature: [0; 96],
+            signature: &[0; XMSS_SIGNATURE_SIZE],
         };
         resp.json_body(|json| {
             json.flagged_envelope(flags, |json| match kind {
@@ -200,7 +202,9 @@ impl BlockRequest {
     pub(crate) fn storage_request(self, request_id: u64) -> BeaconApiRequest {
         let lookup = self.lookup;
         match self.kind {
-            Kind::Envelope => BeaconApiRequest::StoredEnvelope { request_id, lookup },
+            Kind::EnvelopeSsz | Kind::EnvelopeJson => {
+                BeaconApiRequest::StoredEnvelope { request_id, lookup }
+            }
             kind => BeaconApiRequest::Block { request_id, lookup, with_bytes: kind != Kind::Root },
         }
     }
@@ -209,8 +213,10 @@ impl BlockRequest {
 impl Kind {
     fn fits(self, bytes: &[u8]) -> bool {
         match self {
-            Self::Envelope => SignedExecutionPayloadEnvelopeView::check_size(bytes),
-            _ => SignedBeaconBlockView::check_size(bytes),
+            Self::EnvelopeSsz | Self::EnvelopeJson => {
+                SignedExecutionPayloadEnvelopePqView::check_canonical(bytes)
+            }
+            _ => SignedBeaconBlockPqView::check_size(bytes),
         }
     }
 
@@ -221,12 +227,14 @@ impl Kind {
         reader: &mut TCacheReader,
         ctx: &ApiCtx,
     ) {
+        let envelope = matches!(self, Self::EnvelopeSsz | Self::EnvelopeJson);
         let Some(block) = block else {
-            return match self {
-                Self::Envelope => resp.error(404, "execution payload envelope not found"),
-                _ => resp.error(404, "block not found"),
-            };
+            let missing =
+                if envelope { "execution payload envelope not found" } else { "block not found" };
+            return resp.error(404, missing);
         };
+        let version = ctx.spec.fork_at_slot(block.slot).name();
+        let versioned = [("Eth-Consensus-Version", version)];
         let flags = ReadFlags {
             execution_optimistic: ctx.node_status.execution_optimistic(),
             finalized: block.finalized,
@@ -236,32 +244,35 @@ impl Kind {
                 resp.json_body(|json| json.flagged_envelope(flags, |json| json.root(&block.root)))
             }
             Self::Ssz => with_bytes(resp, &block, reader, self, |resp, bytes| {
-                let version = ctx.spec.fork_at_slot(block.slot).name();
-                resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", version)], &[
-                    bytes,
-                ]);
+                resp.send(200, Some(SSZ_MEDIA_TYPE), &versioned, &[bytes]);
             }),
-            Self::Header => with_header(resp, &block, reader, ctx, |json, signed| {
+            Self::EnvelopeSsz => with_bytes(resp, &block, reader, self, |resp, bytes| {
+                resp.send(200, Some(SSZ_MEDIA_TYPE), &versioned, &[bytes]);
+            }),
+            Self::Json => with_bytes(resp, &block, reader, self, |resp, bytes| {
+                resp.json_with_headers(&versioned, |json| {
+                    json.signed_beacon_block_pq(version, flags, bytes)
+                });
+            }),
+            Self::EnvelopeJson => with_bytes(resp, &block, reader, self, |resp, bytes| {
+                resp.json_with_headers(&versioned, |json| {
+                    json.signed_execution_payload_envelope_pq(version, flags, bytes)
+                });
+            }),
+            Self::Header => with_header(resp, &block, reader, |json, signed| {
                 json.flagged_envelope(flags, |json| json.signed_header(signed))
             }),
-            Self::HeaderList => with_header(resp, &block, reader, ctx, |json, signed| {
+            Self::HeaderList => with_header(resp, &block, reader, |json, signed| {
                 json.flagged_envelope(flags, |json| json.signed_headers(slice::from_ref(signed)))
             }),
             Self::Attestations => with_bytes(resp, &block, reader, self, |resp, bytes| {
-                let body = SignedBeaconBlockView::body(bytes);
-                // Fulu and Gloas bodies both bound the list by these two offsets.
-                let start = BeaconBlockBodyFuluView::attestations_offset(body) as usize;
-                let end = BeaconBlockBodyFuluView::deposits_offset(body) as usize;
-                let Some(list) = body.get(start..end) else {
-                    return resp.error(500, "stored block is malformed");
-                };
-                respond_attestations(resp, ctx.spec.fork_at_slot(block.slot).name(), flags, list);
-            }),
-            Self::Envelope => with_bytes(resp, &block, reader, self, |resp, bytes| {
-                let version = ctx.spec.fork_at_slot(block.slot).name();
-                resp.send(200, Some(SSZ_MEDIA_TYPE), &[("Eth-Consensus-Version", version)], &[
-                    bytes,
-                ]);
+                let body = SignedBeaconBlockPqView::body(bytes);
+                respond_attestations(
+                    resp,
+                    version,
+                    flags,
+                    BeaconBlockBodyPqView::attestations(body),
+                );
             }),
         }
     }
@@ -271,21 +282,20 @@ fn with_header(
     resp: &mut Response<'_>,
     block: &ServedBlock,
     reader: &mut TCacheReader,
-    ctx: &ApiCtx,
-    render: impl FnOnce(&mut Json<'_>, &SignedHeader),
+    render: impl FnOnce(&mut Json<'_>, &SignedHeader<'_>),
 ) {
     with_bytes(resp, block, reader, Kind::Header, |resp, bytes| {
-        let signed = SignedHeader::read(block, bytes, ctx.spec.is_gloas_at_slot(block.slot));
+        let signed = SignedHeader::read(block, bytes);
         resp.json_body(|json| render(json, &signed));
     });
 }
 
 fn respond_attestations(resp: &mut Response<'_>, version: &str, flags: ReadFlags, list: &[u8]) {
-    resp.json_body_with(&[("Eth-Consensus-Version", version)], |json| {
+    resp.json_with_headers(&[("Eth-Consensus-Version", version)], |json| {
         json.versioned_flagged_envelope(version, flags, |json| {
             json.begin_array();
             for attestation in variable_items(list) {
-                json.attestation(attestation);
+                json.attestation_pq(attestation);
             }
             json.end_array();
         })
@@ -336,19 +346,21 @@ fn with_bytes(
     }
 }
 
-impl SignedHeader {
-    fn read(block: &ServedBlock, bytes: &[u8], is_gloas: bool) -> Self {
+impl<'a> SignedHeader<'a> {
+    fn read(block: &ServedBlock, bytes: &'a [u8]) -> Self {
         Self {
             root: block.root,
             canonical: block.canonical,
             header: BeaconBlockHeader {
                 slot: block.slot,
-                proposer_index: SignedBeaconBlockView::proposer_index(bytes),
-                parent_root: *SignedBeaconBlockView::parent_root(bytes),
-                state_root: *SignedBeaconBlockView::state_root(bytes),
-                body_root: body_root_at(SignedBeaconBlockView::body(bytes), is_gloas),
+                proposer_index: SignedBeaconBlockPqView::proposer_index(bytes),
+                parent_root: *SignedBeaconBlockPqView::parent_root(bytes),
+                state_root: *SignedBeaconBlockPqView::state_root(bytes),
+                body_root: BeaconBlockBodyPqView::hash_tree_root(SignedBeaconBlockPqView::body(
+                    bytes,
+                )),
             },
-            signature: *SignedBeaconBlockView::signature(bytes),
+            signature: SignedBeaconBlockPqView::signature(bytes),
         }
     }
 }
@@ -395,12 +407,13 @@ mod tests {
     }
 
     #[test]
-    fn only_the_block_body_negotiates_ssz() {
-        for accept in [None, Some("application/json")] {
+    fn block_body_is_json_unless_ssz_is_accepted() {
+        let lookup = BlockLookup::Root(ROOT);
+        for accept in [None, Some("application/json"), Some("*/*")] {
             let [(body, _), (root, _), (header, _)] = routes(&format!("0x{}", "ab".repeat(32)));
-            let (outcome, out) = get(&body, accept);
-            assert_eq!(outcome, Outcome::Response(None));
-            assert!(out.starts_with(b"HTTP/1.1 406 Not Acceptable\r\n"), "{accept:?}");
+            let (outcome, _) = get(&body, accept);
+            let json = BlockRequest { lookup, kind: Kind::Json };
+            assert_eq!(outcome, Outcome::AwaitingBlock(json), "{accept:?}");
             for path in [root, header] {
                 let (outcome, _) = get(&path, accept);
                 assert!(matches!(outcome, Outcome::AwaitingBlock(_)), "{path} {accept:?}");
@@ -515,21 +528,21 @@ mod tests {
     }
 
     #[test]
-    fn envelopes_defer_to_storage_by_block_and_serve_ssz_only() {
+    fn envelopes_defer_to_storage_by_block_as_ssz_or_json() {
         let mut ctx = anchor_ctx();
         ctx.genesis_block = None;
         let path = format!("/eth/v1/beacon/execution_payload_envelopes/0x{}", "ab".repeat(32));
         let (outcome, _) = get_from(&ctx, &path, Some("application/octet-stream"));
-        let request = BlockRequest { lookup: BlockLookup::Root(ROOT), kind: Kind::Envelope };
+        let request = BlockRequest { lookup: BlockLookup::Root(ROOT), kind: Kind::EnvelopeSsz };
         assert_eq!(outcome, Outcome::AwaitingBlock(request));
         assert_eq!(request.storage_request(3), BeaconApiRequest::StoredEnvelope {
             request_id: 3,
             lookup: BlockLookup::Root(ROOT)
         });
 
-        let (outcome, out) = get_from(&ctx, &path, Some("application/json"));
-        assert_eq!(outcome, Outcome::Response(None));
-        assert!(out.starts_with(b"HTTP/1.1 406 Not Acceptable\r\n"));
+        let (outcome, _) = get_from(&ctx, &path, Some("application/json"));
+        let request = BlockRequest { lookup: BlockLookup::Root(ROOT), kind: Kind::EnvelopeJson };
+        assert_eq!(outcome, Outcome::AwaitingBlock(request));
 
         let genesis = "/eth/v1/beacon/execution_payload_envelopes/genesis";
         let (_, out) = get_from(&genesis_ctx(), genesis, Some("application/octet-stream"));

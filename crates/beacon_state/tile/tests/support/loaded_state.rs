@@ -51,6 +51,22 @@ pub fn load_state_gloas(path: &Path) -> LoadedState {
     )
 }
 
+/// Force the PQ decoder, for the same reason as [`load_state_gloas`].
+pub fn load_state_pq(path: &Path) -> LoadedState {
+    anchor(
+        BeaconState::decompose_pq(&snappy_decode(path), &SpecConfig::reference())
+            .unwrap_or_else(|e| panic!("{}: decompose_pq failed: {e}", path.display())),
+    )
+}
+
+pub fn loader_for(fork: &str) -> fn(&Path) -> LoadedState {
+    match fork {
+        "gloas" => load_state_gloas,
+        "pq" => load_state_pq,
+        _ => load_state,
+    }
+}
+
 fn anchor(bs: BeaconState) -> LoadedState {
     let mut bs = Box::new(bs);
     // Anchor each working fork at the decoded base; epoch/longtail stay

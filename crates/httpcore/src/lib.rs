@@ -10,6 +10,7 @@ mod stream;
 mod token_range;
 mod transport;
 
+pub use address::Address;
 pub use chunked_response::{ChunkedResponse, Closed, frame_chunked_head};
 pub use client::{
     BufferCapacity, ClientConnection, ClientRequest, ClientResponse, MAX_RESPONSE, Method,

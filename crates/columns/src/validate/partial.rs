@@ -123,7 +123,7 @@ impl ColumnValidator {
         let Some((state, parent_slot, expected_domain)) =
             self.beacon_state.read(|view| self.state_validate(parent, slot, &header, view))
         else {
-            return HeaderOutcome::Ignore
+            return HeaderOutcome::Ignore;
         };
 
         if slot <= state.finalized_slot() || state.proposer == ProposerCheck::Unresolvable {
@@ -138,7 +138,7 @@ impl ColumnValidator {
         // The published snapshot vouches for its own ancestry and proposer lookahead,
         // not another fork's. Wait rather than rejecting an unresolved parent fork.
         let Some(parent_slot) = parent_slot else {
-            if self.validated_block_roots.contains(parent) {
+            if self.validated_block_roots.contains_key(parent) {
                 return HeaderOutcome::Ignore;
             }
             return HeaderOutcome::AwaitParent { root: *parent, slot: slot.saturating_sub(1) };
@@ -184,7 +184,7 @@ impl ColumnValidator {
             self.partial_parents
                 .entries
                 .get(parent)
-                .filter(|_| self.validated_block_roots.contains(parent))
+                .filter(|_| self.validated_block_roots.contains_key(parent))
                 .and_then(|info| info.state_root)
         };
         let is_head = state_root.is_some_and(|state_root| {

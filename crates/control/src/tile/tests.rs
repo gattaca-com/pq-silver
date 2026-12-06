@@ -4,11 +4,13 @@ use silver_chain_spec::SpecConfig;
 use silver_common::{
     BeaconApiResponse, BroadcastValidation, ColumnOrigin, ForkName, GossipMsgIn, GossipMsgOut,
     GossipTraffic, GossipTrafficBytes, HeadChange, IpBytes, Keypair, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerId, RpcOffence,
-    RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer,
-    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
+    LocalGossipResult, MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution, PeerId,
+    RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
     ssz_view::{
-        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
+        PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PAYLOAD_ATTESTATION_MESSAGE_SIZE,
+        PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+        SIGNED_PROPOSER_PREFERENCES_SIZE,
     },
     test_util::{ShmemDir, empty_signed_envelope},
 };
@@ -203,59 +205,86 @@ fn write_bytes(producer: &mut TProducer, bytes: &[u8]) -> TCacheRead {
     reservation.read()
 }
 
+/// Submits `len` zero bytes on `topic` under `format`. With a `verdict`, the
+/// message must reach Beacon State, which then answers with it.
+fn local_submission(
+    format: ForkName,
+    topic: GossipTopic,
+    len: usize,
+    verdict: Option<LocalGossipResult>,
+) -> Vec<(u64, LocalGossipResult)> {
+    let mut capture = GossipPublications::attach(topic, &[]);
+    capture.crank();
+    capture.controller.gossip_handler.set_domains(GossipDomain::new([0; 4], format), None);
+    capture.observer.consume(|_: NewGossipMsg, _| {});
+    capture.observer.consume(|_: BeaconApiResponse, _| {});
+    let ssz = write_bytes(&mut capture.boundary, &vec![0; len]);
+    capture.observer.produce(BeaconApiRequest::LocalGossip {
+        request_id: 7,
+        topic,
+        ssz,
+        validation: BroadcastValidation::Gossip,
+    });
+    capture.crank();
+    let mut messages = Vec::new();
+    capture.observer.consume(|msg: NewGossipMsg, _| messages.push(msg));
+    if let Some(result) = verdict {
+        let [msg] = messages[..] else { panic!("one local gossip message") };
+        assert_eq!(msg.topic, topic);
+        assert_eq!(msg.stream_id, LOCAL_GOSSIP_STREAM_ID);
+        assert_eq!(msg.ssz, ssz);
+        capture.observer.consume(|_: BeaconApiResponse, _| panic!("validation is pending"));
+        capture.observer.produce(BeaconStateEvent::LocalGossipVerdict {
+            hash: msg.msg_hash,
+            result,
+            block_root: None,
+        });
+        capture.crank();
+    } else {
+        assert!(messages.is_empty());
+    }
+    let mut responses = Vec::new();
+    capture.observer.consume(|response: BeaconApiResponse, _| {
+        if let BeaconApiResponse::LocalGossipResponse { request_id, response, .. } = response {
+            responses.push((request_id, response));
+        }
+    });
+    responses
+}
+
 #[test]
 fn local_gloas_messages_reach_beacon_state_and_wait_for_its_verdict() {
+    let misframed = Err(LocalGossipFailure::Internal);
     for (topic, size) in [
         (GossipTopic::ProposerPreferences, SIGNED_PROPOSER_PREFERENCES_SIZE),
         (GossipTopic::PayloadAttestationMessage, PAYLOAD_ATTESTATION_MESSAGE_SIZE),
     ] {
-        for (len, expected) in [
-            (size, Ok(())),
-            (size, Err(LocalGossipFailure::Invalid)),
-            (size - 1, Err(LocalGossipFailure::Internal)),
-            (size + 1, Err(LocalGossipFailure::Internal)),
+        for (len, verdict, expected) in [
+            (size, Some(Ok(())), Ok(())),
+            (size, Some(Err(LocalGossipFailure::Invalid)), Err(LocalGossipFailure::Invalid)),
+            (size - 1, None, misframed),
+            (size + 1, None, misframed),
         ] {
-            let mut capture = GossipPublications::attach(topic, &[]);
-            capture.crank();
-            capture
-                .controller
-                .gossip_handler
-                .set_domains(GossipDomain::new([0; 4], ForkName::Gloas), None);
-            capture.observer.consume(|_: NewGossipMsg, _| {});
-            capture.observer.consume(|_: BeaconApiResponse, _| {});
-            let ssz = write_bytes(&mut capture.boundary, &vec![0; len]);
-            capture.observer.produce(BeaconApiRequest::LocalGossip {
-                request_id: 7,
-                topic,
-                ssz,
-                validation: BroadcastValidation::Gossip,
-            });
-            capture.crank();
-            let mut messages = Vec::new();
-            capture.observer.consume(|msg: NewGossipMsg, _| messages.push(msg));
-            if len == size {
-                let [msg] = messages[..] else { panic!("one local gossip message") };
-                assert_eq!(msg.topic, topic);
-                assert_eq!(msg.stream_id, LOCAL_GOSSIP_STREAM_ID);
-                assert_eq!(msg.ssz, ssz);
-                capture.observer.consume(|_: BeaconApiResponse, _| panic!("validation is pending"));
-                capture.observer.produce(BeaconStateEvent::LocalGossipVerdict {
-                    hash: msg.msg_hash,
-                    result: expected,
-                    block_root: None,
-                });
-                capture.crank();
-            } else {
-                assert!(messages.is_empty());
-            }
-            let mut responses = Vec::new();
-            capture.observer.consume(|response: BeaconApiResponse, _| {
-                if let BeaconApiResponse::LocalGossipResponse { request_id, response, .. } =
-                    response
-                {
-                    responses.push((request_id, response));
-                }
-            });
+            let responses = local_submission(ForkName::Gloas, topic, len, verdict);
+            assert_eq!(responses, [(7, expected)], "{topic:?}, len={len}");
+        }
+    }
+}
+
+#[test]
+fn local_pq_messages_reach_beacon_state_and_wait_for_its_verdict() {
+    let misframed = Err(LocalGossipFailure::Invalid);
+    for (topic, size) in [
+        (GossipTopic::ProposerPreferences, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE),
+        (GossipTopic::PayloadAttestationMessage, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE),
+    ] {
+        for (len, verdict, expected) in [
+            (size, Some(Ok(())), Ok(())),
+            (size, Some(Err(LocalGossipFailure::Invalid)), Err(LocalGossipFailure::Invalid)),
+            (size - 1, None, misframed),
+            (SIGNED_PROPOSER_PREFERENCES_SIZE, None, misframed),
+        ] {
+            let responses = local_submission(ForkName::Pq, topic, len, verdict);
             assert_eq!(responses, [(7, expected)], "{topic:?}, len={len}");
         }
     }
@@ -333,6 +362,57 @@ fn status_published_before_the_first_loop_is_received() {
     capture.crank();
 
     assert!(capture.controller.peer_manager.status().is_some());
+}
+
+#[test]
+fn pq_cutover_rotates_advertised_attnets_with_configured_subnets() {
+    use silver_common::{NodeId, ssz_view::MetadataView};
+
+    let node = NodeId::new(&[7; 32]);
+    let mut capture = GossipPublications::new(GossipTopic::BeaconAttestation(16), b"attestation");
+    capture.observer.consume(|_: PeerControl, _| {});
+    capture.controller.spec = Arc::new(SpecConfig {
+        gloas_fork_epoch: 0,
+        pq_fork_epoch: 10,
+        blob_schedule: vec![],
+        ..SpecConfig::mainnet()
+    });
+    let configured = (1 << 16) | (1 << 15);
+    capture.controller.set_attestation_subnet_assignment(node, 2, configured);
+    let mut ticker = SlotTicker::new(0, &capture.controller.spec, Duration::from_secs(3));
+    ticker.set_current_slot(9 * SLOTS_PER_EPOCH);
+    capture.controller.set_gossip_clock(ticker, &[0; 32]);
+    let mut last = 0;
+    for (epoch, format) in
+        [(9, ForkName::Gloas), (10, ForkName::Pq), (12, ForkName::Pq), (249, ForkName::Pq)]
+    {
+        capture
+            .controller
+            .gossip_schedule
+            .as_mut()
+            .unwrap()
+            .ticker
+            .set_current_slot(epoch * SLOTS_PER_EPOCH);
+        capture.crank();
+        let expected = u64::from_le_bytes(node.attestation_subnets(format, epoch, 2)) |
+            configured & silver_common::attestation_subnet_mask(format);
+        assert_eq!(
+            *MetadataView::attnets(capture.controller.peer_manager.metadata()),
+            expected.to_le_bytes()
+        );
+        let mut updated = Vec::new();
+        capture.observer.consume(|event: PeerControl, _| {
+            if let PeerControl::UpdateEnrAttnets { attnets } = event {
+                updated.push(attnets);
+            }
+        });
+        if last != expected {
+            assert_eq!(updated, vec![expected.to_le_bytes()]);
+        } else {
+            assert!(updated.is_empty());
+        }
+        last = expected;
+    }
 }
 
 #[test]
@@ -521,7 +601,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
     let topic = GossipTopic::DataColumnSidecar(5);
     // Transport decoding checks payload size; consensus validation is outside this
     // fixture.
-    let bytes = vec![0x42; topic.min_uncompressed_size()];
+    let bytes = vec![0x42; topic.min_uncompressed_size(ForkName::Fulu)];
     let mut capture = GossipPublications::new(topic, &[]);
     capture.observer.consume(|_: PeerEvent, _| {});
     capture.controller.peer_manager.set_sync_target(SyncUpdate::Following);
@@ -609,7 +689,7 @@ fn a_syncing_node_republishes_no_columns() {
 
 fn assert_no_syncing_publication(origin: ColumnOrigin) {
     let topic = GossipTopic::DataColumnSidecar(5);
-    let bytes = vec![0x42; topic.min_uncompressed_size()];
+    let bytes = vec![0x42; topic.min_uncompressed_size(ForkName::Fulu)];
     let mut capture = GossipPublications::new(topic, &[]);
     capture
         .controller

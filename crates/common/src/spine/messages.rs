@@ -11,18 +11,18 @@ use silver_beacon_state_data::{
 };
 
 use crate::{
-    CacheFrameRef, DataKind, Enr, GossipDomain, GossipTopic, GossipTraffic, Identify,
+    CacheFrameRef, DataKind, Enr, ForkName, GossipDomain, GossipTopic, GossipTraffic, Identify,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerId, StreamProtocol,
     TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
+    compute_subnet_for_attestation,
     ssz_hash::HashedBody,
     ssz_view::{
         BEACON_BLOCK_FIXED, BLOCKS_BY_RANGE_REQ_SIZE, DC_BY_RANGE_REQ_MAX,
         EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE,
-        GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE,
-        STATUS_V1_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
-        SszView, StatusView,
+        GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
+        SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, SszView, StatusView,
     },
 };
 
@@ -101,6 +101,10 @@ pub enum BeaconApiRequest {
         /// State need not hash it again.
         hashed_body: Option<HashedBody>,
     },
+    AttestationDataServed {
+        slot: u64,
+        data_root: [u8; 32],
+    },
     AggregateAttestation {
         request_id: u64,
         slot: u64,
@@ -139,7 +143,7 @@ pub enum BeaconApiRequest {
     ProduceBlock {
         request_id: u64,
         slot: u64,
-        randao_reveal: [u8; 96],
+        randao_reveal: RandaoReveal,
         graffiti: [u8; 32],
         bid_policy: BidPolicy,
         /// Hash of the request's SSZ builder configuration, when it names
@@ -162,6 +166,13 @@ pub enum BeaconApiRequest {
         blob_data_included: bool,
         validation: BroadcastValidation,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C, u8)]
+pub enum RandaoReveal {
+    Bls([u8; 96]),
+    Vrf(TCacheRead),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
@@ -210,7 +221,7 @@ impl ProposerPreparation {
     }
 
     pub fn decode_all(bytes: &[u8]) -> impl Iterator<Item = Self> {
-        bytes.chunks_exact(Self::SIZE).map(|record| Self {
+        bytes.as_chunks::<{ Self::SIZE }>().0.iter().map(|record| Self {
             validator_index: u64::from_le_bytes(record[..8].try_into().expect("8 bytes")),
             fee_recipient: record[8..Self::SIZE].try_into().expect("20 bytes"),
         })
@@ -222,25 +233,61 @@ pub struct SlotSubnets {
     pub slot: u64,
     pub attesting: u64,
     pub aggregating: u64,
+    /// PQ only: per subnet, one bit per place in its aggregation committee.
+    pub aggregator_positions: u64,
 }
 
 impl SlotSubnets {
-    pub const SIZE: usize = 3 * size_of::<u64>();
+    pub const SIZE: usize = 4 * size_of::<u64>();
+    pub const POSITIONS_PER_SUBNET: u64 = 4;
+
+    pub fn pq_aggregator(
+        slot: u64,
+        committees_at_slot: u64,
+        committee_index: u64,
+        position: u64,
+    ) -> Self {
+        let subnet =
+            compute_subnet_for_attestation(ForkName::Pq, committees_at_slot, slot, committee_index);
+        Self {
+            slot,
+            attesting: 1 << subnet,
+            aggregating: 1 << subnet,
+            aggregator_positions: Self::position_bit(subnet, position),
+        }
+    }
+
+    /// The `aggregator_positions` bit of `position` on `subnet`. Zero when
+    /// either is out of range.
+    pub fn position_bit(subnet: u64, position: u64) -> u64 {
+        if position >= Self::POSITIONS_PER_SUBNET {
+            return 0;
+        }
+        1u64.checked_shl((subnet * Self::POSITIONS_PER_SUBNET + position) as u32).unwrap_or(0)
+    }
+
+    pub fn last_aggregator_position(positions: u64, subnet: u64) -> Option<u64> {
+        let places = (1 << Self::POSITIONS_PER_SUBNET) - 1;
+        let held = positions.checked_shr((subnet * Self::POSITIONS_PER_SUBNET) as u32)? & places;
+        (held != 0).then(|| u64::from(held.ilog2()))
+    }
 
     pub fn encode(&self, out: &mut [u8]) {
         out[..8].copy_from_slice(&self.slot.to_le_bytes());
         out[8..16].copy_from_slice(&self.attesting.to_le_bytes());
-        out[16..Self::SIZE].copy_from_slice(&self.aggregating.to_le_bytes());
+        out[16..24].copy_from_slice(&self.aggregating.to_le_bytes());
+        out[24..Self::SIZE].copy_from_slice(&self.aggregator_positions.to_le_bytes());
     }
 
     pub fn decode_all(bytes: &[u8]) -> impl Iterator<Item = Self> {
         let word = |record: &[u8], at: usize| {
             u64::from_le_bytes(record[at..at + 8].try_into().expect("8 bytes"))
         };
-        bytes.chunks_exact(Self::SIZE).map(move |record| Self {
+        bytes.as_chunks::<{ Self::SIZE }>().0.iter().map(move |record| Self {
             slot: word(record, 0),
             attesting: word(record, 8),
             aggregating: word(record, 16),
+            aggregator_positions: word(record, 24),
         })
     }
 }
@@ -442,6 +489,7 @@ impl NewGossipMsg {
     /// API verifies its signature first.
     pub fn is_api_verified(&self) -> bool {
         self.stream_id == LOCAL_GOSSIP_STREAM_ID &&
+            self.domain.format() != crate::ForkName::Pq &&
             matches!(self.topic, GossipTopic::BeaconBlock | GossipTopic::BeaconAttestation(_))
     }
 }
@@ -763,6 +811,11 @@ pub enum PeerEvent {
         p2p_peer: usize,
         topic: GossipTopic,
         hash: MessageId,
+    },
+    /// A valid single attestation from the peer arrived in the second half
+    /// of the slot it votes in, or later.
+    LateAttestation {
+        p2p_peer: usize,
     },
     /// Ignored for a slot outside the topic's propagation window.
     P2pGossipOutOfRange {
@@ -1170,6 +1223,9 @@ pub enum PeerControl {
         epoch: u64,
         enr_fork_id: [u8; 16],
     },
+    UpdateEnrAttnets {
+        attnets: [u8; 8],
+    },
     UpdateEnrSyncnets {
         syncnets: u8,
     },
@@ -1390,6 +1446,12 @@ pub enum BeaconStateEvent {
         /// A block's root, when it was relayed or already known.
         block_root: Option<[u8; 32]>,
     },
+    /// A local validator's vote for `block_root` at `slot` passed gossip
+    /// validation.
+    LocalAttestation {
+        slot: u64,
+        block_root: [u8; 32],
+    },
     Status {
         ssz: [u8; STATUS_V2_SIZE],
         latest_block_slot: u64,
@@ -1424,6 +1486,9 @@ pub enum BeaconStateEvent {
         // separately as `RequestBlock`
         parent_slot: Option<u64>,
         parent_empty: bool,
+        /// Set only by the announcement whose handling validated the block
+        /// and ran its transition.
+        stf: Option<StfStamp>,
     },
     BlockRejected {
         block_root: [u8; 32],
@@ -1481,15 +1546,10 @@ pub struct PreparedPayloadAttributes {
     pub withdrawals: Option<TCacheRead>,
 }
 
-/// A membership change in Beacon State's operation pools. Exits and BLS
-/// changes are keyed by validator; slashings by an id the pool assigns in
-/// admission order, with their SSZ in the handoff tcache.
+/// A membership change in Beacon State's slashing pools, keyed by an id the
+/// pool assigns in admission order, with the SSZ in the handoff tcache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
 pub enum PoolChange {
-    ExitAdded([u8; SIGNED_VOLUNTARY_EXIT_SIZE]),
-    ExitRemoved { validator_index: u32 },
-    BlsChangeAdded([u8; SIGNED_BLS_CHANGE_SIZE]),
-    BlsChangeRemoved { validator_index: u32 },
     ProposerSlashingAdded { id: u64, ssz: TCacheRead },
     ProposerSlashingRemoved { id: u64 },
     AttesterSlashingAdded { id: u64, ssz: TCacheRead },
@@ -1505,6 +1565,28 @@ pub enum BlockStage {
     AwaitData,
     Applied,
     AlreadyKnown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C)]
+pub struct StfStamp {
+    /// Wall clock when CL validation passed and the transition began.
+    pub validated_at: Nanos,
+    /// Wall clock when the state transition passed.
+    pub applied_at: Nanos,
+    pub gate: StfGate,
+}
+
+/// What a block waited on between its transition and fork choice. A PQ block
+/// verifies its proofs there, or says why it had none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(u8)]
+pub enum StfGate {
+    Now,
+    Data,
+    Verify,
+    NoAttestations,
+    OwnBlock,
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -1706,7 +1788,7 @@ pub struct EnginePreparePayloadResp {
 pub struct EngineGetPayloadReq {
     pub id: u64,
     pub payload_id: [u8; 8],
-    pub is_gloas: bool,
+    pub fork: ForkName,
 }
 
 /// Response to `EngineGetPayloadReq`.
@@ -1797,6 +1879,12 @@ pub struct EngineHealthEvent {
     pub sync_status: ELSyncStatus,
 }
 
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub struct LeanVmReady {
+    pub allows_rate_1: bool,
+}
+
 impl BeaconStateEvent {
     pub fn view(&self) -> SszView {
         match self {
@@ -1811,6 +1899,7 @@ impl BeaconStateEvent {
             Self::CustodyChange { .. } |
             Self::ProposedPayload(_) |
             Self::LocalGossipVerdict { .. } |
+            Self::LocalAttestation { .. } |
             Self::BlockReceived { .. } |
             Self::AttestersShuffling { .. } |
             Self::Reorg { .. } |
@@ -2037,4 +2126,6 @@ pub struct PeerScores {
     pub p6_ip_colocation: f64,
     pub p7_behaviour: f64,
     pub total: f64,
+    /// Since the peer connected. Not part of the score.
+    pub late_attestations: u64,
 }

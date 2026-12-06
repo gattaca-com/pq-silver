@@ -1,4 +1,8 @@
-use std::{fmt, ops::RangeInclusive};
+use std::{
+    fmt,
+    ops::RangeInclusive,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use flux::type_hash_derive::TypeHash;
 pub use silver_beacon_state_data::SYNC_COMMITTEE_SUBNETS;
@@ -7,31 +11,40 @@ use silver_beacon_state_data::{ForkName, SLOTS_PER_EPOCH};
 use crate::{
     Error, SlotSubnets,
     ssz_view::{
-        ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, AttesterSlashingView,
-        DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MAX, DataColumnSidecarFuluView,
-        LIGHT_CLIENT_FINALITY_UPDATE_MAX, LIGHT_CLIENT_FINALITY_UPDATE_MIN,
-        LIGHT_CLIENT_OPTIMISTIC_UPDATE_MAX, LIGHT_CLIENT_OPTIMISTIC_UPDATE_MIN,
-        LightClientFinalityUpdateView, LightClientOptimisticUpdateView, MAX_PAYLOAD_SIZE,
-        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_SIZE, PayloadAttestationMessageView,
-        ProposerSlashingView, SIGNED_AGG_PROOF_MAX, SIGNED_AGG_PROOF_MIN, SIGNED_BEACON_BLOCK_MIN,
-        SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE,
-        SIGNED_EXECUTION_PAYLOAD_BID_MAX, SIGNED_EXECUTION_PAYLOAD_BID_MIN,
-        SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PROPOSER_PREFERENCES_SIZE,
-        SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE,
-        SignedAggregateAndProofView, SignedBeaconBlockView, SignedBlsToExecutionChangeView,
-        SignedExecutionPayloadBidView, SignedExecutionPayloadEnvelopeView,
-        SignedProposerPreferencesView, SignedSyncCommitteeProofView, SignedVoluntaryExitView,
-        SingleAttestationView, SszView, SyncCommitteeView,
+        ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, ATTESTER_SLASHING_PQ_MAX,
+        ATTESTER_SLASHING_PQ_MIN, AttesterSlashingView, DATA_COLUMN_SIDECAR_GLOAS_MIN,
+        DATA_COLUMN_SIDECAR_MAX, DataColumnSidecarFuluView, LIGHT_CLIENT_FINALITY_UPDATE_MAX,
+        LIGHT_CLIENT_FINALITY_UPDATE_MIN, LIGHT_CLIENT_OPTIMISTIC_UPDATE_MAX,
+        LIGHT_CLIENT_OPTIMISTIC_UPDATE_MIN, LightClientFinalityUpdateView,
+        LightClientOptimisticUpdateView, MAX_PAYLOAD_SIZE, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE,
+        PayloadAttestationMessageView, ProposerSlashingView, SIGNED_AGG_PROOF_MAX,
+        SIGNED_AGG_PROOF_MIN, SIGNED_AGG_PROOF_PQ_MAX, SIGNED_AGG_PROOF_PQ_MIN,
+        SIGNED_BEACON_BLOCK_MIN, SIGNED_BEACON_BLOCK_PQ_MIN, SIGNED_BLS_CHANGE_SIZE,
+        SIGNED_CONTRIBUTION_AND_PROOF_SIZE, SIGNED_EXECUTION_PAYLOAD_BID_MAX,
+        SIGNED_EXECUTION_PAYLOAD_BID_MIN, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX,
+        SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN, SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
+        SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+        SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_PQ_SIZE,
+        SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView,
+        SignedBeaconBlockView, SignedBlsToExecutionChangeView, SignedExecutionPayloadBidView,
+        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesView,
+        SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView, SszView,
+        SyncCommitteeView,
     },
 };
 
 mod hash;
+mod pq;
 mod traffic;
 
 pub use hash::{
     MESSAGE_ID_LEN, MessageId, MessageIdHashState, msg_id_invalid_snappy, msg_id_valid_snappy,
 };
-pub use traffic::{GossipTraffic, GossipTrafficBytes};
+pub use traffic::{
+    GossipCategory, GossipPayloadCopies, GossipPayloadTotal, GossipTraffic, GossipTrafficBytes,
+    publish_payload_len,
+};
 
 pub const MAX_GOSSIP_UNCOMPRESSED_PAYLOAD_SIZE: usize = MAX_PAYLOAD_SIZE;
 pub const MAX_GOSSIP_COMPRESSED_PAYLOAD_SIZE: usize =
@@ -136,12 +149,55 @@ impl GossipTopic {
         )
     }
 
-    pub const fn supports_format(self, format: ForkName) -> bool {
-        !self.is_gloas_only() || matches!(format, ForkName::Gloas)
+    pub const fn is_removed_in_pq(self) -> bool {
+        matches!(
+            self,
+            Self::VoluntaryExit |
+                Self::SyncCommitteeContributionAndProof |
+                Self::SyncCommittee(_) |
+                Self::LightClientFinalityUpdate |
+                Self::LightClientOptimisticUpdate |
+                Self::BlsToExecutionChange
+        )
+    }
+
+    pub fn supports_format(self, format: ForkName) -> bool {
+        if let Self::BeaconAttestation(id) = self {
+            return id < attestation_subnet_count(format) as u64;
+        }
+        match format {
+            ForkName::Pq => !self.is_removed_in_pq(),
+            ForkName::Gloas | ForkName::Eip8483 => true,
+            _ => !self.is_gloas_only(),
+        }
     }
 }
 
 pub const ATTESTATION_SUBNETS: usize = 64;
+/// The default `ATTESTATION_SUBNET_COUNT_PQ`, and the most a network may set.
+pub const ATTESTATION_SUBNETS_PQ: usize = 16;
+
+/// `ATTESTATION_SUBNET_COUNT_PQ` of the network this process runs. Topics and
+/// subnet arithmetic have no configuration in reach, so it is process-wide.
+static CONFIGURED_SUBNETS_PQ: AtomicUsize = AtomicUsize::new(ATTESTATION_SUBNETS_PQ);
+
+/// Call once at startup, before any tile runs. `count` is a power of two, at
+/// most [`ATTESTATION_SUBNETS_PQ`].
+pub fn set_attestation_subnets_pq(count: usize) {
+    assert!(count.is_power_of_two() && count <= ATTESTATION_SUBNETS_PQ, "PQ subnet count {count}");
+    CONFIGURED_SUBNETS_PQ.store(count, Ordering::Relaxed);
+}
+
+pub fn attestation_subnet_count(format: ForkName) -> usize {
+    match format {
+        ForkName::Pq => CONFIGURED_SUBNETS_PQ.load(Ordering::Relaxed),
+        _ => ATTESTATION_SUBNETS,
+    }
+}
+
+pub fn attestation_subnet_mask(format: ForkName) -> u64 {
+    u64::MAX >> (64 - attestation_subnet_count(format))
+}
 
 pub struct SubnetsBySlot {
     slots: [SlotSubnets; Self::SLOTS],
@@ -175,6 +231,7 @@ impl SubnetsBySlot {
         }
         held.attesting |= added.attesting;
         held.aggregating |= added.aggregating;
+        held.aggregator_positions |= added.aggregator_positions;
     }
 
     pub fn held(&self) -> impl Iterator<Item = &SlotSubnets> {
@@ -195,12 +252,13 @@ impl SubnetsBySlot {
 }
 
 pub fn compute_subnet_for_attestation(
+    format: ForkName,
     committees_per_slot: u64,
     slot: u64,
     committee_index: u64,
 ) -> u64 {
     let committees_since_epoch_start = committees_per_slot * (slot % SLOTS_PER_EPOCH);
-    (committees_since_epoch_start + committee_index) % ATTESTATION_SUBNETS as u64
+    (committees_since_epoch_start + committee_index) % attestation_subnet_count(format) as u64
 }
 
 const ATTESTATION_BASE: usize = 2;
@@ -277,7 +335,19 @@ impl GossipTopic {
         }
     }
 
-    pub fn max_uncompressed_size(self) -> usize {
+    pub fn max_uncompressed_size(self, format: ForkName) -> usize {
+        if format == ForkName::Pq {
+            match self {
+                Self::BeaconAggregateAndProof => return SIGNED_AGG_PROOF_PQ_MAX,
+                Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
+                Self::ProposerSlashing => return PROPOSER_SLASHING_PQ_SIZE,
+                Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MAX,
+                Self::ExecutionPayloadBid => return SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX,
+                Self::PayloadAttestationMessage => return PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+                Self::ProposerPreferences => return SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+                _ => {}
+            }
+        }
         match self {
             Self::BeaconBlock | Self::ExecutionPayload => MAX_GOSSIP_UNCOMPRESSED_PAYLOAD_SIZE,
             Self::BeaconAggregateAndProof => SIGNED_AGG_PROOF_MAX,
@@ -297,7 +367,21 @@ impl GossipTopic {
         }
     }
 
-    pub fn min_uncompressed_size(self) -> usize {
+    pub fn min_uncompressed_size(self, format: ForkName) -> usize {
+        if format == ForkName::Pq {
+            match self {
+                Self::BeaconBlock => return SIGNED_BEACON_BLOCK_PQ_MIN,
+                Self::ExecutionPayload => return SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN,
+                Self::BeaconAggregateAndProof => return SIGNED_AGG_PROOF_PQ_MIN,
+                Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
+                Self::ProposerSlashing => return PROPOSER_SLASHING_PQ_SIZE,
+                Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MIN,
+                Self::ExecutionPayloadBid => return SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN,
+                Self::PayloadAttestationMessage => return PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+                Self::ProposerPreferences => return SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+                _ => {}
+            }
+        }
         match self {
             Self::BeaconBlock => SIGNED_BEACON_BLOCK_MIN,
             Self::ExecutionPayload => SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
@@ -447,6 +531,25 @@ mod tests {
     }
 
     #[test]
+    fn pq_drops_removed_topics() {
+        for topic in [
+            GossipTopic::SyncCommitteeContributionAndProof,
+            GossipTopic::SyncCommittee(0),
+            GossipTopic::LightClientFinalityUpdate,
+            GossipTopic::LightClientOptimisticUpdate,
+            GossipTopic::BlsToExecutionChange,
+            GossipTopic::VoluntaryExit,
+        ] {
+            assert!(topic.supports_format(ForkName::Gloas), "{topic}");
+            assert!(!topic.supports_format(ForkName::Pq), "{topic}");
+        }
+        for topic in [GossipTopic::BeaconBlock, GossipTopic::ExecutionPayloadBid] {
+            assert!(topic.supports_format(ForkName::Pq), "{topic}");
+        }
+        assert!(!GossipTopic::ExecutionPayloadBid.supports_format(ForkName::Fulu));
+    }
+
+    #[test]
     fn roundtrip_subnets() {
         for i in [0u64, 1, 3] {
             for t in [
@@ -552,10 +655,30 @@ mod tests {
         assert_eq!(MAX_GOSSIP_COMPRESSED_PAYLOAD_SIZE, 12_233_418);
         assert_eq!(MAX_GOSSIP_FRAME_SIZE, 12_234_442);
 
-        assert_eq!(GossipTopic::BeaconBlock.max_uncompressed_size(), 10_485_760);
-        assert_eq!(GossipTopic::BeaconAggregateAndProof.max_uncompressed_size(), 16_829);
-        assert_eq!(GossipTopic::BeaconAttestation(0).max_uncompressed_size(), 240);
-        assert_eq!(GossipTopic::AttesterSlashing.max_uncompressed_size(), 2_097_616);
-        assert_eq!(GossipTopic::DataColumnSidecar(0).max_uncompressed_size(), 8_782_180);
+        let max = |topic: GossipTopic| topic.max_uncompressed_size(ForkName::Gloas);
+        assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
+        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), 16_829);
+        assert_eq!(max(GossipTopic::BeaconAttestation(0)), 240);
+        assert_eq!(max(GossipTopic::AttesterSlashing), 2_097_616);
+        assert_eq!(max(GossipTopic::DataColumnSidecar(0)), 8_782_180);
+    }
+
+    /// The PQ p2p spec's type-specific SSZ bounds.
+    #[test]
+    fn pq_gossip_size_limits() {
+        let max = |topic: GossipTopic| topic.max_uncompressed_size(ForkName::Pq);
+        let min = |topic: GossipTopic| topic.min_uncompressed_size(ForkName::Pq);
+        assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
+        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), 1_055_231);
+        assert_eq!(max(GossipTopic::AttesterSlashing), 2_621_720);
+        assert_eq!(max(GossipTopic::ExecutionPayloadBid), 199_240);
+        assert_eq!(max(GossipTopic::BeaconAttestation(0)), 2_548);
+        assert_eq!(min(GossipTopic::BeaconAttestation(0)), 2_548);
+        assert_eq!(max(GossipTopic::ProposerSlashing), 5_032);
+        assert_eq!(max(GossipTopic::PayloadAttestationMessage), 2_454);
+        assert_eq!(max(GossipTopic::ProposerPreferences), 2_480);
+        assert_eq!(min(GossipTopic::BeaconBlock), 2_492);
+        assert_eq!(min(GossipTopic::BeaconAggregateAndProof), 2_559);
+        assert_eq!(min(GossipTopic::AttesterSlashing), 280);
     }
 }

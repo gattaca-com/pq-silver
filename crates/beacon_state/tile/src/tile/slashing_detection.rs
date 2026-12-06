@@ -1,8 +1,8 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{Slot, StateReadView};
 use silver_common::{
-    BeaconStateEvent, BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, SlashingKind,
-    TCacheProducer, TProducer,
+    BeaconStateEvent, BlockSource, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, SignedBlockLayout,
+    SlashingKind, TCacheProducer, TProducer,
     ssz_view::{
         ProposerSlashingView, SINGLE_ATT_SIZE, SignedBeaconBlockView, SingleAttestationView,
     },
@@ -30,14 +30,19 @@ impl BeaconStateTile {
                 let head = self.state.read_view(self.canonical_state_id());
                 slashable(&head, &self.seen_proposer_slashings, index)
             }) {
-                self.decode_body(data)?;
+                self.decode_body(self.block_layout(data)?, data)?;
                 return Err(PrecheckError::SecondProposal { slot, proposer_index });
             }
         }
         let parsed = self.parse_and_verify_block(data, pre_verified)?;
         let (slot, proposer_index) = (parsed.header.slot, parsed.header.proposer_index);
-        let header = SignedHeader::of_block(data, &parsed.header.body_root);
-        if self.detection.proposals.observe(header, source == BlockSource::LocalGossip) {
+        // shortcut: a PQ block's proposals go unobserved, `SignedHeader` reads
+        // the BLS layout. Lift when `silver_slashing` holds XMSS headers.
+        let observed = parsed.layout != SignedBlockLayout::Pq && {
+            let header = SignedHeader::of_block(data, &parsed.header.body_root);
+            self.detection.proposals.observe(header, source == BlockSource::LocalGossip)
+        };
+        if observed {
             match source {
                 BlockSource::Rpc => {}
                 BlockSource::LocalGossip => {

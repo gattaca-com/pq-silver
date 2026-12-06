@@ -43,10 +43,11 @@ jobs:
         run: |
           docker run --rm --network none silver:source --version
           docker run --rm --network none silver:source --help
+          docker run --rm --network none --entrypoint /usr/local/bin/silver-vc silver:source --version
           mkdir dist
           container=$(docker create silver:source)
           trap 'docker rm "$container" > /dev/null' EXIT
-          for bin in silver silver_surfer; do
+          for bin in silver silver_surfer silver-vc; do
             docker cp "$container:/usr/local/bin/$bin" "dist/$bin-linux-$ARCH"
             test -x "dist/$bin-linux-$ARCH"
           done
@@ -68,9 +69,10 @@ jobs:
         run: |
           docker run --rm --network none silver:release --version
           docker run --rm --network none silver:release --help
+          docker run --rm --network none --entrypoint /usr/local/bin/silver-vc silver:release --version
           container=$(docker create silver:release)
           trap 'docker rm "$container" > /dev/null' EXIT
-          for bin in silver silver_surfer; do
+          for bin in silver silver_surfer silver-vc; do
             docker cp "$container:/usr/local/bin/$bin" "packaged-$bin"
             test -x "packaged-$bin"
             cmp "dist/$bin-linux-$ARCH" "packaged-$bin"

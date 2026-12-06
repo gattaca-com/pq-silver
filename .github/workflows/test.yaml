@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,6 +29,8 @@ jobs:
           toolchain: nightly-2026-06-21
 
       - name: Download consensus-spec-tests
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: make -C crates/beacon_state/tile PRESETS=mainnet
 
       - name: Run tests

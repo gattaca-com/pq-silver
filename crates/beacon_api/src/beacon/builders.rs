@@ -21,7 +21,7 @@ pub(crate) fn post_state_builders(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Re
         Err(message) => return resp.error(400, message),
     };
     ctx.try_state_response(req, resp, |view, json| {
-        if !view.is_gloas() {
+        if !view.post_gloas_fork() {
             return Err((400, "state is prior to Gloas"));
         }
         filter.render(view, json);
@@ -69,7 +69,7 @@ impl<'a> BuilderFilter<'a> {
             let builder = builders.get(index).expect("resolved within the registry");
             let status = BuilderStatus::of(builder, finalized_epoch);
             if statuses == 0 || statuses & status.bit() != 0 {
-                json.builder(index as u64, status.name(), builder);
+                json.builder(index as u64, status.name(), builder, builders.scheme());
             }
         };
         let named = each_listed(self.ids, |id: BuilderId| {

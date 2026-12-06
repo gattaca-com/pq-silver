@@ -9,7 +9,11 @@ use silver_common::{
     LocalGossipFailure, LocalGossipResult, LockedProposal, MembershipError, PeerControl, PeerStats,
     SilverSpine, SilverSpineProducers, TCacheProducer, TCacheReader, TProducer, TRead,
     block_contents::SignedBlockContents,
-    ssz_view::{SIGNED_BEACON_BLOCK_MIN, SINGLE_ATT_SIZE, SignedBeaconBlockView},
+    merkle,
+    ssz_view::{
+        SIGNED_BEACON_BLOCK_MIN, SIGNED_BEACON_BLOCK_PQ_MIN, SINGLE_ATT_PQ_SIZE, SINGLE_ATT_SIZE,
+        SignedBeaconBlockPqView, SignedBeaconBlockView, SingleAttestationPqView, XMSSSignature,
+    },
     ticker::SlotTicker,
 };
 use silver_gossip::GossipHandler;
@@ -17,9 +21,9 @@ use silver_peer::PeerManager;
 
 use super::local_gossip::{LocalGossipHandler, LocalMessage, produce_response};
 use crate::cluster::{
-    AdmissionError, AttestationDecision, AttestationLockCommand, BlockDecision, BlockKey,
-    BlockLockCommand, ClusterCounters, ClusterError, ClusterEvent, DutyTimers, LockResult, LoopGap,
-    Member, ProposalId, ProposeError, SlashingAdmission, SlashingLockStore,
+    AdmissionError, AttestationDecision, AttestationKey, AttestationLockCommand, BlockDecision,
+    BlockKey, BlockLockCommand, ClusterCounters, ClusterError, ClusterEvent, DutyTimers,
+    LockResult, LoopGap, Member, ProposalId, ProposeError, SlashingAdmission, SlashingLockStore,
     SlashingProtectionCluster, SlashingProtectionConfig, decode_message, encode_message,
 };
 
@@ -63,7 +67,7 @@ impl PendingRequest {
         producers: &mut SilverSpineProducers,
     ) {
         if self.answered {
-            LocalGossipHandler::publish_unawaited(message, gossip_handler);
+            LocalGossipHandler::publish_unawaited(message, gossip_handler, producers);
         } else {
             local_gossip.submit(message, now, gossip_handler, producers);
         }
@@ -150,16 +154,26 @@ pub(super) enum SubmittedBlock {
     /// A Gloas `SignedBeaconBlock`, published by this node. Its blobs travel
     /// with the payload envelope.
     Gloas(BroadcastValidation),
+    /// A PQ `SignedBeaconBlock`, published by this node.
+    Pq(BroadcastValidation),
     /// A `SignedBlindedBeaconBlock`; the API has the sidecar reveal it once
     /// told the lock is held.
     Blinded,
 }
 
+#[allow(clippy::large_enum_variant)]
+enum BlockLock {
+    Bls(BlockLockCommand),
+    Xmss(BlockKey, XMSSSignature),
+}
+
 impl SubmittedBlock {
     /// A block to publish: `SignedBlockContents` lead with offset 12, a bare
-    /// `SignedBeaconBlock` with offset 100.
+    /// `SignedBeaconBlock` with offset 100, a PQ one with `SIGNED_PQ_FIXED`.
     pub(super) fn framed(bytes: &[u8], validation: BroadcastValidation) -> Self {
-        if SignedBeaconBlockView::check_size(bytes) {
+        if SignedBeaconBlockPqView::check_size(bytes) {
+            Self::Pq(validation)
+        } else if SignedBeaconBlockView::check_size(bytes) {
             Self::Gloas(validation)
         } else {
             Self::Full(validation)
@@ -169,7 +183,43 @@ impl SubmittedBlock {
     fn signed_block(self, bytes: &[u8]) -> Option<&[u8]> {
         match self {
             Self::Full(_) => SignedBlockContents::signed_block(bytes),
-            Self::Gloas(_) | Self::Blinded => Some(bytes),
+            Self::Gloas(_) | Self::Pq(_) | Self::Blinded => Some(bytes),
+        }
+    }
+
+    fn min_len(self) -> usize {
+        match self {
+            Self::Pq(_) => SIGNED_BEACON_BLOCK_PQ_MIN,
+            _ => SIGNED_BEACON_BLOCK_MIN,
+        }
+    }
+
+    fn lock(self, signed_block: &[u8], block_root: [u8; 32]) -> BlockLock {
+        debug_assert!(signed_block.len() >= self.min_len());
+        match self {
+            Self::Pq(_) => BlockLock::Xmss(
+                BlockKey {
+                    proposer_index: SignedBeaconBlockPqView::proposer_index(signed_block),
+                    slot: SignedBeaconBlockPqView::slot(signed_block),
+                },
+                *SignedBeaconBlockPqView::signature(signed_block),
+            ),
+            _ => BlockLock::Bls(BlockLockCommand {
+                key: BlockKey {
+                    proposer_index: SignedBeaconBlockView::proposer_index(signed_block),
+                    slot: SignedBeaconBlockView::slot(signed_block),
+                },
+                root: block_root,
+            }),
+        }
+    }
+}
+
+impl BlockLock {
+    fn key(&self) -> BlockKey {
+        match self {
+            Self::Bls(command) => command.key,
+            Self::Xmss(key, _) => *key,
         }
     }
 }
@@ -221,7 +271,7 @@ impl PendingBlock {
                 producers.produce(LockedProposal { contents: self.contents.to_read() });
                 block_message(self.request.id, block, slot, validation)
             }
-            SubmittedBlock::Gloas(validation) => LocalMessage {
+            SubmittedBlock::Gloas(validation) | SubmittedBlock::Pq(validation) => LocalMessage {
                 request_id: self.request.id,
                 topic: GossipTopic::BeaconBlock,
                 ssz: block,
@@ -477,22 +527,15 @@ impl SlashingProtectionHandler {
         }
 
         let Some(cluster) = self.cluster.as_mut() else {
-            let result = self.local_locks.apply(&attestation.command);
-            result.count_attestation();
-            let response = lock_response(result, LocalGossipFailure::ConflictingAttestation);
-            if response.is_err() {
-                produce_response(producers, attestation.request.id, response);
-                silver_log::warn!(
-                    ?result,
-                    request_id = attestation.request.id,
-                    slot = attestation.command.key.slot,
-                    "local lock rejected attestation"
-                );
-                return;
-            }
-            self.duty_timers.released(ClusterDuty::Attestation, attestation.request.received, now);
-            local_gossip.submit(attestation.local_message(), now, gossip_handler, producers);
-            return;
+            return self.lock_standalone(
+                attestation.request,
+                &attestation.command,
+                attestation.local_message(),
+                now,
+                local_gossip,
+                gossip_handler,
+                producers,
+            );
         };
 
         match cluster.propose_attestation(attestation.command, wall_slot, now) {
@@ -516,6 +559,94 @@ impl SlashingProtectionHandler {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn on_local_xmss_attestation(
+        &mut self,
+        request_id: u64,
+        subnet: u64,
+        ssz: &[u8; SINGLE_ATT_PQ_SIZE],
+        now: Instant,
+        local_gossip: &mut LocalGossipHandler,
+        gossip_handler: &mut GossipHandler,
+        producers: &mut SilverSpineProducers,
+    ) {
+        let data = SingleAttestationPqView::data(ssz);
+        let key = AttestationKey {
+            attester_index: SingleAttestationPqView::attester_index(ssz),
+            slot: data.slot(),
+        };
+        if self.cluster.is_some() {
+            silver_log::error!(request_id, slot = key.slot, "the cluster takes no XMSS lock");
+            return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
+        }
+        if let Err(error) = self.admission.validate(key.slot, self.current_wall_slot()) {
+            error.count();
+            produce_response(producers, request_id, Err(admission_failure(error)));
+            silver_log::warn!(
+                ?error,
+                request_id,
+                slot = key.slot,
+                "local attestation rejected before its lock"
+            );
+            return;
+        }
+        let command = AttestationLockCommand {
+            key,
+            source: data.source_epoch(),
+            target: data.target_epoch(),
+            // `committee_index` and `attester_index` precede the signed `data`
+            // and signature. An XMSS signature spends its slot's leaf, so the
+            // hash covers it: a second signature over the same vote is refused.
+            data_hash: merkle::sha256(&ssz[8 + 8..]),
+        };
+        let message = LocalMessage {
+            request_id,
+            topic: GossipTopic::BeaconAttestation(subnet),
+            ssz,
+            ssz_read: None,
+            slot: key.slot,
+            validation: BroadcastValidation::Gossip,
+        };
+        let request = PendingRequest::new(request_id, now);
+        self.lock_standalone(
+            request,
+            &command,
+            message,
+            now,
+            local_gossip,
+            gossip_handler,
+            producers,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lock_standalone(
+        &mut self,
+        request: PendingRequest,
+        command: &AttestationLockCommand,
+        message: LocalMessage<'_>,
+        now: Instant,
+        local_gossip: &mut LocalGossipHandler,
+        gossip_handler: &mut GossipHandler,
+        producers: &mut SilverSpineProducers,
+    ) {
+        let result = self.local_locks.apply(command);
+        result.count_attestation();
+        let response = lock_response(result, LocalGossipFailure::ConflictingAttestation);
+        if response.is_err() {
+            produce_response(producers, request.id, response);
+            silver_log::warn!(
+                ?result,
+                request_id = request.id,
+                slot = command.key.slot,
+                "local lock rejected attestation"
+            );
+            return;
+        }
+        self.duty_timers.released(ClusterDuty::Attestation, request.received, now);
+        local_gossip.submit(message, now, gossip_handler, producers);
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[timed]
     pub(super) fn on_local_block(
         &mut self,
@@ -532,16 +663,13 @@ impl SlashingProtectionHandler {
             .buffer()
             .ok()
             .and_then(|(bytes, _)| block.signed_block(bytes))
-            .filter(|signed_block| signed_block.len() >= SIGNED_BEACON_BLOCK_MIN)
+            .filter(|signed_block| signed_block.len() >= block.min_len())
         else {
             silver_log::error!(request_id, "submitted block is misframed");
             return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
         };
-        let key = BlockKey {
-            proposer_index: SignedBeaconBlockView::proposer_index(signed_block),
-            slot: SignedBeaconBlockView::slot(signed_block),
-        };
-        let command = BlockLockCommand { key, root: block_root };
+        let lock = block.lock(signed_block, block_root);
+        let key = lock.key();
         let wall_slot = self.current_wall_slot();
         if let Err(error) = self.admission.validate(key.slot, wall_slot) {
             error.count();
@@ -556,7 +684,12 @@ impl SlashingProtectionHandler {
         }
 
         let Some(cluster) = self.cluster.as_mut() else {
-            let result = self.local_locks.apply_block(&command);
+            let result = match &lock {
+                BlockLock::Bls(command) => self.local_locks.apply_block(command),
+                BlockLock::Xmss(key, signature) => {
+                    self.local_locks.apply_xmss_block(*key, signature)
+                }
+            };
             result.count_block();
             if let Err(failure) = lock_response(result, LocalGossipFailure::ConflictingProposal) {
                 produce_response(producers, request_id, Err(failure));
@@ -577,6 +710,10 @@ impl SlashingProtectionHandler {
             );
         };
 
+        let BlockLock::Bls(command) = lock else {
+            silver_log::error!(request_id, slot = key.slot, "the cluster takes no XMSS lock");
+            return produce_response(producers, request_id, Err(LocalGossipFailure::Internal));
+        };
         match cluster.propose_block(command, wall_slot, now) {
             Ok(proposal_id) => {
                 let previous = self
@@ -777,8 +914,8 @@ impl SlashingProtectionHandler {
 mod tests {
     use silver_chain_spec::SpecConfig;
     use silver_common::{
-        ClusterAdminCommand, PeerId, SLOTS_PER_EPOCH, TCache, TCacheId, TCacheProducer, TCacheRead,
-        TCacheTable, TReadMode, merkle,
+        ClusterAdminCommand, ForkName, PeerId, SLOTS_PER_EPOCH, TCache, TCacheId, TCacheProducer,
+        TCacheRead, TCacheTable, TReadMode, ssz_view::XMSS_SIGNATURE_SIZE,
     };
     use silver_peer::SyncingConfig;
 
@@ -937,6 +1074,92 @@ mod tests {
         harness.pop_gossip();
         assert_eq!(locked_proposals(harness), 1);
         assert!(harness.responses().is_empty());
+    }
+
+    fn xmss_block_bytes(slot: u64, proposer_index: u64, tag: u8) -> Vec<u8> {
+        let mut block = vec![tag; SIGNED_BEACON_BLOCK_PQ_MIN];
+        block[4 + XMSS_SIGNATURE_SIZE..][..8].copy_from_slice(&slot.to_le_bytes());
+        block[4 + XMSS_SIGNATURE_SIZE + 8..][..8].copy_from_slice(&proposer_index.to_le_bytes());
+        block
+    }
+
+    fn xmss_attestation(slot: u64, validator: u8, tag: u8) -> [u8; SINGLE_ATT_PQ_SIZE] {
+        let mut ssz = [tag; SINGLE_ATT_PQ_SIZE];
+        ssz[..144].copy_from_slice(&attestation(slot, validator)[..144]);
+        ssz
+    }
+
+    fn submit_xmss_attestation(
+        handler: &mut SlashingProtectionHandler,
+        harness: &mut Harness,
+        request_id: u64,
+        ssz: &[u8; SINGLE_ATT_PQ_SIZE],
+        now: Instant,
+    ) {
+        let Harness { local_gossip, gossip, adapter, .. } = harness;
+        let producers = &mut adapter.producers;
+        handler.on_local_xmss_attestation(request_id, 0, ssz, now, local_gossip, gossip, producers);
+    }
+
+    #[test]
+    fn standalone_xmss_locks_admit_one_signature_per_duty() {
+        let now = Instant::now();
+        let mut handler = handler(now);
+        let mut harness = Harness::with_format(ForkName::Pq);
+        let mut submissions = Submissions::new();
+        handler.on_status(10, true);
+        handler.on_status(11, true);
+        let pq_block = SubmittedBlock::Pq(BroadcastValidation::Gossip);
+
+        submit_xmss_attestation(&mut handler, &mut harness, 1, &xmss_attestation(11, 7, 1), now);
+        let vote = harness.pop_gossip();
+        submit_xmss_attestation(&mut handler, &mut harness, 2, &xmss_attestation(11, 7, 1), now);
+        assert_eq!(harness.pop_gossip().msg_hash, vote.msg_hash, "a resubmission rejoins");
+        submit_xmss_attestation(&mut handler, &mut harness, 3, &xmss_attestation(11, 7, 2), now);
+
+        let block = xmss_block_bytes(11, 4, 1);
+        lock_block(&mut handler, &mut harness, &mut submissions, 4, &block, pq_block, now);
+        assert_eq!(harness.pop_gossip().topic, GossipTopic::BeaconBlock);
+        let mut resigned = block.clone();
+        resigned[4] = 2;
+        lock_block(&mut handler, &mut harness, &mut submissions, 5, &resigned, pq_block, now);
+
+        assert_eq!(harness.responses(), [
+            (3, Err(LocalGossipFailure::ConflictingAttestation)),
+            (5, Err(LocalGossipFailure::ConflictingProposal)),
+        ]);
+        assert!(harness.gossip.pop_event().is_none());
+        assert_eq!(locked_proposals(&mut harness), 0);
+    }
+
+    #[test]
+    fn clustered_handler_refuses_xmss_locks() {
+        let now = Instant::now();
+        let config = SlashingProtectionConfig::new(
+            1,
+            [1],
+            test_address(1),
+            ClusterStorageConfig::Create("unused-test-journal".into()),
+        )
+        .unwrap();
+        let mut handler = handler(now);
+        handler.cluster = Some(SlashingProtectionCluster::in_memory(config, now).unwrap());
+        let mut harness = Harness::with_format(ForkName::Pq);
+        let mut submissions = Submissions::new();
+        handler.on_status(10, true);
+        handler.on_status(11, true);
+        let pq_block = SubmittedBlock::Pq(BroadcastValidation::Gossip);
+
+        submit_xmss_attestation(&mut handler, &mut harness, 1, &xmss_attestation(11, 7, 1), now);
+        let block = xmss_block_bytes(11, 4, 1);
+        lock_block(&mut handler, &mut harness, &mut submissions, 2, &block, pq_block, now);
+
+        assert_eq!(harness.responses(), [
+            (1, Err(LocalGossipFailure::Internal)),
+            (2, Err(LocalGossipFailure::Internal)),
+        ]);
+        assert!(harness.gossip.pop_event().is_none());
+        assert!(handler.pending_attestations.is_empty() && handler.pending_blocks.is_empty());
     }
 
     #[test]

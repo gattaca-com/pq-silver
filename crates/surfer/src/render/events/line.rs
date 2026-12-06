@@ -6,7 +6,9 @@ use ratatui::{
     style::Style,
     text::{Line, Span as TextSpan},
 };
-use silver_common::{BlockSource, Nanos, PayloadValidationStatus, ssz_view::NUMBER_OF_COLUMNS};
+use silver_common::{
+    BlockSource, Nanos, PayloadValidationStatus, StfGate, ssz_view::NUMBER_OF_COLUMNS,
+};
 use silver_stages::SlotClock;
 
 use super::{
@@ -16,7 +18,7 @@ use super::{
 };
 use crate::{
     render::fmt::{fmt_nanos, root_prefix, wall_time},
-    sources::events::{BlockTrace, DaSpan, Interval, Margin, Span},
+    sources::events::{BlockTrace, DaSpan, Interval, Margin, Span, StfSpan},
 };
 
 const HEADINGS: [&str; 8] =
@@ -128,6 +130,9 @@ pub struct RowCells {
     pub source: String,
     /// Into-slot offset of the gate, where a data row's bar changes colour.
     split: Option<Nanos>,
+    /// Into-slot offsets of the first and last local vote, on a block's strip.
+    votes: [Option<Nanos>; 2],
+    vote_style: Style,
     bar: (Style, Style),
     label_style: Style,
 }
@@ -153,6 +158,12 @@ impl RowCells {
             true => trace.da.available().and_then(|gate| trace.offset_in_slot(clock, gate)),
             false => None,
         };
+        let votes = match (node, trace.interval(Span::LocalVotes)) {
+            (Node::Span(Span::Strip), Some(votes)) => {
+                [votes.start, votes.end].map(|at| trace.offset_in_slot(clock, at))
+            }
+            _ => [None; 2],
+        };
         Self {
             label: label(trace, display, theme),
             root: match node {
@@ -175,6 +186,8 @@ impl RowCells {
                 _ => String::new(),
             },
             split,
+            votes,
+            vote_style: theme.bar(trace, Node::Span(Span::LocalVotes)).0,
             bar: theme.bar(trace, node),
             label_style: theme.label(trace, node),
         }
@@ -200,6 +213,18 @@ impl RowCells {
         let margin_text = self.margin_text();
         let duration_style = self.duration_style();
         let (before, after) = axis.split_bar(self.offset, self.len, self.split);
+        let mut bar: Vec<(char, Style)> = (before.chars().map(|c| (c, self.bar.0)))
+            .chain(after.chars().map(|c| (c, self.bar.1)))
+            .collect();
+        for cell in self.votes.into_iter().flatten().filter_map(|at| axis.cell(at)) {
+            if let Some(drawn) = bar.get_mut(cell) {
+                *drawn = (theme.symbols.vote, self.vote_style);
+            }
+        }
+        let bar = bar
+            .chunk_by(|a, b| a.1 == b.1)
+            .map(|run| TextSpan::styled(run.iter().map(|(c, _)| c).collect::<String>(), run[0].1))
+            .collect();
         let one = |text, style| vec![TextSpan::styled(text, style)];
         grid.line(
             [
@@ -208,7 +233,7 @@ impl RowCells {
                 one(self.time, theme.text()),
                 one(self.start, theme.text()),
                 one(self.end, theme.text()),
-                vec![TextSpan::styled(before, self.bar.0), TextSpan::styled(after, self.bar.1)],
+                bar,
                 one(self.duration, duration_style),
                 one(margin_text, theme.margin(self.margin)),
                 one(self.source, theme.text()),
@@ -271,9 +296,20 @@ fn attributes(trace: &BlockTrace, node: Node) -> String {
             let gate = if trace.da.opened_gate(&batch) { " DA" } else { "" };
             format!("{} cols{gate}", batch.columns.len())
         }
+        Node::Span(Span::LocalVotes) => match trace.local_votes.count {
+            1 => "1 vote".to_string(),
+            count => format!("{count} votes"),
+        },
         Node::Span(Span::El) => {
             trace.el.status().map_or_else(String::new, |v| status_label(v).to_string())
         }
+        Node::Span(Span::Stf(StfSpan::PqVerify)) => match trace.stf.gate() {
+            Some(StfGate::NoAttestations) => "no attestations".to_string(),
+            Some(StfGate::OwnBlock) => "own block".to_string(),
+            _ if trace.stf.is_rejected() => "invalid".to_string(),
+            _ => String::new(),
+        },
+        Node::Span(Span::Strip) if trace.stf.is_rejected() => "rejected".to_string(),
         _ => String::new(),
     }
 }
@@ -300,7 +336,7 @@ fn status_label(status: PayloadValidationStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{BlockSource, ColumnOrigin};
+    use silver_common::{BlockSource, ColumnOrigin, StfGate};
     use silver_stages::Stage;
 
     use super::*;
@@ -309,8 +345,8 @@ mod tests {
         sources::events::{
             BlockTraces,
             trace_tests::{
-                APPLY, DA, GENESIS_SECS, SLOT_MS, el_sent, gloas_trace, received, received_from,
-                trace, valid,
+                APPLY, DA, GENESIS_SECS, PQ_VERIFY, SLOT_MS, el_sent, gloas_trace, received,
+                received_from, trace, valid,
             },
         },
     };
@@ -425,7 +461,12 @@ mod tests {
     fn bars_take_the_component_colour() {
         let theme = Theme::default();
         let cells = all_rows(
-            trace(&[(received(), 300), (el_sent(), 320), (Stage::Attestable, 460)]),
+            trace(&[
+                (received(), 300),
+                (Stage::Validated, 320),
+                (Stage::StfDone { gate: StfGate::Now }, 460),
+                (Stage::Attestable, 460),
+            ]),
             &theme,
         );
         let grid = Grid::fit(cells.iter().map(|(_, c)| c), INNER_WIDTH, &theme);
@@ -437,6 +478,55 @@ mod tests {
         let duration = line.spans.iter().find(|s| s.content == "140ms").unwrap();
         assert_eq!(duration.style.fg, Some(theme.components.apply), "duration matches its bar");
         assert!(line.spans.iter().any(|s| s.content == theme.symbols.separator));
+    }
+
+    /// Like `no blobs`, a verify that never ran is an instant that names its
+    /// reason; a rejected verify says so in the verdict colour.
+    #[test]
+    fn pq_verify_names_why_it_took_no_time() {
+        let theme = Theme::default();
+        let pq_verify = |end: (Stage, u64), gate| {
+            let block = gloas_trace(&[
+                (received(), 405),
+                (Stage::Validated, 419),
+                (Stage::StfDone { gate }, 426),
+                end,
+            ]);
+            let cells = all_rows(block, &theme);
+            cells.into_iter().find(|(d, _)| d.node == Node::Span(PQ_VERIFY)).unwrap().1
+        };
+        let imported = (Stage::Attestable, 426);
+
+        let skipped = pq_verify(imported, StfGate::NoAttestations);
+        assert_eq!(skipped.duration, "no attestations", "no duration on an instant");
+        assert_eq!(skipped.len, Nanos(0));
+        assert_eq!(pq_verify(imported, StfGate::OwnBlock).duration, "own block");
+
+        let rejected = pq_verify((Stage::Rejected, 830), StfGate::Verify);
+        assert_eq!(rejected.duration, "404ms invalid");
+        assert_eq!(rejected.bar.0.fg, Some(theme.verdicts.invalid));
+    }
+
+    /// A folded block still shows when this node's validators voted for it.
+    #[test]
+    fn the_strip_marks_local_votes_where_they_were_accepted() {
+        let theme = Theme::default();
+        let voted =
+            trace(&[(received(), 300), (Stage::Attestable, 460), (Stage::LocalAttestation, 2_000)]);
+        let cells = all_rows(voted, &theme);
+        let grid = Grid::fit(cells.iter().map(|(_, c)| c), INNER_WIDTH, &theme);
+        let axis = Axis::fit(grid.axis, DEADLINE, Nanos(0), theme.symbols);
+        let at = axis.cell(Nanos::from_millis(2_000)).unwrap();
+        let (_, strip) =
+            cells.into_iter().find(|(d, _)| d.node == Node::Span(Span::Strip)).unwrap();
+
+        let line = strip.into_line(&grid, &axis, &theme);
+        let mark = line.spans.iter().find(|s| s.content.contains(theme.symbols.vote)).unwrap();
+        assert_eq!(mark.style.fg, Some(theme.components.local_votes));
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let column = |symbol| text.chars().position(|c| c == symbol).unwrap();
+        let arrival = axis.cell(Nanos::from_millis(300)).unwrap();
+        assert_eq!(column(theme.symbols.vote) - column(theme.symbols.bar), at - arrival);
     }
 
     /// A custody row's bar changes colour at the gate; rows ending after it

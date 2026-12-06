@@ -195,6 +195,33 @@ mod tests {
     }
 
     #[test]
+    fn devnet_boots_from_genesis_until_a_checkpoint_is_persisted() {
+        const VALIDATORS_ROOT: [u8; 32] = [0xab; 32];
+        // Genesis time, validators root, then a byte that tells the states apart.
+        let state = |tag: u8| [&1u64.to_le_bytes()[..], &VALIDATORS_ROOT, &[tag]].concat();
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("config.yaml"), "GENESIS_FORK_VERSION: 0x10000038\n")
+            .unwrap();
+        std::fs::write(dir.path().join("bootstrap_nodes.yaml"), "[]\n").unwrap();
+        std::fs::write(dir.path().join("genesis.ssz"), state(1)).unwrap();
+        let data_dir = dir.path().join("data");
+        let toml = dir.path().join("silver.toml");
+        std::fs::write(&toml, format!("data_storage_dir = \"{}\"\n", data_dir.display())).unwrap();
+        let boot = || {
+            let network = Some(Network::Devnet(dir.path().to_owned()));
+            let overrides = Overrides { network, ..Overrides::default() };
+            let chain_config = Config::load(toml.to_str(), overrides).unwrap().chain().unwrap();
+            BootCheckpoint::load(&chain_config).unwrap()
+        };
+        assert_eq!(boot().ssz(), state(1), "nothing persisted: genesis");
+
+        let persisted = data_dir.join("finalized_checkpoints/64");
+        std::fs::create_dir_all(&persisted).unwrap();
+        std::fs::write(persisted.join("64.ssz"), state(2)).unwrap();
+        assert_eq!(boot().ssz(), state(2));
+    }
+
+    #[test]
     fn boot_state_from_another_chain_refused() {
         let dir = TempDir::new().unwrap();
         let mainnet = Network::Mainnet.genesis_validators_root().unwrap();

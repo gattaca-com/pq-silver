@@ -1,5 +1,7 @@
+mod grpc;
 #[cfg(feature = "metrics")]
 mod metrics;
+mod telemetry;
 
 #[cfg(feature = "metrics")]
 use std::{io, net::SocketAddr, path::PathBuf};
@@ -16,26 +18,30 @@ use silver_beacon_api::BeaconApi;
 use silver_beacon_state_data::{BeaconStateReader, SpecConfig};
 use silver_common::{
     BeaconApiResponse, BeaconStateEvent, BuilderBidsRequest, BuilderBidsResponse, ClientVersion,
-    DataColumnsEvent, EngineResp, Enr, Identify, Keypair, PeerEvent, SidecarBidRequest,
-    SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer, TCacheTable,
-    TILE_IDLE_WAIT, TProducer,
+    DataColumnsEvent, EngineResp, Enr, Identify, Keypair, PeerEvent, PqMeasurement,
+    SidecarBidRequest, SidecarBidResponse, SilverSpine, SyncUpdate, TCacheError, TCacheProducer,
+    TCacheTable, TILE_IDLE_WAIT, TProducer,
 };
-use silver_config::{EngineConfig, PbsConfig};
+use silver_config::{Config, EngineConfig, PbsConfig};
 use silver_engine_api::EngineApi;
 use silver_httpcore::{Bind, Readiness, TokenRange};
 use silver_pbs::{BuilderBids, BuilderEvent, PbsClient, SidecarEvent};
 #[cfg(feature = "metrics")]
 use silver_stages::SlotClock;
 
+pub use crate::telemetry::OtelEnvironment;
+use crate::telemetry::Telemetry;
+
 /// A tenant added here takes the next share of a raised `TENANTS`, which keeps
 /// every share disjoint without a base to compute.
-const TENANTS: usize = 6 + cfg!(feature = "metrics") as usize;
+const TENANTS: usize = 7 + cfg!(feature = "metrics") as usize;
 const BEACON_TOKENS: TokenRange = TokenRange::share(0, TENANTS);
 const ENGINE_TOKENS: TokenRange = TokenRange::share(1, TENANTS);
 const PBS_TOKENS: TokenRange = TokenRange::share(2, TENANTS);
 const PBS_HEADER_TOKENS: TokenRange = TokenRange::share(3, TENANTS);
 const PBS_SUBMISSION_TOKENS: TokenRange = TokenRange::share(4, TENANTS);
 const BUILDER_TOKENS: TokenRange = TokenRange::share(5, TENANTS);
+const TELEMETRY_TOKENS: TokenRange = TokenRange::share(6, TENANTS);
 
 pub struct ApplicationBoundaryTile {
     readiness: Readiness,
@@ -47,6 +53,7 @@ pub struct ApplicationBoundaryTile {
     engine: EngineApi,
     pbs: Option<PbsClient>,
     builder_bids: BuilderBids,
+    telemetry: Option<Telemetry>,
     /// The tile's one producer, shared by engine responses and the messages
     /// the beacon api publishes.
     processing: TProducer,
@@ -57,6 +64,9 @@ impl Tile<SilverSpine> for ApplicationBoundaryTile {
         adapter.subscribe_broadcast::<PeerEvent>();
         adapter.subscribe_broadcast::<BeaconStateEvent>();
         adapter.subscribe_broadcast::<SyncUpdate>();
+        if self.telemetry.is_some() {
+            adapter.subscribe_broadcast::<PqMeasurement>();
+        }
     }
 
     fn try_init(&mut self, _adapter: &mut SpineAdapter<SilverSpine>) -> bool {
@@ -123,6 +133,9 @@ impl Tile<SilverSpine> for ApplicationBoundaryTile {
             },
             &mut |request_id, body| builder_bids.submit_preferences(request_id, body),
         );
+        if let Some(telemetry) = &mut self.telemetry {
+            telemetry.spin(readiness.events(), readiness.registry());
+        }
         #[cfg(feature = "metrics")]
         let did_work = self.metrics.as_mut().is_some_and(|m| m.pump(readiness)) || did_work;
         if did_work {
@@ -156,7 +169,8 @@ impl ApplicationBoundaryTile {
             max_connections +
             EngineApi::max_sockets(engine_config.max_connections) +
             PbsClient::MAX_SOCKETS +
-            BuilderBids::MAX_SOCKETS;
+            BuilderBids::MAX_SOCKETS +
+            Telemetry::SOCKETS;
         #[cfg(feature = "metrics")]
         let sockets = sockets + metrics::SOCKETS;
 
@@ -216,8 +230,32 @@ impl ApplicationBoundaryTile {
             engine,
             pbs,
             builder_bids,
+            telemetry: None,
             processing,
         }
+    }
+
+    /// Starts the export of the event families `config.telemetry` selects to
+    /// its OTLP gRPC receiver.
+    pub fn export_telemetry(
+        &mut self,
+        config: &Config,
+        environment: &OtelEnvironment,
+        client_commit: &str,
+        prover_threads: usize,
+        spec: &SpecConfig,
+        state: BeaconStateReader,
+    ) -> Result<(), String> {
+        self.telemetry = Some(Telemetry::new(
+            config,
+            environment,
+            client_commit,
+            prover_threads,
+            spec,
+            state,
+            TELEMETRY_TOKENS,
+        )?);
+        Ok(())
     }
 
     #[cfg(feature = "metrics")]
@@ -240,8 +278,8 @@ impl ApplicationBoundaryTile {
             beacon,
             engine,
             pbs,
-            builder_bids,
             processing,
+            telemetry,
             #[cfg(feature = "metrics")]
             metrics,
             ..
@@ -265,31 +303,25 @@ impl ApplicationBoundaryTile {
                 producers.produce(SidecarBidResponse { slot, parent_hash, signed_bid: None });
             }
         });
+        // PQ blocks are built locally, so no block request names a builder.
         adapter.consume(|request: BuilderBidsRequest, producers| {
-            match beacon.builder_config(request.request_id) {
-                Some(config) => builder_bids.request(&request, config),
-                None => {
-                    let request_id = request.request_id;
-                    producers.produce(BuilderBidsResponse { request_id, bids: None });
-                }
-            }
+            producers.produce(BuilderBidsResponse { request_id: request.request_id, bids: None });
         });
         adapter.consume(|response: EngineResp, _| beacon.handle_engine_resp(response));
         adapter.consume(|event: PeerEvent, _| beacon.handle_peer_event(event));
         adapter.consume(|event: DataColumnsEvent, _| beacon.handle_data_columns_event(event));
         adapter.consume(|update: SyncUpdate, _| beacon.handle_sync_update(update));
         adapter.consume(|response: BeaconApiResponse, _| {
-            beacon.handle_response(
-                response,
-                processing,
-                &mut |request_id, call_path, body| {
-                    pbs.as_mut()
-                        .expect("a sidecar request needs a pbs.endpoint")
-                        .send(request_id, call_path, body)
-                },
-                &mut |url, signed_block| builder_bids.submit_block(url, signed_block),
-            )
+            beacon.handle_response(response, processing, &mut |request_id, call_path, body| {
+                pbs.as_mut()
+                    .expect("a sidecar request needs a pbs.endpoint")
+                    .send(request_id, call_path, body)
+            })
         });
+
+        if let Some(telemetry) = telemetry {
+            adapter.consume(|measurement: PqMeasurement, _| telemetry.on_measurement(measurement));
+        }
 
         beacon.set_el_sync_status(engine.sync_status());
         beacon.set_el_version(engine.el_version());

@@ -71,7 +71,7 @@ impl Votes {
             slot,
             committee_index: ci,
             committee: shuffling.committee(slot, ci).to_vec(),
-            subnet: compute_subnet_for_attestation(committees, slot, ci as u64),
+            subnet: compute_subnet_for_attestation(ForkName::Fulu, committees, slot, ci as u64),
         }
     }
 
@@ -417,6 +417,7 @@ fn signed_epoch(
     for slot in 0..SLOTS_PER_EPOCH {
         for ci in 0..shuffling.committees_per_slot {
             let subnet = compute_subnet_for_attestation(
+                ForkName::Fulu,
                 shuffling.committees_per_slot as u64,
                 slot,
                 ci as u64,

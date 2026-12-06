@@ -28,7 +28,7 @@ The single source is `threads` in [`crates/bin/src/layout.rs`](../crates/bin/src
 | 5 | BeaconState · Network · DataColumns · Controller · `StApi`: Storage, ApplicationBoundary | Controller alone: gossip no longer waits behind Storage serving or API encoding. |
 | 6+ | Controller · Network · BeaconState · Storage · ApplicationBoundary · DataColumns | One tile per core. A seventh core hosts the threads that are not tiles; later cores stay unused. |
 
-The default, `[1, 2, 3, 4, 5, 6]`, is the six-core layout.
+The default, `[0]`, is the one-core layout: it leaves the most cores to the leanVM prover.
 The splits come from replaying recorded mainnet turn times: a split is good when no latency-critical span waits behind another member's long turn.
 
 ## Threads that are not tiles

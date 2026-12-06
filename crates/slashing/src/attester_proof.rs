@@ -45,7 +45,7 @@ impl IndexedVote {
         let (offset, signed) = fixed.split_at_mut(4);
         offset.copy_from_slice(&(INDEXED_ATTESTATION_FIXED as u32).to_le_bytes());
         signed.copy_from_slice(&self.vote.0);
-        for (index, &signer) in indices.chunks_exact_mut(8).zip(&self.signers) {
+        for (index, &signer) in indices.as_chunks_mut::<8>().0.iter_mut().zip(&self.signers) {
             index.copy_from_slice(&u64::from(signer).to_le_bytes());
         }
     }

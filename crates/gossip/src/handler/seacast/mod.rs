@@ -498,8 +498,8 @@ impl Core {
             // The header of an aggregate in EIP-8529's messages is Beacon
             // State's to check before a chunk of it is forwarded.
             host.by_header = is_woof_wire;
-            // A pull-only source pushes nothing, so a peer asks on offers alone
-            // when its policy is pull-only or the type has no header gate.
+            // Pull-only policies and types without a header gate can request
+            // groups on offers alone.
             host.any_group = tuning.policy.is_pull_only() || !host.by_header;
             let mut catalog = PayloadCatalog::of(object_type, host, codec, domain.digest());
             let params = &mut catalog.params;
@@ -508,7 +508,12 @@ impl Core {
                 woof.filter(|_| is_woof_wire).map_or(MAX_CHUNK_BYTES, Chunking::max_chunk);
             *params = match tuning.policy {
                 SeacastPolicy::Woof => TypeParams::woof(max_chunk),
-                SeacastPolicy::WoofPullOnly => TypeParams::woof_pull_only(max_chunk),
+                SeacastPolicy::WoofPullOnly => {
+                    let mut params = TypeParams::woof_pull_only(max_chunk);
+                    // Publish pushes, while the zero phase disables relay pushes.
+                    params.push.eager = true;
+                    params
+                }
                 SeacastPolicy::Seacast | SeacastPolicy::PullOnly => {
                     let mut p = match tuning.policy {
                         SeacastPolicy::PullOnly => TypeParams::pull_only(),

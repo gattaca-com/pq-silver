@@ -162,7 +162,7 @@ pub const MAX_SURROUND_EPOCHS: u8 = 16;
 #[serde(default, deny_unknown_fields)]
 pub struct SeacastConfig {
     /// Dissemination policy (`woof`, `woof_pull_only`, `seacast`, or
-    /// `pull_only`). Defaults to `woof`.
+    /// `pull_only`). Defaults to `woof_pull_only`, with source pushes only.
     pub policy: SeacastPolicy,
     /// Peers a chunk is pushed to (`R`) under `seacast` / `pull_only`.
     pub r: usize,
@@ -219,7 +219,7 @@ pub struct SeacastConfig {
 impl Default for SeacastConfig {
     fn default() -> Self {
         Self {
-            policy: SeacastPolicy::Woof,
+            policy: SeacastPolicy::WoofPullOnly,
             r: 2,
             r_fast: 6,
             slow_push_pct: 100,
@@ -1078,7 +1078,7 @@ mod tests {
     fn woof_is_on_unless_the_file_says() {
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
         assert!(cfg.seacast_aggregates() && cfg.seacast.woof && !cfg.seacast_payloads());
-        assert_eq!(cfg.seacast.policy, SeacastPolicy::Woof);
+        assert_eq!(cfg.seacast.policy, SeacastPolicy::WoofPullOnly);
         assert!(!cfg.seacast.woof_coded);
 
         for (name, expected) in [

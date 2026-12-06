@@ -55,10 +55,10 @@ impl LeafGuard {
         Ok((Self { signed }, files))
     }
 
-    /// Records a new leaf in `file`, unsynced: the signer syncs it before the
-    /// signature leaves the process. Re-signing the recorded root is allowed,
-    /// since signing is deterministic.
-    pub fn admit(&mut self, key: usize, leaf: u32, root: &[u8; 32], file: &File) -> bool {
+    /// Records a new leaf in memory: the signer persists the record before the
+    /// signature leaves the process. Re-signing the recorded root
+    /// is allowed, since signing is deterministic.
+    pub fn admit(&mut self, key: usize, leaf: u32, root: &[u8; 32]) -> bool {
         let Some(class) = class_of(leaf) else {
             silver_log::error!(leaf, "not signed: leaf outside the duty ranges");
             return false;
@@ -73,18 +73,22 @@ impl LeafGuard {
             silver_log::error!(leaf, "not signed: leaf already signed another root");
             return false;
         }
-        if leaf == last.leaf {
-            return true;
-        }
-        let mut entry = [0; ENTRY_LEN];
-        entry[..4].copy_from_slice(&leaf.to_le_bytes());
-        entry[4..].copy_from_slice(root);
-        if let Err(error) = file.write_all_at(&entry, (class * ENTRY_LEN) as u64) {
-            silver_log::error!(%error, leaf, "not signed: leaf record not written");
-            return false;
-        }
         *last = Signed { leaf, root: *root };
         true
+    }
+
+    /// Writes `key`'s whole record to `file`, then syncs it. The signer calls
+    /// it before each signature leaves: a failed sync may drop earlier writes
+    /// and report success on the next one, so a sync covers only what was
+    /// written after the last failure.
+    pub fn persist(&self, key: usize, file: &File) -> std::io::Result<()> {
+        let mut bytes = [0; RECORD_LEN];
+        for (signed, entry) in self.signed[key].iter().zip(bytes.as_chunks_mut::<ENTRY_LEN>().0) {
+            entry[..4].copy_from_slice(&signed.leaf.to_le_bytes());
+            entry[4..].copy_from_slice(&signed.root);
+        }
+        file.write_all_at(&bytes, 0)?;
+        file.sync_data()
     }
 }
 
@@ -141,29 +145,29 @@ mod tests {
     #[test]
     fn a_leaf_signs_one_root_and_leaves_only_ascend() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut guard, files) = guard(dir.path());
+        let (mut guard, _files) = guard(dir.path());
         let attestation = attestation_leaf(10).unwrap();
-        assert!(guard.admit(0, attestation, &[1; 32], &files[0]));
-        assert!(guard.admit(0, attestation, &[1; 32], &files[0]), "the same root again");
-        assert!(!guard.admit(0, attestation, &[2; 32], &files[0]), "another root");
-        assert!(!guard.admit(0, attestation_leaf(9).unwrap(), &[3; 32], &files[0]));
-        assert!(guard.admit(0, attestation_leaf(11).unwrap(), &[4; 32], &files[0]));
+        assert!(guard.admit(0, attestation, &[1; 32]));
+        assert!(guard.admit(0, attestation, &[1; 32]), "the same root again");
+        assert!(!guard.admit(0, attestation, &[2; 32]), "another root");
+        assert!(!guard.admit(0, attestation_leaf(9).unwrap(), &[3; 32]));
+        assert!(guard.admit(0, attestation_leaf(11).unwrap(), &[4; 32]));
     }
 
     #[test]
     fn each_slot_duty_has_its_own_class() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut guard, files) = guard(dir.path());
+        let (mut guard, _files) = guard(dir.path());
         let block = SlotDuty::BeaconProposer.leaf(100).unwrap();
         let aggregate = SlotDuty::AggregateAndProof.leaf(99).unwrap();
-        assert!(guard.admit(0, block, &[1; 32], &files[0]));
-        assert!(guard.admit(0, aggregate, &[2; 32], &files[0]), "an older slot, another duty");
-        assert!(guard.admit(0, attestation_leaf(1).unwrap(), &[3; 32], &files[0]));
-        assert!(!guard.admit(0, SlotDuty::BeaconProposer.leaf(99).unwrap(), &[4; 32], &files[0]));
-        assert!(!guard.admit(0, 5, &[5; 32], &files[0]), "a reserved leaf");
+        assert!(guard.admit(0, block, &[1; 32]));
+        assert!(guard.admit(0, aggregate, &[2; 32]), "an older slot, another duty");
+        assert!(guard.admit(0, attestation_leaf(1).unwrap(), &[3; 32]));
+        assert!(!guard.admit(0, SlotDuty::BeaconProposer.leaf(99).unwrap(), &[4; 32]));
+        assert!(!guard.admit(0, 5, &[5; 32]), "a reserved leaf");
         let bid = attestation_leaf((1 << 29) - 1).unwrap() + 1;
-        assert!(!guard.admit(0, bid, &[6; 32], &files[0]), "a builder-bid leaf");
-        assert!(guard.admit(0, attestation_leaf(2).unwrap(), &[7; 32], &files[0]));
+        assert!(!guard.admit(0, bid, &[6; 32]), "a builder-bid leaf");
+        assert!(guard.admit(0, attestation_leaf(2).unwrap(), &[7; 32]));
     }
 
     #[test]
@@ -172,11 +176,12 @@ mod tests {
         let leaf = SlotDuty::ProposerPreferences.leaf(70).unwrap();
         {
             let (mut guard, files) = guard(dir.path());
-            assert!(guard.admit(0, leaf, &[1; 32], &files[0]));
+            assert!(guard.admit(0, leaf, &[1; 32]));
+            guard.persist(0, &files[0]).unwrap();
         }
         let (mut guard, files) = guard(dir.path());
-        assert!(!guard.admit(0, leaf, &[2; 32], &files[0]));
-        assert!(guard.admit(0, leaf, &[1; 32], &files[0]));
+        assert!(!guard.admit(0, leaf, &[2; 32]));
+        assert!(guard.admit(0, leaf, &[1; 32]));
         assert_eq!(files[0].metadata().unwrap().len(), RECORD_LEN as u64);
 
         std::fs::write(dir.path().join("b.leaves"), [0; 7]).unwrap();

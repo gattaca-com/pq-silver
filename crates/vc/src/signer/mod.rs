@@ -132,8 +132,7 @@ impl Signer {
             return Submitted::NotOurs;
         };
         if let KeyWork::Sign { leaf_index, signing_root } = request.work {
-            let leaf_record = &self.keys[key].leaf_record;
-            if !self.guard.admit(key, leaf_index, &signing_root, leaf_record) {
+            if !self.guard.admit(key, leaf_index, &signing_root) {
                 self.times.answered(request, false, Duration::ZERO, Duration::ZERO);
                 return Submitted::Refused;
             }
@@ -207,10 +206,10 @@ impl Signer {
                 }) else {
                     return SignAnswer::Refused;
                 };
-                match leaf_record.sync_data() {
+                match self.guard.persist(key, leaf_record) {
                     Ok(()) => SignAnswer::Signature(signature),
                     Err(error) => {
-                        silver_log::error!(%error, leaf_index, "not signed: leaf record not synced");
+                        silver_log::error!(%error, leaf_index, "not signed: leaf record not persisted");
                         SignAnswer::Refused
                     }
                 }
@@ -298,6 +297,26 @@ mod tests {
                 &signing_root,
                 &signature
             ));
+        }
+    }
+
+    #[test]
+    fn each_signature_follows_a_write_of_its_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = signer(&[1], dir.path());
+        let leaf = attestation_leaf(SLOT / SLOTS_PER_EPOCH).unwrap();
+        let pubkey = *signer.pubkeys().next().unwrap();
+        let record = dir.path().join(format!("0x{}.leaves", hex::encode(pubkey)));
+        for _ in 0..2 {
+            assert_eq!(signer.submit(&request(pubkey, leaf, [1; 32])), Submitted::Queued);
+        }
+        for _ in 0..2 {
+            let [(_, answer)] = answers(&mut signer, 1).try_into().unwrap();
+            assert!(matches!(answer, SignAnswer::Signature(_)));
+            // The disk lost the record, as a failed sync may leave it.
+            let written = fs::read(&record).unwrap();
+            assert_eq!((&written[..4], &written[4..36]), (&leaf.to_le_bytes()[..], &[1; 32][..]));
+            fs::write(&record, vec![0; written.len()]).unwrap();
         }
     }
 

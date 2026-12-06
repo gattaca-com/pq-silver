@@ -451,8 +451,15 @@ fn prune_keeps_proofs_signed_after_the_finalized_state_upgrades() {
 
 #[test]
 fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
-    let chain = Chain::new(&[32, 64, 32]);
-    let head = chain.view(chain.base);
+    let mut chain = Chain::new(&[32, 64, 32]);
+    let previous_version = chain.view(chain.base).epoch.fork().current_version;
+    let pq_head = chain.with_fork(Fork {
+        previous_version,
+        current_version: chain.bs.immutable.pq_fork_version,
+        epoch: EPOCH + 1,
+    });
+    let head = chain.view(pq_head);
+    let legacy_head = chain.view(chain.base);
     let mut pool = SlashingPool::default();
     let mut handoff = handoff();
     for vi in [0, 1] {
@@ -460,6 +467,11 @@ fn pq_proofs_are_ranked_and_listed_like_bls_ones() {
     }
     let attester_slashing = pq_double_vote(&[1, 2]);
     pool.insert_attester_slashing_pq(&attester_slashing, &[1, 2], &head, &mut handoff);
+    assert_eq!(selected(&pool, &legacy_head).attester_slashing(), None);
+
+    let legacy_slashing = double_vote(&[2]);
+    pool.insert_attester_slashing(&legacy_slashing, &[2], &legacy_head, &mut handoff);
+    assert_eq!(selected(&pool, &legacy_head).attester_slashing(), Some(&legacy_slashing[..]));
 
     let selection = selected(&pool, &head);
     let proposer_slashings = selection.proposer_slashings();

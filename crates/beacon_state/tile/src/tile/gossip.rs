@@ -43,7 +43,8 @@ use silver_ssz::ssz_view::{
 };
 
 use super::{
-    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
+    BeaconStateTile, Feedback, MAX_PARKED_PQ_SLASHINGS, MAXIMUM_GOSSIP_CLOCK_DISPARITY,
+    PARKED_SLASHING_TTL, ParkedPqSlashing, Producers,
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
@@ -2809,6 +2810,24 @@ impl BeaconStateTile {
         Ok(position as u8)
     }
 
+    pub(super) fn park_pq_slashing(&mut self, message: NewGossipMsg, producers: &mut Producers) {
+        if self.parked_pq_slashings.len() >= MAX_PARKED_PQ_SLASHINGS {
+            Self::local_verdict(&message, Feedback::Ignore, producers);
+            return;
+        }
+        let pin = self.reader.acquire(message.ssz);
+        let Ok((data, _)) = pin.buffer() else {
+            Self::local_verdict(&message, Feedback::Ignore, producers);
+            return;
+        };
+        if let Err(reason) = message.topic.check_pq_signed_message(data) {
+            self.reject_gossip(&message, data, reason, producers);
+            return;
+        }
+        let expires_at = std::time::Instant::now() + PARKED_SLASHING_TTL;
+        self.parked_pq_slashings.push_back(ParkedPqSlashing { message, pin, expires_at });
+    }
+
     fn handle_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
         let view = self.state.read_view(self.canonical_state_id());
         if !view.is_pq() {
@@ -2816,7 +2835,13 @@ impl BeaconStateTile {
         }
         let seen = |vi| self.seen_attester_slashed.contains(vi);
         let claims = &mut self.stf_scratch.stark;
-        match stf::validate_pq_attester_slashing_for_gossip(&view, slashing, seen, claims) {
+        match stf::validate_pq_attester_slashing_for_gossip(
+            &view,
+            slashing,
+            seen,
+            &mut self.attester_slashing_sort_buf,
+            claims,
+        ) {
             Ok(true) => {}
             Ok(false) => return Feedback::Ignore,
             Err(e) => {
@@ -2886,7 +2911,8 @@ impl BeaconStateTile {
     }
 
     fn commit_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
-        let validator_count = self.head_validator_count();
+        let view = self.state.read_view(self.canonical_state_id());
+        let validator_count = view.validators.count();
         let equivocators = &mut self.stf_scratch.active;
         if stf::attester_slashing_equivocators(slashing, validator_count, equivocators).is_err() {
             return Feedback::Ignore;
@@ -2895,6 +2921,13 @@ impl BeaconStateTile {
             self.fork_choice.mark_equivocating(index as usize);
             self.seen_attester_slashed.mark(index as usize);
         }
+        let admission = self.slashing_pool.insert_attester_slashing_pq(
+            slashing,
+            equivocators,
+            &view,
+            &mut self.events_producer,
+        );
+        silver_log::info!(offenders = equivocators.len(), ?admission, "attester slashing pooled");
         Feedback::Accept
     }
 

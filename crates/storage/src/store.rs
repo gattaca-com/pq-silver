@@ -13,7 +13,7 @@ use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     BeaconApiResponse, BlockLookup, CustodyChange, Enr, P2pSend, P2pStreamId, PayloadResolution,
     PeerEvent, RpcOutbound, RpcRequestInbound, RpcResponse, RpcResponseOutbound, ServedBlock,
-    SyncUpdate, TCacheRead, TCacheReader, TRead,
+    SignedBlockLayout, SyncUpdate, TCacheRead, TCacheReader, TRead,
     merkle::B256,
     rpc_rate_limit::{RPC_ERR_RATE_LIMITED, RPC_RATE_LIMITED_MSG},
     ssz_view::{
@@ -21,9 +21,9 @@ use silver_common::{
         DataColumnSidecarsByRangeRequestView, DataColumnsByRootIdentifierView,
         DataColumnsByRootRequestView, ExecutionPayloadEnvelopesByRangeRequestView,
         ExecutionPayloadEnvelopesByRootRequestView, MAX_REQUEST_BLOCKS_DENEB,
-        SignedBeaconBlockView,
     },
 };
+use silver_config::RetentionConfig;
 
 use crate::{StorageCounters, tile::IoEvent};
 
@@ -104,13 +104,16 @@ impl Payload {
         }
     }
 
-    fn slots_retained(self, spec: &SpecConfig, epoch: u64) -> u64 {
-        match self {
+    fn slots_retained(self, retention: &RetentionConfig, spec: &SpecConfig, epoch: u64) -> u64 {
+        let epochs = match self {
             Payload::Block | Payload::Envelope => {
-                spec.min_epochs_for_block_requests(epoch) * SLOTS_PER_EPOCH
+                retention.block_epochs.unwrap_or_else(|| spec.min_epochs_for_block_requests(epoch))
             }
-            Payload::Column => spec.min_epochs_for_data_column_sidecars_requests * SLOTS_PER_EPOCH,
-        }
+            Payload::Column => {
+                retention.column_epochs.unwrap_or(spec.min_epochs_for_data_column_sidecars_requests)
+            }
+        };
+        epochs.saturating_mul(SLOTS_PER_EPOCH)
     }
 
     fn record_written(self) {
@@ -535,6 +538,7 @@ pub(super) struct Head {
 /// Unified blocks and data columns disk store.
 pub(super) struct Store {
     spec: Arc<SpecConfig>,
+    retention: RetentionConfig,
     store_dir: String,
     finalized: Finalized,
 
@@ -565,6 +569,11 @@ pub(super) struct Store {
 }
 
 impl Store {
+    pub(super) fn set_retention(&mut self, retention: RetentionConfig) {
+        self.retention = retention;
+        self.history.retention = retention;
+    }
+
     pub(super) fn grow_custody(&mut self, from_slot: u64, columns: u128) {
         self.finalized.grow_custody(from_slot, columns);
     }
@@ -599,6 +608,7 @@ impl Store {
         Ok(Self {
             history: History::new(spec.clone()),
             spec,
+            retention: RetentionConfig::default(),
             store_dir,
             finalized,
             unfinalized,
@@ -695,12 +705,14 @@ impl Store {
         if slot <= self.head.finalized_slot || self.has_block(&block_root) {
             return;
         }
-        let facts = match block_ssz.buffer() {
-            Ok((buffer, _)) if SignedBeaconBlockView::check_size(buffer) => {
-                PayloadFacts::of(buffer, self.spec.is_gloas_at_slot(slot))
-            }
-            _ => PayloadFacts::default(),
-        };
+        let facts = block_ssz
+            .buffer()
+            .ok()
+            .and_then(|(buffer, _)| {
+                SignedBlockLayout::of(&self.spec, buffer)
+                    .map(|layout| PayloadFacts::of(buffer, layout))
+            })
+            .unwrap_or_default();
         self.unfinalized.insert(block_root, slot, parent_root, facts);
         self.write_queue.push_back(PendingWrite::WriteUnfinalized {
             slot,
@@ -906,8 +918,11 @@ impl Store {
                     let end = start.saturating_add(count);
                     let mut columns: Vec<u64> =
                         DataColumnSidecarsByRangeRequestView::columns(&ssz[..len])
-                            .chunks_exact(8)
-                            .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()))
+                            .as_chunks()
+                            .0
+                            .iter()
+                            .copied()
+                            .map(u64::from_le_bytes)
                             .collect();
                     // Each slot serves its columns in ascending index order, once
                     // each, whatever order and repeats the request lists.
@@ -943,8 +958,11 @@ impl Store {
                             let id = DataColumnsByRootRequestView::identifier(buf, i);
                             let root = DataColumnsByRootIdentifierView::block_root(id);
                             let request_columns = DataColumnsByRootIdentifierView::columns(id)
-                                .chunks_exact(8)
-                                .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()));
+                                .as_chunks()
+                                .0
+                                .iter()
+                                .copied()
+                                .map(u64::from_le_bytes);
 
                             // Serve a specific block's columns regardless of
                             // canonicity: unfinalized (by block_root) first,

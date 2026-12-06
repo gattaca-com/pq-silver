@@ -159,8 +159,6 @@ fn take<T>(tile: &mut Option<T>) -> T {
     tile.take().expect("a layout places a tile twice")
 }
 
-const TILE_COUNT: usize = 6;
-
 #[derive(Debug)]
 pub struct CpuSet(Vec<usize>);
 
@@ -191,14 +189,10 @@ impl CpuSet {
         Ok(Self(cores))
     }
 
-    /// `configured`, else up to one core per tile from this set. With cores to
-    /// spare, the set's first is left out: the kernel and IRQs tend to land
-    /// there.
+    /// `configured`, else one stack on this set's first core, so the leanVM
+    /// prover keeps the most cores.
     pub fn tile_cores<'a>(&'a self, configured: Option<&'a [usize]>) -> &'a [usize] {
-        configured.unwrap_or_else(|| {
-            let skip = usize::from(self.0.len() > TILE_COUNT);
-            &self.0[skip..(skip + TILE_COUNT).min(self.0.len())]
-        })
+        configured.unwrap_or(&self.0[..1])
     }
 
     pub fn check(&self, cores: impl IntoIterator<Item = usize>) -> Result<(), String> {

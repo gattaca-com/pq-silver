@@ -14,11 +14,12 @@ use silver_beacon_state_data::{B256, BeaconStateReader, SLOTS_PER_EPOCH, SpecCon
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, CustodyChange, DataColumnsEvent,
     DataKind, Origin, P2pSend, PayloadResolution, PeerControl, PeerEvent, PersistedCustody,
-    RaisedCustody, ReplayBlock, RequestId, RpcInbound, SilverSpine, SilverSpineProducers, SyncNeed,
-    SyncUpdate, SyncingStrategy, TCacheError, TCacheId, TCacheProducer, TCacheReader, TCacheTable,
-    TILE_IDLE_WAIT, TProducer, TReadMode, TileId,
-    ssz_view::{SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, StatusView},
+    RaisedCustody, ReplayBlock, RequestId, RpcInbound, SignedBlockLayout, SilverSpine,
+    SilverSpineProducers, SyncNeed, SyncUpdate, SyncingStrategy, TCacheError, TCacheId,
+    TCacheProducer, TCacheReader, TCacheTable, TILE_IDLE_WAIT, TProducer, TReadMode, TileId,
+    ssz_view::{SignedBeaconBlockView, StatusView},
 };
+use silver_config::RetentionConfig;
 
 use crate::{
     StorageCounters,
@@ -164,6 +165,11 @@ impl StorageTile {
         if let Err(e) = self.persisted_custody.store(raised) {
             silver_log::error!(?e, custody_group_count, "custody group count not persisted");
         }
+    }
+
+    pub fn with_retention(mut self, retention: RetentionConfig) -> Self {
+        self.store.set_retention(retention);
+        self
     }
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
@@ -324,14 +330,18 @@ impl StorageTile {
             BeaconStateEvent::CustodyChange { custody_group_count, columns, from_slot } => {
                 self.grow_custody(from_slot, custody_group_count, columns)
             }
+            // The beacon state tile announces the root it hashed these bytes to.
             BeaconStateEvent::PersistBlock { ssz, source, slot, block_root } => {
                 let t_read = self.persist_reader.acquire(ssz);
 
                 match t_read.buffer() {
-                    Ok((buf, _)) => {
-                        let parent_root = *SignedBeaconBlockView::parent_root(buf);
-                        self.store.add_block(block_root, t_read, slot, parent_root);
-                    }
+                    Ok((buf, _)) => match SignedBlockLayout::of(&self.spec, buf) {
+                        Some(layout) => {
+                            let parent_root = layout.parent_root(buf);
+                            self.store.add_block(block_root, t_read, slot, parent_root);
+                        }
+                        None => silver_log::error!(slot, "persist block: bad ssz size"),
+                    },
                     Err(e) => {
                         silver_log::error!(
                             ?e,
@@ -351,7 +361,11 @@ impl StorageTile {
                 }
                 let t_read = self.persist_reader.acquire(ssz);
                 match t_read.buffer() {
-                    Ok((buf, _)) if SignedExecutionPayloadEnvelopeView::check_size(buf) => {
+                    Ok((buf, _))
+                        if SignedBlockLayout::at_slot(&self.spec, slot)
+                            .envelope_message(buf)
+                            .is_some() =>
+                    {
                         self.store.add_envelope(block_root, t_read);
                     }
                     Ok(_) => silver_log::error!(slot, "envelope available: bad ssz size"),

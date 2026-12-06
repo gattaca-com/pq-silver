@@ -73,24 +73,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.91.0
+          toolchain: 1.99.1
 
       - name: Build
         env:
           SILVER_RELEASE_TAG: ${{ needs.unreleased-version.outputs.tag }}
-        run: cargo build --profile release-prod --locked --features silver/metrics --bin silver --bin silver_surfer --bin silver_telemetry
+        run: scripts/build-prod.sh --features silver/metrics --bin silver --bin silver_surfer --bin silver_telemetry --bin silver-vc
 
       - name: Package
         env:
           ARCH: ${{ matrix.arch }}
         run: |
           mkdir dist && cd dist
-          for bin in silver silver_surfer silver_telemetry; do
+          for bin in silver silver_surfer silver_telemetry silver-vc; do
             cp "../target/release-prod/$bin" "$bin-linux-$ARCH"
             sha256sum "$bin-linux-$ARCH" > "$bin-linux-$ARCH.sha256"
           done
           "./silver-linux-$ARCH" --version
           "./silver_telemetry-linux-$ARCH" --help > /dev/null
+          "./silver-vc-linux-$ARCH" --version
 
       - uses: actions/upload-artifact@v4
         with:
@@ -185,8 +186,9 @@ jobs:
             run="docker run --rm --network none --platform linux/$platform"
             $run "$image" --version
             $run "$image" --help
+            $run --entrypoint /usr/local/bin/silver-vc "$image" --version
             container=$(docker create --platform "linux/$platform" "$image")
-            for bin in silver silver_surfer; do
+            for bin in silver silver_surfer silver-vc; do
               docker cp "$container:/usr/local/bin/$bin" "packaged-$bin"
               test -x "packaged-$bin"
               cmp "dist/$bin-linux-$arch" "packaged-$bin"

@@ -144,6 +144,7 @@ pub enum OutboundKind {
     Reorg,
     AttestersShuffling,
     LocalGossipVerdict,
+    LocalAttestation,
     ProposedPayload,
     PoolChange,
     PayloadAttributes,
@@ -172,6 +173,7 @@ impl OutboundKind {
             "reorg" => Self::Reorg,
             "attesters_shuffling" => Self::AttestersShuffling,
             "local_gossip_verdict" => Self::LocalGossipVerdict,
+            "local_attestation" => Self::LocalAttestation,
             "proposed_payload" => Self::ProposedPayload,
             "pool_change" => Self::PoolChange,
             "payload_attributes" => Self::PayloadAttributes,
@@ -195,6 +197,7 @@ impl OutboundKind {
             BeaconStateEvent::Reorg { .. } => Self::Reorg,
             BeaconStateEvent::AttestersShuffling { .. } => Self::AttestersShuffling,
             BeaconStateEvent::LocalGossipVerdict { .. } => Self::LocalGossipVerdict,
+            BeaconStateEvent::LocalAttestation { .. } => Self::LocalAttestation,
             BeaconStateEvent::ProposedPayload(_) => Self::ProposedPayload,
             BeaconStateEvent::PoolChange(_) => Self::PoolChange,
             BeaconStateEvent::PayloadAttributes(_) => Self::PayloadAttributes,
@@ -291,6 +294,7 @@ impl Harness {
         let engine_resp_producer = TCache::producer(TCacheId::BoundaryProcessing, 1 << 24);
         let replay_in_producer = TCache::producer(TCacheId::StorageDelivery, 1 << 24);
         let columns_producer = TCache::producer(TCacheId::ControlSlot, 1 << 16);
+        let leanvm_producer = TCache::producer(TCacheId::LeanVmProcessing, 1 << 16);
         let tcaches = TCacheTable::from_iter(
             [
                 &gossip_in_producer,
@@ -298,6 +302,7 @@ impl Harness {
                 &engine_resp_producer,
                 &replay_in_producer,
                 &columns_producer,
+                &leanvm_producer,
             ]
             .map(|p| p.cache_ref()),
         );

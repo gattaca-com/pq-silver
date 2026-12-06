@@ -11,12 +11,13 @@ use silver_beacon_state_data::{
     SyncCommittee, TreeGroup, TreeSpec, ValSeed, Withdrawals, hash_tree_root_block_header,
 };
 use silver_common::{
-    BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
-    EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
-    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
-    PayloadResolution, PayloadValidationStatus, PeerEvent, PoolChange, ProduceBlockFailure,
-    ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheTable, TProducer, block_root_fulu,
+    BeaconApiResponse, BidPolicy, BlockStage, ClObjectKind, ClOutcome, EngineFcuResp,
+    EngineGetPayloadResp, EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, ForkName,
+    GossipTopic, HeadChange, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult,
+    MessageId, NodeId, P2pStreamId, PayloadResolution, PayloadValidationStatus, PeerEvent,
+    PoolChange, ProduceBlockFailure, ProposerPreparation, SignedBlockLayout, StfGate,
+    StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheReader,
+    TCacheTable, TProducer, block_root_fulu,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationView, BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT,
@@ -63,6 +64,7 @@ const MAX_EFFECTIVE_BALANCE: u64 = 32_000_000_000;
 mod gloas_production;
 #[cfg(feature = "ef_tests")]
 mod payload_preparation;
+mod pq_gossip;
 
 const TEST_RING_BYTES: usize = 1 << 20;
 const ANCHOR_ROOT: B256 = [0x01u8; 32];
@@ -137,12 +139,14 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
     let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
     let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
+    let leanvm_p = TCache::producer(TCacheId::LeanVmProcessing, 1 << 16);
     let mut tile = BeaconStateTile::new(
         ticker,
         Arc::new(SpecConfig::mainnet()),
         &SyncingConfig::default(),
         TCacheTable::from_iter(
-            [&gossip_p, &event_p, &engine_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+            [&gossip_p, &event_p, &engine_p, &delivery_p, &columns_p, &leanvm_p]
+                .map(|p| p.cache_ref()),
         ),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         verify_weak_subjectivity,
@@ -182,12 +186,14 @@ fn make_tile_with_producers(
     let engine_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
     let delivery_p = TCache::producer(TCacheId::StorageDelivery, 1 << 20);
     let columns_p = TCache::producer(TCacheId::ControlSlot, 1 << 16);
+    let leanvm_p = TCache::producer(TCacheId::LeanVmProcessing, 1 << 16);
     let mut tile = BeaconStateTile::new(
         ticker,
         Arc::new(spec),
         &SyncingConfig::default(),
         TCacheTable::from_iter(
-            [&gossip_p, &event_p, &engine_p, &delivery_p, &columns_p].map(|p| p.cache_ref()),
+            [&gossip_p, &event_p, &engine_p, &delivery_p, &columns_p, &leanvm_p]
+                .map(|p| p.cache_ref()),
         ),
         TCache::producer(TCacheId::BeaconStateHandoff, 1 << 20),
         true,
@@ -893,7 +899,7 @@ impl HeadRig {
             read,
             source: BlockSource::Gossip,
             slot,
-            signature: [0; 96],
+            signature_digest: [0; 32],
         });
     }
 
@@ -1559,11 +1565,13 @@ impl Tile<SilverSpine> for Sink {
     fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
 }
 
-fn block_stages(sink: &mut SpineAdapter<SilverSpine>) -> Vec<(B256, BlockStage)> {
+/// Each announcement's root, stage and, on the one that ran the
+/// transition, its gate.
+fn block_stages(sink: &mut SpineAdapter<SilverSpine>) -> Vec<(B256, BlockStage, Option<StfGate>)> {
     let mut stages = Vec::new();
     sink.consume(|event: BeaconStateEvent, _| {
-        if let BeaconStateEvent::BlockReceived { block_root, stage, .. } = event {
-            stages.push((block_root, stage));
+        if let BeaconStateEvent::BlockReceived { block_root, stage, stf, .. } = event {
+            stages.push((block_root, stage, stf.map(|stf| stf.gate)));
         }
     });
     stages
@@ -1619,7 +1627,7 @@ fn a_block_already_in_fork_choice_is_reported_already_known() {
         |_, _| panic!("a repeat is never relayed"),
     );
     assert_eq!(feedback, Feedback::BlockKnown(block_root));
-    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown)]);
+    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown, None)]);
 }
 
 /// The fixtures sign under Fulu from genesis; mainnet's fork schedule would
@@ -1696,7 +1704,7 @@ fn a_block_is_applied_once_and_already_known_on_repeat() {
         |_, _| {},
     );
     let Feedback::BlockImported(block_root) = feedback else { panic!("{feedback:?}") };
-    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::Applied)]);
+    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::Applied, Some(StfGate::Now))]);
 
     let (data, read) = publish_block_bytes(&mut gp, &block_ssz);
     let pinned = tile.reader.acquire(read);
@@ -1709,7 +1717,7 @@ fn a_block_is_applied_once_and_already_known_on_repeat() {
         |_, _| panic!("a repeat is never relayed"),
     );
     assert_eq!(feedback, Feedback::BlockKnown(block_root));
-    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown)]);
+    assert_eq!(block_stages(&mut sink), [(block_root, BlockStage::AlreadyKnown, None)]);
 }
 
 /// A timely block imported before its slot's tick still takes the proposer
@@ -2079,6 +2087,36 @@ fn block_relay_requires_the_expected_proposer() {
     }
 }
 
+/// The fixture block fails its state transition: the attempt still names it.
+#[test]
+fn a_measured_block_attempt_carries_its_identity_and_verdict() {
+    const PARENT_SLOT: u64 = 10;
+    let slot = PARENT_SLOT + 1;
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(slot);
+    seed_tile(&mut tile, 4, PARENT_SLOT);
+    adapter.subscribe_broadcast::<PqMeasurement>();
+    ClObjectKind::start_measuring();
+
+    let stamp = slot * SpecConfig::mainnet().seconds_per_slot();
+    let bytes = fulu_block_with_payload(slot, stamp, 0);
+    let msg = NewGossipMsg {
+        recv_ts: Nanos::now(),
+        ..gossip_msg(&mut gp, &bytes, GossipTopic::BeaconBlock)
+    };
+    assert!(tile.handle_gossip(msg.ssz, msg, true, true, &mut adapter.producers));
+
+    let mut measurements = Vec::new();
+    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    let [PqMeasurement::Object(attempt)] = measurements[..] else {
+        panic!("one attempt: {measurements:?}")
+    };
+    assert_eq!((attempt.outcome, attempt.local), (ClOutcome::Rejected, false));
+    assert_eq!(attempt.message, msg.msg_hash);
+    assert!(attempt.started.real() <= attempt.finished.real());
+    let object = attempt.object.expect("the block decodes");
+    assert_eq!((object.kind, object.slot), (ClObjectKind::BeaconBlock, slot));
+    assert!(object.beacon_block_root.is_some());
+}
 // ── pending-block bounds ──
 
 #[test]
@@ -2352,6 +2390,83 @@ fn backfill_block_response_is_not_parked() {
     let ssz = rpc_block(&mut rp, 11, unknown_parent);
     tile.on_rpc_inbound(response(DataKind::Block, Origin::Live, ssz), &mut adapter.producers);
     assert_eq!(tile.held.orphans.parents(), 1, "live block parks on its missing parent");
+}
+
+#[test]
+fn pq_rpc_and_gossip_check_the_same_block_and_envelope_framing() {
+    use silver_common::{ForkName, GossipDomain, RpcOffence, ssz_view::*};
+    let spec = SpecConfig { pq_fork_epoch: 1, ..SpecConfig::mainnet() };
+    let digest = spec.fork_digest_at(1, &[0; 32]);
+    let (mut tile, mut gossip, mut rpc, _spine, mut adapter) =
+        tile_with_producers_on(32, BeaconState::empty_test(0), spec);
+    adapter.consume(|_: PeerEvent, _| {});
+
+    let mut block = vec![0; SIGNED_PQ_FIXED + BEACON_BLOCK_FIXED];
+    block[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+    block[SIGNED_PQ_FIXED..][..8].copy_from_slice(&32u64.to_le_bytes());
+    block[SIGNED_PQ_FIXED + 80..].copy_from_slice(&(BEACON_BLOCK_FIXED as u32).to_le_bytes());
+    let vectors = include_str!("../../../../ssz/tests/fixtures/pq/reference_vectors.txt");
+    let body = vectors.lines().find_map(|line| line.strip_prefix("BeaconBlockBody ")).unwrap();
+    let hex = body.split_once(' ').unwrap().0;
+    block
+        .extend((0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()));
+
+    let mut envelope =
+        vec![
+            0;
+            SIGNED_PQ_FIXED + EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS + 32
+        ];
+    envelope[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+    let message = &mut envelope[SIGNED_PQ_FIXED..];
+    let requests_start = EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS;
+    message[..4].copy_from_slice(&(EXECUTION_PAYLOAD_ENVELOPE_MIN as u32).to_le_bytes());
+    message[4..8].copy_from_slice(&(requests_start as u32).to_le_bytes());
+    for pos in [436, 504, 508, 528] {
+        message[EXECUTION_PAYLOAD_ENVELOPE_MIN + pos..][..4]
+            .copy_from_slice(&(EXECUTION_PAYLOAD_FIXED_GLOAS as u32).to_le_bytes());
+    }
+    for offset in message[requests_start..].chunks_exact_mut(4) {
+        offset.copy_from_slice(&32u32.to_le_bytes());
+    }
+    for (topic, kind, mut bytes) in [
+        (GossipTopic::BeaconBlock, DataKind::Block, block),
+        (GossipTopic::ExecutionPayload, DataKind::Envelope, envelope),
+    ] {
+        for valid_framing in [true, false] {
+            if !valid_framing {
+                bytes[..4].copy_from_slice(&100u32.to_le_bytes());
+            }
+            let mut msg = gossip_msg(&mut gossip, &bytes, topic);
+            msg.domain = GossipDomain::new(digest, ForkName::Pq);
+            let ssz = tcache_write(&mut rpc, &bytes);
+            let response = match topic {
+                GossipTopic::BeaconBlock => RpcResponse::BeaconBlock { fork_digest: digest, ssz },
+                _ => RpcResponse::ExecutionPayloadEnvelope { fork_digest: digest, ssz },
+            };
+            tile.on_rpc_inbound(
+                RpcInbound::Response(RpcResponseInbound {
+                    application_id: RequestId { kind, origin: Origin::Live, seq: 0 }.into(),
+                    stream_id: msg.stream_id,
+                    response,
+                }),
+                &mut adapter.producers,
+            );
+            tile.on_gossip(msg, &mut adapter.producers);
+            let mut penalties = (0, 0);
+            adapter.consume(|event: PeerEvent, _| match event {
+                PeerEvent::RpcMisbehaviour { offence: RpcOffence::ChunkFraming, .. } => {
+                    penalties.0 += 1
+                }
+                PeerEvent::P2pGossipInvalidMsg { .. } => penalties.1 += 1,
+                PeerEvent::SendGossip { .. } => panic!("unverified message relayed"),
+                _ => {}
+            });
+            // Gossip goes on to validate a well-framed envelope, and rejects
+            // this zeroed one.
+            let zeroed_envelope = usize::from(topic == GossipTopic::ExecutionPayload);
+            assert_eq!(penalties, if valid_framing { (0, zeroed_envelope) } else { (1, 1) });
+        }
+    }
 }
 
 /// Storage's historical envelopes ride the same response queue. Their block
@@ -2776,6 +2891,7 @@ fn block_accepts(
             &tile.spec,
             &attesters,
             &mut Vec::new(),
+            None,
         )
         .is_ok()
 }
@@ -4134,7 +4250,7 @@ fn ptc_vote_records_every_matching_committee_position() {
 
     let prepared = tile.prepare_ptc(&msg).expect("valid PTC message");
     assert_eq!(
-        prepared.ptc_positions.iter().map(|word| word.count_ones()).sum::<u32>(),
+        prepared.vote.ptc_positions.iter().map(|word| word.count_ones()).sum::<u32>(),
         512,
         "the test PTC repeats validator 0 in every position",
     );
@@ -4602,7 +4718,7 @@ fn vote_for_transition_failed_block_is_rejected() {
     let (slot, ci, _, _) = find_committee_for_vi0(&tile);
     let subnet = expected_subnet(&tile, slot, ci);
     let failed = [0xAA; 32];
-    tile.held.reject(failed, slot);
+    tile.held.reject(failed, slot, RejectReason::FailedTransition);
     let single = test_signing::sign_single_attestation(
         0,
         0,
@@ -5312,7 +5428,10 @@ impl ThreeForks {
     }
 
     fn new() -> Self {
-        let mut tile = make_tile();
+        Self::on(make_tile())
+    }
+
+    fn on(mut tile: BeaconStateTile) -> Self {
         seed_tile(&mut tile, 4, 0);
         let anchor_id = tile.last_applied;
         let mut forks = Self { tile, f2_id: anchor_id, d_id: anchor_id };
@@ -5357,6 +5476,7 @@ impl ThreeForks {
             unreachable!()
         };
         let parsed = ParsedBlock {
+            layout: SignedBlockLayout::Fulu,
             header: BeaconBlockHeader {
                 slot,
                 proposer_index: 0,
@@ -5528,6 +5648,35 @@ fn el_valid_is_kept_on_a_staged_block() {
     assert!(staged.el_valid);
 }
 
+/// Finality at or past a held block's slot leaves it beside the finalized
+/// block, even with its parent kept: it can no longer import.
+#[test]
+fn held_blocks_at_or_below_the_finalized_slot_are_dropped() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    forks.tile.held.drop_outdated(2, |_| true);
+    assert!(forks.tile.held.is_staged(&S_ROOT));
+    forks.tile.held.drop_outdated(3, |_| true);
+    assert!(!forks.tile.held.is_staged(&S_ROOT));
+}
+
+/// A staged block is not in fork choice, yet a second proposal for its slot
+/// still equivocates against it.
+#[test]
+fn a_staged_block_counts_toward_equivocation() {
+    const S_ROOT: B256 = [0x05; 32];
+    let mut forks = ThreeForks::new();
+    let mut producer = TCache::producer(TCacheId::ControlProcessing, 1 << 12);
+    forks.stage(&mut producer, S_ROOT, D_ROOT, forks.d_id, 3);
+
+    assert!(forks.tile.equivocates(3, 0, &[0x06; 32]));
+    assert!(!forks.tile.equivocates(3, 0, &S_ROOT), "not against itself");
+    assert!(!forks.tile.equivocates(3, 1, &[0x06; 32]), "another proposer");
+}
+
 /// Once dropped, an EL-invalid staged block is nowhere: not in fork choice,
 /// not staged. Without a memory of the rejection its next child would chase
 /// it by root, the re-fetched copy would stage and fail the EL again, and
@@ -5559,6 +5708,19 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
     assert_eq!(err.feedback(), Feedback::Ignore, "spec: parent valid, its payload invalid");
 }
 
+/// A rejected block can never import, so its orphans drop with it.
+#[test]
+fn a_rejected_block_drops_its_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, 1);
+    let (parent, child) = (root_with(1, 0x00), root_with(1, 0xFF));
+    assert!(tile.held.holds(&child));
+
+    tile.held.reject(parent, tile.head_state_slot(), RejectReason::FailedTransition);
+    assert!(!tile.held.holds(&child));
+}
+
 /// Spec `beacon_block` gossip: a parent that failed its state transition never
 /// reached the EL, so its child is a REJECT; only an EL-invalid payload on a
 /// consensus-valid parent is an IGNORE.
@@ -5566,7 +5728,7 @@ fn el_invalid_staged_block_is_remembered_as_rejected() {
 fn child_of_transition_failed_block_is_rejected() {
     const X_ROOT: B256 = [0x06; 32];
     let mut forks = ThreeForks::new();
-    forks.tile.held.reject(X_ROOT, 3);
+    forks.tile.held.reject(X_ROOT, 3, RejectReason::FailedTransition);
 
     let child = empty_block_at(4, X_ROOT);
     let Err(err) = forks.tile.parse_and_verify_block(&child, false) else {
@@ -5733,6 +5895,7 @@ fn finalize_promotes_every_tier_into_checkpoint_encode() {
             state_roots_idx: set1(&mut bs.state_roots, a.state_roots_idx, 1, [0x51; 32]),
             randao_mixes_idx: set1(&mut bs.randao_mixes, a.randao_mixes_idx, 0, [0xAA; 32]),
             builders_idx: a.builders_idx,
+            preregistrations_idx: a.preregistrations_idx,
         }
     };
 
@@ -6212,7 +6375,8 @@ fn unregistered_proposer_gets_no_payload_prepared() {
 /// Validator 0, the seeded proposer, signs with test key 0.
 /// Local only, so no sidecar bid is asked.
 fn proposal(tile: &BeaconStateTile, slot: Slot) -> Proposal {
-    let randao_reveal = test_signing::sign_randao_reveal(0, slot, &Immutable::default());
+    let randao_reveal =
+        Reveal::Bls(test_signing::sign_randao_reveal(0, slot, &Immutable::default()));
     Proposal {
         slot,
         parent_root: tile.head_block_root(),
@@ -6283,7 +6447,7 @@ fn block_for_a_slot_the_head_already_holds_is_refused() {
 fn block_with_a_foreign_randao_reveal_is_refused() {
     let (mut tile, _spine, mut adapter, mut sink) = production_rig();
     register_proposer(&mut tile, 0, [7; 20]);
-    let randao_reveal = test_signing::sign_randao_reveal(1, 11, &Immutable::default());
+    let randao_reveal = Reveal::Bls(test_signing::sign_randao_reveal(1, 11, &Immutable::default()));
 
     tile.produce_block(
         5,
@@ -6312,7 +6476,7 @@ fn block_without_a_prepared_payload_prepares_one_then_fetches_it() {
         panic!("expected a payload fetch");
     };
     assert_eq!(fetch.payload_id, [9; 8]);
-    assert!(!fetch.is_gloas);
+    assert!(fetch.fork < ForkName::Gloas);
     assert!(produced_blocks(&mut sink).is_empty());
 
     no_payload(&mut tile, fetch.id, &mut adapter.producers);
@@ -6398,7 +6562,8 @@ fn request_waits_for_the_el_until_the_payload_deadline() {
 fn reveal_is_checked_when_the_el_builds_nothing() {
     let (mut tile, _spine, mut adapter, mut sink) = production_rig();
     let bid_policy = BidPolicy::default();
-    let proposal = Proposal { randao_reveal: [0; 96], bid_policy, ..proposal(&tile, 11) };
+    let proposal =
+        Proposal { randao_reveal: Reveal::Bls([0; 96]), bid_policy, ..proposal(&tile, 11) };
     tile.produce_block(5, proposal, &mut adapter.producers);
     assert_eq!(produced_blocks(&mut sink), [(5, Some(ProduceBlockFailure::InvalidRandaoReveal))]);
 }
@@ -6685,7 +6850,7 @@ fn answer_bid(
 #[test]
 fn a_gloas_block_commits_to_the_pooled_bid() {
     use silver_beacon_state_data::{BUILDER_INDEX_SELF_BUILD, BodyFork, BodyOffsets};
-    use silver_common::ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView};
+    use silver_common::ssz_view::BeaconBlockBodyGloasView;
 
     let (pre_ssz, block_ssz, _) = sanity_fixture_of("gloas", "empty_block_transition");
     let spec = SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
@@ -6702,7 +6867,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let proposal = |min_bid| Proposal {
         slot,
         parent_root,
-        randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+        randao_reveal: Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body)),
         graffiti: *BeaconBlockBodyGloasView::graffiti(body),
         bid_policy: BidPolicy { min_bid, ..BidPolicy::default() },
         builder_config_hash: None,
@@ -6733,7 +6898,7 @@ fn a_gloas_block_commits_to_the_pooled_bid() {
     let empty = produce(&mut tile, unpooled).expect("built empty");
     assert!(is_empty_self_build(&produced_bid(&tile, empty)));
 
-    tile.payload_bids_pool.add(bid.clone(), *SignedExecutionPayloadBidView::signature(signed_bid));
+    tile.payload_bids_pool.add(bid.clone(), signed_bid);
     let block = produce(&mut tile, proposal(0)).expect("built on the pooled bid");
     assert!(block.payload.is_none());
     assert_eq!(produced_bid(&tile, block), signed_bid);
@@ -6753,7 +6918,7 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
     use silver_beacon_state_data::{BodyFork, BodyOffsets};
     use silver_common::{
         BuilderBid, BuilderBidsRequest, BuilderBidsResponse, BuilderTerms,
-        ssz_view::{BeaconBlockBodyGloasView, SignedExecutionPayloadBidView},
+        ssz_view::BeaconBlockBodyGloasView,
     };
 
     use super::seen_proposer_preferences::ProposerPreferences;
@@ -6780,14 +6945,14 @@ fn a_proposal_waits_on_its_builders_and_falls_back_to_the_pool() {
         ProposerPreferences { fee_recipient: bid.fee_recipient, target_gas_limit: bid.gas_limit },
         false,
     );
-    tile.payload_bids_pool.add(bid.clone(), *SignedExecutionPayloadBidView::signature(signed_bid));
+    tile.payload_bids_pool.add(bid.clone(), signed_bid);
     let mut produce = |tile: &mut BeaconStateTile,
                        builder_config_hash,
                        builder_bid: Option<&[u8]>| {
         let proposal = Proposal {
             slot,
             parent_root,
-            randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+            randao_reveal: Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body)),
             graffiti: *BeaconBlockBodyGloasView::graffiti(body),
             bid_policy: BidPolicy::default(),
             builder_config_hash: Some(builder_config_hash),
@@ -6896,7 +7061,7 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
         let proposal = Proposal {
             slot,
             parent_root,
-            randao_reveal: *BeaconBlockBodyGloasView::randao_reveal(body),
+            randao_reveal: Reveal::Bls(*BeaconBlockBodyGloasView::randao_reveal(body)),
             graffiti: *BeaconBlockBodyGloasView::graffiti(body),
             bid_policy: BidPolicy::default(),
             builder_config_hash: Some([id; 32]),
@@ -6928,7 +7093,8 @@ fn concurrent_builder_configs_report_their_winning_bids_total_payment() {
             slot / SLOTS_PER_EPOCH,
         );
         let signature = test_signing::sign(0, &signing_root);
-        let checked = tile.check_bid_on_parent(&bid, &signature, |_, _| true);
+        let checked =
+            tile.check_bid_on_parent(&bid, gossip::BidSignature::Bls(&signature), |_, _| true);
         assert!(checked.is_ok(), "{checked:?}");
         let mut signed_bid = 100u32.to_le_bytes().to_vec();
         signed_bid.extend_from_slice(&signature);
@@ -6997,7 +7163,9 @@ fn blinded_block_on_a_bid_matches_the_full_block() {
     let signed_bid =
         signed_builder_bid(&header, frame.commitments, frame.execution_requests, [5; 32]);
     let proposal = fixture_proposal(&tile, &block_ssz);
-    let blinded = tile.produce_on_sidecar_bid(proposal, &signed_bid).expect("built on the bid");
+    let blinded = tile
+        .produce_on_sidecar_bid(proposal, &signed_bid, &mut adapter.producers)
+        .expect("built on the bid");
     assert!(blinded.payload.is_none());
     assert_eq!(blinded.execution_payload_value, [5; 32]);
 
@@ -7236,7 +7404,7 @@ fn fixture_proposal(tile: &BeaconStateTile, block_ssz: &[u8]) -> Proposal {
     Proposal {
         slot: SignedBeaconBlockView::slot(block_ssz),
         parent_root: tile.head_block_root(),
-        randao_reveal: *BeaconBlockBodyFuluView::randao_reveal(body),
+        randao_reveal: Reveal::Bls(*BeaconBlockBodyFuluView::randao_reveal(body)),
         graffiti: *BeaconBlockBodyFuluView::graffiti(body),
         bid_policy: BidPolicy::default(),
         builder_config_hash: None,
@@ -7669,7 +7837,10 @@ fn fulu_block_rejecting_an_exit_drops_every_operation() {
 }
 
 fn block_with_columns(tile: &BeaconStateTile, fork: BlockFork) -> ParsedBlock {
+    let layout =
+        if fork.post_gloas_fork() { SignedBlockLayout::Gloas } else { SignedBlockLayout::Fulu };
     ParsedBlock {
+        layout,
         header: BeaconBlockHeader {
             slot: 11,
             proposer_index: 0,
@@ -7811,4 +7982,1083 @@ fn attached_validators_raise_custody_at_the_epoch_boundary() {
     assert_eq!(custody_changes(&mut sink), [(16, 16, 64)]);
     tile.slot_tick(64, &mut adapter.producers);
     assert!(custody_changes(&mut sink).is_empty(), "announced once");
+}
+
+mod leanvm_verifier {
+    use shimvm::{Config, Node, Prover, lean_xmss};
+
+    use crate::tile::leanvm_verifier::LeanVmVerifier;
+
+    /// Claims in silver's form, `pubkey | message` in any order, judge a real
+    /// proof as leanVM's own claims do.
+    #[test]
+    #[ignore = "proves with the real prover: set LEANVM_TEST_CORES"]
+    fn a_real_proof_verifies_against_its_claims_only() {
+        let message = [7; lean_xmss::MESSAGE_LEN];
+        let signed: Vec<_> = (0..3u8)
+            .map(|k| {
+                let (secret_key, public_key) = lean_xmss::key_gen(&[k; lean_xmss::SECRET_KEY_LEN]);
+                secret_key.prepare(7);
+                (public_key, message, lean_xmss::sign(&secret_key, &message, 7))
+            })
+            .collect();
+        let claims: Vec<[u8; 64]> = signed
+            .iter()
+            .rev()
+            .map(|(public_key, message, _)| {
+                let mut claim = [0; 64];
+                claim[..32].copy_from_slice(&public_key.to_bytes());
+                claim[32..].copy_from_slice(message);
+                claim
+            })
+            .collect();
+        let cores = std::env::var("LEANVM_TEST_CORES").expect("LEANVM_TEST_CORES, e.g. 0,1,2,3");
+        let cores: Vec<_> = cores.split(',').map(|core| core.trim().parse().unwrap()).collect();
+        let mut prover = Prover::new(Config::default(), &cores).unwrap();
+        let node = Node { lean_xmss: signed, ..Node::default() };
+        let (proven, proof) = prover.prove(vec![node], 2).pop().unwrap().unwrap();
+        assert_eq!(proven.lean_xmss.len(), 3);
+        let proof = proof.to_bytes();
+
+        let mut verifier = LeanVmVerifier::default();
+        assert!(verifier.verify(claims.iter().copied(), &proof));
+        assert!(!verifier.verify(claims[1..].iter().copied(), &proof), "a claim short");
+    }
+}
+
+mod pq_aggregator {
+    use std::{
+        io,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
+    use silver_common::{
+        LeanVmReq, LeanVmResp, PqEvent, RefusalCode, TReservation,
+        leanvm::{MAX_STARK_PROOF_SIZE, ProofLen},
+        ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
+    };
+    use silver_ssz::ssz_view::{AttestationPqView, ProvedAttestationView, SINGLE_ATT_PQ_SIZE};
+    use tracing_subscriber::{filter::LevelFilter, util::SubscriberInitExt};
+
+    use super::*;
+    use crate::tile::pq_aggregation::{
+        Claim, VerifiedVote,
+        test_util::{FakeProof, attestation_in},
+    };
+
+    const SLOT: Slot = 40;
+    const DATA_ROOT: B256 = [0xDD; 32];
+    const COMMITTEE_LEN: usize = 8;
+
+    enum FakeAnswer<'a> {
+        Proven(&'a FakeProof),
+        Refused,
+        NoAnswer,
+    }
+
+    struct Rig {
+        tile: BeaconStateTile,
+        gossip: TProducer,
+        adapter: SpineAdapter<SilverSpine>,
+        sink: SpineAdapter<SilverSpine>,
+        _spine: TestSpine,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let spec = SpecConfig { pq_fork_epoch: 1, ..SpecConfig::mainnet() };
+            let (mut tile, gossip, _rpc, mut spine, mut adapter) =
+                tile_with_producers_on(SLOT, BeaconState::empty_test(0), spec);
+            // A frozen clock, 1 s into the slot, so deadlines do not race the test.
+            tile.ticker.set_since_genesis_ms(SLOT * 12_000 + 1_000);
+            let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+            sink.consume(|_: LeanVmReq, _| {});
+            sink.consume(|_: BeaconApiResponse, _| {});
+            tile.consume_shared(&mut adapter);
+            // The block of `SLOT` imported 1 s into the slot.
+            tile.pq_aggregator.on_block_imported(SLOT);
+            Self { tile, gossip, adapter, sink, _spine: spine }
+        }
+
+        fn advance_ms(&mut self, millis: u64) {
+            let now = self.tile.ticker.since_genesis().as_millis_u64();
+            self.tile.ticker.set_since_genesis_ms(now + millis);
+        }
+
+        fn at(&mut self, time: Nanos) {
+            self.tile.ticker.set_since_genesis_ms(time.as_millis_u64());
+        }
+
+        fn at_slot_ms(&mut self, slot: Slot, millis: u64) {
+            self.at(self.tile.ticker.slot_start(slot) + Nanos::from_millis(millis));
+        }
+
+        fn propose(&mut self, slots: &[Slot]) {
+            let producers = &mut self.adapter.producers;
+            self.tile.pq_aggregator.set_local_proposals(slots, false, &self.tile.ticker, producers);
+        }
+
+        fn open_vote_gate(&mut self) {
+            let last_position = AGGREGATORS_PER_COMMITTEE as u64 - 1;
+            self.at(self.tile.ticker.pq_aggregate_due(SLOT, last_position));
+            self.send_next();
+        }
+
+        /// The prover's answer without a proof, taken in through the tile's
+        /// own consume path.
+        fn unanswered(&mut self, request_id: u64) {
+            self.sink.produce(LeanVmResp::NoAnswer { request_id });
+            self.tile.consume_shared(&mut self.adapter);
+            self.send_next();
+        }
+
+        /// What the tile does at the end of each loop.
+        fn send_next(&mut self) {
+            let tile = &mut self.tile;
+            let tcache = &mut tile.events_producer;
+            tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut self.adapter.producers);
+        }
+
+        fn ready(&mut self) {
+            self.tile.pq_aggregator.on_prover_ready(true);
+            self.send_next();
+        }
+
+        fn vote(&mut self, tag: u8) {
+            self.vote_in(SLOT, DATA_ROOT, tag);
+        }
+
+        fn vote_in(&mut self, slot: Slot, data_root: B256, tag: u8) {
+            self.store_vote(slot, data_root, tag, Some(0));
+            self.send_next();
+        }
+
+        fn store_vote(&mut self, slot: Slot, data_root: B256, tag: u8, last_position: Option<u64>) {
+            self.serve_data(slot, data_root);
+            self.store_vote_for(slot, data_root, tag, last_position, 0);
+        }
+
+        fn store_vote_for(
+            &mut self,
+            slot: Slot,
+            data_root: B256,
+            tag: u8,
+            last_position: Option<u64>,
+            committee: u64,
+        ) {
+            self.store_vote_as(slot, data_root, tag, last_position, committee, tag.into());
+        }
+
+        fn serve_data(&mut self, slot: Slot, root: B256) {
+            self.tile.pq_aggregator.data_served(
+                slot,
+                root,
+                &self.tile.ticker,
+                &mut self.adapter.producers,
+            );
+        }
+
+        fn store_vote_as(
+            &mut self,
+            slot: Slot,
+            data_root: B256,
+            tag: u8,
+            last_position: Option<u64>,
+            committee: u64,
+            validator: u32,
+        ) {
+            let mut single = [0u8; SINGLE_ATT_PQ_SIZE];
+            single[..8].copy_from_slice(&committee.to_le_bytes());
+            single[16..24].copy_from_slice(&slot.to_le_bytes());
+            if data_root != DATA_ROOT {
+                single[32..64].copy_from_slice(&data_root);
+            }
+            let vote = VerifiedVote {
+                single: &single,
+                data_root,
+                message: [tag; 32],
+                pubkey: [tag; 32],
+                validator,
+                committee_position: tag as usize,
+                committee_len: COMMITTEE_LEN,
+                committees_per_slot: 1,
+            };
+            let producers = &mut self.adapter.producers;
+            self.tile.pq_aggregator.add_vote(&vote, last_position, &self.tile.ticker, producers);
+        }
+
+        /// An aggregate of attestation slot `slot`.
+        fn aggregate(&mut self, slot: Slot, claims: &[Claim]) {
+            self.aggregate_with_proof(slot, claims, b"child");
+        }
+
+        fn aggregate_with_proof(&mut self, slot: Slot, claims: &[Claim], proof: &[u8]) {
+            let attestation = attestation_in(slot, 0, 0..claims.len());
+            let attesters: Vec<u32> = (0..claims.len() as u32).collect();
+            self.tile.pq_aggregator.add_aggregate(
+                &attestation,
+                &attesters,
+                claims,
+                proof,
+                &self.tile.ticker,
+            );
+            self.send_next();
+        }
+
+        fn prune_before(&mut self, floor: Slot) {
+            let producers = &mut self.adapter.producers;
+            self.tile.pq_aggregator.prune_before(floor, &self.tile.ticker, producers);
+        }
+
+        fn start_slot_without_a_block(&mut self, slot: Slot) {
+            let start_ms = self.tile.ticker.slot_start(slot).as_millis_u64();
+            self.tile.ticker.set_since_genesis_ms(start_ms);
+            self.prune_before(slot - 1);
+            self.send_next();
+        }
+
+        /// Fills the tcache until the returned reservation drops.
+        fn fill_tcache(&mut self) -> TReservation {
+            let tcache = &mut self.tile.events_producer;
+            let pin = tcache.reserve(1, false).unwrap();
+            for chunk in [4096, 16] {
+                while tcache.write_with(chunk, |_| {}).is_some() {}
+            }
+            pin
+        }
+
+        fn tags(&mut self, request: &LeanVmReq) -> Vec<u8> {
+            (1..COMMITTEE_LEN as u8).filter(|&tag| self.carries(request, tag)).collect()
+        }
+
+        fn carries(&mut self, request: &LeanVmReq, tag: u8) -> bool {
+            let body = self.tile.events_producer.read_buffer(request.body).unwrap();
+            let request = request.split(body).unwrap();
+            let claim = [tag; size_of::<Claim>()];
+            request.signatures.iter().any(|signed| signed.first_chunk() == Some(&claim)) ||
+                request.children().iter().any(|child| child.claims().contains(&claim))
+        }
+
+        fn requests(&mut self) -> Vec<LeanVmReq> {
+            let mut requests = Vec::new();
+            self.sink.consume(|request: LeanVmReq, _| requests.push(request));
+            for request in &requests {
+                let written = self.tile.events_producer.read_buffer(request.body).unwrap();
+                assert_eq!(request.body_len(), Ok(written.len()));
+            }
+            requests
+        }
+
+        fn request(&mut self) -> LeanVmReq {
+            let requests = self.requests();
+            assert_eq!(requests.len(), 1, "one request is in flight");
+            requests[0]
+        }
+
+        fn respond(&mut self, request_id: u64, claims: &[Claim]) {
+            self.respond_with(request_id, FakeAnswer::Proven(&FakeProof::new(claims, b"proof")));
+        }
+
+        fn respond_with(&mut self, request_id: u64, answer: FakeAnswer<'_>) {
+            self.receive_response(request_id, answer);
+            self.send_next();
+        }
+
+        fn receive_response(&mut self, request_id: u64, answer: FakeAnswer<'_>) {
+            let resp = match answer {
+                FakeAnswer::Proven(proof) => {
+                    let body = self
+                        .gossip
+                        .write_with(proof.bytes.len(), |out| out.copy_from_slice(&proof.bytes))
+                        .expect("response fits the test tcache");
+                    LeanVmResp::Proven {
+                        request_id,
+                        claims: proof.len.claims,
+                        proof: proof.len.proof,
+                        body,
+                    }
+                }
+                FakeAnswer::Refused => {
+                    LeanVmResp::Refused { request_id, reason: RefusalCode::ProvingFailed }
+                }
+                FakeAnswer::NoAnswer => LeanVmResp::NoAnswer { request_id },
+            };
+            let now = self.tile.ticker.since_genesis();
+            let producers = &mut self.adapter.producers;
+            self.tile.pq_aggregator.on_response(resp, now, &mut self.tile.reader, producers);
+        }
+
+        fn answer_before_next_slot(&mut self, answer: FakeAnswer<'_>) {
+            self.at_slot_ms(SLOT - 1, 1_000);
+            self.ready();
+            self.vote_in(SLOT - 1, DATA_ROOT, 1);
+            let request = self.request();
+            self.advance_ms(49);
+            self.receive_response(request.request_id, answer);
+            self.at_slot_ms(SLOT, 1_000);
+        }
+
+        fn served(&mut self) -> Option<Vec<u8>> {
+            self.tile.serve_aggregate(1, SLOT, 0, DATA_ROOT, &mut self.adapter.producers);
+            let mut served = None;
+            self.sink.consume(|response: BeaconApiResponse, _| {
+                if let BeaconApiResponse::AggregateAttestation { ssz, .. } = response {
+                    served = ssz;
+                }
+            });
+            Some(self.tile.events_producer.read_buffer(served?).unwrap().to_vec())
+        }
+    }
+
+    #[test]
+    fn data_served_is_emitted_once_per_slot_and_root() {
+        let mut rig = Rig::new();
+        rig.sink.consume(|_: PqEvent, _| {});
+        let mut other = DATA_ROOT;
+        other[..4].copy_from_slice(&[1, 2, 3, 4]);
+        for _ in 0..2 {
+            rig.serve_data(SLOT, DATA_ROOT);
+            rig.serve_data(SLOT, other);
+            rig.serve_data(SLOT + 1, other);
+        }
+
+        let mut served = Vec::new();
+        rig.sink.consume(|event: PqEvent, _| {
+            if let PqEvent::DataServed { slot, data } = event {
+                served.push((slot, data));
+            }
+        });
+        assert_eq!(served, [(SLOT, 0xdddddddd), (SLOT, 0x04030201), (SLOT + 1, 0x04030201)]);
+    }
+
+    #[test]
+    fn the_prover_rate_range_controls_intermediate_aggregate_requests() {
+        for (allows_rate_1, expected_rate) in [(false, 2), (true, 1)] {
+            let mut rig = Rig::new();
+            rig.tile = rig.tile.with_merge_policy(MergePolicy {
+                rate_1_from_mu: Some(0),
+                ..MergePolicy::default()
+            });
+            rig.sink.produce(LeanVmReady { allows_rate_1 });
+            rig.tile.consume_shared(&mut rig.adapter);
+            rig.vote(1);
+            assert_eq!(rig.request().log_inv_rate, expected_rate);
+        }
+    }
+
+    #[test]
+    fn only_served_roots_get_aggregate_proofs() {
+        let mut rig = Rig::new();
+        let minority = [42; 32];
+        rig.ready();
+        rig.serve_data(SLOT, minority);
+        rig.store_vote_for(SLOT, DATA_ROOT, 1, Some(0), 0);
+        rig.store_vote_for(SLOT, DATA_ROOT, 2, Some(0), 0);
+        rig.store_vote_for(SLOT, minority, 3, Some(0), 0);
+        rig.send_next();
+        let first = rig.request();
+        assert_eq!(rig.tags(&first), [3]);
+        rig.respond(first.request_id, &[[3; 64]]);
+        assert!(rig.requests().is_empty());
+
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.send_next();
+        let mut request = rig.request();
+        if let [tag] = rig.tags(&request)[..] {
+            rig.respond(request.request_id, &[[tag; 64]]);
+            request = rig.request();
+        }
+        assert_eq!(rig.tags(&request), [1, 2]);
+    }
+
+    #[test]
+    fn serving_a_root_promotes_each_waiting_committee_once() {
+        let mut rig = Rig::new();
+        rig.sink.consume(|_: PqEvent, _| {});
+        rig.store_vote_for(SLOT, DATA_ROOT, 1, Some(0), 0);
+        rig.store_vote_for(SLOT, DATA_ROOT, 2, Some(0), 1);
+        rig.serve_data(SLOT, DATA_ROOT);
+        rig.serve_data(SLOT, DATA_ROOT);
+
+        let mut duties = Vec::new();
+        rig.sink.consume(|event: PqEvent, _| {
+            if let PqEvent::AggregateDuty { committee, .. } = event {
+                duties.push(committee);
+            }
+        });
+        duties.sort_unstable();
+        assert_eq!(duties, [0, 1]);
+    }
+
+    #[test]
+    fn an_unanswered_merge_fails_once() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(1);
+        let first = rig.request();
+        rig.unanswered(first.request_id);
+        let second = rig.request();
+        assert_eq!(rig.tags(&second), [1], "the vote waits again");
+        rig.respond_with(second.request_id, FakeAnswer::Refused);
+        let third = rig.request();
+        rig.respond_with(third.request_id, FakeAnswer::Refused);
+        assert!(rig.requests().is_empty(), "the third failure stops the aggregate proof");
+    }
+
+    #[test]
+    fn a_read_serves_the_aggregate_proof() {
+        let mut rig = Rig::new();
+        rig.ready();
+        let bits = |ssz: &[u8]| {
+            AttestationPqView::aggregation_bits(ProvedAttestationView::attestation(ssz)).to_vec()
+        };
+        rig.vote(1);
+        let first = rig.request();
+        rig.respond(first.request_id, &[[1; 64]]);
+        rig.vote(2);
+        let second = rig.request();
+        assert_eq!(rig.tags(&second), [1, 2], "the running proof and the new vote");
+
+        let ssz = rig.served().expect("the aggregate proof");
+        let attestation = ProvedAttestationView::attestation(&ssz);
+        assert!(AttestationPqView::check_canonical(attestation));
+        assert_eq!(bitvector_word(AttestationPqView::committee_bits(attestation)), 1);
+        assert_eq!(bits(&ssz), [0b10, 1], "only position 1 is set");
+        assert!(!ProvedAttestationView::proof(&ssz).is_empty());
+        rig.respond(second.request_id, &[[1; 64], [2; 64]]);
+        assert_eq!(bits(&rig.served().unwrap()), [0b110, 1], "positions 1 and 2");
+    }
+
+    #[test]
+    fn an_early_read_ends_the_aggregate_proof_at_once() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(1);
+        let first = rig.request();
+        assert!(rig.served().is_none(), "no proof yet, and still a read");
+        rig.respond(first.request_id, &[[1; 64]]);
+        assert!(rig.served().is_some());
+        rig.vote(2);
+        assert!(rig.requests().is_empty(), "a reader this early is due now");
+    }
+
+    #[test]
+    fn a_read_of_a_key_with_no_aggregate_proof_teaches_nothing() {
+        let mut rig = Rig::new();
+        rig.ready();
+        assert!(rig.served().is_none());
+        rig.at_slot_ms(SLOT, 6_000);
+        rig.vote(1);
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [1]);
+    }
+
+    #[test]
+    fn a_vote_after_the_deadline_is_refused() {
+        let mut rig = Rig::new();
+        rig.ready();
+        let due = rig.tile.ticker.pq_aggregate_due(SLOT, 0);
+        let disparity: Nanos =
+            u64::try_from(MAXIMUM_GOSSIP_CLOCK_DISPARITY.as_nanos()).unwrap().into();
+        rig.store_vote_for(SLOT, DATA_ROOT, 3, Some(0), 0);
+        rig.at(due - disparity);
+        rig.vote(1);
+        assert!(rig.requests().is_empty());
+        rig.at(due - disparity - Nanos::from_millis(1));
+        rig.vote(2);
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [2], "only the vote before the deadline was stored");
+    }
+
+    #[test]
+    fn after_an_early_pull_votes_close_at_the_earlier_deadline() {
+        for (until_read_ms, position, sends) in
+            [(2_001, 0, true), (2_000, 0, false), (2_000, 2, true)]
+        {
+            let mut rig = Rig::new();
+            rig.ready();
+            rig.vote(1);
+            let first = rig.request();
+            rig.respond(first.request_id, &[[1; 64]]);
+            let due = rig.tile.ticker.pq_aggregate_due(SLOT, 0);
+            rig.at(due - Nanos::from_secs(2));
+            assert!(rig.served().is_some());
+
+            rig.at(due - Nanos::from_millis(until_read_ms));
+            rig.store_vote_for(SLOT, DATA_ROOT, 2, Some(position), 1);
+            rig.send_next();
+            if sends {
+                let request = rig.request();
+                assert_eq!(rig.tags(&request), [2]);
+            } else {
+                assert!(rig.requests().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn a_vote_without_a_duty_is_only_sent_for_a_block_that_wants_its_slot() {
+        for (position, served_root) in [(None, DATA_ROOT), (Some(0), [42; 32])] {
+            let mut rig = Rig::new();
+            let block = SLOT + 2;
+            rig.ready();
+            rig.serve_data(SLOT, served_root);
+            rig.store_vote_for(SLOT, DATA_ROOT, 1, position, 0);
+            rig.propose(&[block + 4]);
+            rig.store_vote_for(SLOT, DATA_ROOT, 2, position, 0);
+            rig.propose(&[block]);
+            rig.store_vote_for(SLOT, DATA_ROOT, 3, position, 0);
+            rig.send_next();
+            assert!(rig.requests().is_empty());
+            assert!(rig.served().is_none());
+
+            rig.open_vote_gate();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), [3]);
+            rig.respond(request.request_id, &[[3; 64]]);
+            assert!(rig.served().is_none());
+            assert_eq!(rig.tile.pq_aggregator.block_proof(block).unwrap().1, b"proof");
+        }
+    }
+
+    #[test]
+    fn a_gap_vote_lives_until_its_block_proof_is_pruned() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        rig.store_vote(SLOT - 3, DATA_ROOT, 1, None);
+        rig.prune_before(block - 1);
+        rig.store_vote(SLOT - 4, DATA_ROOT, 2, None);
+        rig.store_vote(SLOT, DATA_ROOT, 3, None);
+        rig.tile.pq_aggregator.on_block_imported(block - 1);
+        rig.open_vote_gate();
+        rig.ready();
+        let first = rig.request();
+        assert_eq!(rig.tags(&first), [1]);
+        rig.respond(first.request_id, &[[1; 64]]);
+        let second = rig.request();
+        assert_eq!(rig.tags(&second), [1, 3], "both live votes are proved");
+    }
+
+    /// Trains the model on one vote of a slot outside every block pool,
+    /// answered after `round_trip`. Then, 11 s into `SLOT`, block `SLOT + 2`
+    /// holds aggregate `[2]` and has `[2, 3]` waiting.
+    fn block_merge_after_training(round_trip: Nanos) -> Rig {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.at_slot_ms(SLOT - 5, 1_000);
+        rig.vote_in(SLOT - 5, DATA_ROOT, 1);
+        let first = rig.request();
+        rig.at(rig.tile.ticker.since_genesis() + round_trip);
+        rig.respond(first.request_id, &[[1; 64]]);
+        rig.at_slot_ms(SLOT, 11_000);
+        rig.propose(&[SLOT + 1, SLOT + 2]);
+        rig.aggregate(SLOT, &[[2; 64]]);
+        rig.aggregate(SLOT, &[[2; 64], [3; 64]]);
+        rig
+    }
+
+    /// A plan of three quarters of a slot makes the block merge the last
+    /// before its deadline, both before the read and after it. The plan
+    /// scales with the training round trip.
+    #[test]
+    fn a_block_proof_read_rearms_a_held_merge_in_the_same_loop() {
+        let probe_round_trip = Nanos::from_millis(100);
+        let probe = block_merge_after_training(probe_round_trip);
+        let probe_planned =
+            probe.tile.pq_aggregator.next_merge(&probe.tile.ticker).unwrap().planned;
+        let ticker = &probe.tile.ticker;
+        let slot = ticker.slot_start(SLOT + 1) - ticker.slot_start(SLOT);
+        let scale = 0.75 * slot.as_secs() / probe_planned.as_secs();
+        let mut rig =
+            block_merge_after_training(Nanos::from_secs_f64(probe_round_trip.as_secs() * scale));
+        assert!(rig.requests().is_empty(), "the block merge is held");
+        let held_until = rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().latest_start;
+
+        let producers = &mut rig.adapter.producers;
+        rig.tile.pq_aggregator.on_block_proof_read(SLOT + 1, &rig.tile.ticker, producers);
+        rig.send_next();
+        assert!(rig.requests().is_empty(), "the shorter hold is still ahead");
+        let latest_start =
+            rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().latest_start;
+        assert!(latest_start < held_until, "the read brings the hold forward");
+
+        rig.at(latest_start - Nanos::from_millis(1));
+        rig.send_next();
+        let merge = rig.request();
+        assert_eq!(rig.tags(&merge), [2, 3]);
+    }
+
+    #[test]
+    fn an_answer_wins_over_a_vote_in_the_same_loop() {
+        for same_loop in [true, false] {
+            let mut rig = Rig::new();
+            rig.ready();
+            rig.vote(1);
+            let first = rig.request();
+            assert_eq!(rig.tags(&first), [1]);
+            rig.advance_ms(120);
+            let proof = FakeProof::new(&[[1; 64]], b"proof");
+            rig.receive_response(first.request_id, FakeAnswer::Proven(&proof));
+            if !same_loop {
+                rig.send_next();
+                assert!(rig.requests().is_empty());
+            }
+            rig.vote(2);
+            let second = rig.request();
+            assert_eq!(
+                rig.tags(&second),
+                [1, 2],
+                "an idle start costs no more, same loop {same_loop}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_retry_after_a_full_tcache_keeps_the_answer_trigger() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(1);
+        let first = rig.request();
+        rig.vote(2);
+
+        let pin = rig.fill_tcache();
+        rig.advance_ms(120);
+        rig.respond(first.request_id, &[[1; 64]]);
+        assert!(rig.requests().is_empty());
+        drop(pin);
+
+        rig.advance_ms(1);
+        rig.send_next();
+        let second = rig.request();
+        assert_eq!(rig.tags(&second), [1, 2]);
+    }
+
+    #[test]
+    fn a_vote_waits_for_the_prover_to_come_up() {
+        let mut rig = Rig::new();
+        rig.vote(1);
+        assert!(rig.requests().is_empty());
+        rig.ready();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [1]);
+        let body = rig.tile.events_producer.read_buffer(request.body).unwrap();
+        assert_eq!(body[0], 1, "aggregate op");
+    }
+
+    #[test]
+    fn marks_of_a_replay_reach_the_first_request_after_it() {
+        let wall = SLOT + 10;
+        for mark in [false, true] {
+            let mut rig = Rig::new();
+            rig.ready();
+            rig.vote(7);
+            let warmup = rig.request();
+            rig.advance_ms(130);
+            rig.respond(warmup.request_id, &[[7; 64]]);
+
+            let pq = &mut rig.tile.pq_aggregator;
+            pq.on_block_imported(wall - 8);
+            pq.on_chain(wall - 10, &[1]);
+            pq.on_block_imported(wall);
+            if mark {
+                pq.on_chain(wall - 2, &[2]);
+            }
+            rig.start_slot_without_a_block(wall);
+            rig.propose(&[wall + 1]);
+            rig.store_vote(wall - 2, DATA_ROOT, 2, None);
+            rig.store_vote(wall - 2, DATA_ROOT, 3, None);
+            rig.store_vote(wall - 1, DATA_ROOT, 4, None);
+            rig.send_next();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), if mark { &[3, 4][..] } else { &[2, 3, 4][..] });
+        }
+    }
+
+    #[test]
+    fn a_block_import_after_a_pause_preserves_live_requests_and_proofs() {
+        let block = SLOT + 5;
+        let run = |mark_on_import| {
+            let mut rig = Rig::new();
+            rig.propose(&[block]);
+            rig.ready();
+            rig.tile.pq_aggregator.on_chain(SLOT - 7, &[6]);
+            rig.aggregate(SLOT, &[[1; 64]]);
+            assert!(rig.tile.pq_aggregator.block_proof(block).is_none());
+
+            rig.at_slot_ms(block - 1, 1);
+            rig.tile.pq_aggregator.on_block_imported(block - 1);
+            if mark_on_import {
+                rig.tile.pq_aggregator.on_chain(block - 3, &[6]);
+            }
+            rig.store_vote(block - 2, DATA_ROOT, 3, None);
+            rig.send_next();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), [1, 3]);
+            let body = rig.tile.events_producer.read_buffer(request.body).unwrap().to_vec();
+            assert_eq!(body, include_bytes!("pq_aggregation/mixed-request.bin"));
+            assert_eq!((request.request_id, request.signatures, request.proofs), (0, 1, 1));
+            assert_eq!(request.children[0], ProofLen { claims: 1, proof: 5 });
+            assert!(request.children[1..].iter().all(|len| *len == ProofLen::default()));
+            let (attestations, proof) = rig.tile.pq_aggregator.block_proof(block).unwrap();
+            assert_eq!(proof, b"child");
+            (body, attestations, proof.to_vec())
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn future_inputs_do_not_evict_the_available_votes() {
+        let block = SLOT + 2;
+        for future_vote in [false, true] {
+            let mut rig = Rig::new();
+            rig.propose(&[block]);
+            rig.store_vote(SLOT, DATA_ROOT, 2, None);
+            if future_vote {
+                rig.store_vote(SLOT + 8, DATA_ROOT, 4, Some(0));
+            } else {
+                rig.aggregate(SLOT + 8, &[[5; 64]]);
+            }
+            rig.tile.pq_aggregator.on_chain(SLOT, &[2]);
+            rig.ready();
+            rig.open_vote_gate();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), [2]);
+        }
+
+        let mut rig = Rig::new();
+        rig.propose(&[block]);
+        rig.store_vote(SLOT, DATA_ROOT, 2, None);
+        rig.store_vote(SLOT + 2, DATA_ROOT, 4, Some(0));
+        rig.ready();
+        rig.open_vote_gate();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [2]);
+        rig.advance_ms(700);
+        rig.respond(request.request_id, &[[2; 64]]);
+        assert!(rig.requests().is_empty());
+    }
+
+    #[test]
+    fn an_out_of_range_validator_does_not_block_other_on_chain_marks() {
+        let block = SLOT + 2;
+        let cap = 1 << 22;
+        let mut rig = Rig::new();
+        rig.propose(&[block]);
+        rig.store_vote_as(SLOT, DATA_ROOT, 1, None, 0, cap - 1);
+        rig.store_vote_as(SLOT, DATA_ROOT, 2, None, 0, cap);
+        rig.tile.pq_aggregator.on_block_imported(SLOT + 1);
+        rig.tile.pq_aggregator.on_chain(SLOT, &[cap, cap - 1]);
+        rig.ready();
+        rig.open_vote_gate();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [2]);
+    }
+
+    #[test]
+    fn a_block_keeps_its_proof_after_the_source_ring_recycles_the_slot() {
+        let block = SLOT + 2;
+        let mut rig = Rig::new();
+        rig.propose(&[block]);
+        rig.aggregate_with_proof(SLOT, &[[1; 64]], b"held");
+        let before = rig.tile.pq_aggregator.block_proof(block).unwrap().0;
+
+        let wall = SLOT + 10;
+        rig.at_slot_ms(wall, 0);
+        rig.tile.pq_aggregator.on_block_imported(wall);
+        rig.tile.pq_aggregator.on_chain(wall - 2, &[7]);
+        rig.aggregate_with_proof(wall - 2, &[[2; 64]], b"replacement");
+        let (attestations, proof) = rig.tile.pq_aggregator.block_proof(block).unwrap();
+        assert_eq!(attestations, before);
+        assert_eq!(proof, b"held");
+    }
+
+    #[test]
+    fn reusing_a_source_slot_leaves_only_the_newer_inputs_available() {
+        let block = SLOT + 5;
+        for prune in [false, true] {
+            let mut rig = Rig::new();
+            rig.propose(&[block]);
+            rig.store_vote(SLOT, DATA_ROOT, 1, None);
+            rig.aggregate(SLOT, &[[7; 64]]);
+            rig.at_slot_ms(SLOT + 1, 0);
+            rig.store_vote(SLOT + 1, DATA_ROOT, 2, None);
+            rig.at_slot_ms(SLOT + 3, 0);
+            rig.store_vote(SLOT + 3, DATA_ROOT, 3, None);
+            rig.at_slot_ms(SLOT + 7, 11_999);
+            if prune {
+                rig.prune_before(block);
+            }
+            rig.store_vote(SLOT + 8, DATA_ROOT, 6, Some(0));
+
+            // Reopen the old deadline on the frozen clock to inspect the remaining inputs.
+            rig.at_slot_ms(block - 1, 4_000);
+            rig.propose(&[block]);
+            rig.store_vote(SLOT, DATA_ROOT, 4, None);
+            rig.aggregate(SLOT, &[[5; 64]]);
+            rig.ready();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), [2]);
+            assert!(rig.tile.pq_aggregator.block_proof(block).is_none());
+        }
+    }
+
+    #[test]
+    fn a_block_proof_takes_the_best_aggregate_when_the_older_gate_opens_during_a_request() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        let producers = &mut rig.adapter.producers;
+        rig.tile.pq_aggregator.set_local_proposals(&[block], false, &rig.tile.ticker, producers);
+        rig.ready();
+        rig.vote(1);
+        let in_flight = rig.request();
+
+        rig.store_vote(SLOT, DATA_ROOT, 2, None);
+        rig.aggregate(SLOT - 1, &[[3; 64]]);
+        assert!(rig.tile.pq_aggregator.block_proof(block).is_none());
+
+        let older_gate = rig.tile.ticker.slot_start(block - 1).as_millis_u64() + 3_999;
+        rig.tile.ticker.set_since_genesis_ms(older_gate - 1);
+        rig.send_next();
+        assert!(rig.tile.pq_aggregator.block_proof(block).is_none());
+
+        rig.tile.ticker.set_since_genesis_ms(older_gate);
+        rig.send_next();
+        let (attestations, proof) = rig.tile.pq_aggregator.block_proof(block).unwrap();
+        assert_eq!(attestations.len(), 1);
+        assert_eq!(proof, b"child");
+        assert!(rig.requests().is_empty());
+        rig.respond(in_flight.request_id, &[[1; 64]]);
+        assert_eq!(ProvedAttestationView::proof(&rig.served().unwrap()), b"proof");
+    }
+
+    #[test]
+    fn overlapping_aggregates_settle_to_the_union_of_their_members() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        rig.aggregate(SLOT, &[[1; 64], [2; 64]]);
+        let claims: Vec<Claim> = (2..=40).map(|tag| [tag; 64]).collect();
+        let attesters: Vec<u32> = (1..40).collect();
+        let attestation = attestation_in(SLOT, 0, 1..40);
+        rig.tile.pq_aggregator.add_aggregate(
+            &attestation,
+            &attesters,
+            &claims,
+            b"overlapping",
+            &rig.tile.ticker,
+        );
+        rig.ready();
+        let request = rig.request();
+        let union: Vec<Claim> = (1..=40).map(|tag| [tag; 64]).collect();
+        rig.respond(request.request_id, &union);
+        let (attestations, proof) = rig.tile.pq_aggregator.block_proof(block).unwrap();
+        assert_eq!(proof, b"proof");
+        assert_eq!(attestations, [attestation_in(SLOT, 0, 0..40)]);
+    }
+
+    #[test]
+    fn a_merge_with_another_claim_at_a_held_position_fails() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        rig.aggregate(SLOT, &[[1; 64]]);
+        let claims: Vec<Claim> = (2..=32).map(|tag| [tag; 64]).collect();
+        rig.aggregate(SLOT, &claims);
+        rig.ready();
+        let request = rig.request();
+        let union: Vec<Claim> = (1..=32).map(|tag| [tag; 64]).collect();
+        rig.respond(request.request_id, &union);
+        let (attestations, proof) = rig.tile.pq_aggregator.block_proof(block).unwrap();
+        assert_eq!(proof, b"child");
+        assert_eq!(attestations, [attestation_in(SLOT, 0, [0])]);
+    }
+
+    #[test]
+    fn a_block_keeps_the_proof_of_a_replaced_aggregate() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        rig.aggregate(SLOT, &[[1; 64]]);
+        let first = rig.tile.pq_aggregator.block_proof(block).unwrap().0;
+
+        let claims = [[2; 64], [3; 64], [4; 64], [5; 64], [6; 64]];
+        for count in 2..=5 {
+            rig.aggregate(SLOT, &claims[..count]);
+        }
+        let (attestations, proof) = rig.tile.pq_aggregator.block_proof(block).unwrap();
+        assert_eq!(attestations, first);
+        assert_eq!(proof, b"child");
+
+        rig.ready();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn a_merge_keeps_a_picked_proof_after_its_source_slot_is_recycled() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        rig.aggregate(SLOT, &[[1; 64]]);
+        rig.aggregate(SLOT - 1, &[[2; 64]]);
+        rig.ready();
+        assert!(rig.requests().is_empty());
+
+        rig.at_slot_ms(block - 1, 0);
+        rig.tile.pq_aggregator.on_block_imported(block - 1);
+        rig.send_next();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [1, 2]);
+
+        let wall = SLOT + 9;
+        rig.at_slot_ms(wall, 0);
+        rig.tile.pq_aggregator.on_block_imported(wall);
+        rig.tile.pq_aggregator.on_chain(wall - 2, &[7]);
+        rig.respond(request.request_id, &[[1; 64], [2; 64]]);
+        assert_eq!(rig.tile.pq_aggregator.block_proof(block).unwrap().1, b"proof");
+    }
+
+    #[test]
+    fn only_an_answer_with_a_new_proof_lets_the_next_target_batch_votes() {
+        let wrong = FakeProof::new(&[[9; 64]], b"proof");
+        let proof = FakeProof::new(&[[1; 64]], b"proof");
+        let unsorted = FakeProof::new(&[[2; 64], [1; 64]], b"proof");
+        let mut truncated = FakeProof::new(&[[1; 64]], b"proof");
+        truncated.bytes.pop();
+        let mut oversized = FakeProof::new(&[[1; 64]], b"proof");
+        oversized.len.proof = MAX_STARK_PROOF_SIZE as u32 + 1;
+        let answers = [
+            (FakeAnswer::Refused, &[2][..], "a refusal"),
+            (FakeAnswer::Proven(&wrong), &[2][..], "other claims"),
+            (FakeAnswer::Proven(&unsorted), &[2][..], "unsorted claims"),
+            (FakeAnswer::Proven(&truncated), &[2][..], "a truncated proof"),
+            (FakeAnswer::Proven(&oversized), &[2][..], "an oversized proof"),
+            (FakeAnswer::NoAnswer, &[2][..], "no answer"),
+            (FakeAnswer::Proven(&proof), &[2, 3, 4][..], "the expected claims"),
+        ];
+        for (body, tags, answer) in answers {
+            let mut rig = Rig::new();
+            rig.answer_before_next_slot(body);
+            for tag in 2..=4 {
+                rig.store_vote(SLOT, DATA_ROOT, tag, Some(0));
+            }
+            rig.send_next();
+            let request = rig.request();
+            assert_eq!(rig.tags(&request), tags, "{answer}");
+        }
+    }
+
+    #[test]
+    fn an_unanswered_request_shrinks_the_next_merge_if_it_was_seen_overdue() {
+        let proof = FakeProof::new(&[[1; 64]], b"proof");
+        for check_overdue in [true, false] {
+            let mut rig = Rig::new();
+            rig.answer_before_next_slot(FakeAnswer::Proven(&proof));
+            rig.vote(1);
+            let lost = rig.request();
+            for tag in 2..=4 {
+                rig.store_vote(SLOT, DATA_ROOT, tag, Some(0));
+            }
+            for _ in 0..2 {
+                rig.advance_ms(500);
+                if check_overdue {
+                    rig.send_next();
+                    assert!(rig.requests().is_empty(), "the prover is busy");
+                }
+            }
+            rig.unanswered(lost.request_id);
+            let next = rig.request();
+            let expected: &[u8] = if check_overdue { &[1] } else { &[1, 2, 3, 4] };
+            assert_eq!(rig.tags(&next), expected);
+        }
+    }
+
+    #[test]
+    fn a_vote_outside_the_committee_is_dropped() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(COMMITTEE_LEN as u8);
+        assert!(rig.requests().is_empty());
+    }
+
+    #[test]
+    fn a_full_tcache_retries_without_a_failure() {
+        let mut rig = Rig::new();
+        rig.ready();
+        let pin = rig.fill_tcache();
+        rig.vote(1);
+        for _ in 0..5 {
+            rig.send_next();
+        }
+        assert!(rig.requests().is_empty(), "the tcache is full");
+
+        drop(pin);
+        rig.send_next();
+        let request = rig.request();
+        assert!(rig.carries(&request, 1), "six misses did not stop the merge");
+    }
+
+    #[test]
+    fn a_pruned_request_keeps_the_prover_busy_until_its_response() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(1);
+        let stale = rig.request();
+        rig.start_slot_without_a_block(SLOT + 2);
+        rig.vote_in(SLOT + 2, DATA_ROOT, 2);
+        assert!(rig.requests().is_empty(), "the prover is still proving the old request");
+
+        rig.respond(stale.request_id, &[[1; 64]]);
+        assert!(rig.served().is_none(), "the pruned target is gone");
+        let merge = rig.request();
+        assert!(rig.carries(&merge, 2), "the merge goes out");
+    }
+
+    #[test]
+    fn a_response_from_an_unopened_cache_does_not_install_a_proof() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(1);
+        let request = rig.request();
+        rig.tile.reader.close(rig.gossip.cache_ref().id());
+        rig.respond(request.request_id, &[[1; 64]]);
+        assert!(rig.served().is_none());
+    }
+
+    #[test]
+    fn a_response_for_an_unknown_request_is_logged_and_dropped() {
+        let mut rig = Rig::new();
+        rig.ready();
+        rig.vote(1);
+        let request = rig.request();
+        rig.vote(2);
+
+        let logged = Arc::new(AtomicBool::new(false));
+        let capture = Arc::clone(&logged);
+        let log_guard = tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::ERROR)
+            .with_writer(move || {
+                capture.store(true, Ordering::Relaxed);
+                io::sink()
+            })
+            .finish()
+            .set_default();
+        let wrong = FakeProof::new(&[[1; 64]], b"wrong request");
+        rig.receive_response(request.request_id + 1, FakeAnswer::Proven(&wrong));
+        drop(log_guard);
+
+        assert!(logged.load(Ordering::Relaxed), "the response logs an error");
+        rig.send_next();
+        assert!(rig.requests().is_empty(), "the prover stays busy");
+        assert!(rig.served().is_none(), "the wrong request installs no proof");
+
+        rig.respond(request.request_id, &[[1; 64]]);
+        let ssz = rig.served().expect("the original request still completes");
+        assert_eq!(ProvedAttestationView::proof(&ssz), b"proof");
+    }
 }

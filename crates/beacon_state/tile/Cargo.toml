@@ -26,6 +26,7 @@ silver_crypto_simd.workspace = true
 rustc-hash.workspace = true
 slab.workspace = true
 thiserror.workspace = true
+shimvm.workspace = true
 
 [dev-dependencies]
 silver_beacon_state_data = { workspace = true, features = ["test-util"] }
@@ -35,6 +36,7 @@ silver_common = { workspace = true, features = ["test-util"] }
 # (lives in storage; storage only depends on beacon_state_data, so no cycle).
 silver_storage.workspace = true
 criterion.workspace = true
+hex.workspace = true
 rand.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_yml.workspace = true

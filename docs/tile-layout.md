@@ -28,17 +28,15 @@ The single source is `threads` in [`crates/bin/src/layout.rs`](../crates/bin/src
 | 5 | BeaconState · Network · DataColumns · Controller · `StApi`: Storage, ApplicationBoundary | Controller alone: gossip no longer waits behind Storage serving or API encoding. |
 | 6+ | Controller · Network · BeaconState · Storage · ApplicationBoundary · DataColumns | One tile per core. Later cores stay unused. |
 
-Unset, `tile_cores` takes up to six cores of the process's CPU set, in order.
-With more than six it skips the set's first core, where the kernel and IRQs tend to land.
-On a whole host that is `[1, 2, 3, 4, 5, 6]`, the six-core layout.
-In a container with a smaller cpuset, the cpuset's size picks the layout.
+Unset, `tile_cores` is the first core of the process's CPU set: the one-core layout.
+It leaves the most cores to the leanVM prover.
 The splits come from replaying recorded mainnet turn times: a split is good when no latency-critical span waits behind another member's long turn.
 
 ## Threads that are not tiles
 
 The log writer, DNS lookups (`http-resolve`), io_uring workers and the main thread share one background core:
 `background_core` in the config, else Storage's core, the tile furthest from block import, attesting and proposing.
-Unset, silver uses no core that `tile_cores` leaves out.
+Unset, these threads use no core that `tile_cores` leaves out.
 
 `main` picks it after loading the config and before any thread starts. On mainnet these threads use ~0.05% of a core in steady state. Their cost is bursts: io workers during backfill, log flushes.
 

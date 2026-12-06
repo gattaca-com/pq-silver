@@ -1,6 +1,4 @@
-use silver_beacon_state_data::{
-    B256, EPOCHS_PER_HISTORICAL_VECTOR, Epoch, SYNC_COMMITTEE_SIZE, SYNC_SUBCOMMITTEE_SIZE,
-};
+use silver_beacon_state_data::{B256, EPOCHS_PER_HISTORICAL_VECTOR, Epoch};
 use silver_common::json_fields::parse_uint64;
 use silver_httpcore::Query;
 
@@ -12,7 +10,6 @@ use crate::{
         response::Response,
         router::Request,
     },
-    validator::sync_duties::CommitteePeriod,
 };
 
 pub(crate) fn genesis(_req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
@@ -70,25 +67,6 @@ pub(crate) fn state_randao(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<
             return Err((400, "epoch is outside the state's randao mixes"));
         }
         json.randao(&view.randao_mixes.at_epoch(epoch));
-        Ok(())
-    });
-}
-
-pub(crate) fn state_sync_committees(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response<'_>) {
-    let Ok(epoch) = epoch_query(req.query) else {
-        return resp.error(400, "invalid epoch");
-    };
-    ctx.try_state_response(req, resp, |view, json| {
-        let state_epoch = view.slot.current_epoch();
-        let period = CommitteePeriod::serving(epoch.unwrap_or(state_epoch), state_epoch)
-            .ok_or((400, "the state holds no sync committee for this epoch"))?;
-        let mut validators = [0u32; SYNC_COMMITTEE_SIZE];
-        for (position, index) in validators.iter_mut().enumerate() {
-            *index = period
-                .validator_index(view, position)
-                .ok_or((500, "a sync committee member is not in the registry"))?;
-        }
-        json.sync_committee_indices(&validators, SYNC_SUBCOMMITTEE_SIZE);
         Ok(())
     });
 }
@@ -375,34 +353,5 @@ mod tests {
         for query in ["epoch=x".to_string(), format!("epoch={}", epoch + 1)] {
             assert!(get_query(&ctx, path, &query).starts_with(b"HTTP/1.1 400 "), "{query}");
         }
-    }
-
-    #[test]
-    fn sync_committees_list_the_period_members_and_their_subcommittees() {
-        use crate::validator::sync_duties::tests::{ctx, next_period_epoch, seat_holders};
-
-        let ctx = ctx();
-        let indices = |body: &serde_json::Value| -> Vec<u32> {
-            body["data"]["validators"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|index| index.as_str().unwrap().parse().unwrap())
-                .collect()
-        };
-        let path = "/eth/v1/beacon/states/head/sync_committees";
-        let current = query_body(&ctx, path, "");
-        assert_eq!(indices(&current), seat_holders(0));
-        let aggregates = current["data"]["validator_aggregates"].as_array().unwrap();
-        assert_eq!(aggregates.len(), 4);
-        assert!(
-            aggregates.iter().all(|subcommittee| subcommittee.as_array().unwrap().len() == 128)
-        );
-
-        let next = query_body(&ctx, path, &format!("epoch={}", next_period_epoch()));
-        assert_eq!(indices(&next), seat_holders(1));
-
-        let past = get_query(&ctx, path, &format!("epoch={}", next_period_epoch() + 256));
-        assert!(past.starts_with(b"HTTP/1.1 400 "));
     }
 }

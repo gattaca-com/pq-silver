@@ -35,6 +35,7 @@ mod payload_frame;
 mod persisted_custody;
 mod request;
 pub mod rpc_rate_limit;
+mod signed_block_layout;
 mod tape_scratch;
 pub use silver_metrics::{self as metrics, declare_counters, profiler};
 #[path = "generated/protobuf.identify.rs"]
@@ -47,27 +48,32 @@ mod identity;
 pub mod json_fields;
 mod node_chain;
 mod spine;
-pub use block_root::{block_root, block_root_fulu, block_root_gloas, body_root, body_root_at};
+pub use block_root::{block_root, block_root_fulu, block_root_gloas, block_root_pq, body_root};
 pub use builder_bid::{BuilderBid, BuilderTerms};
 pub use client_version::ClientVersion;
 pub use custody::{Custody, CustodyChange};
 pub use node_chain::NodeChain;
 pub use payload_frame::PayloadFrame;
 pub use persisted_custody::{PersistedCustody, RaisedCustody};
+pub use signed_block_layout::SignedBlockLayout;
 pub use silver_beacon_state_data::{
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, FAR_FUTURE_EPOCH, ForkName, SLOTS_PER_EPOCH,
 };
 pub use silver_ssz::{
-    block_contents, envelope_contents, merkle, progressive, ssz_hash, ssz_hash_gloas, ssz_view,
+    block_contents, envelope_contents, merkle, progressive, ssz_hash, ssz_hash_gloas, ssz_hash_pq,
+    ssz_view,
 };
 pub use tape_scratch::{FrameOut, TapeError, TapeScratch};
-#[cfg(feature = "test-util")]
+pub use vc_spine::VcSpine;
+#[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod ticker;
 pub mod tracing;
 mod util;
+pub mod vc_spine;
 mod wheel;
 mod wither;
+pub mod xmss;
 
 pub use enr::{
     BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, EPOCHS_PER_SUBNET_SUBSCRIPTION, Enr,

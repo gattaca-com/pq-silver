@@ -5,7 +5,7 @@ use std::fs;
 mod ef_common;
 
 use ef_common::{
-    compare_states, iter_test_cases, load_state, load_state_gloas, preset_tests_dir, snappy_decode,
+    compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state_data::SpecConfig;
 
@@ -21,6 +21,11 @@ fn gloas_finality() {
     finality_fork("gloas", cfg);
 }
 
+#[test]
+fn pq_finality() {
+    finality_fork("pq", pq_config());
+}
+
 fn finality_fork(fork: &str, cfg: SpecConfig) {
     let base = preset_tests_dir().join(format!("{fork}/finality/finality"));
     let cases = iter_test_cases(&base);
@@ -28,7 +33,7 @@ fn finality_fork(fork: &str, cfg: SpecConfig) {
         eprintln!("finality[{fork}]: no test cases, skipping");
         return;
     }
-    let loader = if fork == "gloas" { load_state_gloas } else { load_state };
+    let loader = loader_for(fork);
 
     let mut pass = 0;
     let mut fail = 0;

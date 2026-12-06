@@ -3,9 +3,10 @@ use std::{sync::Arc, time::Instant};
 use fxhash::FxHashMap;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    DataKind, PREFILL_SLOTS, PeerEvent, Prefill, RpcOffence, RpcSeverity, SyncNeed, TRead,
-    merkle::B256, ssz_view::MAX_PAYLOAD_SIZE,
+    DataKind, PREFILL_SLOTS, PeerEvent, Prefill, RpcOffence, RpcSeverity, SignedBlockLayout,
+    SyncNeed, TRead, merkle::B256, ssz_view::MAX_PAYLOAD_SIZE,
 };
+use silver_config::RetentionConfig;
 
 use super::{
     Head, Payload, PendingWrite, WriteQueue,
@@ -56,6 +57,7 @@ impl Linker {
 
 pub(super) struct History {
     spec: Arc<SpecConfig>,
+    pub(super) retention: RetentionConfig,
     linker: Linker,
     pending: Pending,
     /// (coverage version, finalized slot, following) of the last step. Nothing
@@ -73,6 +75,7 @@ impl History {
     pub(super) fn new(spec: Arc<SpecConfig>) -> Self {
         Self {
             spec,
+            retention: RetentionConfig::default(),
             linker: Linker::default(),
             pending: Pending::new(),
             walked: None,
@@ -86,10 +89,10 @@ impl History {
         let epoch = finalized_slot / SLOTS_PER_EPOCH;
         Floors {
             blocks: finalized_slot
-                .saturating_sub(Payload::Block.slots_retained(&self.spec, epoch))
+                .saturating_sub(Payload::Block.slots_retained(&self.retention, &self.spec, epoch))
                 .max(1),
             columns: finalized_slot
-                .saturating_sub(Payload::Column.slots_retained(&self.spec, epoch))
+                .saturating_sub(Payload::Column.slots_retained(&self.retention, &self.spec, epoch))
                 .max(1),
             envelopes: self.spec.gloas_fork_slot(),
         }
@@ -163,10 +166,11 @@ impl History {
         missing_from: u64,
     ) -> Option<u64> {
         let epoch = finalized_slot / SLOTS_PER_EPOCH;
-        let retained = match finalized.custody().current() {
-            0 => Payload::Block.slots_retained(&self.spec, epoch),
-            _ => Payload::Column.slots_retained(&self.spec, epoch),
+        let payload = match finalized.custody().current() {
+            0 => Payload::Block,
+            _ => Payload::Column,
         };
+        let retained = payload.slots_retained(&self.retention, &self.spec, epoch);
         let floor = finalized_slot.saturating_sub(retained).max(1);
         let claim = finalized.coverage().claim(finalized_slot, floor, missing_from);
         (self.claimed != Some(claim)).then(|| {
@@ -190,19 +194,26 @@ impl History {
                 continue;
             }
             let slot = prefill.start + offset;
-            if !coverage::read_block(store_dir, slot, &mut block) {
+            let Some(layout) = coverage::read_block(store_dir, slot, &mut block, &self.spec) else {
                 silver_log::error!(slot, "held block unreadable; its columns stay missing");
                 continue;
-            }
-            self.seed_pending(slot, &block, finalized);
+            };
+            self.seed_pending(slot, &block, layout, finalized);
         }
         self.block_scratch = block;
     }
-    pub(super) fn seed_pending(&mut self, slot: u64, block: &[u8], finalized: &Finalized) {
+
+    pub(super) fn seed_pending(
+        &mut self,
+        slot: u64,
+        block: &[u8],
+        layout: SignedBlockLayout,
+        finalized: &Finalized,
+    ) {
         let is_gloas = self.spec.is_gloas_at_slot(slot);
         let missing = finalized.coverage().columns_missing(slot);
         let envelope = is_gloas && finalized.coverage().envelope_missing(slot);
-        self.pending.seed_block(slot, block, is_gloas, missing, envelope);
+        self.pending.seed_block(slot, block, layout, missing, envelope);
     }
 
     /// Every served block waits for the chain to reach it, held or not: one
@@ -294,7 +305,8 @@ impl History {
             emit(IoEvent::Need(finalized.persisted(DataKind::Envelope, slot, None)));
             return;
         }
-        if self.pending.add_envelope(buffer, slot) {
+        let layout = SignedBlockLayout::at_slot(&self.spec, slot);
+        if self.pending.add_envelope(buffer, slot, layout) {
             write_queue.push_back(PendingWrite::BackfillEnvelope { slot, ssz: signed });
         }
     }

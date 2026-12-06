@@ -32,3 +32,12 @@ pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
 pub const MAX_ATTESTER_SLASHING_SIZE: usize = 2_097_616;
 pub const PTC_SIZE: usize = 512;
 pub const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 16384;
+
+// eip8205
+pub const PREREGISTRATIONS_LIMIT: usize = 1 << 19;
+pub const PREREGISTRATION_EXPIRY_EPOCHS: u64 = 1 << 13;
+
+// pq
+pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ: usize = 1_055_231;
+pub const MAX_ATTESTER_SLASHING_SIZE_PQ: usize = 2_621_720;
+pub const MAX_COMMITTEES_PER_SLOT_PQ: usize = 16;

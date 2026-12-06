@@ -63,8 +63,8 @@ pub(super) fn load_dir(dir: &Path, sink: &mut impl FnMut(Record)) -> Result<(), 
         Err(error) => return Err(error),
     };
     let mut valid = 0;
-    for chunk in bytes.chunks_exact(RECORD_LEN) {
-        let record = Record::decode(chunk.try_into().expect("chunks of RECORD_LEN"));
+    for chunk in bytes.as_chunks::<RECORD_LEN>().0 {
+        let record = Record::decode(chunk);
         if !(group..group + SLOTS_PER_DIR).contains(&record.slot) {
             break;
         }

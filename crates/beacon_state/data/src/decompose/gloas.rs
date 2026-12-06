@@ -1,16 +1,17 @@
 use blst::min_pk::PublicKey;
 
 use super::common::{
-    DecomposeError, F7_OFF, F9_OFF, F11_OFF, F12_OFF, F15_OFF, F16_OFF, F21_OFF, F24_OFF, OFFSET,
-    Offsets, u32_le,
+    DecomposeError, F7_OFF, F9_OFF, F11_OFF, F12_OFF, F15_OFF, F16_OFF, F21_OFF, F22, F24_OFF,
+    OFFSET, Offsets, u32_le,
 };
 use crate::{
-    BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    SlotStateFinalized, SpecConfig,
+    AggregationCommitteeWindow, BeaconState, EpochStateFinalized, FinalizedBuilders,
+    PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE, Preregistrations, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
     },
+    pq::KeyScheme,
 };
 
 // Gloas fixed-part byte offsets, from field 24 on (≤ F23 shares Fulu's
@@ -43,6 +44,36 @@ pub(crate) const G_PTC_WINDOW: usize = G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF + OFFS
 pub(crate) const GLOAS_FIXED_PART: usize =
     G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
 
+/// A Gloas-shaped fixed part, addressed by Gloas positions. PQ drops both sync
+/// committees, which precede every `G_*` field, and appends three offsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GloasLayout {
+    removed: usize,
+}
+
+impl GloasLayout {
+    pub(crate) const GLOAS: Self = Self { removed: 0 };
+    pub(crate) const PQ: Self = Self { removed: F24_OFF - F22 };
+
+    #[inline]
+    pub(crate) const fn at(self, gloas_position: usize) -> usize {
+        gloas_position - self.removed
+    }
+
+    #[inline]
+    pub(crate) const fn is_pq(self) -> bool {
+        self.removed != 0
+    }
+
+    pub(crate) const fn fixed_part(self) -> usize {
+        if self.is_pq() { self.at(GLOAS_FIXED_PART) + 3 * 4 } else { GLOAS_FIXED_PART }
+    }
+
+    pub(crate) const fn key_scheme(self) -> KeyScheme {
+        if self.is_pq() { KeyScheme::Xmss } else { KeyScheme::Bls }
+    }
+}
+
 /// Validated Gloas variable-field offsets: the Fulu-shaped `shared` set (with
 /// `eph` repurposed as the inactivity/historical_summaries boundary) plus the
 /// four Gloas-only var bodies.
@@ -52,21 +83,50 @@ pub(crate) struct GloasOffsets {
     pub(crate) builder_pending_withdrawals: usize,
     pub(crate) latest_execution_payload_bid: usize,
     pub(crate) payload_expected_withdrawals: usize,
+    /// The PQ fields. Before PQ all three sit at the end of the SSZ.
+    pub(crate) validator_preregistrations: usize,
+    builder_preregistrations: usize,
+    aggregation_committee_window: usize,
+    pub(crate) layout: GloasLayout,
+}
+
+impl GloasOffsets {
+    fn preregistrations(&self, ssz: &[u8]) -> Result<Preregistrations, DecomposeError> {
+        Preregistrations::from_ssz(
+            &ssz[self.validator_preregistrations..self.builder_preregistrations],
+            &ssz[self.builder_preregistrations..self.aggregation_committee_window],
+        )
+    }
+
+    fn aggregation_committee_window(
+        &self,
+        ssz: &[u8],
+    ) -> Result<AggregationCommitteeWindow, DecomposeError> {
+        if !self.layout.is_pq() {
+            return Ok(AggregationCommitteeWindow::default());
+        }
+        AggregationCommitteeWindow::from_ssz(&ssz[self.aggregation_committee_window..])
+    }
 }
 
 pub(super) fn decompose(
     ssz: &[u8],
     cfg: &SpecConfig,
     pubkeys: Option<&[PublicKey]>,
+    layout: GloasLayout,
 ) -> Result<BeaconState, DecomposeError> {
-    if ssz.len() < GLOAS_FIXED_PART {
-        return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: GLOAS_FIXED_PART });
+    let fixed_part = layout.fixed_part();
+    if ssz.len() < fixed_part {
+        return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: fixed_part });
     }
-    let off = read_offsets(ssz)?;
-    let epoch = EpochStateFinalized::from_ssz_gloas(ssz);
+    let off = read_offsets(ssz, layout)?;
+    let epoch =
+        EpochStateFinalized::from_ssz_gloas(ssz, layout, off.aggregation_committee_window(ssz)?);
     let slot = SlotStateFinalized::from_ssz_gloas(ssz, &off)?;
-    let builders =
-        FinalizedBuilders::from_ssz(&ssz[off.builders..off.builder_pending_withdrawals])?;
+    let builders = FinalizedBuilders::from_ssz(
+        &ssz[off.builders..off.builder_pending_withdrawals],
+        layout.key_scheme(),
+    )?;
 
     // The shared tiers (eth1, validators, columns, longtail, pending) are
     // identical to Fulu given the offsets; `builders` bounds the
@@ -81,11 +141,13 @@ pub(super) fn decompose(
         epoch,
         slot,
         builders,
+        off.preregistrations(ssz)?,
         cfg,
     )
 }
 
-fn read_offsets(ssz: &[u8]) -> Result<GloasOffsets, DecomposeError> {
+fn read_offsets(ssz: &[u8], layout: GloasLayout) -> Result<GloasOffsets, DecomposeError> {
+    let at = |gloas_position| u32_le(ssz, layout.at(gloas_position)) as usize;
     let historical_roots = u32_le(ssz, F7_OFF) as usize;
     let eth1_votes = u32_le(ssz, F9_OFF) as usize;
     let validators = u32_le(ssz, F11_OFF) as usize;
@@ -93,14 +155,20 @@ fn read_offsets(ssz: &[u8]) -> Result<GloasOffsets, DecomposeError> {
     let prev_participation = u32_le(ssz, F15_OFF) as usize;
     let cur_participation = u32_le(ssz, F16_OFF) as usize;
     let inactivity = u32_le(ssz, F21_OFF) as usize;
-    let hist_summaries = u32_le(ssz, G_HIST_SUMMARIES_OFF) as usize;
-    let pending_deposits = u32_le(ssz, G_PENDING_DEPOSITS_OFF) as usize;
-    let pending_withdrawals = u32_le(ssz, G_PENDING_PARTIAL_OFF) as usize;
-    let pending_consolidations = u32_le(ssz, G_PENDING_CONSOLIDATIONS_OFF) as usize;
-    let builders = u32_le(ssz, G_BUILDERS_OFF) as usize;
-    let builder_pending_withdrawals = u32_le(ssz, G_BUILDER_PENDING_WITHDRAWALS_OFF) as usize;
-    let latest_execution_payload_bid = u32_le(ssz, G_LATEST_EXECUTION_PAYLOAD_BID_OFF) as usize;
-    let payload_expected_withdrawals = u32_le(ssz, G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF) as usize;
+    let hist_summaries = at(G_HIST_SUMMARIES_OFF);
+    let pending_deposits = at(G_PENDING_DEPOSITS_OFF);
+    let pending_withdrawals = at(G_PENDING_PARTIAL_OFF);
+    let pending_consolidations = at(G_PENDING_CONSOLIDATIONS_OFF);
+    let builders = at(G_BUILDERS_OFF);
+    let builder_pending_withdrawals = at(G_BUILDER_PENDING_WITHDRAWALS_OFF);
+    let latest_execution_payload_bid = at(G_LATEST_EXECUTION_PAYLOAD_BID_OFF);
+    let payload_expected_withdrawals = at(G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF);
+    let [validator_preregistrations, builder_preregistrations, aggregation_committee_window] =
+        if layout.is_pq() {
+            [at(GLOAS_FIXED_PART), at(GLOAS_FIXED_PART + 4), at(GLOAS_FIXED_PART + 8)]
+        } else {
+            [ssz.len(); 3]
+        };
 
     let raw = [
         historical_roots,
@@ -118,12 +186,13 @@ fn read_offsets(ssz: &[u8]) -> Result<GloasOffsets, DecomposeError> {
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
+        validator_preregistrations,
+        builder_preregistrations,
+        aggregation_committee_window,
     ];
-    if raw[0] < GLOAS_FIXED_PART {
-        return Err(DecomposeError::FirstOffsetBeforeFixedPart {
-            off: raw[0],
-            fixed: GLOAS_FIXED_PART,
-        });
+    let fixed = layout.fixed_part();
+    if raw[0] < fixed {
+        return Err(DecomposeError::FirstOffsetBeforeFixedPart { off: raw[0], fixed });
     }
     for (i, w) in raw.windows(2).enumerate() {
         if w[0] > w[1] {
@@ -156,5 +225,9 @@ fn read_offsets(ssz: &[u8]) -> Result<GloasOffsets, DecomposeError> {
         builder_pending_withdrawals,
         latest_execution_payload_bid,
         payload_expected_withdrawals,
+        validator_preregistrations,
+        builder_preregistrations,
+        aggregation_committee_window,
+        layout,
     })
 }

@@ -8,11 +8,11 @@ use std::{
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipDomain, GossipMsgIn,
-    GossipMsgOut, GossipTopic, GossipTraffic, GossipTrafficBytes, LOCAL_GOSSIP_STREAM_ID,
-    MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerControl, PeerEvent, RpcOffence, RpcSeverity,
-    SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId, TCacheProducer,
-    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
+    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
+    GossipMsgIn, GossipMsgOut, GossipPayloadCopies, GossipTopic, GossipTraffic, GossipTrafficBytes,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerControl, PeerEvent,
+    RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode, TileId,
     cell_store::PartialColumnsMode, msg_id_valid_snappy,
 };
 
@@ -159,6 +159,9 @@ impl GossipHandler {
         domain: GossipDomain,
         ssz: &[u8],
     ) -> Option<SelfBuiltGossip> {
+        if !topic.supports_format(domain.format()) {
+            return None;
+        }
         let mut encoded = [0; 8];
         let digest = if let Some((_, digest)) = self.domains.index_hex(domain) {
             digest
@@ -167,7 +170,7 @@ impl GossipHandler {
             str::from_utf8(&encoded).expect("hex is ASCII")
         };
         let wire = topic.to_wire(digest);
-        if ssz.len() > topic.max_uncompressed_size() {
+        if ssz.len() > topic.max_uncompressed_size(domain.format()) {
             silver_log::error!(?topic, len = ssz.len(), "outgoing gossip payload too large");
             return None;
         }
@@ -213,7 +216,7 @@ impl GossipHandler {
         let Some((domain, wire)) = self.domains.current_wire(topic) else {
             return Ok(None);
         };
-        if ssz.len() > topic.max_uncompressed_size() {
+        if ssz.len() > topic.max_uncompressed_size(domain.format()) {
             return Err(Error::GossipPayloadTooLarge);
         }
 
@@ -594,6 +597,13 @@ impl GossipHandler {
                     }
                 };
                 for gossip_msg in publish {
+                    let parsed = self.domains.parse(gossip_msg.topic);
+                    if GossipPayloadCopies::enabled() {
+                        if let (Ok((topic, _)), Some(snappy_data)) = (&parsed, gossip_msg.data) {
+                            GossipPayloadCopies::Received
+                                .add(GossipCategory::of(*topic), snappy_data.len());
+                        }
+                    }
                     if gossip_msg.key.is_some() ||
                         gossip_msg.signature.is_some() ||
                         gossip_msg.seqno.is_some() ||
@@ -606,7 +616,6 @@ impl GossipHandler {
                         continue;
                     }
                     if let Some(snappy_data) = gossip_msg.data {
-                        let parsed = self.domains.parse(gossip_msg.topic);
                         if let Ok((topic, _)) = parsed {
                             GossipTrafficBytes::Recv
                                 .add(GossipTraffic::of(topic), snappy_data.len());
@@ -687,6 +696,9 @@ impl ActiveDomains {
     pub(crate) fn parse(&self, wire: &str) -> Result<(GossipTopic, GossipDomain), Error> {
         for state in self.states() {
             if let Ok(topic) = GossipTopic::from_wire(wire, &state.hex) {
+                if !topic.supports_format(state.domain.format()) {
+                    return Err(Error::TopicNotInFork);
+                }
                 return Ok((topic, state.domain));
             }
         }
@@ -695,7 +707,10 @@ impl ActiveDomains {
 
     /// Local sends always use the current domain.
     fn current_wire(&self, topic: GossipTopic) -> Option<(GossipDomain, String)> {
-        self.current.as_ref().map(|s| (s.domain, topic.to_wire(&s.hex)))
+        self.current
+            .as_ref()
+            .filter(|s| topic.supports_format(s.domain.format()))
+            .map(|s| (s.domain, topic.to_wire(&s.hex)))
     }
 
     fn current_domain(&self) -> Option<GossipDomain> {
@@ -755,6 +770,30 @@ mod tests {
 
     fn v13_stream(peer: usize, stream: u64) -> P2pStreamId {
         P2pStreamId::new(peer, stream, StreamProtocol::GossipSubV13, true)
+    }
+
+    #[test]
+    fn pq_overlap_routes_each_topic_on_its_own_digest() {
+        let gloas = GossipDomain::new([1; 4], ForkName::Gloas);
+        let pq = GossipDomain::new([2; 4], ForkName::Pq);
+        let mut domains = ActiveDomains::default();
+        for (current, other) in [(gloas, pq), (pq, gloas)] {
+            domains.set(current, Some(other));
+            for topic in [
+                GossipTopic::BeaconAttestation(16),
+                GossipTopic::VoluntaryExit,
+                GossipTopic::SyncCommittee(0),
+            ] {
+                assert_eq!(domains.parse(&topic.to_wire("01010101")).unwrap(), (topic, gloas));
+                assert!(domains.parse(&topic.to_wire("02020202")).is_err());
+                assert_eq!(domains.current_wire(topic).is_some(), current == gloas);
+            }
+            let shared = GossipTopic::BeaconAttestation(15);
+            assert_eq!(domains.parse(&shared.to_wire("02020202")).unwrap(), (shared, pq));
+            assert_eq!(domains.current_wire(shared).unwrap().0, current);
+        }
+        domains.set(pq, None);
+        assert!(domains.parse(&GossipTopic::BeaconAttestation(15).to_wire("01010101")).is_err());
     }
 
     #[test]

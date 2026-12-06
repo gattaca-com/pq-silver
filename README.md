@@ -155,13 +155,12 @@ Each reset increments `network.InboundStreamRateLimited` and reports a `LowToler
 Silver's six tiles run on the cores in `tile_cores`. The number of cores picks how they share threads:
 
 ```toml
-tile_cores = [1, 2, 3, 4, 5, 6]  # optional; each core listed once, within the process's CPU set
-background_core = 7              # optional; default is the core that runs Storage
+tile_cores = [0]     # optional; each core listed once, within the process's CPU set
+background_core = 1  # optional; default is the core that runs Storage
 ```
 
-Unset, `tile_cores` takes up to six cores from the process's CPU set, as `taskset` or a container's cpuset gives it.
-With more than six, it skips the set's first core.
-On a 16-core host this is `[1, 2, 3, 4, 5, 6]`. In a pod pinned to CPUs 1, 2, 5 and 6 it is those four.
+Unset, `tile_cores` is the first core of the process's CPU set, as `taskset` or a container's cpuset gives it.
+In a pod pinned to CPUs 1, 2, 5 and 6 it is `[1]`.
 
 | Cores | Threads, one per core |
 |---|---|
@@ -172,13 +171,30 @@ On a 16-core host this is `[1, 2, 3, 4, 5, 6]`. In a pod pinned to CPUs 1, 2, 5 
 | 2 | BeaconState + Storage; Network + Controller + DataColumns + ApplicationBoundary |
 | 1 | all six |
 
+The default is one core: all six tiles share one thread, which leaves the most cores to the leanVM prover.
+
 Tiles on one thread take turns, so one long turn delays the rest.
 On one core, a request can wait out an epoch transition, about 250 ms on mainnet.
 [Tile layout](docs/tile-layout.md) gives the reason for each split.
 
 Threads that are not tiles (logging, DNS lookups, disk I/O workers) run on `background_core`.
-Unset, they share Storage's core, so silver uses no core outside `tile_cores`; `tile_cores = [3]` runs everything on core 3.
+Unset, they share Storage's core, so they use no core outside `tile_cores`; `tile_cores = [3]` runs everything on core 3.
 On a core that runs tiles they run only while those tiles sleep, except disk I/O workers.
+The leanVM prover takes the physical cores above `tile_cores` and `background_core`; `leanvm_cores` caps how many.
+
+### PQ aggregation
+
+Set the strategy at the top level of the node’s TOML file, before any table headers.
+The names match the replay’s `--strategy` option.
+
+```toml
+pq_aggregator_strategy = "predict-merge-time"  # default
+```
+
+`predict-merge-time` budgets time for a second merge. `predict-distribution` also forecasts
+incoming votes. `greedy` starts with the first vote, and `one-shot` collects votes for a
+single committee proof. For block proofs, `predict-distribution` and `one-shot` use
+the `predict-merge-time` rules to merge incoming aggregates.
 
 ### Overriding a network's defaults
 
@@ -217,6 +233,94 @@ For example, `histogram_quantile(0.99, sum by (le, source) (rate(silver_timer_du
 | `beacon_current_active_validators` | Gauge | Number of validators active in the canonical head state's epoch, including slashed validators until their exit epoch. |
 
 Use `beacon_clock_time_slot - beacon_head_slot` for the head's distance from the clock in slots. Skipped slots also contribute to that distance.
+
+## PQ measurement events
+
+Silver exports three families of the [PQ measurement spec](https://github.com/ethDreamer/pq-measurement-spec) (`eth.telemetry/0.6`) over OTLP gRPC:
+
+| Selector | Exported |
+| --- | --- |
+| `pq` | `pq.context`, `pq.aggregate_processed` and the `pq.operation_*` events, as logs. |
+| `cl` | `eth.cl.context`, and `eth.cl.object_publication`, `eth.cl.object_processed` and `eth.cl.object_stage` for signed blocks, as logs. |
+| `bandwidth` | `eth.cl.traffic_context` as a log. No `eth.cl.gossip.*` counter is exported. |
+
+Enable the export with `--telemetry-events=pq,cl,bandwidth`, or in the node configuration:
+
+```toml
+[telemetry]
+events = ["pq", "cl", "bandwidth"]
+endpoint = "http://xatu-sentry:4317"
+```
+
+`--telemetry-endpoint` overrides the endpoint, which is plain HTTP/2: TLS is not supported.
+`OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`, for example `OTEL_RESOURCE_ATTRIBUTES=eth.node.id=node-1`. It can also set `service.name`, which defaults to `silver`.
+The exporter-health counters are served as `silver_events_total{group="pq_measurement"}` on the Prometheus listener.
+
+Each family exports only what matches the specification exactly. Its context event declares every other hook unavailable, with the reason and the source location.
+
+The `pq` family:
+
+| Event | Exported |
+| --- | --- |
+| `pq.aggregate_received` | The first delivery of a gossiped aggregate to validation, once per gossip ID in a 64-slot window. |
+| `pq.aggregate_processed` | The first validation of a gossiped aggregate: its verdict, validation finish, proof verification time, decoded vote and closure. `submitted`, `started` and `usable` are `not_exposed`; `admission` is `unknown`. |
+| `pq.aggregate_publication` | The fan-out of an aggregate the beacon API submitted, `accepted` at stage `network`. Invocation only: no handoff, and no local failure. `origin_dispatch` is `not_exposed`. |
+| `pq.operation_admitted`, `pq.operation_completed` | Each prover call, with its backend start and finish. A refused call has neither. |
+| `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: no hook reads the proposal schedule, the collection close or the selection. |
+
+`pq.context` gives the reasons in `hooks`, and in `aggregate_transports.gossipsub` for `receipt`, `incomplete_receive` and `publish`:
+
+| Hook | Declared | Reason |
+| --- | --- | --- |
+| `receipt` | available | As the control tile passes the message to the beacon state tile. Decompression and deduplication come before. Network deliveries only. |
+| `incomplete_receive` | not applicable | A gossiped aggregate is delivered whole or not at all. |
+| `validation_start` | unavailable | The one clock read precedes the fork, slot-window and duplicate gates, and follows the acceptance rules of `precheck_pq_gossip`. |
+| `validation_finish` | available | After proof verification for an accepted aggregate, else after the handler returns. |
+| `usable` | unavailable | No clock is read where a proof enters the pool block production reads. `pool_outcome` reports the store of a merge input; a block packs the proof only after a later merge. |
+| `publish` | available | Invocation only. The fan-out returns nothing, may reach no peer and reports no recipient count. Its acceptance is `origin_admission`. |
+| `publish.origin_dispatch` | unavailable | A peer's outbound queue accepts the frame on the network tile, which is not passed the gossip ID. |
+| `backend_start`, `backend_finish` | available | Around one prover call. The interval includes proof serialization. |
+| `caller_scope` | unavailable | The aggregator reads no clock around the prover request. |
+
+`pq.duty` on an operation names the duty its proof target serves. No duty record resolves it.
+
+The `bandwidth` family declares every descriptor direction `not_exposed` in `eth.cl.traffic_context`:
+
+| Direction | Reason |
+| --- | --- |
+| Receive | The count skips a publish entry without a data field. A frame over the peer's byte rate is dropped undecoded. |
+| Transmit | The count parses each queued frame again for its payload length. A frame whose buffer slot is reused under that read is queued uncounted. |
+
+The execution payload envelope descriptor is `not_applicable` when the fork schedule has no Gloas fork.
+
+The `cl` family, for blocks alone:
+
+| Event | Blocks | Envelopes |
+| --- | --- | --- |
+| `eth.cl.object_publication` | The handoff of a local submission, then its fan-out (`accepted` at stage `network`), local refusal or suppression. Otherwise it expires with result `unknown`. | Not emitted. |
+| `eth.cl.object_received` | The first delivery of a gossiped block to validation, once per gossip ID in a 64-slot window. | Not emitted. |
+| `eth.cl.object_processed` | The first validation of a gossiped or locally submitted block. | Not emitted. |
+| `eth.cl.object_stage` | `import` successes, and failures of relayed blocks. | Not emitted. |
+
+Every other hook is declared in `eth.cl.context`, with its source location:
+
+| Hook | Blocks | Envelopes | Reason |
+| --- | --- | --- | --- |
+| `handoff` | `available` | `not_exposed` | Parking an envelope for its unseen block ends as an ignore does. |
+| `network_result` | `available` | `not_exposed` | Blocks: the fan-out returns nothing, may reach no peer and reports no recipient count. |
+| `receipt` | `available` | `not_exposed` | Blocks: gossip deliveries only, after decompression and deduplication. |
+| `decode` | `not_applicable` | `not_applicable` | Validation reads the SSZ in place. |
+| `validation` | `available` | `not_exposed` | Blocks: the first validation only. Envelopes: as for `handoff`. |
+| `import` | `available` | `not_exposed` | Blocks: success once fork choice holds the block, before the head recompute. Failures of relayed blocks only, as `error/other`. A held block dropped before import has no `cancelled` result. |
+| `payload_available` | `not_applicable` | `not_exposed` | Finalized sync skips the check, and a dropped wait has no hook. |
+| `execution_validation` | `not_applicable` | `not_exposed` | The engine tile reports an engine error as `SYNCING`. |
+
+Deferred retries, RPC and replay processing have no `eth.cl.object_processed`, nor do blocks received while syncing.
+A block relayed on its gossip checks is `accepted` at the relay, so a later state transition reject is not reported as `rejected`.
+Every publication has role `api_submission`: no duty record is exported for an `originator` to reference.
+A block relayed on its gossip checks finishes validation `accepted` at the relay.
+Its later state transition reject is an `import` stage, not a processing reject.
+An unrelayed accepted block has `validation_finished` `not_exposed`: the clock is read after the fork choice insert.
 
 ## Docker and Kubernetes
 

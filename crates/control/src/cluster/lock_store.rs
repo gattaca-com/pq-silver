@@ -2,7 +2,7 @@ use std::{collections::hash_map::Entry, io};
 
 use bytes::{BufMut, BytesMut};
 use fxhash::FxHashMap;
-use silver_common::{MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH};
+use silver_common::{MAX_CLUSTER_MESSAGE_BYTES, SLOTS_PER_EPOCH, ssz_view::XMSSSignature};
 
 use super::{
     command::{AttestationLockCommand, BlockKey, BlockLockCommand},
@@ -59,6 +59,8 @@ pub(crate) struct SlashingLockStore {
     /// source is lower.
     evicted_sources: FxHashMap<u64, u64>,
     blocks: FxHashMap<BlockKey, [u8; 32]>,
+    /// Standalone only: no Raft command or snapshot carries an XMSS lock.
+    xmss_blocks: FxHashMap<BlockKey, XMSSSignature>,
 }
 
 #[derive(Debug, Default)]
@@ -146,17 +148,15 @@ impl SlashingLockStore {
     }
 
     pub(crate) fn apply_block(&mut self, cmd: &BlockLockCommand) -> LockResult {
-        if cmd.key.slot < self.minimum_slot {
-            return LockResult::TooOld;
-        }
-        match self.blocks.entry(cmd.key) {
-            Entry::Vacant(entry) => {
-                entry.insert(cmd.root);
-                LockResult::Accepted
-            }
-            Entry::Occupied(entry) if entry.get() == &cmd.root => LockResult::AlreadyAcceptedSame,
-            Entry::Occupied(_) => LockResult::Conflicting,
-        }
+        lock_block(&mut self.blocks, self.minimum_slot, cmd.key, &cmd.root)
+    }
+
+    pub(crate) fn apply_xmss_block(
+        &mut self,
+        key: BlockKey,
+        signature: &XMSSSignature,
+    ) -> LockResult {
+        lock_block(&mut self.xmss_blocks, self.minimum_slot, key, signature)
     }
 
     pub(super) fn minimum_slot(&self) -> u64 {
@@ -329,6 +329,26 @@ impl SlashingLockStore {
         self.minimum_slot = minimum_slot;
         self.evict_below(minimum_slot / SLOTS_PER_EPOCH);
         self.blocks.retain(|key, _| key.slot >= minimum_slot);
+        self.xmss_blocks.retain(|key, _| key.slot >= minimum_slot);
+    }
+}
+
+fn lock_block<V: Copy + PartialEq>(
+    blocks: &mut FxHashMap<BlockKey, V>,
+    minimum_slot: u64,
+    key: BlockKey,
+    value: &V,
+) -> LockResult {
+    if key.slot < minimum_slot {
+        return LockResult::TooOld;
+    }
+    match blocks.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(*value);
+            LockResult::Accepted
+        }
+        Entry::Occupied(entry) if entry.get() == value => LockResult::AlreadyAcceptedSame,
+        Entry::Occupied(_) => LockResult::Conflicting,
     }
 }
 

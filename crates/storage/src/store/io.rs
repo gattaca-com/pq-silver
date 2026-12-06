@@ -16,7 +16,9 @@ use std::{
 use flux_profiler::timed;
 use fxhash::FxHashSet;
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
-use silver_common::{DataKind, Enr, PeerEvent, TProducer, TRead, hex32, merkle::B256};
+use silver_common::{
+    DataKind, Enr, PeerEvent, SignedBlockLayout, TProducer, TRead, hex32, merkle::B256,
+};
 
 use super::{
     Payload, PendingWrite, QueryUnit, SLOTS_PER_DIR, Store,
@@ -316,7 +318,8 @@ impl Store {
         F: FnMut(IoEvent),
     {
         let (buffer, _) = ssz.buffer().map_err(Error::other)?;
-        self.history.seed_pending(slot, buffer, &self.finalized);
+        let layout = SignedBlockLayout::at_slot(&self.spec, slot);
+        self.history.seed_pending(slot, buffer, layout, &self.finalized);
         let parent_slot = self.finalized.slot_of(&parent_root);
         emit(IoEvent::Need(self.finalized.persisted(DataKind::Block, slot, parent_slot)));
         StorageCounters::BackfillBlocksWritten.inc();
@@ -349,8 +352,11 @@ impl Store {
 
     fn truncate_history(&mut self, payload: Payload, finalized_slot: u64) -> Result<(), Error> {
         let epoch = finalized_slot / SLOTS_PER_EPOCH;
-        let earliest_slot =
-            finalized_slot.saturating_sub(payload.slots_retained(&self.spec, epoch));
+        let earliest_slot = finalized_slot.saturating_sub(payload.slots_retained(
+            &self.retention,
+            &self.spec,
+            epoch,
+        ));
         self.remove_history_below(payload, first_retained_slot(earliest_slot))?;
         self.finalized.truncated(payload, earliest_slot);
         Ok(())
@@ -659,7 +665,7 @@ fn parse_hex32(s: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, pair) in s.as_bytes().chunks_exact(2).enumerate() {
+    for (i, pair) in s.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let hi = (pair[0] as char).to_digit(16)?;
         let lo = (pair[1] as char).to_digit(16)?;
         out[i] = ((hi << 4) | lo) as u8;

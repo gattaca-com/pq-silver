@@ -12,9 +12,9 @@ use crate::{
         hash_variable_list, merkleize, uint64_chunk,
     },
     ssz_view::{
-        BeaconBlockBodyGloasView, DepositView, ExecutionPayloadHeaderFuluView,
-        ProposerSlashingView, SYNC_COMMITTEE_BITS_SIZE, SignedBlsToExecutionChangeView,
-        SignedVoluntaryExitView,
+        BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyGloasView, BeaconBlockBodyPqView, DepositView,
+        ExecutionPayloadHeaderFuluView, ProposerSlashingView, SYNC_COMMITTEE_BITS_SIZE,
+        SignedBlsToExecutionChangeView, SignedVoluntaryExitView,
     },
 };
 
@@ -55,11 +55,13 @@ pub enum BlockFork {
     Fulu { payload_roots: PayloadRoots },
     FuluBlinded,
     Gloas,
+    Pq,
 }
 
 impl BlockFork {
-    pub fn is_gloas(self) -> bool {
-        matches!(self, Self::Gloas)
+    /// The payload arrives in an envelope, after the block.
+    pub fn post_gloas_fork(self) -> bool {
+        matches!(self, Self::Gloas | Self::Pq)
     }
 
     pub fn body_fork(self) -> BodyFork {
@@ -67,6 +69,7 @@ impl BlockFork {
             Self::Fulu { .. } => BodyFork::Fulu,
             Self::FuluBlinded => BodyFork::FuluBlinded,
             Self::Gloas => BodyFork::Gloas,
+            Self::Pq => BodyFork::Pq,
         }
     }
 }
@@ -95,6 +98,10 @@ impl HashedBody {
                 root: hash_tree_root_body_fulu_with_roots(offsets).0,
                 fork: BlockFork::FuluBlinded,
             },
+            BodyFork::Pq => {
+                let body = offsets.serialized().expect("a PQ body is parsed whole");
+                Self { root: BeaconBlockBodyPqView::hash_tree_root(body), fork: BlockFork::Pq }
+            }
         }
     }
 }
@@ -156,13 +163,15 @@ struct BodyFieldRoots {
 }
 
 fn field_roots(body_offsets: &BodyOffsets<'_>) -> BodyFieldRoots {
-    debug_assert_ne!(body_offsets.fork(), BodyFork::Gloas);
+    debug_assert!(matches!(body_offsets.fork(), BodyFork::Fulu | BodyFork::FuluBlinded));
     let fixed = body_offsets.fixed();
 
     let randao = hash_fixed_bytes(&fixed[0..96]);
     let eth1 = hash_eth1_data_bytes(&fixed[96..168]);
     let graffiti: B256 = fixed[168..200].try_into().unwrap();
-    let sync_agg = hash_sync_aggregate(body_offsets.sync_aggregate());
+    let sync_agg = hash_sync_aggregate(
+        body_offsets.sync_aggregate().expect("a Fulu body has a sync aggregate"),
+    );
 
     fn or_empty(field: Option<&[u8]>) -> &[u8] {
         field.unwrap_or(&[])
@@ -201,9 +210,11 @@ fn field_roots(body_offsets: &BodyOffsets<'_>) -> BodyFieldRoots {
         MerkleStack::new(16),
         or_empty(body_offsets.bls_changes()),
     );
+    let commitments =
+        body_offsets.blob_commitments_fulu().as_chunks::<BYTES_PER_KZG_COMMITMENT>().0;
     let blob_commitments = hash_list(
         MerkleStack::new(4096),
-        body_offsets.blob_commitments_fulu().chunks_exact(48).map(hash_fixed_bytes),
+        commitments.iter().map(|commitment| hash_fixed_bytes(commitment)),
     );
     let execution_requests = hash_execution_requests_fulu(body_offsets.execution_requests());
 

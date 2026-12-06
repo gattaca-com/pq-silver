@@ -6,6 +6,7 @@ rust-version.workspace = true
 version.workspace = true
 
 [dependencies]
+clap = { workspace = true, optional = true }
 silver_common.workspace = true
 silver_chain_spec.workspace = true
 silver_preset.workspace = true

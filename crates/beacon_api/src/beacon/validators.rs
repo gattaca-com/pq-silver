@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use silver_beacon_state_data::{
-    BLSPubkey, Epoch, FAR_FUTURE_EPOCH, PinnedState, StateReadView, ValidatorsView, Withdrawals,
+    B256, BLSPubkey, Epoch, FAR_FUTURE_EPOCH, PinnedState, StateReadView, ValidatorsView,
+    Withdrawals, pq::KeyScheme,
 };
 use silver_common::json_fields::parse_uint64;
 use silver_httpcore::{ChunkedResponse, Query, REQUEST_HEAD_MAX};
@@ -25,8 +26,8 @@ const _: () =
 const VALIDATORS_PER_BATCH: usize = 512;
 
 /// The longest record [`Json::validator`] writes, with its separator: every
-/// number at 20 digits and the longest status.
-const MAX_VALIDATOR_JSON: usize = 550;
+/// number at 20 digits, the longest status, and an XMSS key with its VRF root.
+const MAX_VALIDATOR_JSON: usize = 598;
 
 /// A batch's chunk framing, and the envelope that opens the first batch and
 /// closes the last.
@@ -47,9 +48,9 @@ pub(crate) fn post_state_validators(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     respond_validators(req, ctx, resp, selection);
 }
 
-/// A status filter alone selects the registry it admits, as helix's relay
-/// asks for `active,pending`. On mainnet that body is over 500 MB, so it is
-/// streamed.
+/// No id selects the whole registry, narrowed by any status filter: helix's
+/// relay asks for `active,pending`, and ethlambda's validator client for all
+/// of it. On mainnet that body is over 500 MB, so it is streamed.
 fn respond_validators(
     req: &Request<'_>,
     ctx: &ApiCtx,
@@ -57,7 +58,7 @@ fn respond_validators(
     selection: Result<Selection, Rejection>,
 ) {
     match selection {
-        Ok(selection) if selection.ids.is_empty() && selection.statuses.filters() => {
+        Ok(selection) if selection.ids.is_empty() => {
             if ctx.downloads >= MAX_DOWNLOADS {
                 return resp.error(503, "too many downloads in progress");
             }
@@ -99,9 +100,8 @@ impl Rejection {
     }
 }
 
-/// The whole registry is a valid selection the schema allows and no validator
-/// client sends: each one names the validators it runs, and the one library
-/// that wants every validator downloads the SSZ state instead.
+/// Every balance is a valid selection the schema allows and no validator
+/// client sends: each one names the validators it runs.
 fn respond_selection(
     req: &Request<'_>,
     ctx: &ApiCtx,
@@ -336,6 +336,8 @@ pub(crate) struct ValidatorRecord {
     pub(crate) balance: u64,
     pub(crate) status: ValidatorStatus,
     pub(crate) pubkey: BLSPubkey,
+    pub(crate) scheme: KeyScheme,
+    pub(crate) vrf_root: Option<B256>,
     pub(crate) withdrawal_credentials: Withdrawals,
     pub(crate) effective_balance: u64,
     pub(crate) lifecycle: Lifecycle,
@@ -351,6 +353,8 @@ impl ValidatorRecord {
             balance,
             status: lifecycle.status(current_epoch, balance),
             pubkey: *validators.pubkey(ix),
+            scheme: validators.scheme(),
+            vrf_root: validators.vrf_root(ix).copied(),
             withdrawal_credentials: *validators.credentials(ix),
             effective_balance: validators.effective_balance(ix),
             lifecycle,
@@ -473,10 +477,6 @@ impl StatusSet {
         Self(self.0 | other.0)
     }
 
-    fn filters(self) -> bool {
-        self.0 != 0
-    }
-
     fn admits(self, status: ValidatorStatus) -> bool {
         self.0 == 0 || self.0 & 1 << status as u8 != 0
     }
@@ -556,7 +556,6 @@ mod tests {
             accept: None,
             content_type: Some("application/json"),
             eth_consensus_version: None,
-            eth_builder_url: None,
             eth_blob_data_included: None,
             from_web_page: false,
             host: None,
@@ -739,6 +738,8 @@ mod tests {
             balance: u64::MAX,
             status: ValidatorStatus::WithdrawalPossible,
             pubkey: [0xff; 48],
+            scheme: KeyScheme::Xmss,
+            vrf_root: Some([0xff; 32]),
             withdrawal_credentials: Withdrawals([0xff; 32]),
             effective_balance: u64::MAX,
             lifecycle,
@@ -764,12 +765,20 @@ mod tests {
     }
 
     #[test]
-    fn list_rejects_malformed_filters_and_an_empty_selection() {
+    fn list_rejects_malformed_filters() {
         let path = "/eth/v1/beacon/states/head/validators";
-        for query in ["id=0&status=running", "id=abc", "id=0&id=0x12", "status=active,running", ""]
-        {
+        for query in ["id=0&status=running", "id=abc", "id=0&id=0x12", "status=active,running"] {
             assert_eq!(status_code(&get(path, query)), "400", "{query:?}");
         }
+    }
+
+    #[test]
+    fn list_without_ids_or_statuses_downloads_the_registry() {
+        let ctx = ctx();
+        let path = "/eth/v1/beacon/states/head/validators";
+        let req = request("GET", path);
+        assert!(matches!(testing::dispatch(&ctx, &req).0, Outcome::Download(_)));
+        assert!(matches!(testing::dispatch(&ctx, &posting(path, "{}")).0, Outcome::Download(_)));
     }
 
     #[test]
@@ -800,9 +809,7 @@ mod tests {
         assert!(filtered.starts_with("[{\"index\":\"1\","), "{filtered}");
         assert_eq!(filtered.matches("\"index\"").count(), 1);
 
-        for body in
-            ["", "[]", "{\"ids\":[\"x\"]}", "{\"ids\":[\"0\"],\"statuses\":[\"nope\"]}", "{}"]
-        {
+        for body in ["", "{\"ids\":[\"x\"]}", "{\"ids\":[\"0\"],\"statuses\":[\"nope\"]}"] {
             assert_eq!(status_code(&post(body)), "400", "{body:?}");
         }
     }

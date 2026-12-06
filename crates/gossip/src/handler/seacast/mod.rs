@@ -1645,8 +1645,8 @@ impl GossipHandler {
         let ssz = self.incoming_gossip_publish.reservation_buffer(&mut reservation).ok()?;
         ssz[..header.len()].copy_from_slice(header);
         reservation.increment_offset(header.len());
-        let ssz = reservation.read();
         std::io::Write::flush(&mut reservation).ok()?;
+        let ssz = reservation.read();
         core.checking.push((msg_hash, group));
         emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
             stream_id: LOCAL_GOSSIP_STREAM_ID,
@@ -1860,8 +1860,8 @@ impl GossipHandler {
             store.write_woof_body(body, ssz).ok_or(Error::BufferTooSmall)?;
             let msg_hash = msg_id_valid_snappy("woof peer aggregate", ssz);
             reservation.increment_offset(len);
-            let ssz = reservation.read();
             std::io::Write::flush(&mut reservation)?;
+            let ssz = reservation.read();
             emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
                 stream_id: LOCAL_GOSSIP_STREAM_ID,
                 topic,
@@ -1917,8 +1917,8 @@ impl GossipHandler {
                 copy_compressed_to_protobuf_output(&mut self.mcache_publish, compressed, &wire).ok()
             }
         };
-        let ssz = reservation.read();
         std::io::Write::flush(&mut reservation)?;
+        let ssz = reservation.read();
         emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
             stream_id: LOCAL_GOSSIP_STREAM_ID,
             topic,

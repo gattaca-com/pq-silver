@@ -70,7 +70,10 @@ pub(crate) enum GossipReadState {
     /// An inbound Waggle stream before its first message, the
     /// `TopicSubscription`: read exactly, so that no byte of the first frame
     /// after it is taken.
-    ReadingTopic { buf: [u8; TOPIC_FRAME_LEN], read: u8 },
+    ReadingTopic {
+        buf: [u8; TOPIC_FRAME_LEN],
+        read: u8,
+    },
 }
 
 /// The longest framed `TopicSubscription`: a one-byte length, the field's tag

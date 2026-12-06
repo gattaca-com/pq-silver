@@ -5262,10 +5262,16 @@ fn agg_subset_accepted_with_the_coverage_check_off() {
 
     let agg_one = pool_single_then_aggregate(&mut tile, vi_a, slot, ci);
     let agg_two = pool_single_then_aggregate(&mut tile, vi_b, slot, ci);
-    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two)), Feedback::Accept);
-    assert_eq!(tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one)), Feedback::Accept);
     assert_eq!(
-        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_two)),
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_a, &agg_two), false),
+        Feedback::Accept
+    );
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_one), false),
+        Feedback::Accept
+    );
+    assert_eq!(
+        tile.handle_aggregate_and_proof(&wrap_by(&imm, vi_b, &agg_two), false),
         Feedback::AlreadySeen
     );
 }

@@ -1376,44 +1376,46 @@ fn a_plain_chunk_lost_is_asked_for() {
 }
 
 #[test]
-fn a_woof_pull_only_aggregate_crosses_without_pushes() {
+fn woof_pull_only_pushes_at_the_source_and_announces_at_the_relay() {
+    const DOWNSTREAM: usize = 2;
     let start = Instant::now();
     let tuning = SeacastTuning { policy: SeacastPolicy::WoofPullOnly, ..SeacastTuning::default() };
-    let (mut a, mut b) = (woof_tuned(start, tuning), woof_tuned(start, tuning));
-    let mut now = run(&mut a, &mut b, start, |_| true);
-    let ssz = aggregate(200_000);
-    assert!(publish_woof_fixture(&mut a, &ssz));
-    now += Duration::from_millis(50);
-    a.tick(now);
-    let first = a.frames();
-    assert!(!first.is_empty());
-    assert!(
-        first.iter().filter_map(|f| woof_message(f)).all(|(_, _, piece)| piece.is_empty()),
-        "woof_pull_only must not push chunks at publish"
-    );
-    for frame in &first {
-        b.receive(frame, now);
+    let (mut source, mut relay) = (woof_sink_by(start, tuning), woof_sink_by(start, tuning));
+    let core = relay.handler.seacast.core.as_deref_mut().unwrap();
+    core.connect(DOWNSTREAM, [DOWNSTREAM as u8; 32]);
+    core.subscribed(DOWNSTREAM, AGGREGATES);
+    assert_eq!(core.catalog.types[AGGREGATES].params.pull.start_delay, 0.0);
+
+    assert!(publish_woof_fixture(&mut source, &aggregate(200_000)));
+    let arrival = start + Duration::from_millis(50);
+    source.tick(arrival);
+    let frame = source
+        .frames()
+        .into_iter()
+        .find(|frame| woof_message(frame).is_some_and(|(_, _, piece)| !piece.is_empty()))
+        .expect("the source pushes a chunk before receiving a request");
+    let (_, _, piece) = woof_message(&frame).unwrap();
+    let (_, chunk) = woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap();
+
+    relay.receive(&frame, arrival);
+    relay.tick(arrival);
+    assert_eq!(relay.level1(SeacastVerdict::Passed), 1);
+    relay.tick(arrival + Duration::from_millis(50));
+
+    let mut announced = 0;
+    for event in &relay.events {
+        if let GossipHandlerEvent::SendWaggle { peer_id: DOWNSTREAM, topic, tcache, .. } = *event &&
+            topic as usize == AGGREGATES
+        {
+            let bytes = relay.handler.mcache_publish.read_buffer(tcache).unwrap();
+            let (frame, _) = seacast_waggle::split_frame(bytes, usize::MAX).unwrap().unwrap();
+            let pieces = seacast_waggle::decode_object_pieces(frame).unwrap();
+            let message = seacast_woof::decode(pieces).unwrap();
+            assert!(message.pieces.is_empty(), "the relay must wait for a request");
+            announced |= message.metadata.unwrap_or_default().have;
+        }
     }
-    let mut delivered = Vec::new();
-    for _ in 0..80 {
-        now += Duration::from_millis(50);
-        a.tick(now);
-        b.tick(now);
-        subscribe(&mut a, &mut b);
-        for frame in a.frames() {
-            b.receive(&frame, now);
-        }
-        for frame in b.frames() {
-            a.receive(&frame, now);
-        }
-        delivered.extend(b.delivered(GossipTopic::BeaconAggregateAndProof));
-        if !delivered.is_empty() {
-            break;
-        }
-    }
-    assert_eq!(delivered.len(), 1);
-    assert!(delivered[0].0 == ssz);
-    assert_eq!((a.penalties(), b.penalties()), (0, 0));
+    assert_eq!(announced, 1 << chunk.index);
 }
 
 /// In EIP-8529's messages a peer's stream of the aggregates' topic is its

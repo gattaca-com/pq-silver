@@ -288,12 +288,12 @@ The `bandwidth` family declares every descriptor direction `not_exposed` in `eth
 
 The execution payload envelope descriptor is `not_applicable` when the fork schedule has no Gloas fork.
 
-The `cl` family, for blocks alone:
+The `cl` family, for blocks, and for the receipt and publication of envelopes:
 
 | Event | Blocks | Envelopes |
 | --- | --- | --- |
-| `eth.cl.object_publication` | The handoff of a local submission, then its fan-out (`accepted` at stage `network`), local refusal or suppression. Otherwise it expires with result `unknown`. | Not emitted. |
-| `eth.cl.object_received` | The first delivery of a gossiped block to validation, once per gossip ID in a 64-slot window. | Not emitted. |
+| `eth.cl.object_publication` | The handoff of a local submission, then its fan-out (`accepted` at stage `network`), local refusal or suppression. Otherwise it expires with result `unknown`. | As for blocks. An ignored envelope is `failed` with reason `other`: that includes one parked for its unseen block, which is never sent. |
+| `eth.cl.object_received` | The first delivery of a gossiped block to validation, once per gossip ID in a 64-slot window. | As for blocks. |
 | `eth.cl.object_processed` | The first validation of a gossiped or locally submitted block. | Not emitted. |
 | `eth.cl.object_stage` | `import` successes, and failures of relayed blocks. | Not emitted. |
 
@@ -301,11 +301,11 @@ Every other hook is declared in `eth.cl.context`, with its source location:
 
 | Hook | Blocks | Envelopes | Reason |
 | --- | --- | --- | --- |
-| `handoff` | `available` | `not_exposed` | Parking an envelope for its unseen block ends as an ignore does. |
-| `network_result` | `available` | `not_exposed` | Blocks: the fan-out returns nothing, may reach no peer and reports no recipient count. |
-| `receipt` | `available` | `not_exposed` | Blocks: gossip deliveries only, after decompression and deduplication. |
+| `handoff` | `available` | `available` | Read before the submission is copied and framed. |
+| `network_result` | `available` | `available` | The fan-out returns nothing, may reach no peer and reports no recipient count. |
+| `receipt` | `available` | `available` | Gossip deliveries only, after decompression and deduplication. |
 | `decode` | `not_applicable` | `not_applicable` | Validation reads the SSZ in place. |
-| `validation` | `available` | `not_exposed` | Blocks: the first validation only. Envelopes: as for `handoff`. |
+| `validation` | `available` | `not_exposed` | Blocks: the first validation only. Envelopes: one ignore covers a spec ignore and parking for an unseen block, and the later validation of a parked envelope has no hook. |
 | `import` | `available` | `not_exposed` | Blocks: success once fork choice holds the block, before the head recompute. Failures of relayed blocks only, as `error/other`. A held block dropped before import has no `cancelled` result. |
 | `payload_available` | `not_applicable` | `not_exposed` | Finalized sync skips the check, and a dropped wait has no hook. |
 | `execution_validation` | `not_applicable` | `not_exposed` | The engine tile reports an engine error as `SYNCING`. |

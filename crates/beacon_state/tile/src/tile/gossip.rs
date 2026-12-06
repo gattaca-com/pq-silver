@@ -3207,7 +3207,13 @@ impl BeaconStateTile {
         }
         let seen = |vi| self.seen_attester_slashed.contains(vi);
         let claims = &mut self.stf_scratch.stark;
-        match stf::validate_pq_attester_slashing_for_gossip(&view, slashing, seen, claims) {
+        match stf::validate_pq_attester_slashing_for_gossip(
+            &view,
+            slashing,
+            seen,
+            &mut self.attester_slashing_sort_buf,
+            claims,
+        ) {
             Ok(true) => {}
             Ok(false) => return Feedback::Ignore,
             Err(e) => {
@@ -3277,7 +3283,8 @@ impl BeaconStateTile {
     }
 
     fn commit_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
-        let validator_count = self.head_validator_count();
+        let view = self.state.read_view(self.canonical_state_id());
+        let validator_count = view.validators.count();
         let equivocators = &mut self.stf_scratch.active;
         if stf::attester_slashing_equivocators(slashing, validator_count, equivocators).is_err() {
             return Feedback::Ignore;
@@ -3286,6 +3293,13 @@ impl BeaconStateTile {
             self.fork_choice.mark_equivocating(index as usize);
             self.seen_attester_slashed.mark(index as usize);
         }
+        let admission = self.slashing_pool.insert_attester_slashing_pq(
+            slashing,
+            equivocators,
+            &view,
+            &mut self.events_producer,
+        );
+        silver_log::info!(offenders = equivocators.len(), ?admission, "attester slashing pooled");
         Feedback::Accept
     }
 

@@ -1,6 +1,6 @@
 //! The `cl` family of `eth.telemetry/0.6`: the publication, the first
-//! validation and the import of signed blocks. Every other hook is declared
-//! unsupported.
+//! validation and the import of signed blocks, and the receipt and publication
+//! of envelopes. Every other hook is declared unsupported.
 
 use std::collections::VecDeque;
 
@@ -37,8 +37,8 @@ const fn not_exposed(description: &'static str) -> Hook {
 
 const HANDOFF: Hook = available(
     "LocalGossipHandler::inject (crates/control/src/tile/local_gossip.rs), before the message is \
-     framed. A block refused before this point, or one the gossip handler does not take, has no \
-     record. Every publication is role api_submission with origin unknown: no local duty record \
+     framed. An object refused before this point, or one the gossip handler does not take, has \
+     no record. Every publication is role api_submission with origin unknown: no local duty record \
      is exported for an originator to reference.",
 );
 const NETWORK_RESULT: Hook = available(
@@ -74,11 +74,34 @@ const VALIDATION: Hook = available(
      at the return of BeaconStateTile::apply_block. Its acceptance is read after the fork choice \
      insert, so it finishes not_exposed.",
 );
-const ENVELOPE_ATTEMPT: Hook = not_exposed(
-    "An envelope's receipt, validation and publication are not instrumented: \
-     BeaconStateTile::park_signed_envelope (crates/beacon_state/tile/src/tile/gossip.rs) parks \
-     one for its unseen block under the verdict of an ignore. No eth.cl.object_received, \
-     eth.cl.object_processed or eth.cl.object_publication is emitted for an envelope.",
+const ENVELOPE_NETWORK_RESULT: Hook = available(
+    "Controller::loop_body (crates/control/src/tile.rs): invoked is read before \
+     PeerManager::handle_event_with_partial takes the PeerEvent::SendGossip of the local \
+     envelope, and the result after it returns. The call fans out to mesh and topic peers \
+     synchronously and returns nothing: it may send to no peer, and no recipient count is \
+     reported. Its return is accepted at stage network with reason none. A local result has \
+     invoked not_reached. A reject of BeaconStateTile::handle_execution_payload_envelope \
+     (crates/beacon_state/tile/src/tile/gossip.rs) is failed with reason invalid. A copy of a \
+     payload already verified, or awaiting its EL verdict, is duplicate_suppressed. An ignore is \
+     failed with reason other, read where LocalGossipHandler::complete \
+     (crates/control/src/tile/local_gossip.rs) takes the verdict. An ignore includes an envelope \
+     parked for its unseen block: it is not sent, then or when the block arrives. A publication \
+     with no result two slots after its handoff closes expired, with result unknown and invoked \
+     not_exposed.",
+);
+const ENVELOPE_RECEIPT: Hook = available(
+    "Controller::loop_body (crates/control/src/tile.rs), as the gossip handler's NewGossip \
+     event is taken, before the envelope is queued for the beacon state tile. Source gossip \
+     only: an envelope from the beacon API or from an RPC response has no receipt. \
+     handle_incoming (crates/gossip/src/message.rs) decompresses and deduplicates first. A \
+     message with an invalid snappy frame has no receipt.",
+);
+const ENVELOPE_VALIDATION: Hook = not_exposed(
+    "No eth.cl.object_processed is emitted for an envelope. \
+     BeaconStateTile::handle_execution_payload_envelope \
+     (crates/beacon_state/tile/src/tile/gossip.rs) returns one ignore for a spec ignore and for \
+     an envelope that park_signed_envelope parks for its unseen block. The validation of a \
+     parked envelope, once its block arrives, has no hook.",
 );
 const BLOCK_IMPORT: Hook = available(
     "Success: BeaconStateTile::import_block (crates/beacon_state/tile/src/tile/block.rs), after \
@@ -118,6 +141,7 @@ struct Coverage {
     import: Hook,
     payload_available: Hook,
     execution_validation: Hook,
+    receive_sources: &'static [&'static str],
     publication_roles: &'static [&'static str],
 }
 
@@ -131,18 +155,20 @@ const COVERAGE: [Coverage; 2] = [
         import: BLOCK_IMPORT,
         payload_available: NO_SUCH_STAGE,
         execution_validation: NO_SUCH_STAGE,
+        receive_sources: &["gossip", "api"],
         publication_roles: &["api_submission"],
     },
     Coverage {
         kind: ClObjectKind::ExecutionPayloadEnvelope,
-        handoff: ENVELOPE_ATTEMPT,
-        network_result: ENVELOPE_ATTEMPT,
-        receipt: ENVELOPE_ATTEMPT,
-        validation: ENVELOPE_ATTEMPT,
+        handoff: HANDOFF,
+        network_result: ENVELOPE_NETWORK_RESULT,
+        receipt: ENVELOPE_RECEIPT,
+        validation: ENVELOPE_VALIDATION,
         import: ENVELOPE_IMPORT,
         payload_available: ENVELOPE_AVAILABLE,
         execution_validation: ENVELOPE_EXECUTION,
-        publication_roles: &[],
+        receive_sources: &["gossip"],
+        publication_roles: &["api_submission"],
     },
 ];
 
@@ -166,16 +192,13 @@ impl Coverage {
                 });
             }
         });
-        let (decompression, deduplication, queue) = match self.receipt.status {
-            NOT_EXPOSED => ("unknown", "unknown", "unknown"),
-            _ => ("yes", "yes", "no"),
-        };
-        to.str("receipt_after_decompression", decompression);
-        to.str("receipt_after_deduplication", deduplication);
-        to.str("receipt_after_validation_queue", queue);
+        to.str("receipt_after_decompression", "yes");
+        to.str("receipt_after_deduplication", "yes");
+        to.str("receipt_after_validation_queue", "no");
         to.list("receive_sources", |sources| {
-            sources.str("gossip");
-            sources.str("api");
+            for source in self.receive_sources {
+                sources.str(source);
+            }
         });
         to.list("publication_roles", |roles| {
             for role in self.publication_roles {
@@ -329,7 +352,7 @@ impl ClEvents {
                 chain.decimal("slot_duration_ns", context.slot_duration.0);
             });
             data.str("eth.cl.client_revision", &format!("silver/{}", context.client_commit));
-            data.str("eth.cl.instrumentation_revision", "silver-cl-4");
+            data.str("eth.cl.instrumentation_revision", "silver-cl-5");
             data.str("eth.cl.protocol", "gossipsub");
             data.str("eth.cl.protocol_variant", "baseline");
             data.str(
@@ -422,6 +445,11 @@ impl ClEvents {
 
     fn on_attempt(&mut self, attempt: ClAttempt, out: &mut Outbox) {
         let ClAttempt { kind, message, fork_digest, started, finished, relayed, .. } = attempt;
+        // An envelope's validation is not exported: its attempt only resolves
+        // a publication.
+        if kind == ClObjectKind::ExecutionPayloadEnvelope {
+            return self.on_local_attempt(attempt, attempt.outcome, out);
+        }
         let message = Message { kind, id: message, fork_digest };
         // The relay accepts a block: a later reject is its import failing.
         let (verdict, validated) = match relayed {
@@ -462,19 +490,18 @@ impl ClEvents {
             data.str("eth.cl.reason", reason);
             process.closed(data, "eth.cl.closed", finished, "resolved");
             data.map("eth.cl.readiness_gaps", |gaps| {
-                let gap = match kind {
-                    ClObjectKind::BeaconBlock => NOT_APPLICABLE,
-                    ClObjectKind::ExecutionPayloadEnvelope => NOT_EXPOSED,
-                };
-                gaps.str("data_availability", gap);
-                gaps.str("execution", gap);
+                gaps.str("data_availability", NOT_APPLICABLE);
+                gaps.str("execution", NOT_APPLICABLE);
             });
         });
         if failed_import && let Some(object) = attempt.object {
             let owner = Owner { message, receipt: receipt.as_deref(), attempt: &attempt_id };
             self.on_import(&object, Some(owner), finished, out);
         }
+        self.on_local_attempt(attempt, verdict, out);
+    }
 
+    fn on_local_attempt(&mut self, attempt: ClAttempt, verdict: ClOutcome, out: &mut Outbox) {
         if !attempt.local {
             return;
         }
@@ -485,10 +512,10 @@ impl ClEvents {
             (None, ClOutcome::Duplicate) => Published::Local {
                 outcome: "duplicate_suppressed",
                 reason: "duplicate",
-                at: finished,
+                at: attempt.finished,
             },
             (None, ClOutcome::Rejected) => {
-                Published::Local { outcome: "failed", reason: "invalid", at: finished }
+                Published::Local { outcome: "failed", reason: "invalid", at: attempt.finished }
             }
             // The fan-out, a refusal or the timeout closes it.
             (None, _) => return,

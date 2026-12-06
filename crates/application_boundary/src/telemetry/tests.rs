@@ -547,21 +547,23 @@ fn a_relayed_block_failing_its_transition_is_an_import_stage() {
         "not_applicable",
     ]);
     assert_eq!(statuses(1), [
-        "not_exposed",
-        "not_exposed",
-        "not_exposed",
+        "available",
+        "available",
+        "available",
         "not_applicable",
         "not_exposed",
         "not_exposed",
         "not_exposed",
         "not_exposed",
     ]);
-    assert_eq!(*coverage[1].get("publication_roles"), Any::List(Vec::new()));
+    assert_eq!(coverage[1].get("publication_roles"), coverage[0].get("publication_roles"));
+    let Any::List(sources) = coverage[1].get("receive_sources") else { panic!("no list") };
+    assert_eq!(sources.iter().map(Any::str).collect::<Vec<_>>(), ["gossip"]);
     let positions = ["decompression", "deduplication", "validation_queue"];
     let after =
         |kind: usize| positions.map(|at| coverage[kind].get(&format!("receipt_after_{at}")).str());
     assert_eq!(after(0), ["yes", "yes", "no"]);
-    assert_eq!(after(1), ["unknown", "unknown", "unknown"]);
+    assert_eq!(after(1), ["yes", "yes", "no"]);
     let validation = coverage[0].get("hooks").get("validation").get("description").str();
     assert!(
         validation.contains("Deferred retries, RPC and replay processing are not instrumented")
@@ -719,6 +721,66 @@ fn a_local_block_publication_ends_by_its_fan_out_refusal_or_timeout() {
     assert_eq!(block.cl("invoked").get("missing").str(), "not_exposed");
     assert!(!block.attributes.contains_key("error.type"));
     assert!(records.iter().all(|record| record.name != "eth.cl.object_received"));
+}
+
+#[test]
+fn an_envelope_has_a_receipt_and_a_publication_but_no_validation() {
+    let mut telemetry = cl_telemetry();
+    let now = IngestionTime::now();
+    let envelope = |slot, local, outcome| {
+        cl_attempt(cl_object(ClObjectKind::ExecutionPayloadEnvelope, slot), local, outcome, now)
+    };
+    let gossiped = envelope(SLOT, false, ClOutcome::Ignored);
+    telemetry.on_measurement(PqMeasurement::Received {
+        topic: GossipTopic::ExecutionPayload,
+        message: gossiped.message,
+        fork_digest: gossiped.fork_digest,
+        at: now,
+    });
+    telemetry.on_measurement(PqMeasurement::Object(gossiped));
+
+    let sent = envelope(SLOT + 1, true, ClOutcome::Accepted);
+    let parked = envelope(SLOT + 2, true, ClOutcome::Ignored);
+    for attempt in [&sent, &parked] {
+        telemetry.on_measurement(PqMeasurement::LocalSubmitted {
+            kind: attempt.kind,
+            message: attempt.message,
+            slot: attempt.object.unwrap().slot,
+            handoff: now,
+        });
+        telemetry.on_measurement(PqMeasurement::Object(*attempt));
+    }
+    telemetry.on_measurement(PqMeasurement::LocalSent {
+        topic: GossipTopic::ExecutionPayload,
+        message: sent.message,
+        fork_digest: sent.fork_digest,
+        requested: now,
+        returned: now,
+    });
+    telemetry.on_measurement(PqMeasurement::LocalRefused { message: parked.message, at: now });
+
+    let records = records(&telemetry);
+    let names: Vec<_> = records.iter().map(|record| &record.name[b"eth.cl.".len()..]).collect();
+    assert_eq!(names, ["context", "object_received", "object_publication", "object_publication"]);
+
+    let topic = "/eth2/01020304/execution_payload/ssz_snappy";
+    let receipt = &records[1];
+    assert_eq!(receipt.cl("object_kind").str(), "execution_payload_envelope");
+    assert_eq!(receipt.cl("message").get("topic").str(), topic);
+    assert_eq!(receipt.cl("received").get("unix_ns").str(), now.real().0.to_string());
+
+    let sent = &records[2];
+    let result = ["outcome", "stage", "reason"].map(|field| sent.cl("result").get(field).str());
+    assert_eq!(result, ["accepted", "network", "none"]);
+    assert_eq!(sent.cl("message").get("topic").str(), topic);
+    assert_eq!(sent.cl("handoff").get("unix_ns").str(), now.real().0.to_string());
+    let hash = format!("0x{}", "ee".repeat(32));
+    assert_eq!(sent.cl("object").get("execution_block_hash").str(), hash);
+
+    let parked = &records[3];
+    let result = ["outcome", "stage", "reason"].map(|field| parked.cl("result").get(field).str());
+    assert_eq!(result, ["failed", "local", "other"]);
+    assert_eq!(parked.cl("invoked").get("missing").str(), "not_reached");
 }
 
 /// One more than the exporter holds evicts the oldest.

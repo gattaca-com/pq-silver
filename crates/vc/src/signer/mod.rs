@@ -19,7 +19,7 @@ use lean_xmss::{PUB_KEY_SIZE, SIG_SIZE};
 use silver_common::{
     Error, SLOTS_PER_EPOCH,
     ssz_view::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey},
-    vc_spine::{KeyWork, SignAnswer, SignRequest, SigningReport},
+    vc_spine::{KeyWork, SignAnswer, SignPurpose, SignRequest, SigningReport},
     xmss::{SlotDuty, attestation_leaf},
 };
 
@@ -132,8 +132,12 @@ impl Signer {
             return Submitted::NotOurs;
         };
         if let KeyWork::Sign { leaf_index, signing_root } = request.work {
+            let source = match request.purpose {
+                SignPurpose::Attestation { source_epoch, .. } => Some(source_epoch),
+                _ => None,
+            };
             let leaf_record = &self.keys[key].leaf_record;
-            if !self.guard.admit(key, leaf_index, &signing_root, leaf_record) {
+            if !self.guard.admit(key, leaf_index, source, &signing_root, leaf_record) {
                 self.times.answered(request, false, Duration::ZERO, Duration::ZERO);
                 return Submitted::Refused;
             }
@@ -241,8 +245,6 @@ fn survive_panic<T>(leaf: u32, call: impl FnOnce() -> T) -> Option<T> {
 mod tests {
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
-    use silver_common::vc_spine::SignPurpose;
-
     use super::*;
 
     const SLOT: u64 = 65;
@@ -265,7 +267,11 @@ mod tests {
     fn request(pubkey: XMSSPubkey, leaf_index: u32, signing_root: [u8; 32]) -> SignRequest {
         SignRequest {
             slot: SLOT,
-            purpose: SignPurpose::Attestation { validator_index: 7, committee_index: 3 },
+            purpose: SignPurpose::Attestation {
+                validator_index: 7,
+                committee_index: 3,
+                source_epoch: 0,
+            },
             pubkey,
             work: KeyWork::Sign { leaf_index, signing_root },
         }
@@ -379,6 +385,24 @@ mod tests {
         );
         let answered = answers(&mut signer, 2);
         assert!(matches!(answered[1], (request, SignAnswer::Refused) if request == reveal));
+    }
+
+    #[test]
+    fn a_surround_vote_is_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = signer(&[3], dir.path());
+        let pubkey = *signer.pubkeys().next().unwrap();
+        let vote = |source_epoch, target, root| SignRequest {
+            purpose: SignPurpose::Attestation {
+                validator_index: 7,
+                committee_index: 3,
+                source_epoch,
+            },
+            ..request(pubkey, attestation_leaf(target).unwrap(), root)
+        };
+        assert_eq!(signer.submit(&vote(1, 2, [1; 32])), Submitted::Queued);
+        assert_eq!(signer.submit(&vote(0, 3, [2; 32])), Submitted::Refused, "surrounds 1 -> 2");
+        assert_eq!(signer.submit(&vote(1, 3, [3; 32])), Submitted::Queued);
     }
 
     #[test]

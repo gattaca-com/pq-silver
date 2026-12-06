@@ -108,8 +108,11 @@ mod tests {
         };
         let mut times = SigningTimes::default();
         assert!(times.slot_started(5).is_none(), "no slot ended yet");
-        let attestation =
-            request(SignPurpose::Attestation { validator_index: 1, committee_index: 0 });
+        let attestation = request(SignPurpose::Attestation {
+            validator_index: 1,
+            committee_index: 0,
+            source_epoch: 0,
+        });
         times.answered(&attestation, true, Duration::ZERO, Duration::from_millis(18));
         times.answered(&attestation, false, Duration::from_millis(3), Duration::from_millis(20));
         times.answered(

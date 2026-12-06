@@ -25,11 +25,12 @@ impl ClObjectKind {
         MEASURING.load(Ordering::Relaxed)
     }
 
-    /// The kind whose validation and publication are measured on `topic`.
-    /// An envelope's are not: parking it for its unseen block ends as an
-    /// ignore does, and no verdict tells the two apart.
     pub fn attempted(topic: GossipTopic) -> Option<Self> {
-        (topic == GossipTopic::BeaconBlock).then_some(Self::BeaconBlock)
+        match topic {
+            GossipTopic::BeaconBlock => Some(Self::BeaconBlock),
+            GossipTopic::ExecutionPayload => Some(Self::ExecutionPayloadEnvelope),
+            _ => None,
+        }
     }
 
     #[inline]

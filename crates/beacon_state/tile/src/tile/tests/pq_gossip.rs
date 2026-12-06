@@ -697,10 +697,8 @@ fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     signed
 }
 
-/// Parking an envelope for its unseen block ends as an ignore does, so no
-/// envelope is measured.
 #[test]
-fn an_envelope_is_not_measured() {
+fn an_envelope_attempt_is_measured_with_its_identity() {
     let key = SecretKey::new(&[7; 32]);
     let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, 1);
     adapter.subscribe_broadcast::<PqMeasurement>();
@@ -710,9 +708,13 @@ fn an_envelope_is_not_measured() {
     let msg = pq_gossip_msg(&mut tile, &mut gossip, &signed, GossipTopic::ExecutionPayload);
     tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
 
-    let mut measured = 0;
-    adapter.consume(|_: PqMeasurement, _| measured += 1);
-    assert_eq!(measured, 0);
+    let mut attempts = Vec::new();
+    adapter.consume(|measurement: PqMeasurement, _| attempts.push(measurement));
+    let [PqMeasurement::Object(attempt)] = attempts[..] else { panic!("{attempts:?}") };
+    let object = attempt.object.expect("a canonical envelope");
+    assert_eq!(object.kind, ClObjectKind::ExecutionPayloadEnvelope);
+    assert_eq!((object.slot, object.beacon_block_root), (1, Some([0xB1; 32])));
+    assert!(!attempt.local);
 }
 
 /// A PQ envelope that arrives before its block parks only once its signer's

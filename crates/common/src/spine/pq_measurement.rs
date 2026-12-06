@@ -29,8 +29,8 @@ pub enum PqMeasurement {
         at: IngestionTime,
     },
     Aggregate(PqAggregateSample),
-    /// The peer manager fanned out an aggregate or a block the beacon API
-    /// submitted.
+    /// The peer manager fanned out an aggregate, block or envelope the beacon
+    /// API submitted.
     LocalSent {
         topic: GossipTopic,
         message: MessageId,
@@ -38,7 +38,8 @@ pub enum PqMeasurement {
         requested: IngestionTime,
         returned: IngestionTime,
     },
-    /// The beacon API submitted a block for validation and gossip.
+    /// The beacon API submitted a block or an envelope for validation and
+    /// gossip.
     LocalSubmitted {
         kind: ClObjectKind,
         message: MessageId,

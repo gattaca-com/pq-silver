@@ -179,6 +179,10 @@ pub(crate) fn apply_parent_execution_payload(
         builder_preregistrations,
         voluntary_exits,
     ] = RequestsLayout::for_fork(epoch.is_pq(view.imm)).sections(requests);
+    // A preregistration request reveals its key before the block lands.
+    // A deposit for that key in the same payload then has to match the binding.
+    process_validator_preregistration_requests(view, validator_preregistrations);
+    process_builder_preregistration_requests(view, builder_preregistrations);
     process_deposit_requests(view, deposits);
     process_withdrawal_requests(view, cfg, withdrawals);
     process_consolidation_requests(view, cfg, consolidations);
@@ -197,11 +201,82 @@ pub(crate) fn apply_parent_execution_payload(
             &builder_exits[i * BUILDER_EXIT_SSZ..][..BUILDER_EXIT_SSZ],
         );
     }
-    process_validator_preregistration_requests(view, validator_preregistrations);
-    process_builder_preregistration_requests(view, builder_preregistrations);
     process_voluntary_exit_requests(view, cfg, voluntary_exits);
 
     let slot = view.slot.state_mut();
     slot.set_payload_available(parent_slot, true);
     slot.latest_block_hash = parent_block_hash;
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_beacon_state_data::BeaconState;
+
+    use super::*;
+
+    const GENESIS: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pq/genesis.ssz_snappy");
+
+    /// PQ execution requests with one deposit and one preregistration.
+    fn requests(deposit: &[u8], preregistration: &[u8]) -> Vec<u8> {
+        let lists: [&[u8]; 8] = [deposit, &[], &[], &[], &[], preregistration, &[], &[]];
+        let mut offset = 4 * lists.len();
+        let mut ssz = Vec::new();
+        for list in lists {
+            ssz.extend_from_slice(&(offset as u32).to_le_bytes());
+            offset += list.len();
+        }
+        lists.iter().for_each(|list| ssz.extend_from_slice(list));
+        ssz
+    }
+
+    #[test]
+    fn preregistration_before_deposit_for_same_pubkey() {
+        let ssz = snap::Decoder::new().decompress_vec(&std::fs::read(GENESIS).unwrap()).unwrap();
+        let cfg = SpecConfig {
+            gloas_fork_epoch: 0,
+            eip8483_fork_epoch: 0,
+            pq_fork_epoch: 0,
+            ..SpecConfig::reference()
+        };
+        let mut bs = BeaconState::decompose(&ssz, &cfg, None).unwrap();
+        let sid = bs.roll_fresh();
+        let (mut view, epoch, _) = bs.roll_from(sid);
+        let epoch = epoch.view_opt(sid.epoch_idx);
+
+        let pubkey = [0x42; 32];
+        let vrf_root = [0x88; 32];
+        let mut owner = [0; 32];
+        owner[0] = 0x01;
+        owner[12..].fill(0x66);
+        let mut attacker = owner;
+        attacker[12..].fill(0x77);
+        let preregistration = [pubkey, owner, vrf_root].concat();
+        // The same key with other withdrawal credentials, in the same payload.
+        let deposit = [
+            &[0; 16][..],
+            &pubkey,
+            &attacker,
+            &32_000_000_000u64.to_le_bytes(),
+            &vrf_root,
+            &[0; 64],
+            &0u64.to_le_bytes(),
+        ]
+        .concat();
+        let pending_deposits = view.pending.deposits.reader().len();
+
+        apply_parent_execution_payload(
+            &mut view,
+            &epoch,
+            &cfg,
+            &requests(&deposit, &preregistration),
+            0,
+        );
+
+        assert_eq!(view.pending.deposits.reader().len(), pending_deposits);
+        let preregistrations: Vec<_> = view.preregistrations.validators().reader().iter().collect();
+        assert_eq!(preregistrations.len(), 1);
+        assert_eq!(preregistrations[0].pubkey, pubkey);
+        assert_eq!(preregistrations[0].withdrawal_credentials, owner);
+    }
 }

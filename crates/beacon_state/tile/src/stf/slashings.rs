@@ -8,7 +8,7 @@ use silver_beacon_state_data::{
     bls::{self, SigBatch},
     hash_tree_root_block_header,
     pq::xmss_pubkey,
-    xmss::SignatureCheck,
+    xmss::{SignatureCheck, XMSS_RESERVED_LEAVES},
 };
 use silver_common::ssz_view::{
     ATTESTATION_DATA_SIZE, AttestationDataView, AttesterSlashingPqView, BEACON_BLOCK_HEADER_SIZE,
@@ -390,19 +390,29 @@ impl<'a> SlashedAttestation<'a> {
         validator_count: usize,
     ) -> std::result::Result<[Self; 2], AttesterSlashingError> {
         let pair = Self::pair(slashing, is_pq)?;
-        Self::check_pair(&pair, validator_count)?;
+        Self::check_pair(&pair, is_pq, validator_count)?;
         Ok(pair)
     }
 
     fn check_pair(
-        [first, second]: &[Self; 2],
+        pair: &[Self; 2],
+        is_pq: bool,
         validator_count: usize,
     ) -> std::result::Result<(), AttesterSlashingError> {
+        let [first, second] = pair;
         if !is_slashable_attestation_data(first.data.as_bytes(), second.data.as_bytes()) {
             return Err(AttesterSlashingError::NotSlashableData);
         }
-        check_attesting_indices(first.indices, validator_count)?;
-        check_attesting_indices(second.indices, validator_count)
+        for attestation in pair {
+            check_attesting_indices(attestation.indices, validator_count)?;
+            // [Modified in PQ] The leaf is a `Uint64(XMSS_RESERVED_LEAVES + epoch)`,
+            // which fails on overflow.
+            let epoch = attestation.data.target_epoch();
+            if is_pq && XMSS_RESERVED_LEAVES.checked_add(epoch).is_none() {
+                return Err(AttesterSlashingError::LeafOverflow { epoch });
+            }
+        }
+        Ok(())
     }
 
     /// Spec `is_valid_indexed_attestation`'s `stark.VerifyAggregates` call:
@@ -466,7 +476,7 @@ pub fn validate_pq_attester_slashing_for_gossip(
     if !unseen {
         return Ok(false);
     }
-    SlashedAttestation::check_pair(&pair, view.validators.count())?;
+    SlashedAttestation::check_pair(&pair, true, view.validators.count())?;
 
     let current_epoch = view.slot.current_epoch();
     let mut slashable = false;
@@ -657,4 +667,47 @@ pub(crate) fn indices_sorted_unique(indices: &[u8]) -> bool {
         prev = curr;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use silver_common::ssz_view::INDEXED_ATTESTATION_PQ_FIXED;
+
+    use super::*;
+
+    /// Validator 0 votes for each `(source, target)` epoch pair, for two
+    /// blocks.
+    fn pq_slashing(votes: [(u64, u64); 2]) -> Vec<u8> {
+        let indexed = |block_root: u8, (source_epoch, target_epoch): (u64, u64)| {
+            let mut attestation = vec![0; INDEXED_ATTESTATION_PQ_FIXED];
+            let proof_offset = INDEXED_ATTESTATION_PQ_FIXED as u32 + 8;
+            attestation[..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+            attestation[20] = block_root;
+            attestation[52..60].copy_from_slice(&source_epoch.to_le_bytes());
+            attestation[92..100].copy_from_slice(&target_epoch.to_le_bytes());
+            attestation[132..136].copy_from_slice(&proof_offset.to_le_bytes());
+            attestation.extend_from_slice(&0u64.to_le_bytes());
+            attestation
+        };
+        let (first, second) = (indexed(1, votes[0]), indexed(2, votes[1]));
+        let mut slashing = Vec::new();
+        slashing.extend_from_slice(&8u32.to_le_bytes());
+        slashing.extend_from_slice(&(8 + first.len() as u32).to_le_bytes());
+        slashing.extend(first);
+        slashing.extend(second);
+        slashing
+    }
+
+    #[test]
+    fn pq_target_epoch_needs_a_uint64_leaf() {
+        let mut equivocators = Vec::new();
+        let mut check =
+            |votes| attester_slashing_equivocators(&pq_slashing(votes), 1, &mut equivocators);
+        let last = u64::MAX - XMSS_RESERVED_LEAVES;
+        assert!(check([(0, last), (0, last)]).is_ok(), "a double vote at the last leaf");
+        let past = last + 1;
+        let overflows = |result: std::result::Result<(), AttesterSlashingError>| matches!(result, Err(AttesterSlashingError::LeafOverflow { epoch }) if epoch == past);
+        assert!(overflows(check([(0, past), (0, past)])), "a double vote past it");
+        assert!(overflows(check([(0, past), (1, 2)])), "a surround vote past it");
+    }
 }

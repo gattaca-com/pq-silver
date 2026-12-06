@@ -411,6 +411,8 @@ pub enum AttesterSlashingError {
     NoAttestingIndices,
     #[error("no slashable validator in attesting-indices intersection")]
     NoSlashedIntersection,
+    #[error("target epoch {epoch} has no uint64 XMSS attestation leaf")]
+    LeafOverflow { epoch: u64 },
 }
 
 #[derive(Debug, Error)]

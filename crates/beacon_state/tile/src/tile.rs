@@ -113,6 +113,13 @@ const MAX_PARKED_PQ_SLASHINGS: usize = 8;
 const PARKED_SLASHING_TTL: Duration = Duration::from_millis(500);
 const SLASHING_TICK_HEADROOM: Duration = Duration::from_millis(250);
 
+/// How long one loop keeps taking gossip, within [`GOSSIP_PER_TURN`]. A PQ
+/// aggregate verifies a STARK on this thread, so the count alone does not
+/// bound the time that slot ticks, engine responses and API requests wait;
+/// the rest stays queued for the next loop. A message started before the
+/// deadline still finishes.
+const GOSSIP_BUDGET: Duration = Duration::from_millis(5);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feedback {
     Accept,
@@ -239,6 +246,8 @@ struct ParkedPqSlashing {
 
 pub struct BeaconStateTile {
     sync_target: SyncUpdate,
+    /// [`GOSSIP_BUDGET`], which tests override.
+    gossip_budget: Duration,
     ticker: SlotTicker,
 
     spec: Arc<SpecConfig>,
@@ -382,6 +391,7 @@ impl BeaconStateTile {
             .collect();
         let mut tile = Self {
             sync_target: SyncUpdate::default(),
+            gossip_budget: GOSSIP_BUDGET,
             ticker,
             spec,
             state: owner,
@@ -1310,9 +1320,17 @@ impl BeaconStateTile {
             _ => {}
         });
 
-        let drained = (0..GOSSIP_PER_TURN).any(|_| {
-            !adapter.consume_one(|m: NewGossipMsg, producers| self.on_gossip(m, producers))
-        });
+        let deadline = Instant::now() + self.gossip_budget;
+        let mut drained = false;
+        for _ in 0..GOSSIP_PER_TURN {
+            if !adapter.consume_one(|m: NewGossipMsg, producers| self.on_gossip(m, producers)) {
+                drained = true;
+                break;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
         self.flush_votes(&mut adapter.producers);
         self.publish_slashings(&mut adapter.producers);
         if drained {

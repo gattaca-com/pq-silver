@@ -45,6 +45,7 @@ impl Node {
             TCache::producer(TCacheId::ControlProcessing, 1 << 26),
             protobuf,
             Some(DOMAIN),
+            Duration::from_secs(12),
         )
         .unwrap();
         handler.open_tcaches().unwrap();

@@ -72,6 +72,7 @@ fn to_tcache(
     let written = write(&mut producer.reservation_buffer(&mut reservation)?[..len]);
     debug_assert_eq!(written, len);
     reservation.increment_offset(len);
+    std::io::Write::flush(&mut reservation)?;
     Ok(reservation.read())
 }
 

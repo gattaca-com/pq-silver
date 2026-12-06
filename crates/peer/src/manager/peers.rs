@@ -102,6 +102,7 @@ impl PeerManager {
     pub(super) fn on_connected(
         &mut self,
         conn: usize,
+        generation: u32,
         peer_id: PeerId,
         ip: IpBytes,
         port: u16,
@@ -145,7 +146,7 @@ impl PeerManager {
             emit(PeerControl::P2pDisconnect { p2p: peer_id, p2p_connection: conn });
             return;
         };
-        state.connect(peer_id, addr, now);
+        state.connect(peer_id, generation, addr, now);
         state.local_dialler = local_dialler;
 
         // Inherit counters if we remember this PeerId.
@@ -309,6 +310,12 @@ impl PeerManager {
                 "P7 behaviour penalty"
             );
         }
+    }
+
+    /// False for a verdict on a message from an earlier connection in the
+    /// `conn` slot, which must not charge the peer now holding it.
+    pub(super) fn is_current_connection(&self, conn: usize, generation: u32) -> bool {
+        self.peers.get(&conn).is_some_and(|peer| peer.generation == generation)
     }
 
     pub(super) fn add_late_attestation(&mut self, conn: usize) {
@@ -2420,7 +2427,7 @@ mod tests {
 
         let mut deliver = |mgr: &mut PeerManager, count: usize, tick: Duration| {
             for _ in 0..count {
-                let event = PeerEvent::P2pGossipOutOfRange { p2p_peer: 1, topic };
+                let event = PeerEvent::P2pGossipOutOfRange { p2p_peer: 1, generation: 0, topic };
                 mgr.handle_event(event, now, &mut |c| cap.0.push(c));
             }
             mgr.run_tick(now + tick, &mut |c| cap.0.push(c));
@@ -2439,12 +2446,47 @@ mod tests {
         connect(&mut mgr, &mut cap, 2, 2, now);
         let before = mgr.score(1);
         for _ in 0..3 {
-            let event = PeerEvent::LateAttestation { p2p_peer: 1 };
+            let event = PeerEvent::LateAttestation { p2p_peer: 1, generation: 0 };
             mgr.handle_event(event, now, &mut |c| cap.0.push(c));
         }
         let late = |mgr: &PeerManager, conn| mgr.peers[&conn].scores(0).late_attestations;
         assert_eq!((late(&mgr, 1), late(&mgr, 2)), (3, 0));
         assert_eq!(mgr.score(1), before);
+    }
+
+    #[test]
+    fn verdicts_on_an_earlier_connection_in_the_slot_are_dropped() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect(&mut mgr, &mut cap, 1, 1, now);
+        let disconnect = PeerEvent::P2pDisconnect { p2p_peer: 1, peer_id: peer_id(1) };
+        mgr.handle_event(disconnect, now, &mut |c| cap.0.push(c));
+        let reconnect = PeerEvent::P2pNewConnection {
+            p2p_peer_id: 1,
+            generation: 1,
+            peer_id_full: peer_id(2),
+            ip: IpBytes::V4([10, 0, 0, 2]),
+            port: 4002,
+            local_dial: false,
+        };
+        mgr.handle_event(reconnect, now, &mut |c| cap.0.push(c));
+
+        let topic = GossipTopic::BeaconAttestation(0);
+        let hash = silver_common::MessageId::default();
+        for generation in [0, 1] {
+            let verdicts = [
+                PeerEvent::P2pGossipInvalidMsg { p2p_peer: 1, generation, topic, hash },
+                PeerEvent::P2pGossipOutOfRange { p2p_peer: 1, generation, topic },
+                PeerEvent::LateAttestation { p2p_peer: 1, generation },
+            ];
+            for event in verdicts {
+                mgr.handle_event(event, now, &mut |c| cap.0.push(c));
+            }
+        }
+        let peer = &mgr.peers[&1];
+        assert_eq!(peer.topic_stats[&topic].invalid_deliveries, 1.0);
+        assert_eq!(peer.behaviour_penalty, OUT_OF_RANGE_PENALTY);
+        assert_eq!(peer.late_attestations, 1);
     }
 
     #[test]
@@ -2490,6 +2532,7 @@ mod tests {
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: conn,
+                generation: 0,
                 peer_id_full: peer_id(seed),
                 ip: IpBytes::V4([10, 0, 0, seed]),
                 port: 4000 + seed as u16,
@@ -2546,6 +2589,7 @@ mod tests {
             mgr.handle_event(
                 PeerEvent::P2pNewConnection {
                     p2p_peer_id: i as usize,
+                    generation: 0,
                     peer_id_full: peer_id(i),
                     ip: IpBytes::V4([10, 0, 0, i]),
                     port: 4000 + i as u16,

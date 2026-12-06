@@ -86,5 +86,8 @@ silver_common::declare_counters! {
 pub struct RemotePeer {
     pub peer_id: PeerId,
     pub connection: usize,
+    /// Counts the connections the endpoint opened, so a reused `connection`
+    /// slot gets a new one.
+    pub generation: u32,
     pub addr: SocketAddr,
 }

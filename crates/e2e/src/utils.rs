@@ -259,6 +259,7 @@ impl PmBsHarness {
     pub fn connect_peer(&mut self, peer_head_slot: u64) {
         self.inj_a.produce(PeerEvent::P2pNewConnection {
             p2p_peer_id: SYNTH_PEER_CONN_ID,
+            generation: 0,
             peer_id_full: synth_peer_id(),
             ip: IpBytes::V4([127, 0, 0, 1]),
             port: 9000,

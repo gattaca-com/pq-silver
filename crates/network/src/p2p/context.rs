@@ -144,6 +144,7 @@ mod tests {
         let peer = RemotePeer {
             peer_id: keypair.peer_id(),
             connection: 10,
+            generation: 0,
             addr: "127.0.0.1:9000".parse().unwrap(),
         };
         (nodes, peer)
@@ -154,7 +155,7 @@ mod tests {
         let (mut nodes, peer) = cluster();
         let joiner = Keypair::from_secret(&[2; 32]).unwrap().peer_id();
         nodes.set_member(8, joiner);
-        let joined = RemotePeer { peer_id: joiner, connection: 20, addr: peer.addr };
+        let joined = RemotePeer { peer_id: joiner, connection: 20, generation: 1, addr: peer.addr };
         nodes.connected(&joined);
         assert_eq!(nodes.connection_id(8), Some(20));
 

@@ -750,8 +750,10 @@ impl BeaconStateTile {
                     let late = self.ticker.millis_since_genesis() > slot_start_ms + half_slot_ms;
                     if late && m.stream_id != LOCAL_GOSSIP_STREAM_ID {
                         silver_log::info!(?m.stream_id, subnet=p.subnet, pubkey=hex32(&p.pubkey), "late attestation");
-                        let p2p_peer = m.stream_id.peer();
-                        producers.produce(PeerEvent::LateAttestation { p2p_peer });
+                        producers.produce(PeerEvent::LateAttestation {
+                            p2p_peer: m.stream_id.peer(),
+                            generation: m.stream_id.generation(),
+                        });
                     }
                     let feedback = self.commit_pq_attestation(p, producers);
                     if m.stream_id == LOCAL_GOSSIP_STREAM_ID && feedback == Feedback::Accept {
@@ -3220,6 +3222,7 @@ impl BeaconStateTile {
         );
         producers.produce(PeerEvent::P2pGossipInvalidMsg {
             p2p_peer: m.stream_id.peer(),
+            generation: m.stream_id.generation(),
             topic: m.topic,
             hash: m.msg_hash,
         });
@@ -3233,6 +3236,7 @@ impl BeaconStateTile {
             if matches!(feedback, Feedback::TooOld | Feedback::Future) {
                 producers.produce(PeerEvent::P2pGossipOutOfRange {
                     p2p_peer: m.stream_id.peer(),
+                    generation: m.stream_id.generation(),
                     topic: m.topic,
                 });
             }

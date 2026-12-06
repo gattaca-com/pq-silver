@@ -134,6 +134,8 @@ pub struct P2p {
     stats_cursor: usize,
     admission: InboundAdmission,
     inbound_limits: InboundLimits,
+    /// The generation of the next connection.
+    next_generation: u32,
     /// The ingress eviction the peers were told of, for one pass.
     announced_eviction: Option<u64>,
     peer_pass: PeerPass,
@@ -187,6 +189,7 @@ impl P2p {
             stats_cursor: 0,
             admission: InboundAdmission::new(max_connections, trusted_peer_ips),
             inbound_limits,
+            next_generation: 0,
             announced_eviction: None,
             peer_pass: PeerPass { touched: true, dirty: false, next_wake: None },
         }
@@ -241,6 +244,13 @@ impl P2p {
         }
     }
 
+    /// Wraps after 2^32 connections, far longer than any verdict waits.
+    fn take_generation(&mut self) -> u32 {
+        let generation = self.next_generation;
+        self.next_generation = generation.wrapping_add(1);
+        generation
+    }
+
     /// Request an outbound connection to a peer.
     pub fn connect(
         &mut self,
@@ -252,7 +262,8 @@ impl P2p {
         let (handle, connection) =
             self.endpoint.connect(now, client_config, addr, "x").map_err(Error::other)?;
 
-        let peer = Peer::new(handle, connection, peer_id, self.inbound_limits);
+        let generation = self.take_generation();
+        let peer = Peer::new(handle, connection, peer_id, generation, self.inbound_limits);
         self.peers.insert(handle, peer);
         self.peer_pass.touched = true;
         Ok(())
@@ -383,7 +394,9 @@ impl P2p {
                 Ok((handle, conn)) => {
                     NetworkCounters::InboundAccepted.inc();
                     self.admission.accepted(conn.remote_address().ip());
-                    let peer = Peer::new(handle, conn, PeerId::default(), self.inbound_limits);
+                    let generation = self.take_generation();
+                    let peer =
+                        Peer::new(handle, conn, PeerId::default(), generation, self.inbound_limits);
 
                     self.peers.insert(handle, peer);
                     self.peer_pass.touched = true;

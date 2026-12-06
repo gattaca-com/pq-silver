@@ -49,6 +49,7 @@ impl GossipPublications {
         for peer in 1..=2u8 {
             capture.observer.produce(PeerEvent::P2pNewConnection {
                 p2p_peer_id: peer as usize,
+                generation: 0,
                 peer_id_full: Keypair::from_secret(&[peer; 32]).unwrap().peer_id(),
                 ip: IpBytes::V4([10, 0, 0, peer]),
                 port: 4000 + peer as u16,

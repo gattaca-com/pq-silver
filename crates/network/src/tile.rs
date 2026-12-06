@@ -213,6 +213,7 @@ impl NetworkTile {
                         let port = addr.port();
                         adapter.produce(PeerEvent::P2pNewConnection {
                             p2p_peer_id: peer.connection,
+                            generation: peer.generation,
                             peer_id_full: peer.peer_id,
                             ip: addr.ip().into(),
                             port,

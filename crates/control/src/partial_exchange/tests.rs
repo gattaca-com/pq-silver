@@ -155,6 +155,7 @@ impl Rig {
         let events = [
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: peer,
+                generation: 0,
                 peer_id_full: peer_id,
                 ip: "127.0.0.1".parse::<IpAddr>().unwrap().into(),
                 port: 9000,

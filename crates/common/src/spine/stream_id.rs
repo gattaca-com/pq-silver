@@ -12,15 +12,19 @@ pub const LOCAL_GOSSIP_STREAM_ID: P2pStreamId =
     P2pStreamId::new(usize::MAX, 0, StreamProtocol::GossipSub, false);
 
 /// P2p stream id.
-/// N.B. for PartialEq and Hash only connection and stream fields are used.
+/// N.B. for PartialEq and Hash only connection and stream fields are used, so
+/// streams of two connections that held one slot in turn can compare equal.
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub struct P2pStreamId {
     connection: usize,
     stream: u64,
+    /// The endpoint-wide number of the connection, which tells apart the
+    /// connections that hold one `connection` slot in turn.
+    generation: u32,
     protocol: StreamProtocol,
     incoming: bool,
-    _padding: [u8; 6],
+    _padding: [u8; 2],
 }
 
 impl P2pStreamId {
@@ -30,7 +34,12 @@ impl P2pStreamId {
         protocol: StreamProtocol,
         incoming: bool,
     ) -> Self {
-        Self { connection, stream, protocol, incoming, _padding: [0u8; 6] }
+        Self { connection, stream, generation: 0, protocol, incoming, _padding: [0u8; 2] }
+    }
+
+    /// The stream on the connection numbered `generation`.
+    pub const fn with_generation(self, generation: u32) -> Self {
+        Self { generation, ..self }
     }
 
     pub fn protocol(&self) -> StreamProtocol {
@@ -39,6 +48,13 @@ impl P2pStreamId {
 
     pub fn peer(&self) -> usize {
         self.connection
+    }
+
+    /// The endpoint-wide number of this stream's connection. A verdict
+    /// reached after the connection closed carries it, so it can be dropped
+    /// instead of charging the next connection in the slot.
+    pub fn generation(&self) -> u32 {
+        self.generation
     }
 
     pub fn stream(&self) -> u64 {

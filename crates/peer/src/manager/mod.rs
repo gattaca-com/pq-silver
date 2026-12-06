@@ -342,8 +342,24 @@ impl PeerManager {
             return;
         }
         match event {
-            PeerEvent::P2pNewConnection { p2p_peer_id, peer_id_full, ip, port, local_dial } => {
-                self.on_connected(p2p_peer_id, peer_id_full, ip, port, now, emit, local_dial);
+            PeerEvent::P2pNewConnection {
+                p2p_peer_id,
+                generation,
+                peer_id_full,
+                ip,
+                port,
+                local_dial,
+            } => {
+                self.on_connected(
+                    p2p_peer_id,
+                    generation,
+                    peer_id_full,
+                    ip,
+                    port,
+                    now,
+                    emit,
+                    local_dial,
+                );
                 for held in self.pending_announcements.take(p2p_peer_id) {
                     self.handle_event_with_partial(held, now, partial_serving, emit);
                 }
@@ -464,15 +480,23 @@ impl PeerManager {
             PeerEvent::P2pGossipDontWant { p2p_peer, hash } => {
                 self.on_idontwant_received(p2p_peer, hash);
             }
-            PeerEvent::P2pGossipInvalidMsg { p2p_peer, topic, hash: _ } => {
+            PeerEvent::P2pGossipInvalidMsg { p2p_peer, generation, topic, hash: _ } => {
                 crate::PeerCounters::GossipInvalidMsg.inc();
                 GossipFlowCounters::rejected(topic);
-                self.add_invalid_delivery(p2p_peer, topic);
+                if self.is_current_connection(p2p_peer, generation) {
+                    self.add_invalid_delivery(p2p_peer, topic);
+                }
             }
-            PeerEvent::LateAttestation { p2p_peer } => self.add_late_attestation(p2p_peer),
-            PeerEvent::P2pGossipOutOfRange { p2p_peer, topic: _ } => {
+            PeerEvent::LateAttestation { p2p_peer, generation } => {
+                if self.is_current_connection(p2p_peer, generation) {
+                    self.add_late_attestation(p2p_peer);
+                }
+            }
+            PeerEvent::P2pGossipOutOfRange { p2p_peer, generation, topic: _ } => {
                 crate::PeerCounters::GossipOutOfRange.inc();
-                self.add_out_of_range_delivery(p2p_peer);
+                if self.is_current_connection(p2p_peer, generation) {
+                    self.add_out_of_range_delivery(p2p_peer);
+                }
             }
             PeerEvent::ColumnVerdict { p2p_peer, block_root, column, recv_ts, accepted } => {
                 self.on_column_verdict(p2p_peer, block_root, column, recv_ts, accepted, now);
@@ -706,6 +730,7 @@ pub(crate) mod fixture {
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: conn,
+                generation: 0,
                 peer_id_full: peer_id(seed),
                 ip: IpBytes::V4([10, 0, 0, seed]),
                 port: 4000 + seed as u16,

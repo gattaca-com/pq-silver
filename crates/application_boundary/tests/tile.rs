@@ -159,6 +159,7 @@ fn peers_include_connections_published_before_boundary_starts() {
         );
         inj.produce(PeerEvent::P2pNewConnection {
             p2p_peer_id: 1,
+            generation: 0,
             peer_id_full: peer_id,
             ip: IpBytes::V4([127, 0, 0, 1]),
             port: 9000,
@@ -1026,6 +1027,7 @@ fn peer_table_follows_connections_and_disconnects() {
     for (p2p_peer_id, local_dial) in [(3, false), (4, true)] {
         inj.produce(PeerEvent::P2pNewConnection {
             p2p_peer_id,
+            generation: 0,
             peer_id_full: peer_id(p2p_peer_id as u8),
             ip: IpBytes::V4([10, 0, 0, p2p_peer_id as u8]),
             port: 9000,

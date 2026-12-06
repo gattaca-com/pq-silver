@@ -37,6 +37,8 @@ pub(crate) struct PeerState {
     pub addr: SocketAddr,
     pub ip_prefix: IpPrefix,
     pub connected_at: Instant,
+    /// The network tile's number for this connection.
+    pub generation: u32,
     pub local_dialler: bool,
     // From the identify exchange; default-empty until it completes.
     pub user_agent: AgentString,
@@ -114,6 +116,7 @@ impl Default for PeerState {
             addr,
             ip_prefix: IpPrefix::from(addr.ip()),
             connected_at: now,
+            generation: 0,
             local_dialler: false,
             user_agent: AgentString::default(),
             subscriptions: FxHashMap::with_capacity_and_hasher(
@@ -150,9 +153,10 @@ impl Default for PeerState {
 
 impl PeerState {
     /// Readies a recycled slot for a new connection.
-    pub fn connect(&mut self, peer_id: PeerId, addr: SocketAddr, now: Instant) {
+    pub fn connect(&mut self, peer_id: PeerId, generation: u32, addr: SocketAddr, now: Instant) {
         self.clear();
         self.peer_id = peer_id;
+        self.generation = generation;
         self.addr = addr;
         self.ip_prefix = IpPrefix::from(addr.ip());
         self.connected_at = now;
@@ -165,6 +169,7 @@ impl PeerState {
         self.peer_id = PeerId::default();
         self.addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         self.ip_prefix = IpPrefix::from(self.addr.ip());
+        self.generation = 0;
         self.local_dialler = false;
         self.user_agent = AgentString::default();
         self.subscriptions.clear();

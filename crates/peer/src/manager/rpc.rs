@@ -926,6 +926,7 @@ mod tests {
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: 1,
+                generation: 0,
                 peer_id_full: kp1.peer_id(),
                 ip: IpBytes::V4([10, 0, 0, 1]),
                 port: 4001,
@@ -949,6 +950,7 @@ mod tests {
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: 2,
+                generation: 0,
                 peer_id_full: kp2.peer_id(),
                 ip: IpBytes::V4([10, 0, 0, 2]),
                 port: 4002,
@@ -1102,6 +1104,7 @@ mod tests {
         mgr.handle_event(
             PeerEvent::P2pNewConnection {
                 p2p_peer_id: 1,
+                generation: 0,
                 peer_id_full: kp.peer_id(),
                 ip: IpBytes::V4([10, 0, 0, 9]),
                 port: 4009,

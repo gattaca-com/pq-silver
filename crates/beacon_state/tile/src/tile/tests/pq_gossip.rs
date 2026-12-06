@@ -298,7 +298,7 @@ fn vote_past_half_of_its_slot_is_reported_late_for_its_peer() {
         tile.flush_votes(&mut adapter.producers);
         let mut late = Vec::new();
         adapter.consume(|event: PeerEvent, _| {
-            if let PeerEvent::LateAttestation { p2p_peer } = event {
+            if let PeerEvent::LateAttestation { p2p_peer, .. } = event {
                 late.push(p2p_peer == peer);
             }
         });

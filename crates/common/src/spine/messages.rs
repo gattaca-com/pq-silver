@@ -716,6 +716,8 @@ pub enum PeerEvent {
     /// discovery id
     P2pNewConnection {
         p2p_peer_id: usize,
+        /// See [`P2pStreamId::generation`].
+        generation: u32,
         peer_id_full: PeerId,
         ip: IpBytes,
         port: u16,
@@ -809,6 +811,8 @@ pub enum PeerEvent {
     },
     P2pGossipInvalidMsg {
         p2p_peer: usize,
+        /// The generation of the connection the message came on.
+        generation: u32,
         topic: GossipTopic,
         hash: MessageId,
     },
@@ -816,10 +820,14 @@ pub enum PeerEvent {
     /// of the slot it votes in, or later.
     LateAttestation {
         p2p_peer: usize,
+        /// The generation of the connection the message came on.
+        generation: u32,
     },
     /// Ignored for a slot outside the topic's propagation window.
     P2pGossipOutOfRange {
         p2p_peer: usize,
+        /// The generation of the connection the message came on.
+        generation: u32,
         topic: GossipTopic,
     },
     ColumnVerdict {

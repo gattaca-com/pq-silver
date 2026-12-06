@@ -64,6 +64,7 @@ pub(super) fn handle_incoming(
             silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy length");
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
                 p2p_peer: stream_id.peer(),
+                generation: stream_id.generation(),
                 topic,
                 hash,
             }));
@@ -111,6 +112,7 @@ pub(super) fn handle_incoming(
                     silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy body");
                     emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
                         p2p_peer: stream_id.peer(),
+                        generation: stream_id.generation(),
                         topic,
                         hash,
                     }));
@@ -154,6 +156,7 @@ pub(super) fn handle_incoming(
                     silver_log::warn!(?stream_id, ?topic, ?e, "gossip rejected: bad snappy frame");
                     emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidMsg {
                         p2p_peer: stream_id.peer(),
+                        generation: stream_id.generation(),
                         topic,
                         hash,
                     }));

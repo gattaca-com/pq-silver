@@ -105,12 +105,18 @@ impl Peer {
         handle: ConnectionHandle,
         connection: Connection,
         peer_id: PeerId,
+        generation: u32,
         inbound_limits: InboundLimits,
     ) -> Self {
         let now = Instant::now();
         let inbound = connection.side() == Side::Server;
         Self {
-            id: RemotePeer { peer_id, connection: handle.0, addr: connection.remote_address() },
+            id: RemotePeer {
+                peer_id,
+                connection: handle.0,
+                generation,
+                addr: connection.remote_address(),
+            },
             handle,
             connection,
             streams: FxHashMap::with_capacity_and_hasher(16, BuildHasherDefault::default()),
@@ -500,7 +506,8 @@ impl Peer {
         }
 
         let id = self.connection.streams().open(Dir::Bi)?;
-        let p2p_id = P2pStreamId::new(self.id.connection, id.into(), protocol, false);
+        let p2p_id = P2pStreamId::new(self.id.connection, id.into(), protocol, false)
+            .with_generation(self.id.generation);
 
         silver_log::debug!(?p2p_id, "open outbound stream");
 
@@ -773,7 +780,8 @@ impl Peer {
                         id.into(),
                         StreamProtocol::Unset,
                         true,
-                    );
+                    )
+                    .with_generation(self.id.generation);
 
                     self.streams.insert(id, Stream {
                         p2p_id,
@@ -1718,8 +1726,13 @@ mod tests {
                 super::super::create_client_config(&client_kp, Some(server_kp.peer_id())).unwrap();
             let (client_handle, client_conn) =
                 client_ep.connect(now, client_config, server_addr, "x").unwrap();
-            let mut client_peer =
-                Peer::new(client_handle, client_conn, PeerId::default(), InboundLimits::default());
+            let mut client_peer = Peer::new(
+                client_handle,
+                client_conn,
+                PeerId::default(),
+                0,
+                InboundLimits::default(),
+            );
 
             let mut buf = Vec::new();
             let mut scratch = vec![0u8; 2048];
@@ -1739,6 +1752,7 @@ mod tests {
                                 handle,
                                 conn,
                                 PeerId::default(),
+                                1,
                                 InboundLimits::default(),
                             ));
                         }
@@ -2264,6 +2278,18 @@ mod tests {
         });
         let received = server_h.received.values().next().expect("gossip stream bytes");
         assert_eq!(received, &want);
+    }
+
+    #[test]
+    fn inbound_streams_carry_their_connection_generation() {
+        let mut client_h = PeerHarness::new();
+        let mut server_h = PeerHarness::new();
+        let mut pair = PeerPair::new();
+
+        let stream_id = P2pStreamId::new(0, 0, StreamProtocol::GossipSub, false);
+        client_h.send_gossip(stream_id, b"ping", &mut pair.client_peer);
+        wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, s| !s.received.is_empty());
+        assert!(server_h.received.keys().all(|id| id.generation() == 1), "the server peer's");
     }
 
     /// Closing drops stream state (and the queued acquires in its buffers)

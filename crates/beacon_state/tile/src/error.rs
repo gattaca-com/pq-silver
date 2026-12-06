@@ -409,6 +409,8 @@ pub enum AttesterSlashingError {
     Malformed { len: usize },
     #[error("indexed attestation has no attesting indices")]
     NoAttestingIndices,
+    #[error("XMSS attestation leaf index overflows for target epoch {epoch}")]
+    AttestationLeafOverflow { epoch: u64 },
     #[error("no slashable validator in attesting-indices intersection")]
     NoSlashedIntersection,
 }

@@ -115,15 +115,17 @@ impl SlashingPool {
         handoff: &mut TProducer,
     ) -> Admission {
         debug_assert!(AttesterSlashingView::check_size(ssz));
-        let signers = [
-            AttesterSlashingView::att1_attesting_indices(ssz),
-            AttesterSlashingView::att2_attesting_indices(ssz),
+        let attestations = [
+            (
+                AttesterSlashingView::att1_attesting_indices(ssz),
+                AttesterSlashingView::att1_target_epoch(ssz),
+            ),
+            (
+                AttesterSlashingView::att2_attesting_indices(ssz),
+                AttesterSlashingView::att2_target_epoch(ssz),
+            ),
         ];
-        let target_epochs = [
-            AttesterSlashingView::att1_target_epoch(ssz),
-            AttesterSlashingView::att2_target_epoch(ssz),
-        ];
-        self.insert_attester(ssz, offenders, signers, target_epochs, head, handoff)
+        self.insert_attester(ssz, offenders, attestations, false, head, handoff)
     }
 
     /// [`Self::insert_attester_slashing`] for a PQ `AttesterSlashing`.
@@ -138,35 +140,38 @@ impl SlashingPool {
         let attestations = [
             AttesterSlashingPqView::attestation_1(ssz),
             AttesterSlashingPqView::attestation_2(ssz),
-        ];
-        let signers = attestations.map(IndexedAttestationPqView::attesting_indices);
-        let target_epochs = attestations
-            .map(|attestation| IndexedAttestationPqView::data(attestation).target_epoch());
-        self.insert_attester(ssz, offenders, signers, target_epochs, head, handoff)
+        ]
+        .map(|attestation| {
+            (
+                IndexedAttestationPqView::attesting_indices(attestation),
+                IndexedAttestationPqView::data(attestation).target_epoch(),
+            )
+        });
+        self.insert_attester(ssz, offenders, attestations, true, head, handoff)
     }
 
-    /// `signers` are each attestation's `attesting_indices` SSZ.
     fn insert_attester(
         &mut self,
         ssz: &[u8],
         offenders: &[u32],
-        signers: [&[u8]; 2],
-        target_epochs: [Epoch; 2],
+        attestations: [(&[u8], Epoch); 2],
+        is_pq: bool,
         head: &StateReadView,
         handoff: &mut TProducer,
     ) -> Admission {
         let finalized = head.validators.finalized().validator_count() as u64;
         // Verified attestations have sorted indices. Finalized keys survive reorgs.
-        if signers
+        if attestations
             .iter()
-            .filter_map(|list| list.last_chunk())
+            .filter_map(|(indices, _)| indices.last_chunk())
             .any(|&last| u64::from_le_bytes(last) >= finalized)
         {
             return Admission::UnfinalizedSigner;
         }
         let head = ForkFacts::of(head);
         let id = self.next_id;
-        let incoming = AttesterSlashing::new(ssz, offenders, target_epochs, head, id);
+        let target_epochs = attestations.map(|(_, epoch)| epoch);
+        let incoming = AttesterSlashing::new(ssz, offenders, target_epochs, is_pq, head, id);
         let (admission, evicted) = self.attester.admit(incoming, |a| a.value(head, &[]));
         if let Some(evicted) = evicted {
             publish(&mut self.events, PoolChange::AttesterSlashingRemoved { id: evicted.id });
@@ -320,6 +325,7 @@ struct AttesterSlashing {
     offenders: Vec<u32>,
     signing_epochs: [Epoch; 2],
     signing_versions: [Version; 2],
+    is_pq: bool,
     id: u64,
 }
 
@@ -328,6 +334,7 @@ impl AttesterSlashing {
         ssz: &[u8],
         offenders: &[u32],
         signing_epochs: [Epoch; 2],
+        is_pq: bool,
         head: ForkFacts,
         id: u64,
     ) -> Self {
@@ -336,6 +343,7 @@ impl AttesterSlashing {
             offenders: offenders.to_vec(),
             signing_epochs,
             signing_versions: signing_epochs.map(|epoch| head.signing_version(epoch)),
+            is_pq,
             id,
         }
     }
@@ -345,7 +353,7 @@ impl AttesterSlashing {
     }
 
     fn value(&self, fork: ForkFacts, excluded: &[usize]) -> u64 {
-        if !self.signatures_hold(fork) {
+        if self.is_pq != fork.is_pq || !self.signatures_hold(fork) {
             return 0;
         }
         self.offenders
@@ -389,6 +397,7 @@ struct ForkFacts<'a> {
     validators: ValidatorsView<'a>,
     versions: EpochReadView<'a>,
     epoch: Epoch,
+    is_pq: bool,
 }
 
 impl<'a> ForkFacts<'a> {
@@ -397,6 +406,7 @@ impl<'a> ForkFacts<'a> {
             validators: state.validators,
             versions: state.epoch,
             epoch: state.slot.current_epoch(),
+            is_pq: state.is_pq(),
         }
     }
 

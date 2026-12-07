@@ -33,6 +33,7 @@ impl UnfinalizedBlocks {
             if let Some((block_root, slot, parent_root)) = io::parse_unfinalized_name(name) {
                 let ssz = std::fs::read(dir.join(name)).unwrap_or_default();
                 let facts = SignedBlockLayout::of(spec, &ssz)
+                    .filter(|layout| layout.slot(&ssz) == slot)
                     .map(|layout| PayloadFacts::of(&ssz, layout))
                     .unwrap_or_default();
                 map.insert(block_root, UnfinalizedBlock {
@@ -61,6 +62,10 @@ impl UnfinalizedBlocks {
     /// (slot, parent_root) of an unfinalized block, if present.
     pub(crate) fn get(&self, root: &[u8; 32]) -> Option<(u64, [u8; 32])> {
         self.0.get(root).map(|b| (b.slot, b.parent_root))
+    }
+
+    pub(crate) fn has_blobs(&self, root: &B256) -> Option<bool> {
+        self.0.get(root)?.payload_facts.has_blobs
     }
 
     pub(crate) fn insert(
@@ -189,7 +194,7 @@ mod tests {
 
     fn facts(payload: u8, parent_payload: u8) -> PayloadFacts {
         PayloadFacts {
-            has_blobs: false,
+            has_blobs: Some(false),
             payload_hash: [payload; 32],
             parent_payload_hash: [parent_payload; 32],
         }

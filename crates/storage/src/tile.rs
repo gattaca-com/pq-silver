@@ -167,6 +167,16 @@ impl StorageTile {
         }
     }
 
+    pub fn with_genesis_block(
+        mut self,
+        identity: silver_config::Genesis,
+        anchor: Option<B256>,
+        build: impl FnOnce() -> io::Result<Option<Vec<u8>>>,
+    ) -> io::Result<Self> {
+        self.store.prepare_genesis(identity, anchor, build)?;
+        Ok(self)
+    }
+
     pub fn with_retention(mut self, retention: RetentionConfig) -> Self {
         self.store.set_retention(retention);
         self

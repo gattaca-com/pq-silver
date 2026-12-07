@@ -2,15 +2,11 @@ mod pending;
 
 pub(super) use pending::{Pending, VerifiedColumns, envelope_block_root, sidecar_head};
 use silver_beacon_state_data::SpecConfig;
-use silver_common::{
-    SignedBlockLayout,
-    merkle::B256,
-    ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
-};
+use silver_common::{SignedBlockLayout, merkle::B256, ssz_view::ExecutionPayloadBidView};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PayloadFacts {
-    pub(super) has_blobs: bool,
+    pub(super) has_blobs: Option<bool>,
     pub(super) payload_hash: B256,
     pub(super) parent_payload_hash: B256,
 }
@@ -22,9 +18,21 @@ pub(super) struct Needs {
 }
 
 impl PayloadFacts {
+    pub(in crate::store) fn commitments_present(
+        block: &[u8],
+        layout: SignedBlockLayout,
+    ) -> Option<bool> {
+        let commitments = layout.blob_kzg_commitments(block)?;
+        if commitments.is_empty() {
+            // An invalid offset table can also yield an empty slice.
+            return layout.check_canonical(block).then_some(false);
+        }
+        Some(true)
+    }
+
     pub(in crate::store) fn of(block: &[u8], layout: SignedBlockLayout) -> Self {
+        let has_blobs = Self::commitments_present(block, layout);
         if layout == SignedBlockLayout::Fulu {
-            let has_blobs = SignedBeaconBlockView::has_data_columns_fulu(block);
             return Self { has_blobs, ..Self::default() };
         }
 
@@ -36,7 +44,7 @@ impl PayloadFacts {
             return Self::default();
         };
         Self {
-            has_blobs: !ExecutionPayloadBidView::blob_kzg_commitments(bid).is_empty(),
+            has_blobs,
             payload_hash: *ExecutionPayloadBidView::block_hash(bid),
             parent_payload_hash: *ExecutionPayloadBidView::parent_block_hash(bid),
         }
@@ -49,7 +57,7 @@ impl PayloadFacts {
     ) -> Needs {
         let revealed =
             !is_gloas || child_payload_parent.is_none_or(|parent| parent == self.payload_hash);
-        Needs { columns: self.has_blobs && revealed, envelope: is_gloas && revealed }
+        Needs { columns: self.has_blobs == Some(true) && revealed, envelope: is_gloas && revealed }
     }
 }
 
@@ -302,6 +310,17 @@ mod tests {
         *,
     };
 
+    #[test]
+    fn empty_commitment_lists_are_recognized_across_block_layouts() {
+        for (layout, block) in [
+            (SignedBlockLayout::Fulu, block_bytes(1, [0; 32])),
+            (SignedBlockLayout::Gloas, gloas_block_bytes(GLOAS_FORK_SLOT, &[])),
+            (SignedBlockLayout::Pq, pq_chain_block(32, [0; 32], &[])),
+        ] {
+            assert_eq!(PayloadFacts::of(&block, layout).has_blobs, Some(false));
+        }
+    }
+
     /// A builder that never revealed its payload left no envelope and no
     /// columns behind. The child's bid builds on the last revealed payload, so
     /// it is what says which. Without a child the payload is taken as revealed.
@@ -311,7 +330,7 @@ mod tests {
         let block = gloas_block_bytes(GLOAS_FORK_SLOT, &commitments);
         let facts = PayloadFacts::of(&block, SignedBlockLayout::Gloas);
         assert_eq!(facts.payload_hash, BID_BLOCK_HASH);
-        assert!(facts.has_blobs);
+        assert_eq!(facts.has_blobs, Some(true));
 
         let revealed = Needs { columns: true, envelope: true };
         let withheld = Needs { columns: false, envelope: false };
@@ -335,7 +354,7 @@ mod tests {
         assert_eq!(facts.block_root, block_root_pq(&block));
         assert_eq!(facts.payload.payload_hash, BID_BLOCK_HASH);
         assert_eq!(facts.payload.parent_payload_hash, BID_BLOCK_HASH);
-        assert!(facts.payload.has_blobs);
+        assert_eq!(facts.payload.has_blobs, Some(true));
         assert!(BlockFacts::of(&block, &SpecConfig { pq_fork_epoch: 2, ..spec }).is_none());
     }
 }

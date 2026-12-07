@@ -13,12 +13,16 @@ import os
 
 import cramjam
 from eth_consensus_specs.pq import mainnet as spec
-from eth_consensus_specs.test.helpers.genesis import create_genesis_state
+from eth_consensus_specs.test.helpers.genesis import create_genesis_state, create_signed_genesis_block
 
 state = create_genesis_state(spec, [spec.MAX_EFFECTIVE_BALANCE] * 64, spec.MAX_EFFECTIVE_BALANCE)
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "genesis.ssz_snappy")
 with open(out, "wb") as f:
     f.write(bytes(cramjam.snappy.compress_raw(state.encode_bytes())))
+
+block = create_signed_genesis_block(spec, state)
+with open(os.path.join(os.path.dirname(out), "genesis_block.ssz_snappy"), "wb") as f:
+    f.write(bytes(cramjam.snappy.compress_raw(block.encode_bytes())))
 
 for epoch in (1, 2, 3):
     spec.process_slots(state, spec.Slot(epoch * spec.SLOTS_PER_EPOCH))

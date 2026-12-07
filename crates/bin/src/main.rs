@@ -424,7 +424,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         booting_from_local_checkpoint,
         io_worker_cores,
     )?
-    .with_retention(config.retention());
+    .with_retention(config.retention())
+    .with_genesis_block(
+        genesis,
+        (beacon_state_tile.head_state_slot() == 0).then(|| beacon_state_tile.head_block_root()),
+        || match beacon_state_tile.signed_genesis_block()? {
+            Some(block) => Ok(Some(block)),
+            None => BootCheckpoint::genesis_block(&chain_config),
+        },
+    )?;
 
     let state_reader = beacon_state_tile.reader();
     let data_columns_tile = DataColumnsTile::new(

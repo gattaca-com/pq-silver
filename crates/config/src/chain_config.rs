@@ -47,6 +47,7 @@ pub struct ChainConfig {
     pub genesis_validators_root: [u8; 32],
     /// Known for a devnet only, from its `genesis.ssz`.
     pub genesis_unix_secs: Option<u64>,
+    pub genesis_state_path: Option<PathBuf>,
     pub data_dir: String,
 }
 
@@ -89,6 +90,12 @@ impl ChainConfig {
             spec,
             genesis_validators_root,
             genesis_unix_secs,
+            genesis_state_path: match network {
+                Network::Devnet(dir) if genesis_unix_secs.is_some() => {
+                    Some(dir.join("genesis.ssz"))
+                }
+                _ => None,
+            },
             data_dir,
         })
     }
@@ -259,6 +266,7 @@ mod tests {
             spec: SpecConfig::reference(),
             genesis_validators_root: [0; 32],
             genesis_unix_secs: None,
+            genesis_state_path: None,
             data_dir: data_dir.to_str().unwrap().to_owned(),
         }
     }

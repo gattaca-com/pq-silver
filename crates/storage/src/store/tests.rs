@@ -1293,7 +1293,10 @@ fn write_waits_for_a_read_of_its_file() {
 
     let source = super::RequestSource::Api { request_id: 0, root: [0; 32], canonical: true };
     let query = super::PendingQuery::new(source, std::collections::VecDeque::new());
-    store.reader.start(path.clone(), (query, super::QueryUnit::Column { slot, column }));
+    store.reader.start(
+        path.clone(),
+        (query, super::QueryUnit::Column { slot, column, check_block_on_miss: false }),
+    );
     store.write_queue.push_back(super::PendingWrite::Column {
         slot,
         column,
@@ -1910,6 +1913,84 @@ fn request(
     store.rpc_request(consumer, silver_common::RpcRequestInbound { stream_id, request });
 }
 
+#[test]
+fn genesis_survives_restart_and_serves_by_range_root_and_api() {
+    use silver_common::{
+        P2pSend, RpcOutbound, RpcRequest, RpcResponse, StreamProtocol, TCache, TCacheProducer,
+        block_root_pq, test_util::SynthBid,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let identity = silver_config::Genesis { unix_secs: 1, validators_root: [7; 32] };
+    let genesis = SynthBlock::pq(0, SynthBid::new(&[])).into_bytes();
+    let root = block_root_pq(&genesis);
+    let child = SynthBlock::pq(1, SynthBid::new(&[])).parent_root(root).into_bytes();
+    let child_root = block_root_pq(&child);
+    let load = || {
+        super::Store::load(
+            dir.path().to_str().unwrap().to_owned(),
+            std::sync::Arc::new(silver_beacon_state_data::SpecConfig {
+                pq_fork_epoch: 0,
+                gloas_fork_epoch: 0,
+                ..silver_beacon_state_data::SpecConfig::reference()
+            }),
+            CustodyChange::from_genesis(0),
+        )
+        .unwrap()
+    };
+    let mut staged = stage("genesis_child", &child, 1);
+    let mut store = load();
+    store.prepare_genesis(identity, Some(root), || Ok(Some(genesis.clone()))).unwrap();
+    store.add_block(child_root, staged.consumer.acquire(staged.reads[0]), 1, root);
+    drain(&mut store).unwrap();
+    drop(store);
+
+    let mut store = load();
+    store.prepare_genesis(identity, None, || panic!("restart rebuilt genesis")).unwrap();
+    store.update_head(1, child_root, PayloadResolution::Full, 1, child_root);
+    drain(&mut store).unwrap();
+    let mut requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+    let by_root = requests.write_with(32, |b| b.copy_from_slice(&root)).unwrap();
+    let mut req =
+        TCacheReader::single(requests.cache_ref(), "genesis_req", TReadMode::Sliding).unwrap();
+    let mut out = TCache::producer(TCacheId::NetworkProcessing, 1 << 18);
+    for (protocol, rpc, expected) in [
+        (StreamProtocol::BeaconBlocksByRange, blocks_by_range(0, 2), vec![
+            genesis.as_slice(),
+            child.as_slice(),
+        ]),
+        (StreamProtocol::BeaconBlocksByRoot, RpcRequest::BlockByRoot(by_root), vec![
+            genesis.as_slice(),
+        ]),
+    ] {
+        request(&mut store, &mut req, 1, protocol, rpc);
+        let sent = serve_peers(&mut store, |_| [1; 4], &mut out);
+        assert_eq!(tally(&sent), [expected.len(), 0, 1, 0]);
+        for (send, bytes) in sent.iter().zip(expected) {
+            let P2pSend::Rpc(RpcOutbound::Response(resp)) = send else { panic!("expected RPC") };
+            let RpcResponse::BeaconBlock { ssz, fork_digest } = resp.response else {
+                panic!("expected block")
+            };
+            assert_eq!(fork_digest, [1; 4]);
+            assert_eq!(out.read_buffer(ssz).unwrap(), bytes);
+        }
+    }
+
+    for lookup in [BlockLookup::Slot(0), BlockLookup::Root(root)] {
+        store.queue_block_request(1, lookup);
+        let mut blocks = Vec::new();
+        serve(&mut store, |_| [1; 4], &mut out, &mut |io| {
+            if let IoEvent::ApiResponse(BeaconApiResponse::Block { block, .. }) = io {
+                blocks.push(block.unwrap());
+            }
+        });
+        let [block] = blocks.as_slice() else { panic!("expected one block") };
+        assert!(block.canonical && block.finalized);
+        assert_eq!((block.root, block.slot), (root, 0));
+        assert_eq!(out.read_buffer(block.ssz.unwrap()).unwrap(), genesis);
+    }
+}
+
 /// Per kind, the responses sent: blocks, columns, completes, errors.
 fn tally(sent: &[silver_common::P2pSend]) -> [usize; 4] {
     use silver_common::{P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound};
@@ -2029,6 +2110,62 @@ fn columns_by_range_are_served_once_in_column_order() {
         .collect();
     assert_eq!(served, [3, 5], "columns 3 then 5, once each: {sent:?}");
     assert_eq!(tally(&sent), [0, 2, 1, 0]);
+}
+
+#[test]
+fn columns_by_range_skips_only_proven_blobless_blocks() {
+    use silver_common::{StreamProtocol, TCache, TCacheProducer};
+
+    let empty = bare_block(41, [0x31; 32]);
+    let empty_root = block_root_fulu(&empty);
+    let blob = blob_block(42, empty_root);
+    let blob_root = block_root_fulu(&blob);
+    let mut first = stage("range_empty", &empty, 1);
+    let mut second = stage("range_blob", &blob, 1);
+    let mut column = stage("range_sidecar", &[0x03; 64], 1);
+    let requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+    let mut consumer =
+        TCacheReader::single(requests.cache_ref(), "range_req", TReadMode::Sliding).unwrap();
+    let mut producer = TCache::producer(TCacheId::NetworkProcessing, 1 << 20);
+    let dir = TempDir::new().unwrap();
+    let mut store = load_fulu(dir.path().to_str().unwrap().to_owned());
+    store.sync_update(SyncUpdate::Following);
+    store.add_block(empty_root, first.consumer.acquire(first.reads[0]), 41, [0x31; 32]);
+    store.add_block(blob_root, second.consumer.acquire(second.reads[0]), 42, empty_root);
+    store.add_data_column(blob_root, 3, column.consumer.acquire(column.reads[0]), 42, false);
+
+    let mut range = |store: &mut super::Store, start, count, columns: &[u64]| {
+        request(
+            store,
+            &mut consumer,
+            1,
+            StreamProtocol::DataColumnSidecarsByRange,
+            columns_by_range(start, count, columns),
+        );
+        let sent = serve_peers(store, |_| [0; 4], &mut producer);
+        for message in &sent {
+            if let silver_common::P2pSend::Rpc(silver_common::RpcOutbound::Response(response)) =
+                message &&
+                let silver_common::RpcResponse::Error { error, .. } = response.response
+            {
+                assert_eq!(error, 3, "ResourceUnavailable");
+            }
+        }
+        tally(&sent)
+    };
+    for (finalized_slot, finalized_root) in [(0, [0; 32]), (42, blob_root)] {
+        store.update_head(42, blob_root, PayloadResolution::Full, finalized_slot, finalized_root);
+        drain(&mut store).unwrap();
+        assert_eq!(range(&mut store, 41, 2, &[3]), [0, 1, 1, 0]);
+        assert_eq!(range(&mut store, 41, 1, &[3, 4]), [0, 0, 1, 0]);
+        assert_eq!(range(&mut store, 42, 1, &[3, 4]), [0, 1, 0, 1]);
+    }
+
+    let path = super::block_path(dir.path().to_str().unwrap(), 41);
+    std::fs::write(&path, [0u8; 64]).unwrap();
+    assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(range(&mut store, 41, 1, &[3]), [0, 0, 0, 1]);
 }
 
 /// Promotions land in any order: columns down before their block still

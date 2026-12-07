@@ -34,6 +34,7 @@ mod coverage;
 mod file_reader;
 mod file_writer;
 mod finalized;
+mod genesis;
 mod history;
 mod io;
 mod remover;
@@ -330,13 +331,14 @@ impl WriteQueue {
     }
 }
 
-/// One served file = one response chunk. The unit's resolution (canonical
+/// One file read for a query. The unit's resolution (canonical
 /// vs flat store) is decided up-front in `rpc_request`.
 #[derive(Clone, Copy, Debug)]
 enum QueryUnit {
     Block { slot: u64 },
     UnfinalizedBlock { slot: u64, parent_root: [u8; 32], block_root: [u8; 32] },
-    Column { slot: u64, column: u64 },
+    Column { slot: u64, column: u64, check_block_on_miss: bool },
+    CheckColumnCommitments { slot: u64 },
     UnfinalizedColumn { slot: u64, block_root: [u8; 32], column: u64 },
     Envelope { slot: u64 },
     UnfinalizedEnvelope { slot: u64, block_root: [u8; 32] },
@@ -347,6 +349,7 @@ impl QueryUnit {
         match self {
             QueryUnit::Block { slot } |
             QueryUnit::UnfinalizedBlock { slot, .. } |
+            QueryUnit::CheckColumnCommitments { slot } |
             QueryUnit::Column { slot, .. } |
             QueryUnit::UnfinalizedColumn { slot, .. } |
             QueryUnit::Envelope { slot } |
@@ -361,7 +364,10 @@ impl QueryUnit {
     fn is_finalized(&self) -> bool {
         matches!(
             self,
-            QueryUnit::Block { .. } | QueryUnit::Column { .. } | QueryUnit::Envelope { .. }
+            QueryUnit::Block { .. } |
+                QueryUnit::Column { .. } |
+                QueryUnit::CheckColumnCommitments { .. } |
+                QueryUnit::Envelope { .. }
         )
     }
 }
@@ -422,6 +428,7 @@ impl PendingQuery {
         match self.source {
             RequestSource::Peer(stream_id) => {
                 let response = match unit {
+                    QueryUnit::CheckColumnCommitments { .. } => unreachable!("internal block read"),
                     QueryUnit::Block { .. } | QueryUnit::UnfinalizedBlock { .. } => {
                         RpcResponse::BeaconBlock { fork_digest, ssz }
                     }
@@ -541,6 +548,7 @@ pub(super) struct Store {
     retention: RetentionConfig,
     store_dir: String,
     finalized: Finalized,
+    genesis: Option<genesis::GenesisBlock>,
 
     unfinalized: UnfinalizedBlocks,
     unfinalized_columns: UnfinalizedColumns,
@@ -611,6 +619,7 @@ impl Store {
             retention: RetentionConfig::default(),
             store_dir,
             finalized,
+            genesis: None,
             unfinalized,
             unfinalized_columns,
             unfinalized_envelopes,
@@ -628,6 +637,17 @@ impl Store {
             query_queue: Default::default(),
             reader: FileReader::new()?,
         })
+    }
+
+    pub(super) fn prepare_genesis(
+        &mut self,
+        identity: silver_config::Genesis,
+        anchor: Option<B256>,
+        build: impl FnOnce() -> std::io::Result<Option<Vec<u8>>>,
+    ) -> std::io::Result<()> {
+        self.genesis =
+            genesis::GenesisBlock::prepare(Path::new(&self.store_dir), identity, anchor, build)?;
+        Ok(())
     }
 
     pub(super) fn add_data_column(
@@ -710,6 +730,7 @@ impl Store {
             .ok()
             .and_then(|(buffer, _)| {
                 SignedBlockLayout::of(&self.spec, buffer)
+                    .filter(|layout| layout.slot(buffer) == slot)
                     .map(|layout| PayloadFacts::of(buffer, layout))
             })
             .unwrap_or_default();
@@ -903,11 +924,6 @@ impl Store {
         // flat decided against the head snapshot). `file_io` then serves them
         // one at a time, interleaved fairly with other requests.
 
-        // TODO queries assume we have all data that we should - i.e. if there is no
-        // block for a slot is was a missed slot, if no data column then block
-        // had none - need to check that responses are not misreporting missing
-        // data.
-
         let mut units = VecDeque::new();
         match request.request {
             silver_common::RpcRequest::DataColumnsByRange { ssz, len } => {
@@ -934,12 +950,19 @@ impl Store {
                     // `(slot, column)` order per fulu p2p-interface: outer slot,
                     // inner column.
                     self.resolve_canonical_range(start, end, |slot, canonical| {
+                        if let Some((_, root)) = canonical &&
+                            self.unfinalized.has_blobs(&root) == Some(false)
+                        {
+                            return;
+                        }
                         for &column in &columns {
                             units.push_back(match canonical {
                                 Some((_parent_root, block_root)) => {
                                     QueryUnit::UnfinalizedColumn { slot, block_root, column }
                                 }
-                                None => QueryUnit::Column { slot, column },
+                                None => {
+                                    QueryUnit::Column { slot, column, check_block_on_miss: true }
+                                }
                             });
                         }
                     });
@@ -977,7 +1000,11 @@ impl Store {
                                 }
                             } else if let Some(slot) = self.finalized.slot_of(root) {
                                 for column in request_columns {
-                                    units.push_back(QueryUnit::Column { slot, column });
+                                    units.push_back(QueryUnit::Column {
+                                        slot,
+                                        column,
+                                        check_block_on_miss: false,
+                                    });
                                 }
                             }
                         }
@@ -1108,7 +1135,10 @@ impl Store {
                 Some(BlockLookupResult { file, root, canonical })
             }
             BlockLookup::Slot(slot) if slot <= self.head.finalized_slot => {
-                let root = self.finalized.root_at(slot)?;
+                let root = match (slot, &self.genesis) {
+                    (0, Some(genesis)) => genesis.root,
+                    _ => self.finalized.root_at(slot)?,
+                };
                 Some(BlockLookupResult { file: QueryUnit::Block { slot }, root, canonical: true })
             }
             BlockLookup::Slot(slot) => {
@@ -1132,6 +1162,9 @@ impl Store {
     /// Any block held by root regardless of canonicity: the unfinalized fork
     /// tree first, then the finalized flat store.
     fn block_file(&self, root: &[u8; 32]) -> Option<QueryUnit> {
+        if self.genesis.as_ref().is_some_and(|g| &g.root == root) {
+            return Some(QueryUnit::Block { slot: 0 });
+        }
         if let Some((slot, parent_root)) = self.unfinalized.get(root) {
             return Some(QueryUnit::UnfinalizedBlock { slot, parent_root, block_root: *root });
         }
@@ -1149,7 +1182,9 @@ impl Store {
         for slot in start..end {
             match canonical.get(&slot) {
                 Some(&roots) => push(slot, Some(roots)),
-                None if slot <= self.head.finalized_slot && !self.finalized.skipped(slot) => {
+                None if (slot == 0 && self.genesis.is_some()) ||
+                    (slot <= self.head.finalized_slot && !self.finalized.skipped(slot)) =>
+                {
                     push(slot, None)
                 }
                 // Skipped, or above the head.

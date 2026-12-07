@@ -59,7 +59,7 @@ svg.dv { width: 100%; height: auto; display: block; font-family: var(--font-sans
   <text class="far" x="22" y="124">decoded gossip</text>
   <text class="lbl onCard" x="299" y="225" text-anchor="middle">slashing</text>
   <text class="lbl onCard" x="314" y="309.5" text-anchor="middle">aggregate</text>
-  <text class="lbl onCard" x="576" y="292.5">one per iteration</text>
+  <text class="lbl onCard" x="576" y="292.5">one, re-checked</text>
   <text class="lbl onCard" x="383" y="417.5" text-anchor="middle">invalid proof</text>
   <rect class="chip" x="714" y="351" width="82" height="16" rx="8"/>
   <text class="chipt" x="722" y="362.5">peer_events</text>

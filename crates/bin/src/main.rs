@@ -468,8 +468,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         tile
     };
 
-    let highest_taken = tile_cores.iter().copied().fold(background.core, usize::max);
-    let mut leanvm_cores = silver_leanvm::physical_cores(highest_taken + 1);
+    let mut leanvm_cores =
+        silver_leanvm::physical_cores(tile_cores.iter().copied().chain([background.core]));
     if let Some(count) = config.leanvm_cores() {
         if count > leanvm_cores.len() {
             let free = leanvm_cores.len();

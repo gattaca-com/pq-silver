@@ -309,8 +309,9 @@ pub struct Config {
     /// Merge strategy used by the beacon node for PQ aggregation.
     #[serde(default)]
     pub pq_aggregator_strategy: PqAggregatorStrategy,
-    /// How many cores the leanVM prover uses: the first physical cores after
-    /// `tile_cores`. Unset: all of them. 0: no prover.
+    /// How many cores the leanVM prover uses: the first physical cores that
+    /// `tile_cores` and `background_core` leave free. Unset: all of them.
+    /// 0: no prover.
     #[serde(default)]
     leanvm_cores: Option<usize>,
     /// The prover defines which settings `[prover]` accepts.

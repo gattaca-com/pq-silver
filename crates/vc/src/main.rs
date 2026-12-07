@@ -2,7 +2,7 @@ use std::error::Error;
 
 use clap::Parser;
 use flux::tile::{TileConfig, attach_tile};
-use silver_common::{VcSpine, tracing::initialise_tracing_log_on_core};
+use silver_common::{VcSpine, tracing::initialise_tracing_log};
 
 use crate::{args::Args, keys::Shard, signer::SignerTile, tile::ValidatorTile};
 
@@ -19,7 +19,7 @@ mod tile;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let config = Args::parse().config()?;
-    let _tracing = initialise_tracing_log_on_core("silver-vc", 10, None, false, None, None);
+    let _tracing = initialise_tracing_log("silver-vc", 10, None, false, None);
     silver_log::info!(
         network = %config.spec.network_name(),
         beacon_node = %config.beacon_node,

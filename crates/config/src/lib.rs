@@ -300,8 +300,9 @@ pub struct Config {
     builder_bid_timeout_ms: u64,
     #[serde(default)]
     disable_weak_subjectivity_check: bool,
-    /// Proves every committee's votes as a local aggregator would, for a node
-    /// with no validator client. Receiving them all needs an
+    /// Proves every committee's votes as a local aggregator would, and every
+    /// block's proof over them as a local proposal would, for a node with no
+    /// validator client. No block is built. Receiving them all needs an
     /// `attestation_subnet_count` of at least the network's PQ subnet count.
     #[serde(default)]
     pq_aggregate_all: bool,

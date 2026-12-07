@@ -48,5 +48,8 @@ silver_common::declare_counters! {
         HeadCurrentJustifiedEpoch: gauge,
         HeadActiveValidators: gauge,
         Reorgs,
+        // PQ slashings and aggregates of a muted connection, ignored unverified.
+        PqGossipMutedIgnored,
+        MutedPeersLen: gauge,
     }
 }

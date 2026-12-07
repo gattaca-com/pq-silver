@@ -53,6 +53,7 @@ use crate::{
         gossip::BatchedVote,
         held_blocks::{HeldBlocks, StagedVerdict},
         leanvm_verifier::LeanVmVerifier,
+        muted_peers::MutedPeers,
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
@@ -87,6 +88,7 @@ mod fork_data_roots;
 mod gossip;
 mod held_blocks;
 pub mod leanvm_verifier;
+mod muted_peers;
 mod orphan_pool;
 mod payload_attestation_pool;
 mod payload_attributes;
@@ -269,6 +271,7 @@ pub struct BeaconStateTile {
     seen_attester_slashed: SeenIndices,
     attester_slashing_sort_buf: Vec<u64>,
     parked_pq_slashings: VecDeque<ParkedPqSlashing>,
+    muted_peers: MutedPeers,
     slashing_pool: SlashingPool,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
@@ -410,6 +413,7 @@ impl BeaconStateTile {
             seen_attester_slashed: SeenIndices::new(val_cap),
             attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
             parked_pq_slashings: VecDeque::with_capacity(MAX_PARKED_PQ_SLASHINGS),
+            muted_peers: MutedPeers::default(),
             slashing_pool: SlashingPool::default(),
             detection,
             proof_handoff_stalled: false,
@@ -1210,6 +1214,7 @@ impl BeaconStateTile {
         }
         match tick {
             TickEvent::SlotStart(slot) => {
+                self.report_shed_pq_gossip(slot);
                 self.expire_orphans(slot, &mut adapter.producers);
                 self.pending_envelopes
                     .drop_signed_before((slot + 1).saturating_sub(BLOCK_WAIT_SLOTS));
@@ -1336,6 +1341,11 @@ impl BeaconStateTile {
                 GossipTopic::PayloadAttestationMessage
         ) {
             self.defer_vote(m, producers);
+            return;
+        }
+        let proven =
+            matches!(m.topic, GossipTopic::AttesterSlashing | GossipTopic::BeaconAggregateAndProof);
+        if proven && m.domain.format() == ForkName::Pq && self.muted_peers.ignores(m.stream_id) {
             return;
         }
         self.flush_votes(producers);

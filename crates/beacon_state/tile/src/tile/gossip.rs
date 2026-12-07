@@ -17,8 +17,8 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, GossipTopic, IngestionTime,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos, NewGossipMsg,
-    PayloadValidationStatus, PeerEvent, PqAggregateSample, PqAggregateVerdict, PqAggregateVote,
-    PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
+    P2pStreamId, PayloadValidationStatus, PeerEvent, PqAggregateSample, PqAggregateVerdict,
+    PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed, TCacheRead, TRead,
     compute_subnet_for_attestation, hex32,
     metrics::timed,
     ssz_view::{
@@ -2546,7 +2546,7 @@ impl BeaconStateTile {
                 BlockSource::Gossip,
                 producers,
             ),
-            GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(data),
+            GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(m.stream_id, data),
             _ => Feedback::Ignore,
         }
     }
@@ -2613,7 +2613,7 @@ impl BeaconStateTile {
             sample.vote = self.pq_aggregate_vote(signed);
         }
         let feedback = match self.precheck_pq_gossip(m.topic, signed) {
-            Ok(()) => self.handle_pq_aggregate(signed, &mut sample, producers),
+            Ok(()) => self.handle_pq_aggregate(m.stream_id, signed, &mut sample, producers),
             Err(feedback) => feedback,
         };
         sample.verdict = match feedback {
@@ -2650,6 +2650,7 @@ impl BeaconStateTile {
 
     fn handle_pq_aggregate(
         &mut self,
+        sender: P2pStreamId,
         signed: &[u8],
         sample: &mut PqAggregateSample,
         producers: &mut Producers,
@@ -2692,6 +2693,7 @@ impl BeaconStateTile {
         sample.proof_verify =
             Some(Nanos::from(sample.finished.internal().elapsed_since(verify_start)));
         if !valid {
+            self.muted_peers.mute(sender);
             return Feedback::reject("STARK proof invalid");
         }
         sample.pooled =
@@ -2828,7 +2830,7 @@ impl BeaconStateTile {
         self.parked_pq_slashings.push_back(ParkedPqSlashing { message, pin, expires_at });
     }
 
-    fn handle_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
+    fn handle_pq_attester_slashing(&mut self, sender: P2pStreamId, slashing: &[u8]) -> Feedback {
         let view = self.state.read_view(self.canonical_state_id());
         if !view.is_pq() {
             return Feedback::Ignore;
@@ -2853,8 +2855,18 @@ impl BeaconStateTile {
         match verifier.stark_proofs_valid(&self.stf_scratch.stark, slashing, &view.validators) {
             Some(0) => Feedback::reject("attester slashing without a proof"),
             Some(_) => self.commit_pq_attester_slashing(slashing),
-            None => Feedback::reject("STARK proof invalid"),
+            None => {
+                self.muted_peers.mute(sender);
+                Feedback::reject("STARK proof invalid")
+            }
         }
+    }
+
+    pub(super) fn report_shed_pq_gossip(&mut self, slot: Slot) {
+        if !self.muted_peers.is_empty() {
+            silver_log::warn!(slot, muted = ?self.muted_peers, "PQ gossip shed in the slot before");
+        }
+        self.muted_peers.clear();
     }
 
     fn commit_pq_aggregate(

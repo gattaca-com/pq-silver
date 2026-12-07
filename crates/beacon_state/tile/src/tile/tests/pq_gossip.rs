@@ -827,6 +827,35 @@ fn aggregate_counts_only_once_signed_and_proven() {
     assert_eq!(second, (0, 0), "aggregator already seen");
 }
 
+#[test]
+fn a_failed_proof_mutes_its_peer_until_the_next_slot() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, mut gossip, _spine, mut adapter) =
+        pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
+    adapter.consume(|_: PeerEvent, _| {});
+    let mut aggregate = PqAggregate::of_committee_zero(&mut tile);
+    aggregate.sign(&key, LeafOffset::AggregateAndProof);
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let mut msg = pq_gossip_msg(&tile, &mut gossip, &aggregate.signed, topic);
+    let mut send = |tile: &mut BeaconStateTile, msg, valid| {
+        tile.leanvm_verifier = LeanVmVerifier::Fixed(valid);
+        tile.on_gossip(msg, &mut adapter.producers);
+        gossip_verdicts(&mut adapter)
+    };
+
+    let peer = msg.stream_id;
+    msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
+    send(&mut tile, msg, false);
+    assert!(tile.muted_peers.is_empty(), "local gossip is never muted");
+
+    msg.stream_id = peer;
+    assert_eq!(send(&mut tile, msg, false), (0, 1));
+    assert_eq!(send(&mut tile, msg, true), (0, 0), "muted: ignored unverified");
+
+    tile.report_shed_pq_gossip(AGGREGATE_SLOT + 2);
+    assert_eq!(send(&mut tile, msg, true), (1, 0), "unmuted at slot start");
+}
+
 /// A canonical PQ envelope, its signature zeroed.
 fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     let requests_start = EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS;

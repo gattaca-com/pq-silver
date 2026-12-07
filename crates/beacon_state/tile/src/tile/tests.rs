@@ -8109,6 +8109,25 @@ mod pq_aggregator {
     }
 
     #[test]
+    fn aggregate_all_offers_its_own_aggregate_to_the_block_proof_when_due() {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.tile.aggregate_all_committees();
+        rig.ready();
+        rig.store_vote_for(SLOT, DATA_ROOT, 1, Some(0), 0);
+        rig.send_next();
+        let request = rig.request();
+        assert_eq!(rig.tags(&request), [1]);
+        let own = FakeProof::new(&[[1; 64]], b"own");
+        rig.respond_with(request.request_id, FakeAnswer::Proven(&own));
+
+        rig.propose(&[block]);
+        rig.open_vote_gate();
+        assert!(rig.requests().is_empty(), "the block takes the stored aggregate as it is");
+        assert_eq!(rig.tile.pq_aggregator.block_proof(block).unwrap().1, b"own");
+    }
+
+    #[test]
     fn a_vote_without_a_duty_is_only_sent_for_a_block_that_wants_its_slot() {
         let mut rig = Rig::new();
         let block = SLOT + 2;

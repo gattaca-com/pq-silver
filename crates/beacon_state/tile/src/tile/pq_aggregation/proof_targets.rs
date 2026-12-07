@@ -108,6 +108,9 @@ pub(super) struct AggregateTarget {
     /// This position selects the deadline tracker.
     pub last_position: u64,
     pub proof: RunningProof,
+    /// The proof was offered to the block proofs as its aggregator's
+    /// publication would be.
+    offered: bool,
 }
 
 impl AggregateTarget {
@@ -202,8 +205,34 @@ impl ProofTargets {
         last_position: u64,
     ) -> bool {
         let Entry::Vacant(entry) = self.aggregate_proofs.entry(key) else { return false };
-        entry.insert(AggregateTarget { committee, due, last_position, proof: Default::default() });
+        entry.insert(AggregateTarget {
+            committee,
+            due,
+            last_position,
+            proof: Default::default(),
+            offered: false,
+        });
         true
+    }
+
+    /// The aggregate proofs due at `now` and not yet offered, each marked
+    /// offered, and the earliest due still ahead. A target due without a proof
+    /// is offered once it has one.
+    pub(super) fn take_due_aggregates(&mut self, now: Nanos) -> (Vec<LeafKey>, Option<Nanos>) {
+        let mut next: Option<Nanos> = None;
+        let mut due = Vec::new();
+        for (key, target) in &mut self.aggregate_proofs {
+            if target.offered {
+                continue;
+            }
+            if target.due > now {
+                next = Some(next.map_or(target.due, |next| next.min(target.due)));
+            } else if target.proof.id.is_some() {
+                target.offered = true;
+                due.push(*key);
+            }
+        }
+        (due, next)
     }
 
     pub(super) fn has_block_proof(&self, slot: Slot) -> bool {

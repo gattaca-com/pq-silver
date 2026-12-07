@@ -13,7 +13,7 @@ use silver_common::{
 
 use super::{
     Claim, VerifiedVote,
-    claims::ClaimCheck,
+    claims::{ClaimCheck, Committee},
     cost_model::MergeShape,
     merge_planner::{Merge, MergePlanner, Scratch, Sent},
     proof_sources::ProofSources,
@@ -90,6 +90,9 @@ enum Trigger {
 pub struct PqAggregator {
     /// The newest slot whose block imported.
     block_imported: Slot,
+    /// Each local aggregate proof joins the block proofs' sources when its
+    /// duty is due, for a node with no validator client to publish it.
+    offer_own: bool,
     sources: ProofSources,
     proofs: ProofStore,
     targets: ProofTargets,
@@ -112,6 +115,7 @@ impl Default for PqAggregator {
     fn default() -> Self {
         Self {
             block_imported: 0,
+            offer_own: false,
             sources: ProofSources::default(),
             proofs: ProofStore::default(),
             targets: ProofTargets::default(),
@@ -130,6 +134,72 @@ impl Default for PqAggregator {
 }
 
 impl PqAggregator {
+    /// From now on, each local aggregate proof joins the sources of the block
+    /// proofs when its duty is due, as it would once its aggregator published
+    /// it and the node received it back. With no validator client nothing
+    /// publishes it, so the block proofs would merge only aggregates from
+    /// other nodes.
+    pub fn offer_own_aggregates(&mut self) {
+        self.offer_own = true;
+    }
+
+    /// Stores each due local aggregate proof as a received aggregate. Returns
+    /// the next due.
+    fn offer_due_aggregates(&mut self, now: Nanos) -> Option<Nanos> {
+        let (due, next) = self.targets.take_due_aggregates(now);
+        for key in due {
+            let Some((attestation, attesters, claims, proof)) = self.own_aggregate(&key) else {
+                silver_log::debug!(slot = key.slot, "local aggregate not offered: votes pruned");
+                continue;
+            };
+            match self.sources.add_aggregate(
+                &attestation,
+                &attesters,
+                &claims,
+                &proof,
+                &mut self.proofs,
+            ) {
+                Ok(_) => self.notify(Trigger::Event),
+                Err(refused) => {
+                    silver_log::debug!(slot = key.slot, ?refused, "local aggregate not offered")
+                }
+            }
+        }
+        next
+    }
+
+    /// The local aggregate proof of `key` as a received one: its attestation,
+    /// its voters and their claims by position, and the proof. `None` if a
+    /// proved position's vote is no longer stored.
+    #[allow(clippy::type_complexity)]
+    fn own_aggregate(&self, key: &LeafKey) -> Option<(Vec<u8>, Vec<u32>, Vec<Claim>, Vec<u8>)> {
+        let target = self.targets.aggregate_proofs().get(key)?;
+        let id = target.proof.id?;
+        let mut groups = target.proof.groups();
+        let group = groups.next().filter(|_| groups.len() == 0)?;
+        let votes = self.sources.slot(key.slot)?.votes.group(&group.committee)?;
+        let proved = self.proofs.claims(id);
+        let (mut attesters, mut claims) = (Vec::new(), Vec::new());
+        for position in group.positions.iter() {
+            let vote = votes.votes().find(|vote| {
+                vote.position() == position && proved.binary_search(vote.claim()).is_ok()
+            })?;
+            attesters.push(vote.validator);
+            claims.push(*vote.claim());
+        }
+        let Committee { data, index } = &group.committee;
+        let mut attestation =
+            vec![0; AttestationPqView::one_committee_len(*index, group.committee_len)?];
+        let written = AttestationPqView::write_one_committee(
+            &mut attestation,
+            data,
+            *index,
+            group.committee_len,
+            group.positions.iter(),
+        );
+        written.then(|| (attestation, attesters, claims, self.proofs.proof(id).to_vec()))
+    }
+
     /// `last_position` is the last place a local aggregator holds in the
     /// vote's aggregation committee. It determines the aggregate proof
     /// deadline. Votes without a duty can still serve a local block proof.
@@ -475,6 +545,10 @@ impl PqAggregator {
             self.notify(Trigger::Event);
         }
         let Some(trigger) = self.pending.take() else { return };
+        if self.offer_own {
+            let next = self.offer_due_aggregates(now);
+            self.arm(next);
+        }
         let gate = self.take_best_aggregates(now, producers);
         if !self.leanvm.is_idle() {
             self.arm(gate);

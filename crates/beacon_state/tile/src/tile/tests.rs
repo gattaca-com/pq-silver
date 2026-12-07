@@ -124,6 +124,10 @@ fn make_tile() -> BeaconStateTile {
     make_tile_at_wall_slot(1)
 }
 
+/// Long enough that a loop takes everything queued, so a test does not
+/// depend on how fast the machine verifies.
+const TEST_GOSSIP_BUDGET: Duration = Duration::from_secs(3600);
+
 /// Tile whose ticker reports `wall_slot` as the current slot.
 fn make_tile_at_wall_slot(wall_slot: u64) -> BeaconStateTile {
     make_tile_at_wall_slot_ws(wall_slot, true)
@@ -157,6 +161,7 @@ fn make_tile_at_wall_slot_ws(wall_slot: u64, verify_weak_subjectivity: bool) -> 
         0,
     );
     tile.open_tcaches().unwrap();
+    tile.gossip_budget = TEST_GOSSIP_BUDGET;
     tile
 }
 
@@ -204,6 +209,7 @@ fn make_tile_with_producers(
         0,
     );
     tile.open_tcaches().unwrap();
+    tile.gossip_budget = TEST_GOSSIP_BUDGET;
     (tile, gossip_p, event_p, delivery_p)
 }
 
@@ -9061,4 +9067,39 @@ mod pq_aggregator {
         let ssz = rig.served().expect("the original request still completes");
         assert_eq!(ProvedAttestationView::proof(&ssz), b"proof");
     }
+}
+
+#[test]
+fn a_loop_takes_gossip_only_within_its_budget() {
+    let (mut tile, mut gossip, _rpc, mut spine, mut adapter) = tile_with_producers(200);
+    seed_tile_with_keys(&mut tile, 4, 10);
+    tile.sync_target = SyncUpdate::Following;
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    tile.loop_body(&mut adapter);
+    adapter.consume(|_: PeerEvent, _| {});
+    let rejected = |adapter: &mut SpineAdapter<SilverSpine>| {
+        let mut count = 0;
+        adapter.consume(|event: PeerEvent, _| {
+            count += usize::from(matches!(event, PeerEvent::P2pGossipInvalidMsg { .. }));
+        });
+        count
+    };
+    let mut queue = |count| {
+        for _ in 0..count {
+            sink.produce(gossip_msg(&mut gossip, &[0; 3], GossipTopic::ProposerSlashing));
+        }
+    };
+
+    // Within the budget, a loop takes everything queued.
+    queue(64);
+    tile.loop_body(&mut adapter);
+    assert_eq!(rejected(&mut adapter), 64);
+
+    // Past the deadline, a loop finishes its message and leaves the rest.
+    tile.gossip_budget = Duration::ZERO;
+    queue(2);
+    tile.loop_body(&mut adapter);
+    assert_eq!(rejected(&mut adapter), 1);
+    tile.loop_body(&mut adapter);
+    assert_eq!(rejected(&mut adapter), 1, "the rest on the next loop");
 }

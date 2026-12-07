@@ -27,7 +27,7 @@ pub(crate) enum GossipWriteState {
         partial_columns: bool,
     },
     /// Initial state on an outbound Waggle stream: its framed
-    /// `TopicSubscription`, written once, first.
+    /// `TopicSubscription`, all that is written on it.
     Subscribing {
         frame: [u8; super::gossip_in::TOPIC_FRAME_LEN],
         len: u8,
@@ -44,7 +44,7 @@ pub(crate) enum GossipWriteState {
 
 impl GossipWriteState {
     /// The state of an outbound Waggle stream to `topic`'s id: the framed
-    /// `TopicSubscription` first.
+    /// `TopicSubscription`.
     pub(crate) fn subscribing(topic: &[u8]) -> Option<Self> {
         let mut frame = [0u8; super::gossip_in::TOPIC_FRAME_LEN];
         let field = 2 + topic.len();

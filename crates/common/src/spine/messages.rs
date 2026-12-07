@@ -794,7 +794,8 @@ pub enum PeerEvent {
         application_id: u64,
     },
     /// The `TopicSubscription` of a peer's Waggle stream was read: the
-    /// stream has its topic.
+    /// stream has its topic, whose messages to the peer are written on it
+    /// until it closes.
     P2pStreamSubscribed {
         stream_id: P2pStreamId,
     },
@@ -1276,8 +1277,9 @@ pub enum P2pSend {
         tcache: TCacheRead,
         traffic: GossipTraffic,
     },
-    /// The Waggle stream of topic `topic` to `peer_id` is opened, with its
-    /// `TopicSubscription`, if there is none. No message is written.
+    /// Our Waggle stream of topic `topic` to `peer_id` is opened, with its
+    /// `TopicSubscription`, if there is none: the peer writes the topic's
+    /// messages on it.
     WaggleOpen {
         peer_id: PeerConnectionId,
         topic: u8,

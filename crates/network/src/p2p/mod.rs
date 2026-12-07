@@ -101,7 +101,8 @@ pub enum NetEvent {
         stream: P2pStreamId,
         application_id: Option<u64>,
     },
-    /// The `TopicSubscription` of an inbound Waggle stream was read.
+    /// The `TopicSubscription` of an inbound Waggle stream was read: the
+    /// topic's messages to the peer are written on the stream.
     StreamSubscribed {
         stream: P2pStreamId,
     },
@@ -604,7 +605,8 @@ impl P2p {
         result.map_dropped(|_| P2pSend::WaggleOpen { peer_id, topic })
     }
 
-    /// A framed Waggle message to `peer_id`, on its stream for `topic`.
+    /// A framed Waggle message to `peer_id`, on the stream it opened for
+    /// `topic`.
     pub fn enqueue_waggle(
         &mut self,
         peer_id: PeerConnectionId,

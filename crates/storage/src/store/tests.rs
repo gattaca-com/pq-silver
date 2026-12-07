@@ -1970,6 +1970,84 @@ fn request(
     store.rpc_request(consumer, silver_common::RpcRequestInbound { stream_id, request });
 }
 
+#[test]
+fn genesis_survives_restart_and_serves_by_range_root_and_api() {
+    use silver_common::{
+        P2pSend, RpcOutbound, RpcRequest, RpcResponse, StreamProtocol, TCache, TCacheProducer,
+        block_root_pq, test_util::SynthBid,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let identity = silver_config::Genesis { unix_secs: 1, validators_root: [7; 32] };
+    let genesis = SynthBlock::pq(0, SynthBid::new(&[])).into_bytes();
+    let root = block_root_pq(&genesis);
+    let child = SynthBlock::pq(1, SynthBid::new(&[])).parent_root(root).into_bytes();
+    let child_root = block_root_pq(&child);
+    let load = || {
+        super::Store::load(
+            dir.path().to_str().unwrap().to_owned(),
+            std::sync::Arc::new(silver_beacon_state_data::SpecConfig {
+                pq_fork_epoch: 0,
+                gloas_fork_epoch: 0,
+                ..silver_beacon_state_data::SpecConfig::reference()
+            }),
+            CustodyChange::from_genesis(0),
+        )
+        .unwrap()
+    };
+    let mut staged = stage("genesis_child", &child, 1);
+    let mut store = load();
+    store.prepare_genesis(identity, Some(root), || Ok(Some(genesis.clone()))).unwrap();
+    store.add_block(child_root, staged.consumer.acquire(staged.reads[0]), 1, root);
+    drain(&mut store).unwrap();
+    drop(store);
+
+    let mut store = load();
+    store.prepare_genesis(identity, None, || panic!("restart rebuilt genesis")).unwrap();
+    store.update_head(1, child_root, PayloadResolution::Full, 1, child_root);
+    drain(&mut store).unwrap();
+    let mut requests = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+    let by_root = requests.write_with(32, |b| b.copy_from_slice(&root)).unwrap();
+    let mut req =
+        TCacheReader::single(requests.cache_ref(), "genesis_req", TReadMode::Sliding).unwrap();
+    let mut out = TCache::producer(TCacheId::NetworkProcessing, 1 << 18);
+    for (protocol, rpc, expected) in [
+        (StreamProtocol::BeaconBlocksByRange, blocks_by_range(0, 2), vec![
+            genesis.as_slice(),
+            child.as_slice(),
+        ]),
+        (StreamProtocol::BeaconBlocksByRoot, RpcRequest::BlockByRoot(by_root), vec![
+            genesis.as_slice(),
+        ]),
+    ] {
+        request(&mut store, &mut req, PeerConnectionId::new(1, 0), protocol, rpc);
+        let sent = serve_peers(&mut store, |_| [1; 4], &mut out);
+        assert_eq!(tally(&sent), [expected.len(), 0, 1, 0]);
+        for (send, bytes) in sent.iter().zip(expected) {
+            let P2pSend::Rpc(RpcOutbound::Response(resp)) = send else { panic!("expected RPC") };
+            let RpcResponse::BeaconBlock { ssz, fork_digest } = resp.response else {
+                panic!("expected block")
+            };
+            assert_eq!(fork_digest, [1; 4]);
+            assert_eq!(out.read_buffer(ssz).unwrap(), bytes);
+        }
+    }
+
+    for lookup in [BlockLookup::Slot(0), BlockLookup::Root(root)] {
+        store.queue_block_request(1, lookup);
+        let mut blocks = Vec::new();
+        serve(&mut store, |_| [1; 4], &mut out, &mut |io| {
+            if let IoEvent::ApiResponse(BeaconApiResponse::Block { block, .. }) = io {
+                blocks.push(block.unwrap());
+            }
+        });
+        let [block] = blocks.as_slice() else { panic!("expected one block") };
+        assert!(block.canonical && block.finalized);
+        assert_eq!((block.root, block.slot), (root, 0));
+        assert_eq!(out.read_buffer(block.ssz.unwrap()).unwrap(), genesis);
+    }
+}
+
 /// Per kind, the responses sent: blocks, columns, completes, errors.
 fn tally(sent: &[silver_common::P2pSend]) -> [usize; 4] {
     use silver_common::{P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound};

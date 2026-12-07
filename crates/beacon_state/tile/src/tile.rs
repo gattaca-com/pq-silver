@@ -475,6 +475,19 @@ impl BeaconStateTile {
         self.state.reader()
     }
 
+    /// Reuse the anchor state root already computed during bootstrap.
+    pub fn signed_genesis_block(&self) -> std::io::Result<Option<Vec<u8>>> {
+        let state = self.slot_state_at(self.last_applied);
+        if state.slot != 0 {
+            return Ok(None);
+        }
+        let idx = self
+            .fork_choice
+            .find_node_idx(&state.latest_block_root)
+            .ok_or_else(|| std::io::Error::other("missing genesis anchor"))?;
+        crate::genesis::signed_genesis_block(state, self.fork_choice.node(idx).state_root).map(Some)
+    }
+
     pub fn head_block_root(&self) -> B256 {
         self.slot_state_at(self.last_applied).latest_block_root
     }

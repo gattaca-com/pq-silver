@@ -128,8 +128,7 @@ fn checkpoint_block(ctx: &ApiCtx, root: impl Fn(&EpochState) -> B256) -> BlockLo
     if root == B256::default() { BlockLookup::Slot(0) } else { BlockLookup::Root(root) }
 }
 
-/// Storage holds no genesis block, so a node anchored at genesis answers its
-/// root and header from the anchor state.
+/// A genesis anchor can answer metadata requests directly from its header.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GenesisBlock {
     root: B256,
@@ -171,7 +170,12 @@ impl GenesisBlock {
                 .json_body(|json| json.flagged_envelope(flags, |json| json.root(&self.root)));
         }
         match kind {
-            Kind::Ssz | Kind::Json => return resp.error(404, "genesis block not stored"),
+            Kind::Ssz | Kind::Json => {
+                return resp.defer(Outcome::AwaitingBlock(BlockRequest {
+                    lookup: BlockLookup::Root(self.root),
+                    kind,
+                }))
+            }
             Kind::EnvelopeSsz | Kind::EnvelopeJson => {
                 return resp.error(404, "execution payload envelope not found");
             }
@@ -472,9 +476,19 @@ mod tests {
         let root = format!("0x{}", "22".repeat(32));
         for block_id in ["genesis", "0", "finalized", "justified", root.as_str()] {
             let [(ssz, _), (root_path, _), (header, _)] = routes(block_id);
-            let (outcome, out) = get_from(&ctx, &ssz, Some("application/octet-stream"));
-            assert_eq!(outcome, Outcome::Response(None), "{ssz}");
-            assert!(out.starts_with(b"HTTP/1.1 404 Not Found\r\n"), "{ssz}");
+            for (accept, kind) in
+                [("application/octet-stream", Kind::Ssz), ("application/json", Kind::Json)]
+            {
+                let (outcome, _) = get_from(&ctx, &ssz, Some(accept));
+                assert_eq!(
+                    outcome,
+                    Outcome::AwaitingBlock(BlockRequest {
+                        lookup: BlockLookup::Root([0x22; 32]),
+                        kind
+                    }),
+                    "{ssz}"
+                );
+            }
 
             let (_, out) = get_from(&ctx, &root_path, None);
             let text = String::from_utf8(out).unwrap();

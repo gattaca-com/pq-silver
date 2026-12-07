@@ -3,6 +3,7 @@
 pub mod counters;
 pub mod error;
 mod fork_choice;
+pub mod genesis;
 pub mod shuffling;
 pub mod ssz_hash;
 pub mod ssz_hash_gloas;

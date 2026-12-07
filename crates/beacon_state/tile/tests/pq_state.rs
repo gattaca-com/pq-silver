@@ -67,3 +67,19 @@ fn epoch_transitions_match_the_spec() {
         assert_eq!(hex::encode(root), expected, "state root at slot {slot}");
     }
 }
+
+#[test]
+fn signed_genesis_matches_the_pinned_pyspec_bytes() {
+    // consensus-specs@66f143ec, create_signed_genesis_block(pq, genesis.ssz_snappy)
+    let state = load_state(Path::new(GENESIS));
+    let view = state.bs.read_view(state.state_id);
+    let signed = silver_beacon_state::genesis::signed_genesis_block(
+        view.slot.state(),
+        hash_tree_root_state(&view),
+    )
+    .unwrap();
+    assert_eq!(
+        signed,
+        snappy_decode(&Path::new(GENESIS).with_file_name("genesis_block.ssz_snappy"))
+    );
+}

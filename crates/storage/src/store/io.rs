@@ -574,6 +574,11 @@ impl Store {
     fn unit_path(&self, unit: &QueryUnit) -> PathBuf {
         match unit {
             QueryUnit::Block { slot } | QueryUnit::CheckColumnCommitments { slot } => {
+                if *slot == 0 &&
+                    let Some(genesis) = &self.genesis
+                {
+                    return genesis.path.clone();
+                }
                 block_path(&self.store_dir, *slot)
             }
             QueryUnit::UnfinalizedBlock { slot, parent_root, block_root } => self

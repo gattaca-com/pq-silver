@@ -89,6 +89,24 @@ impl BootCheckpoint {
         }
     }
 
+    /// Upgrade a store whose boot checkpoint is newer than its original genesis
+    /// state.
+    pub fn genesis_block(chain: &ChainConfig) -> io::Result<Option<Vec<u8>>> {
+        let Some(path) = &chain.genesis_state_path else { return Ok(None) };
+        let source = Self::from_file(path, None)?;
+        source.check_chain(chain)?;
+        let mut state =
+            silver_beacon_state_data::BeaconState::decompose(source.ssz(), &chain.spec, None)
+                .map_err(io::Error::other)?;
+        if !state.is_finalized_pq() {
+            return Err(io::Error::other("genesis state has the wrong fork for PQ"));
+        }
+        let id = state.roll_fresh();
+        let view = state.read_view(id);
+        let root = silver_beacon_state::ssz_hash::hash_tree_root_state(&view);
+        silver_beacon_state::genesis::signed_genesis_block(view.slot.state(), root).map(Some)
+    }
+
     fn from_file(file: &Path, pubkeys_file: Option<&Path>) -> io::Result<Self> {
         silver_log::info!("using the config checkpoint at {}", file.display());
         let ssz = std::fs::read(file)?;

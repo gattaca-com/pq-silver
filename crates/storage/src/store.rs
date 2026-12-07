@@ -34,6 +34,7 @@ mod coverage;
 mod file_reader;
 mod file_writer;
 mod finalized;
+mod genesis;
 mod history;
 mod io;
 mod remover;
@@ -547,6 +548,7 @@ pub(super) struct Store {
     retention: RetentionConfig,
     store_dir: String,
     finalized: Finalized,
+    genesis: Option<genesis::GenesisBlock>,
 
     unfinalized: UnfinalizedBlocks,
     unfinalized_columns: UnfinalizedColumns,
@@ -617,6 +619,7 @@ impl Store {
             retention: RetentionConfig::default(),
             store_dir,
             finalized,
+            genesis: None,
             unfinalized,
             unfinalized_columns,
             unfinalized_envelopes,
@@ -634,6 +637,17 @@ impl Store {
             query_queue: Default::default(),
             reader: FileReader::new()?,
         })
+    }
+
+    pub(super) fn prepare_genesis(
+        &mut self,
+        identity: silver_config::Genesis,
+        anchor: Option<B256>,
+        build: impl FnOnce() -> std::io::Result<Option<Vec<u8>>>,
+    ) -> std::io::Result<()> {
+        self.genesis =
+            genesis::GenesisBlock::prepare(Path::new(&self.store_dir), identity, anchor, build)?;
+        Ok(())
     }
 
     pub(super) fn add_data_column(
@@ -1116,7 +1130,10 @@ impl Store {
                 Some(BlockLookupResult { file, root, canonical })
             }
             BlockLookup::Slot(slot) if slot <= self.head.finalized_slot => {
-                let root = self.finalized.root_at(slot)?;
+                let root = match (slot, &self.genesis) {
+                    (0, Some(genesis)) => genesis.root,
+                    _ => self.finalized.root_at(slot)?,
+                };
                 Some(BlockLookupResult { file: QueryUnit::Block { slot }, root, canonical: true })
             }
             BlockLookup::Slot(slot) => {
@@ -1140,6 +1157,9 @@ impl Store {
     /// Any block held by root regardless of canonicity: the unfinalized fork
     /// tree first, then the finalized flat store.
     fn block_file(&self, root: &[u8; 32]) -> Option<QueryUnit> {
+        if self.genesis.as_ref().is_some_and(|g| &g.root == root) {
+            return Some(QueryUnit::Block { slot: 0 });
+        }
         if let Some((slot, parent_root)) = self.unfinalized.get(root) {
             return Some(QueryUnit::UnfinalizedBlock { slot, parent_root, block_root: *root });
         }
@@ -1157,7 +1177,9 @@ impl Store {
         for slot in start..end {
             match canonical.get(&slot) {
                 Some(&roots) => push(slot, Some(roots)),
-                None if slot <= self.head.finalized_slot && !self.finalized.skipped(slot) => {
+                None if (slot == 0 && self.genesis.is_some()) ||
+                    (slot <= self.head.finalized_slot && !self.finalized.skipped(slot)) =>
+                {
                     push(slot, None)
                 }
                 // Skipped, or above the head.

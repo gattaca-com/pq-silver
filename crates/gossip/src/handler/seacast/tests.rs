@@ -1383,7 +1383,7 @@ fn woof_pull_only_pushes_at_the_source_and_announces_at_the_relay() {
     let (mut source, mut relay) = (woof_sink_by(start, tuning), woof_sink_by(start, tuning));
     let core = relay.handler.seacast.core.as_deref_mut().unwrap();
     core.connect(DOWNSTREAM, [DOWNSTREAM as u8; 32]);
-    core.subscribed(DOWNSTREAM, AGGREGATES);
+    core.subscribed(DOWNSTREAM, AGGREGATES as u8);
     assert_eq!(core.catalog.types[AGGREGATES].params.pull.start_delay, 0.0);
 
     assert!(publish_woof_fixture(&mut source, &aggregate(200_000)));

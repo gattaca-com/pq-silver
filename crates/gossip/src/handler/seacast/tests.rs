@@ -225,7 +225,8 @@ impl Node {
 
 /// A peer whose Waggle stream of a type's chunk or control topic ends has
 /// left the type: its JOIN for the type goes, and the other type's stays. A
-/// stream that ends before its subscription is read names no topic.
+/// stream that ends before its subscription is read names no topic. The JOIN
+/// is the node's again with the peer's next stream of the topic.
 #[test]
 fn a_closed_waggle_stream_leaves_its_topic() {
     let start = Instant::now();
@@ -246,6 +247,14 @@ fn a_closed_waggle_stream_leaves_its_topic() {
     assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
     a.handler.seacast_peer_event(&closed(PAYLOADS as u8));
     assert!(!joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
+    a.frames();
+    a.subscribed(PAYLOADS as u8);
+    assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
+    // Our JOIN is the first message on the peer's new stream.
+    a.tick(start + Duration::from_secs(4));
+    let frames = a.frames();
+    assert!(is_join(&frames[0]) && frames[0][0] as usize == PAYLOADS);
+    assert!(a.opened().is_empty());
     a.handler.seacast_peer_event(&closed(silver_common::waggle_control_topic(AGGREGATES)));
     assert!(!joined(&a, AGGREGATES));
 }
@@ -304,6 +313,72 @@ fn aggregate_by(len: usize, bits: u8, aggregator: u64) -> Vec<u8> {
     let mut ssz = aggregate_of(len, bits);
     ssz[SIGNED_PQ_FIXED..][..8].copy_from_slice(&aggregator.to_le_bytes());
     ssz
+}
+
+/// Whether a frame from `Node::frames` is a JOIN.
+fn is_join(frame: &[u8]) -> bool {
+    let pieces = seacast_waggle::decode_object_pieces(&frame[1..]).unwrap();
+    let wire = WireTypes::identity().with(TypeId(AGGREGATES as u8), 3);
+    matches!(seacast_waggle::decode(pieces, &wire), Ok(Message::Control(ControlMessage::Join(_))))
+}
+
+/// A Waggle stream is its opener's subscription: a node writes to a peer on
+/// the peer's streams alone. Its JOIN of a type waits for them, and so does
+/// the peer's read before them. With a control stream a type, both wait for
+/// the two streams of the type.
+#[test]
+fn a_join_waits_for_the_streams_of_its_peer() {
+    for lanes in [false, true] {
+        let start = Instant::now();
+        let set = |handler: &mut GossipHandler| {
+            handler.set_seacast_tuning(SeacastTuning {
+                waggle_control_stream: lanes,
+                ..SeacastTuning::default()
+            })
+        };
+        let (mut a, mut b) = (Node::with(start, set), Node::with(start, set));
+        let t = TypeId(PAYLOADS as u8);
+        let joined = |node: &Node| {
+            node.handler.seacast.core.as_ref().unwrap().node.join_recv(PEER as PeerId, t).is_some()
+        };
+        // Our streams are opened, and nothing is written before the peer's.
+        let control = silver_common::waggle_control_topic;
+        let ours: &[u8] = match lanes {
+            false => &[0, 1],
+            true => &[0, control(0), 1, control(1)],
+        };
+        assert_eq!(a.opened(), ours);
+        assert!(a.frames().is_empty());
+        // The peer has read ours and writes its JOINs: its own are not read.
+        for &topic in ours {
+            b.subscribed(topic);
+        }
+        let now = start + Duration::from_millis(50);
+        b.tick(now);
+        let joins = b.frames();
+        assert_eq!(joins.len(), 2);
+        for frame in &joins {
+            assert!(is_join(frame));
+            a.receive(frame, now);
+        }
+        assert!(!joined(&a) && a.frames().is_empty());
+        if lanes {
+            a.subscribed(PAYLOADS as u8);
+            a.tick(now);
+            assert!(!joined(&a) && a.frames().is_empty());
+        }
+        // The stream of the topic the JOIN goes on is the last read.
+        a.subscribed(if lanes { control(PAYLOADS) } else { PAYLOADS as u8 });
+        assert!(joined(&a));
+        a.tick(now);
+        let frames = a.frames();
+        assert!(is_join(&frames[0]));
+        let lane = if lanes { control(PAYLOADS) } else { PAYLOADS as u8 };
+        assert!(frames.iter().all(|frame| frame[0] == lane || frame[0] == PAYLOADS as u8));
+        assert_eq!(frames.iter().filter(|frame| is_join(frame)).count(), 1);
+        // No stream is opened again for a JOIN that waited.
+        assert!(a.opened().is_empty());
+    }
 }
 
 /// Runs both nodes for a part of the slot. `keep` says
@@ -622,8 +697,9 @@ fn aggregates_off_go_whole() {
     assert!(!node.handler.seacast_skips(GossipTopic::ExecutionPayloadSegment));
 }
 
-/// Payloads off, an envelope goes whole and nothing of its chunk topic is
-/// written, not the JOIN. The aggregates' type keeps its id and runs.
+/// Payloads off, an envelope goes whole, the stream of its chunk topic is not
+/// opened and nothing is written on the peer's, not the JOIN. The aggregates'
+/// type keeps its id and runs.
 #[test]
 fn payloads_off_go_whole() {
     let start = Instant::now();
@@ -631,6 +707,10 @@ fn payloads_off_go_whole() {
     // was written.
     let made = |payloads: bool| {
         let mut node = Node::with(start, |handler| handler.set_seacast_payloads(payloads));
+        let opened = [PAYLOADS as u8, AGGREGATES as u8];
+        assert_eq!(node.opened(), opened[usize::from(!payloads)..]);
+        node.subscribed(PAYLOADS as u8);
+        node.subscribed(AGGREGATES as u8);
         let topic = GossipTopic::ExecutionPayload;
         let chunks = node.handler.seacast_publish(topic, &envelope(300_000));
         node.tick(start + Duration::from_millis(50));
@@ -1352,7 +1432,7 @@ fn a_topic_stream_is_the_join_and_the_graft() {
             node.in_set(node.in_pushers(t, 0, 0), PEER as PeerId);
         (node.join_recv(PEER as PeerId, t).is_some(), related)
     };
-    assert_eq!(a.opened(), [AGGREGATES as u8]);
+    assert_eq!(a.opened(), [PAYLOADS as u8, AGGREGATES as u8]);
     assert_eq!(state(&a), (false, false));
     // The control topic's stream says nothing of the type.
     a.subscribed(silver_common::waggle_control_topic(AGGREGATES));
@@ -1368,9 +1448,11 @@ fn a_topic_stream_is_the_join_and_the_graft() {
     a.subscribed(AGGREGATES as u8);
     assert_eq!(state(&a), (true, true));
     // No message of the type was written, and no stream opened again.
+    a.subscribed(PAYLOADS as u8);
     a.tick(start + Duration::from_millis(50));
     assert!(a.opened().is_empty());
-    assert!(a.frames().iter().all(|frame| frame[0] as usize == PAYLOADS));
+    let frames = a.frames();
+    assert!(!frames.is_empty() && frames.iter().all(|frame| frame[0] as usize == PAYLOADS));
 }
 
 /// The chunk messages of `ssz` in EIP-8529's messages, as a source of its
@@ -2061,7 +2143,7 @@ fn a_rejected_header_costs_the_peer_it_came_from_alone() {
         let mut node = woof_sink(start);
         let core = node.handler.seacast.core.as_deref_mut().unwrap();
         core.connect(OTHER, [OTHER as u8; 32]);
-        core.subscribed(OTHER, AGGREGATES);
+        core.subscribed(OTHER, AGGREGATES as u8);
         node.receive(&frames[0], start);
         for frame in &frames[1..] {
             node.receive_from(OTHER, frame, start);
@@ -2134,7 +2216,7 @@ fn an_alternate_header_is_checked_when_the_first_is_rejected() {
         let mut node = woof_sink(start);
         let core = node.handler.seacast.core.as_deref_mut().unwrap();
         core.connect(OTHER, [OTHER as u8; 32]);
-        core.subscribed(OTHER, AGGREGATES);
+        core.subscribed(OTHER, AGGREGATES as u8);
         node.receive(&frames[0], start);
         node.receive_from(OTHER, &alternate, start);
         for frame in &frames[2..] {

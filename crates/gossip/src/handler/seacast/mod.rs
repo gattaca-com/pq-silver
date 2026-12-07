@@ -56,7 +56,7 @@ use silver_common::{
 use self::{
     host::{Env, Host, Level1, NO_SEAT},
     store::{Buf, NoPool, Store, StoreCodec},
-    wire::{Out, Scratch},
+    wire::{Out, PeerStreams, Scratch},
     woof::{AggregateId, ChunkTree, Chunking, Header},
 };
 use super::GossipHandler;
@@ -407,6 +407,8 @@ struct Core {
     /// while behind).
     slow: Vec<(usize, Instant, Option<Instant>)>,
     link_slow_for: Duration,
+    /// By peer: its Waggle streams, and the JOINs that wait for them.
+    streams: Vec<PeerStreams>,
 }
 
 /// Counts what leaves in `entry`: its chunk, pushed or asked for, and the
@@ -565,6 +567,7 @@ impl Core {
             asked: FxHashMap::with_capacity_and_hasher(4096, Default::default()),
             slow: Vec::with_capacity(MAX_PEERS),
             link_slow_for: tuning.link_slow_for,
+            streams: vec![PeerStreams::default(); MAX_PEERS],
         }
     }
 
@@ -593,6 +596,7 @@ impl Core {
             for of in &mut self.catalog.types {
                 of.host.set_node_id(peer as PeerId, id);
             }
+            self.streams[peer] = PeerStreams::default();
             self.node.connect_peer(peer as PeerId, true, &mut self.env, &self.catalog);
         }
     }
@@ -602,22 +606,46 @@ impl Core {
             self.node.disconnect_peer(peer as PeerId, &mut self.env, &mut self.deferred);
             self.slow.retain(|&(slow, ..)| slow != peer);
             self.asked.retain(|&(asked, ..), _| asked != peer);
+            self.streams[peer] = PeerStreams::default();
             for of in &mut self.catalog.types {
                 of.codec.store.peer_gone(peer);
             }
         }
     }
 
-    /// `peer` has opened its stream of the chunk topic of type `t`. In
-    /// EIP-8529's messages that is its JOIN and its GRAFT: it is linked for
-    /// the type and in its one relation, both ways. Our own are the stream we
-    /// open to it (`FrameOut::control`).
-    fn subscribed(&mut self, peer: usize, t: usize) {
-        if peer >= MAX_PEERS || t >= self.topics.len() || self.catalog.types[t].codec.woof.is_none()
-        {
+    /// `peer` has opened its stream of `topic`, its subscription: this node
+    /// writes the topic's messages to it there, and nowhere else. In
+    /// EIP-8529's messages the chunk topic's stream is its JOIN and its GRAFT
+    /// too: it is linked for the type and in its one relation, both ways. Our
+    /// own are the stream we open to it (`FrameOut::control`). Of another
+    /// type, our JOIN and the peer's waited for its streams of the type.
+    fn subscribed(&mut self, peer: usize, topic: u8) {
+        let Some((t, control)) = waggle_type(topic).filter(|&(t, _)| t < self.topics.len()) else {
+            return;
+        };
+        if peer >= MAX_PEERS {
             return;
         }
+        self.streams[peer].open |= 1 << topic;
         let (id, object_type) = (peer as PeerId, TypeId(t as u8));
+        if self.catalog.types[t].codec.woof.is_none() {
+            let streams = self.streams[peer];
+            if !streams.ready(t, self.control_stream) {
+                return;
+            }
+            // Written ahead of what the peer's JOIN queues (`seacast_flush`).
+            if streams.owed & (1 << t) != 0 {
+                self.env.wake_writer(id);
+            }
+            if let Some(join) = streams.join[t] {
+                self.node.on_join(id, join, &mut self.env, &self.catalog);
+            }
+            return;
+        }
+        // The control topic's stream says nothing of the type.
+        if control {
+            return;
+        }
         // The topic's id has the fork's digest: the peer's JOIN is as ours.
         let join = self.catalog.types[t].join;
         self.node.on_join(id, join, &mut self.env, &self.catalog);
@@ -626,10 +654,19 @@ impl Core {
         }
     }
 
-    /// `peer` has left a Waggle topic of type `t`: its JOIN and the type's
-    /// relations with it go.
-    fn leave(&mut self, peer: usize, t: usize) {
-        if peer < MAX_PEERS && t < self.topics.len() {
+    /// `peer` has closed its stream of `topic`, of either lane: it has left
+    /// the stream's type, whose JOIN and relations with it go.
+    fn leave(&mut self, peer: usize, topic: u8) {
+        let Some((t, _)) = waggle_type(topic).filter(|&(t, _)| t < self.topics.len()) else {
+            return;
+        };
+        if peer < MAX_PEERS {
+            let streams = &mut self.streams[peer];
+            streams.open &= !(1 << topic);
+            // Our JOIN is the first message on the peer's next streams too.
+            if self.catalog.types[t].codec.woof.is_none() {
+                streams.owed |= streams.joined & (1 << t);
+            }
             self.node.on_leave(peer as PeerId, TypeId(t as u8));
         }
     }
@@ -721,9 +758,9 @@ impl Core {
         Some(ChunkMsg { frame: store.chunk(at, index)?, ..chunk })
     }
 
-    /// One message read on `peer`'s stream of a Waggle topic of type `t`,
-    /// its chunk or its control topic, read alike. `false`: a violation
-    /// (`seacast-bindings.md` §1.1), for the stream's peer to be penalised.
+    /// One message from `peer`, read on our stream of a Waggle topic of type
+    /// `t`, its chunk or its control topic, read alike. `false`: a violation
+    /// (`seacast-bindings.md` §1.1), for the peer to be penalised.
     fn on_waggle(&mut self, peer: usize, t: usize, msg: &[u8]) -> bool {
         if peer >= MAX_PEERS || t >= self.topics.len() {
             return true;
@@ -743,6 +780,14 @@ impl Core {
             // A type's messages are on its own stream.
             Message::Chunk { group, .. } if group.type_id.0 as usize != t => return false,
             Message::Control(c) if c.object_type().0 as usize != t => return false,
+            // The peer's JOIN is the node's while this node can write to the
+            // peer: it is kept for the peer's streams of the type.
+            Message::Control(ControlMessage::Join(join)) => {
+                self.streams[peer].join[t] = Some(join);
+                if self.streams[peer].ready(t, self.control_stream) {
+                    frame.control(ControlMessage::Join(join), &mut self.part(id));
+                }
+            }
             Message::Chunk { attachment, body, .. } => {
                 if let Some(chunk) = self.read_chunk(peer, t, attachment, body) {
                     SeacastCounters::ChunksReceived.inc();
@@ -1519,7 +1564,7 @@ impl GossipHandler {
         self.seacast.core.as_deref_mut()
     }
 
-    /// A frame of `peer`'s Waggle stream of `topic`.
+    /// A frame from `peer` on our Waggle stream of `topic`.
     pub(super) fn seacast_waggle(
         &mut self,
         peer: usize,
@@ -1579,23 +1624,22 @@ impl GossipHandler {
             PeerEvent::P2pStreamSubscribed { stream_id }
                 if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
             {
-                if let Some(core) = self.seacast.core.as_deref_mut() &&
-                    let Some((t, false)) = waggle_type(stream_id.topic())
-                {
-                    silver_log::debug!(target: "woof", peer = stream_id.peer(), t, "rx open");
-                    core.subscribed(stream_id.peer(), t);
+                // Made here if it is not yet: the stream is not told again.
+                if let Some(core) = self.seacast_core(Instant::now()) {
+                    let (peer, topic) = (stream_id.peer(), stream_id.topic());
+                    silver_log::debug!(target: "woof", peer, topic, "rx open");
+                    core.subscribed(peer, topic);
                 }
             }
             // A peer's Waggle stream ended, of either lane: it has left the
-            // stream's type.
+            // stream's type. The end of our own is not followed.
             PeerEvent::P2pStreamClosed { stream_id }
                 if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
             {
-                if let Some(core) = self.seacast.core.as_deref_mut() &&
-                    let Some((t, _)) = waggle_type(stream_id.topic())
-                {
-                    silver_log::debug!(target: "woof", peer = stream_id.peer(), t, "rx close");
-                    core.leave(stream_id.peer(), t);
+                if let Some(core) = self.seacast.core.as_deref_mut() {
+                    let (peer, topic) = (stream_id.peer(), stream_id.topic());
+                    silver_log::debug!(target: "woof", peer, topic, "rx close");
+                    core.leave(peer, topic);
                 }
             }
             PeerEvent::P2pDisconnect { p2p_peer, .. } => {
@@ -1674,21 +1718,32 @@ impl GossipHandler {
         };
         let mut budget = WRITE_BUDGET;
         let mut peers = std::mem::take(&mut core.env.to_write);
+        macro_rules! out {
+            ($peer:expr) => {
+                Out {
+                    peer: $peer as usize,
+                    topics: &core.topics,
+                    types: &mut core.catalog.types,
+                    wire: core.wire,
+                    control_stream: core.control_stream,
+                    streams: &mut core.streams[$peer as usize],
+                    producer: &mut self.mcache_publish,
+                    reader: &mut self.reader,
+                    scratch: &mut core.out,
+                    emit: &mut *emit,
+                }
+            };
+        }
         peers.retain(|&peer| {
-            macro_rules! out {
-                () => {
-                    Out {
-                        peer: peer as usize,
-                        topics: &core.topics,
-                        types: &mut core.catalog.types,
-                        wire: core.wire,
-                        control_stream: core.control_stream,
-                        producer: &mut self.mcache_publish,
-                        reader: &mut self.reader,
-                        scratch: &mut core.out,
-                        emit: &mut *emit,
-                    }
-                };
+            // A JOIN that waited for the peer's streams goes ahead of the rest.
+            let streams = core.streams[peer as usize];
+            for t in (0..core.topics.len()).filter(|&t| streams.owed & (1 << t) != 0) {
+                let sent = core.node.join_sent(peer, TypeId(t as u8));
+                if let Some(&join) = sent.filter(|_| streams.ready(t, core.control_stream)) {
+                    let mut entry = QueueEntry::default();
+                    entry.joins.push(join);
+                    out!(peer).write(&entry);
+                }
             }
             let mut done = false;
             while budget > 0 && !done {
@@ -1702,29 +1757,18 @@ impl GossipHandler {
                                 core.asked.insert((peer as usize, want.group.key, index), slot);
                             }
                         }
-                        out!().write(&entry);
+                        out!(peer).write(&entry);
                     }
                     DispatchOutcome::Wait | DispatchOutcome::Empty => done = true,
                 }
             }
-            out!().flush_have();
+            out!(peer).flush_have();
             !done
         });
         // The chunks of the groups let go since they were held back.
         for t in 0..core.catalog.types.len() {
             while let Some((peer, chunk)) = core.catalog.types[t].codec.store.pop_deferred() {
-                let mut out = Out {
-                    peer,
-                    topics: &core.topics,
-                    types: &mut core.catalog.types,
-                    wire: core.wire,
-                    control_stream: core.control_stream,
-                    producer: &mut self.mcache_publish,
-                    reader: &mut self.reader,
-                    scratch: &mut core.out,
-                    emit: &mut *emit,
-                };
-                out.chunk(t, &chunk);
+                out!(peer).chunk(t, &chunk);
                 SeacastCounters::ChunksDeferredSent.inc();
             }
         }

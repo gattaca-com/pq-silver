@@ -389,6 +389,9 @@ impl NetworkTile {
                         );
                         None
                     }
+                    // The peer has no stream of the topic: it has left it,
+                    // or its subscription is not read yet.
+                    SendResult::StreamGone if matches!(msg, P2pSend::Waggle { .. }) => Some(msg),
                     SendResult::StreamCreationError | SendResult::StreamGone => {
                         producers.produce(PeerEvent::P2pCannotCreateStream {
                             p2p_peer: msg.peer_id(),

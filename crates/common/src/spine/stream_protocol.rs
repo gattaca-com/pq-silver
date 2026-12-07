@@ -29,7 +29,8 @@ pub enum StreamProtocol {
     ExecutionPayloadEnvelopesByRoot,
     Cluster,
     /// Waggle (`/waggle/1.0`): a stream per topic and peer, opened with a
-    /// `TopicSubscription`. Carries SEACAST's chunk topics.
+    /// `TopicSubscription`: the topic's messages go to the stream's opener.
+    /// Carries SEACAST's chunk topics.
     Waggle,
     Unset,
 }

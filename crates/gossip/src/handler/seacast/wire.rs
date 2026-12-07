@@ -1,16 +1,17 @@
 //! What the node sends, as framed Waggle messages in the outgoing tcache: one
-//! `ObjectPieces` per message, on the stream of the message's type
-//! (`seacast-bindings.md` §3).
+//! `ObjectPieces` per message, on the stream its peer opened for the
+//! message's type (`seacast-bindings.md` §3).
 
 use seacast_codec::ChunkBytes;
-use seacast_core::{ChunkMsg, GroupId, Have, TypeId};
+use seacast_core::{ChunkMsg, GroupId, Have, Join, TypeId};
 use seacast_gossipsub::{Layout, PayloadCatalog};
 use seacast_waggle::{
     ControlMessage, FrameOut, WireTypes, chunk_frame_len, write_chunk, write_entry,
 };
 use seacast_woof::{Metadata, chunk_bits, have_bits, message_len, write_message};
 use silver_common::{
-    Error, GossipTraffic, TCacheProducer, TCacheRead, TCacheReader, TProducer, waggle_control_topic,
+    Error, GossipTraffic, TCacheProducer, TCacheRead, TCacheReader, TProducer, WAGGLE_TYPES,
+    waggle_control_topic,
 };
 
 use super::{
@@ -45,6 +46,34 @@ impl Default for Scratch {
     }
 }
 
+/// A peer's Waggle streams, and the JOINs that wait for them. A Waggle stream
+/// is its opener's subscription: this node writes a topic's messages to a
+/// peer on the stream the peer opened for it, and reads the peer's on its own.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PeerStreams {
+    /// The topics (`WAGGLE_TOPICS`) the peer has an open stream of: a bit a
+    /// topic.
+    pub(super) open: u8,
+    /// The types whose JOIN the node gave for the peer, our streams of
+    /// which are opened: a bit a type.
+    pub(super) joined: u8,
+    /// Those whose JOIN waits to be written to the peer.
+    pub(super) owed: u8,
+    /// The peer's JOIN of a type not in EIP-8529's messages, as read on our
+    /// stream: the node's while the peer's streams of the type are open.
+    pub(super) join: [Option<Join>; WAGGLE_TYPES],
+}
+
+impl PeerStreams {
+    /// Whether the peer's streams of type `t` are open, the control topic's
+    /// among them with a control stream a type: what a JOIN, the first
+    /// message on them (`seacast-bindings.md` §3), waits for.
+    pub(super) fn ready(&self, t: usize, control_stream: bool) -> bool {
+        let need = 1 << t | u8::from(control_stream) << waggle_control_topic(t);
+        self.open & need == need
+    }
+}
+
 /// The messages to one peer.
 pub(super) struct Out<'a, F> {
     pub(super) peer: usize,
@@ -55,6 +84,7 @@ pub(super) struct Out<'a, F> {
     /// Messages without pieces on the type's control topic; off, on its chunk
     /// topic.
     pub(super) control_stream: bool,
+    pub(super) streams: &'a mut PeerStreams,
     pub(super) producer: &'a mut TProducer,
     pub(super) reader: &'a mut TCacheReader,
     pub(super) scratch: &'a mut Scratch,
@@ -77,9 +107,20 @@ fn to_tcache(
 }
 
 impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
-    /// To the peer on `topic` (`WAGGLE_TOPICS`).
+    /// To the peer on its stream of `topic` (`WAGGLE_TOPICS`). A peer
+    /// without one has left the topic: it is sent nothing of it.
     fn send(&mut self, topic: u8, tcache: TCacheRead, traffic: GossipTraffic) {
+        if self.streams.open & (1 << topic) == 0 {
+            return;
+        }
         (self.emit)(GossipHandlerEvent::SendWaggle { peer_id: self.peer, topic, tcache, traffic });
+    }
+
+    /// Our stream of `topic` to the peer, our subscription, is opened if
+    /// there is none: the peer writes the topic's messages to us on it.
+    fn open(&mut self, topic: u8) {
+        (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id: self.peer, topic });
+        silver_log::debug!(target: "woof", peer = self.peer, topic, "tx open");
     }
 
     /// Writes what `SeacastNode::next_to_send` gave.
@@ -264,12 +305,27 @@ impl<F: FnMut(GossipHandlerEvent)> FrameOut<Buf> for Out<'_, F> {
             _ => GossipTraffic::CONTROL,
         };
         let woof = self.types[t].codec.woof.is_some();
-        // In EIP-8529's messages our stream of the topic is our JOIN and our
-        // GRAFT: it is opened, and neither is written.
-        if woof && let ControlMessage::Join(_) = message {
-            (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id: self.peer, topic: t as u8 });
-            silver_log::debug!(target: "woof", peer = self.peer, "tx open");
-            return;
+        if let ControlMessage::Join(_) = message {
+            // Once: a JOIN that waited comes here again (`seacast_flush`).
+            if self.streams.joined & (1 << t) == 0 {
+                self.streams.joined |= 1 << t;
+                self.open(t as u8);
+                if self.control_stream && !woof {
+                    self.open(waggle_control_topic(t));
+                }
+            }
+            // In EIP-8529's messages our stream of the topic is our JOIN and
+            // our GRAFT: neither is written.
+            if woof {
+                return;
+            }
+            // The first message to the peer on the type's topics: it waits
+            // for the peer's streams of them (`Core::subscribed`).
+            self.streams.owed |= 1 << t;
+            if !self.streams.ready(t, self.control_stream) {
+                return;
+            }
+            self.streams.owed &= !(1 << t);
         }
         let named = matches!(message, ControlMessage::Have(_) | ControlMessage::Want(_));
         if woof && !named {

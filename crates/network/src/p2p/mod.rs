@@ -101,7 +101,8 @@ pub enum NetEvent {
     StreamClosed {
         stream: P2pStreamId,
     },
-    /// The `TopicSubscription` of an inbound Waggle stream was read.
+    /// The `TopicSubscription` of an inbound Waggle stream was read: the
+    /// topic's messages to the peer are written on the stream.
     StreamSubscribed {
         stream: P2pStreamId,
     },
@@ -557,8 +558,10 @@ impl P2p {
         })
     }
 
-    /// Opens the Waggle stream for `topic` to `peer_id`, if there is none.
+    /// Opens our Waggle stream for `topic` to `peer_id`, our subscription,
+    /// if there is none.
     pub fn open_waggle(&mut self, peer_id: usize, topic: u8) -> SendResult {
+        self.peer_pass.touched = true;
         let result = match self.peers.get_mut(&ConnectionHandle(peer_id)) {
             Some(peer) => peer.open_waggle(topic),
             None => SendResult::UnknownPeer,
@@ -566,7 +569,8 @@ impl P2p {
         result.map_dropped(|_| P2pSend::WaggleOpen { peer_id, topic })
     }
 
-    /// A framed Waggle message to `peer_id`, on its stream for `topic`.
+    /// A framed Waggle message to `peer_id`, on the stream it opened for
+    /// `topic`.
     pub fn enqueue_waggle(
         &mut self,
         peer_id: usize,
@@ -576,6 +580,7 @@ impl P2p {
         context: &mut Context,
         now: Instant,
     ) -> SendResult {
+        self.peer_pass.touched = true;
         let result = match context.reader.acquire_strict(tcache) {
             Some(acquired) => match self.peers.get_mut(&ConnectionHandle(peer_id)) {
                 Some(peer) => {

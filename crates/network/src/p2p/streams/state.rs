@@ -290,9 +290,9 @@ impl StreamState {
                                     },
                                 })
                             }
-                            // Each side writes on the stream it opened: ours
-                            // starts with the subscription, a peer's is read
-                            // from its subscription on.
+                            // A Waggle stream is its opener's subscription:
+                            // the opener writes that and reads the topic's
+                            // messages, which the other side writes.
                             StreamProtocol::Waggle => {
                                 if id.is_incoming() {
                                     id.set_topic(silver_common::WAGGLE_NO_TOPIC);
@@ -425,9 +425,12 @@ impl StreamState {
                 }
                 write = write.spin(io, id)?;
 
-                if matches!(read, GossipReadState::Closed) && id.is_incoming() {
+                if matches!(read, GossipReadState::Closed) &&
+                    (id.is_incoming() || id.protocol().is_waggle())
+                {
                     // read closed on incoming gossip stream - terminate. A
-                    // peer's Waggle stream ending is its leaving the topic.
+                    // Waggle stream ending is its subscription's end: a
+                    // peer's, its leaving the topic.
                     if id.protocol().is_waggle() {
                         emit(NetEvent::StreamClosed { stream: *id });
                     }

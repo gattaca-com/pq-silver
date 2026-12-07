@@ -67,13 +67,16 @@ pub(crate) enum GossipReadState {
     /// It is possible for the incoming half of the stream to be closed and
     /// stream still valid for an outbound gossip stream.
     Closed,
-    /// An inbound Waggle stream before its first message, the
-    /// `TopicSubscription`: read exactly, so that no byte of the first frame
-    /// after it is taken.
+    /// An inbound Waggle stream before its one message, the
+    /// `TopicSubscription`.
     ReadingTopic {
         buf: [u8; TOPIC_FRAME_LEN],
         read: u8,
     },
+    /// An inbound Waggle stream after its subscription. The topic's messages
+    /// are written on it and its opener sends nothing more: its end is the
+    /// peer leaving the topic, and a byte is a violation.
+    Subscribed,
 }
 
 /// The longest framed `TopicSubscription`: a one-byte length, the field's tag
@@ -123,7 +126,7 @@ impl GossipReadState {
             return Err(StreamError::StreamRejected);
         };
         p2p_id.set_topic(topic);
-        Ok(Self::default())
+        Ok(Self::Subscribed)
     }
 }
 
@@ -255,6 +258,14 @@ impl GossipReadState {
         match self {
             // Read before the frames, by `read_topic`.
             GossipReadState::ReadingTopic { .. } => Ok(Spin::Ok(self)),
+            GossipReadState::Subscribed => {
+                match io.read_from_stream(p2p_id.stream_id(), &mut [0u8; 1]) {
+                    Ok(0) => Ok(Spin::Ok(self)),
+                    Ok(_) => Err(StreamError::InvalidGossipFrame),
+                    Err(StreamError::StreamEOF) => Ok(Spin::Ok(Self::Closed)),
+                    Err(e) => Err(e),
+                }
+            }
             GossipReadState::ReadingLength { mut buf, mut read } => {
                 // Parse buffered excess from the previous frame before asking
                 // QUIC for more: a complete buffered frame must survive FIN.
@@ -470,8 +481,8 @@ mod tests {
     }
 
     /// A Waggle stream's subscription, as our writer frames it, is read to
-    /// its last byte and no further: the first frame's bytes stay on the
-    /// stream, and the stream takes the topic.
+    /// its last byte and no further, and the stream takes the topic. A byte
+    /// after it is a violation: its opener reads on it.
     #[test]
     fn a_waggle_subscription_is_read_exactly() {
         use super::super::{super::context::WaggleTopics, gossip_out::GossipWriteState};
@@ -490,10 +501,29 @@ mod tests {
             let mut io = MockIo { data, pos: 0, eof: false };
             let mut p2p_id = P2pStreamId::new(0, 8, StreamProtocol::Waggle, true);
             let state = GossipReadState::reading_topic().read_topic(&mut io, &mut p2p_id, &topics);
-            assert!(matches!(state, Ok(GossipReadState::ReadingLength { read: 0, .. })));
+            assert!(matches!(state, Ok(GossipReadState::Subscribed)));
             assert_eq!(p2p_id.topic(), aggregate);
             assert_eq!(io.pos, len as usize);
+            assert!(matches!(spin(state.unwrap(), &mut io), Err(StreamError::InvalidGossipFrame)));
         }
+    }
+
+    fn spin(state: GossipReadState, io: &mut MockIo) -> Result<GossipReadState, StreamError> {
+        let mut limits = InboundRateLimits::new(InboundLimits::default(), Instant::now());
+        let mut producer = TCache::producer(TCacheId::NetworkIngress, 1 << 16);
+        let p2p_id = P2pStreamId::new(0, 8, StreamProtocol::Waggle, true);
+        state.spin(io, &mut producer, &mut None, &p2p_id, Instant::now(), &mut limits, &mut |_| {})
+    }
+
+    /// A peer's Waggle stream stays open with nothing to read after its
+    /// subscription, and its end closes it.
+    #[test]
+    fn a_subscribed_waggle_stream_ends_with_its_peer() {
+        let mut io = MockIo { data: vec![], pos: 0, eof: false };
+        let state = spin(GossipReadState::Subscribed, &mut io).unwrap();
+        assert!(matches!(state, GossipReadState::Subscribed));
+        io.eof = true;
+        assert!(matches!(spin(state, &mut io), Ok(GossipReadState::Closed)));
     }
 
     /// A Waggle stream waiting for its subscription is in setup, so the

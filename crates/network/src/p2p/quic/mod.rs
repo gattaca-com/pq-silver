@@ -100,7 +100,8 @@ pub enum SendResult<T = P2pSend> {
     Ok,
     StreamCreationError,
     /// RPC response targeted a stream no longer in the map (closed/reset
-    /// before the response was enqueued).
+    /// before the response was enqueued), or a Waggle message a topic the
+    /// peer has no stream of.
     StreamGone,
     /// Evicting an older message does not reject the newly enqueued message.
     Dropped(Option<T>),

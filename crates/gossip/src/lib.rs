@@ -47,16 +47,16 @@ pub enum GossipHandlerEvent {
     PeerEvent(PeerEvent),
     NewGossip(NewGossipMsg),
     SendGossip(GossipMsgOut),
-    /// A framed Waggle message to a peer, on its stream for `topic`
-    /// (`WAGGLE_TOPICS`).
+    /// A framed Waggle message to a peer, on the stream it opened for
+    /// `topic` (`WAGGLE_TOPICS`).
     SendWaggle {
         peer_id: usize,
         topic: u8,
         tcache: TCacheRead,
         traffic: GossipTraffic,
     },
-    /// The Waggle stream for `topic` to a peer is opened if there is none:
-    /// its subscription is all that is written.
+    /// Our Waggle stream for `topic` to a peer is opened if there is none:
+    /// its subscription is written, and the peer's messages are read on it.
     OpenWaggle {
         peer_id: usize,
         topic: u8,

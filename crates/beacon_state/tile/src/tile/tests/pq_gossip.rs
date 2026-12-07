@@ -574,6 +574,36 @@ impl PqAggregate {
     }
 }
 
+/// Under `aggregate_all_committees` every coming block gets a proof with no
+/// local proposer, and a gossiped aggregate serves it.
+#[test]
+fn aggregate_all_proves_a_block_with_no_local_proposer() {
+    let key = SecretKey::new(&[7; 32]);
+    let block = AGGREGATE_SLOT + 2;
+    let (mut tile, mut gossip, _spine, mut adapter) =
+        pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
+    adapter.consume(|_: LeanVmReq, _| {});
+    let mut aggregate = PqAggregate::of_committee_zero_votes(&mut tile, 1);
+    aggregate.sign(&key, LeafOffset::AggregateAndProof);
+    tile.last_applied = tile.epoch_start_state(tile.last_applied, AGGREGATE_SLOT);
+    tile.aggregate_all_committees();
+    tile.set_pq_local_proposals(&mut adapter.producers);
+    assert!(!tile.proposes_locally(block), "no validator of this node proposes");
+
+    let topic = GossipTopic::BeaconAggregateAndProof;
+    let msg = pq_gossip_msg(&tile, &mut gossip, &aggregate.signed, topic);
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    adapter.consume(|_: LeanVmReq, _| {});
+    tile.pq_aggregator.on_prover_ready();
+    let tcache = &mut tile.events_producer;
+    tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut adapter.producers);
+    adapter.consume(|_: LeanVmReq, _| {});
+
+    let (attestations, proof) = tile.pq_aggregator.block_proof(block).expect("a block proof");
+    assert_eq!((attestations.len(), proof), (1, &b"proof"[..]));
+}
+
 /// A local proposal can take a proven aggregate as its block proof.
 /// This includes aggregates published by this node.
 #[test]

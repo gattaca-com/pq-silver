@@ -576,6 +576,46 @@ fn a_parked_slashing_dropped_by_lag_eviction_is_ignored() {
 }
 
 #[test]
+fn a_parked_slashing_of_a_validator_slashed_meanwhile_is_ignored() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
+    slash_head(&mut tile, 0);
+
+    tile.ticker.set_since_genesis_ms(1_000);
+    tile.ticker.tick();
+    assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 0), "IGNORE, not REJECT");
+}
+
+#[test]
+fn the_loop_verifies_parked_slashings_unmutes_at_slot_start_and_drops_them_on_sync() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    tile.sync_target = SyncUpdate::Following;
+    adapter.consume(|_: PeerEvent, _| {});
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    tile.ticker.set_since_genesis_ms(1_000);
+    tile.loop_body(&mut adapter);
+
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
+    tile.loop_body(&mut adapter);
+    assert!(tile.seen_attester_slashed.contains(0), "verified by the loop");
+
+    tile.muted_peers.mute(slashing_from(&tile, &mut gossip, 2, 1).stream_id);
+    let next_slot = tile.ticker.slot_start(1).as_millis_u64();
+    tile.ticker.set_since_genesis_ms(next_slot + 1_000);
+    tile.loop_body(&mut adapter);
+    assert!(tile.muted_peers.is_empty(), "unmuted at slot start");
+
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 3, 2), &mut adapter.producers);
+    tile.sync_target = SyncUpdate::SyncingHead { head_root: [0; 32], head_slot: 64 };
+    tile.loop_body(&mut adapter);
+    assert!(tile.parked_slashings.pop_front().is_none(), "dropped on sync");
+    assert!(!tile.seen_attester_slashed.contains(2));
+}
+
+#[test]
 fn a_local_slashing_is_verified_at_once() {
     let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
@@ -900,20 +940,30 @@ fn a_failed_proof_mutes_its_peer_until_the_next_slot() {
     let (mut tile, mut gossip, _spine, mut adapter) =
         pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
     adapter.consume(|_: PeerEvent, _| {});
+    adapter.consume(|_: BeaconStateEvent, _| {});
     let mut aggregate = PqAggregate::of_committee_zero(&mut tile);
     aggregate.sign(&key, LeafOffset::AggregateAndProof);
     let topic = GossipTopic::BeaconAggregateAndProof;
     let mut msg = pq_gossip_msg(&tile, &mut gossip, &aggregate.signed, topic);
+
+    let peer = msg.stream_id;
+    msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(false);
+    tile.on_gossip(msg, &mut adapter.producers);
+    let mut local = Vec::new();
+    adapter.consume(|event: BeaconStateEvent, _| {
+        if let BeaconStateEvent::LocalGossipVerdict { result, .. } = event {
+            local.push(result);
+        }
+    });
+    assert_eq!(local, [Err(LocalGossipFailure::Invalid)], "the proof was verified");
+    assert!(tile.muted_peers.is_empty(), "local gossip is never muted");
+
     let mut send = |tile: &mut BeaconStateTile, msg, valid| {
         tile.leanvm_verifier = LeanVmVerifier::Fixed(valid);
         tile.on_gossip(msg, &mut adapter.producers);
         gossip_verdicts(&mut adapter)
     };
-
-    let peer = msg.stream_id;
-    msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
-    send(&mut tile, msg, false);
-    assert!(tile.muted_peers.is_empty(), "local gossip is never muted");
 
     msg.stream_id = peer;
     assert_eq!(send(&mut tile, msg, false), (0, 1));

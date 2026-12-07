@@ -2839,12 +2839,25 @@ impl BeaconStateTile {
         }
         let Some(slashing) = self.parked_slashings.pop_front() else { return false };
         let m = slashing.msg;
-        if !self.muted_peers.ignores(m.stream_id) &&
-            !self.handle_gossip(slashing.pin.to_read(), m, true, false, producers)
-        {
-            self.lose_pq_slashing(&slashing, Lost::Overwritten);
+        if self.muted_peers.ignores(m.stream_id) {
+            return true;
+        }
+        let Ok((data, _)) = slashing.pin.buffer() else {
+            self.lose_pq_slashing(&slashing, Lost::Unreadable);
+            return true;
+        };
+        // State moved while it waited, e.g. a block slashed the validator:
+        // IGNORE, since the relaying peer checked it against older state.
+        if self.check_pq_attester_slashing(data).is_ok() {
+            self.handle_gossip(slashing.pin.to_read(), m, true, false, producers);
         }
         true
+    }
+
+    pub(super) fn drop_parked_pq_slashings(&mut self) {
+        while let Some(slashing) = self.parked_slashings.pop_front() {
+            self.lose_pq_slashing(&slashing, Lost::Syncing);
+        }
     }
 
     fn lose_pq_slashing(&mut self, slashing: &ParkedSlashing, lost: Lost) {
@@ -2855,7 +2868,9 @@ impl BeaconStateTile {
         let validator_count = self.head_validator_count();
         let offenders = &mut self.stf_scratch.active;
         offenders.clear();
-        if let Ok((data, _)) = slashing.pin.buffer() {
+        if !matches!(lost, Lost::Unreadable) &&
+            let Ok((data, _)) = slashing.pin.buffer()
+        {
             let _ = stf::attester_slashing_equivocators(data, validator_count, offenders);
         }
         silver_log::warn!(

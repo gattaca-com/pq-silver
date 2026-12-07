@@ -56,7 +56,8 @@ silver_common::declare_counters! {
         PqSlashingParked,
         PqSlashingRefused,
         PqSlashingEvicted,
-        PqSlashingOverwritten,
+        PqSlashingUnreadable,
+        PqSlashingDroppedSyncing,
         ParkedSlashingsLen: gauge,
     }
 }

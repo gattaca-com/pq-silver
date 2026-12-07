@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use silver_common::{NewGossipMsg, TRead};
+use silver_common::{LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, TRead};
 
 use crate::counters::BeaconStateCounters;
 
@@ -8,14 +8,15 @@ use crate::counters::BeaconStateCounters;
 pub(super) enum Lost {
     Refused,
     Evicted,
-    Overwritten,
+    Unreadable,
+    Syncing,
 }
 
 /// The pin holds the reader's tail, so the bytes stay readable until the
 /// tcache's lag eviction drops it.
 pub(super) struct ParkedSlashing {
-    pub msg: NewGossipMsg,
-    pub pin: TRead,
+    pub(super) msg: NewGossipMsg,
+    pub(super) pin: TRead,
 }
 
 /// Gossip PQ attester slashings checked up to the proof verify.
@@ -31,7 +32,11 @@ impl ParkedSlashings {
 
     /// When full, the peer holding the most entries loses its newest one;
     /// the arrival is refused instead when its own peer holds the most.
-    pub fn park(&mut self, slashing: ParkedSlashing) -> Option<(ParkedSlashing, Lost)> {
+    pub(super) fn park(&mut self, slashing: ParkedSlashing) -> Option<(ParkedSlashing, Lost)> {
+        debug_assert_ne!(
+            slashing.msg.stream_id, LOCAL_GOSSIP_STREAM_ID,
+            "a local slashing gets no verdict here"
+        );
         let mut dropped = None;
         if self.queue.len() == Self::CAPACITY {
             let held = |peer| self.queue.iter().filter(|s| s.msg.stream_id.peer() == peer).count();
@@ -49,16 +54,17 @@ impl ParkedSlashings {
         dropped
     }
 
-    pub fn pop_front(&mut self) -> Option<ParkedSlashing> {
+    pub(super) fn pop_front(&mut self) -> Option<ParkedSlashing> {
         self.queue.pop_front()
     }
 
     /// Whether the loss is among those logged this slot.
-    pub fn lose(&mut self, lost: Lost) -> bool {
+    pub(super) fn lose(&mut self, lost: Lost) -> bool {
         let counter = match lost {
             Lost::Refused => BeaconStateCounters::PqSlashingRefused,
             Lost::Evicted => BeaconStateCounters::PqSlashingEvicted,
-            Lost::Overwritten => BeaconStateCounters::PqSlashingOverwritten,
+            Lost::Unreadable => BeaconStateCounters::PqSlashingUnreadable,
+            Lost::Syncing => BeaconStateCounters::PqSlashingDroppedSyncing,
         };
         counter.inc();
         self.lost_this_slot += 1;
@@ -66,7 +72,7 @@ impl ParkedSlashings {
     }
 
     /// The slashings lost this slot.
-    pub fn end_slot(&mut self) -> u32 {
+    pub(super) fn end_slot(&mut self) -> u32 {
         BeaconStateCounters::ParkedSlashingsLen.set(self.queue.len() as u64);
         std::mem::take(&mut self.lost_this_slot)
     }

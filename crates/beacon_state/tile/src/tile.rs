@@ -1176,6 +1176,7 @@ impl BeaconStateTile {
 
     fn syncing_loop(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
         self.consume_shared(adapter);
+        self.drop_parked_pq_slashings();
 
         adapter.consume(|m: NewGossipMsg, producers| {
             if m.topic == GossipTopic::BeaconBlock &&
@@ -1303,10 +1304,10 @@ impl BeaconStateTile {
         });
 
         adapter.consume(|m: NewGossipMsg, producers| self.on_gossip(m, producers));
+        self.flush_votes(&mut adapter.producers);
         if self.verify_parked_pq_slashing(&mut adapter.producers) {
             adapter.mark_work();
         }
-        self.flush_votes(&mut adapter.producers);
         self.publish_slashings(&mut adapter.producers);
         self.reader.free();
 

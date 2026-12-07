@@ -48,16 +48,5 @@ silver_common::declare_counters! {
         HeadCurrentJustifiedEpoch: gauge,
         HeadActiveValidators: gauge,
         Reorgs,
-        // PQ slashings and aggregates of a muted connection, ignored unverified.
-        PqGossipMutedIgnored,
-        MutedPeersLen: gauge,
-        // Gossip PQ attester slashings awaiting a verify. Refused, evicted and
-        // overwritten ones are lost to this node, as the dedup drops copies.
-        PqSlashingParked,
-        PqSlashingRefused,
-        PqSlashingEvicted,
-        PqSlashingUnreadable,
-        PqSlashingDroppedSyncing,
-        ParkedSlashingsLen: gauge,
     }
 }

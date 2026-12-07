@@ -2861,7 +2861,7 @@ impl BeaconStateTile {
     }
 
     fn lose_pq_slashing(&mut self, slashing: &ParkedSlashing, lost: Lost) {
-        if !self.parked_slashings.lose(lost) {
+        if !self.parked_slashings.lose() {
             return;
         }
         let m = &slashing.msg;

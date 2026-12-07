@@ -2,8 +2,6 @@ use std::collections::VecDeque;
 
 use silver_common::{LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, TRead};
 
-use crate::counters::BeaconStateCounters;
-
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Lost {
     Refused,
@@ -50,7 +48,6 @@ impl ParkedSlashings {
             dropped = self.queue.remove(newest).map(|evicted| (evicted, Lost::Evicted));
         }
         self.queue.push_back(slashing);
-        BeaconStateCounters::PqSlashingParked.inc();
         dropped
     }
 
@@ -59,21 +56,13 @@ impl ParkedSlashings {
     }
 
     /// Whether the loss is among those logged this slot.
-    pub(super) fn lose(&mut self, lost: Lost) -> bool {
-        let counter = match lost {
-            Lost::Refused => BeaconStateCounters::PqSlashingRefused,
-            Lost::Evicted => BeaconStateCounters::PqSlashingEvicted,
-            Lost::Unreadable => BeaconStateCounters::PqSlashingUnreadable,
-            Lost::Syncing => BeaconStateCounters::PqSlashingDroppedSyncing,
-        };
-        counter.inc();
+    pub(super) fn lose(&mut self) -> bool {
         self.lost_this_slot += 1;
         self.lost_this_slot <= Self::LOGGED_LOSSES_PER_SLOT
     }
 
     /// The slashings lost this slot.
     pub(super) fn end_slot(&mut self) -> u32 {
-        BeaconStateCounters::ParkedSlashingsLen.set(self.queue.len() as u64);
         std::mem::take(&mut self.lost_this_slot)
     }
 }

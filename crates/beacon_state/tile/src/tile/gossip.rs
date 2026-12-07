@@ -1,6 +1,7 @@
 use std::{
     cell::Cell,
     fmt::{self, Display},
+    time::Duration,
 };
 
 use flux::{spine::SpineProducers, timing::Instant};
@@ -43,12 +44,12 @@ use silver_ssz::ssz_view::{
 };
 
 use super::{
-    BeaconStateTile, Feedback, MAX_PARKED_PQ_SLASHINGS, MAXIMUM_GOSSIP_CLOCK_DISPARITY,
-    PARKED_SLASHING_TTL, ParkedPqSlashing, Producers,
+    BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
     held_blocks::BlockSourceMsg,
+    parked_slashings::{Lost, ParkedSlashing},
     pending_envelopes::{BLOCK_WAIT_SLOTS, ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
     pq_aggregation::{VerifiedVote, claim},
     seen_aggregates::Coverage,
@@ -71,6 +72,8 @@ use crate::{
 };
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
+/// About 140 ms on a 4-vCPU devnet box.
+const ONE_STARK_VERIFY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy)]
 pub(super) enum BidSignature<'a> {
@@ -2812,45 +2815,83 @@ impl BeaconStateTile {
         Ok(position as u8)
     }
 
-    pub(super) fn park_pq_slashing(&mut self, message: NewGossipMsg, producers: &mut Producers) {
-        if self.parked_pq_slashings.len() >= MAX_PARKED_PQ_SLASHINGS {
-            Self::local_verdict(&message, Feedback::Ignore, producers);
+    pub(super) fn park_pq_slashing(&mut self, m: NewGossipMsg, producers: &mut Producers) {
+        let pin = self.reader.acquire(m.ssz);
+        let Ok((data, _)) = pin.buffer() else { return };
+        let checked = (self.precheck_pq_gossip(m.topic, data))
+            .and_then(|()| self.check_pq_attester_slashing(data));
+        match checked {
+            Ok(()) => {
+                if let Some((dropped, lost)) =
+                    self.parked_slashings.park(ParkedSlashing { msg: m, pin })
+                {
+                    self.lose_pq_slashing(&dropped, lost);
+                }
+            }
+            Err(Feedback::Reject { reason, .. }) => self.reject_gossip(&m, data, reason, producers),
+            Err(feedback) => Self::local_verdict(&m, feedback, producers),
+        }
+    }
+
+    pub(super) fn verify_parked_pq_slashing(&mut self, producers: &mut Producers) -> bool {
+        if self.ticker.until_next_tick() <= ONE_STARK_VERIFY {
+            return false;
+        }
+        let Some(slashing) = self.parked_slashings.pop_front() else { return false };
+        let m = slashing.msg;
+        if !self.muted_peers.ignores(m.stream_id) &&
+            !self.handle_gossip(slashing.pin.to_read(), m, true, false, producers)
+        {
+            self.lose_pq_slashing(&slashing, Lost::Overwritten);
+        }
+        true
+    }
+
+    fn lose_pq_slashing(&mut self, slashing: &ParkedSlashing, lost: Lost) {
+        if !self.parked_slashings.lose(lost) {
             return;
         }
-        let pin = self.reader.acquire(message.ssz);
-        let Ok((data, _)) = pin.buffer() else {
-            Self::local_verdict(&message, Feedback::Ignore, producers);
-            return;
-        };
-        if let Err(reason) = message.topic.check_pq_signed_message(data) {
-            self.reject_gossip(&message, data, reason, producers);
-            return;
+        let m = &slashing.msg;
+        let validator_count = self.head_validator_count();
+        let offenders = &mut self.stf_scratch.active;
+        offenders.clear();
+        if let Ok((data, _)) = slashing.pin.buffer() {
+            let _ = stf::attester_slashing_equivocators(data, validator_count, offenders);
         }
-        let expires_at = std::time::Instant::now() + PARKED_SLASHING_TTL;
-        self.parked_pq_slashings.push_back(ParkedPqSlashing { message, pin, expires_at });
+        silver_log::warn!(
+            msg_hash = ?m.msg_hash,
+            p2p_peer = m.stream_id.peer(),
+            ?lost,
+            since_receipt = %m.recv_ts.elapsed(),
+            ?offenders,
+            "PQ attester slashing lost"
+        );
+    }
+
+    fn check_pq_attester_slashing(&mut self, slashing: &[u8]) -> Result<(), Feedback> {
+        let view = self.state.read_view(self.canonical_state_id());
+        if !view.is_pq() {
+            return Err(Feedback::Ignore);
+        }
+        let seen = |vi| self.seen_attester_slashed.contains(vi);
+        let sort_buf = &mut self.attester_slashing_sort_buf;
+        let claims = &mut self.stf_scratch.stark;
+        match stf::validate_pq_attester_slashing_for_gossip(&view, slashing, seen, sort_buf, claims)
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Feedback::Ignore),
+            Err(e) => {
+                silver_log::debug!(error = %e, "attester_slashing gossip rejected");
+                Err(Feedback::reject("attester slashing invalid"))
+            }
+        }
     }
 
     fn handle_pq_attester_slashing(&mut self, sender: P2pStreamId, slashing: &[u8]) -> Feedback {
+        if let Err(feedback) = self.check_pq_attester_slashing(slashing) {
+            return feedback;
+        }
         let view = self.state.read_view(self.canonical_state_id());
-        if !view.is_pq() {
-            return Feedback::Ignore;
-        }
-        let seen = |vi| self.seen_attester_slashed.contains(vi);
-        let claims = &mut self.stf_scratch.stark;
-        match stf::validate_pq_attester_slashing_for_gossip(
-            &view,
-            slashing,
-            seen,
-            &mut self.attester_slashing_sort_buf,
-            claims,
-        ) {
-            Ok(true) => {}
-            Ok(false) => return Feedback::Ignore,
-            Err(e) => {
-                silver_log::debug!(error = %e, "attester_slashing gossip rejected");
-                return Feedback::reject("attester slashing invalid");
-            }
-        }
         let verifier = &mut self.leanvm_verifier;
         match verifier.stark_proofs_valid(&self.stf_scratch.stark, slashing, &view.validators) {
             Some(0) => Feedback::reject("attester slashing without a proof"),
@@ -2863,8 +2904,10 @@ impl BeaconStateTile {
     }
 
     pub(super) fn report_shed_pq_gossip(&mut self, slot: Slot) {
-        if !self.muted_peers.is_empty() {
-            silver_log::warn!(slot, muted = ?self.muted_peers, "PQ gossip shed in the slot before");
+        let lost = self.parked_slashings.end_slot();
+        if !self.muted_peers.is_empty() || lost > 0 {
+            let muted = &self.muted_peers;
+            silver_log::warn!(slot, ?muted, lost, "PQ gossip shed in the slot before");
         }
         self.muted_peers.clear();
     }

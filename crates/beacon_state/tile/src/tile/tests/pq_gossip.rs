@@ -7,8 +7,8 @@ use silver_beacon_state_data::{
     },
 };
 use silver_common::{
-    ClObjectKind, ForkName, GossipDomain, IngestionTime, LeanVmReq, ProposerPreparation,
-    SlotSubnets, compute_subnet_for_attestation,
+    ClObjectKind, ForkName, GossipDomain, LeanVmReq, ProposerPreparation, SlotSubnets,
+    compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_view::{
         BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
@@ -463,60 +463,127 @@ fn pq_attester_slashing_is_pooled_after_proof_verification() {
     }
 }
 
+fn slashing_from(
+    tile: &BeaconStateTile,
+    gossip: &mut TProducer,
+    peer: usize,
+    vi: u8,
+) -> NewGossipMsg {
+    let slashing = pq_attester_slashing(0, &[vi.into()], &[vi.into()]);
+    let mut msg = pq_gossip_msg(tile, gossip, &slashing, GossipTopic::AttesterSlashing);
+    msg.stream_id = P2pStreamId::new(peer, 0, StreamProtocol::Unset, false);
+    msg.msg_hash = MessageId { id: [vi; 20] };
+    msg
+}
+
+fn parked_validators(tile: &mut BeaconStateTile) -> Vec<u8> {
+    std::iter::from_fn(|| tile.parked_slashings.pop_front()).map(|s| s.msg.msg_hash.id[0]).collect()
+}
+
 #[test]
-fn pq_attester_slashing_queue_drops_excess_and_verifies_one_when_idle() {
+fn a_full_slashing_queue_drops_from_the_peer_holding_the_most() {
     let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
-    adapter.consume(|_: BeaconStateEvent, _| {});
-    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    let unsorted = pq_attester_slashing(0, &[2, 0], &[0]);
+    let msg = pq_gossip_msg(&tile, &mut gossip, &unsorted, GossipTopic::AttesterSlashing);
+    tile.on_gossip(msg, &mut adapter.producers);
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 1), "checked before parking");
 
-    for vi in 0..MAX_PARKED_PQ_SLASHINGS {
-        let slashing = pq_attester_slashing(0, &[vi as u64], &[vi as u64]);
-        let msg = pq_gossip_msg(&tile, &mut gossip, &slashing, GossipTopic::AttesterSlashing);
-        tile.on_gossip(msg, &mut adapter.producers);
+    for vi in 0..15 {
+        tile.on_gossip(slashing_from(&tile, &mut gossip, 1, vi), &mut adapter.producers);
     }
-    let extra = MAX_PARKED_PQ_SLASHINGS as u64;
-    let slashing = pq_attester_slashing(0, &[extra], &[extra]);
-    let mut msg = pq_gossip_msg(&tile, &mut gossip, &slashing, GossipTopic::AttesterSlashing);
-    tile.on_gossip(msg, &mut adapter.producers);
-    msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
-    tile.on_gossip(msg, &mut adapter.producers);
-    assert_eq!(tile.parked_pq_slashings.len(), MAX_PARKED_PQ_SLASHINGS);
-    assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
-    let mut local_verdicts = Vec::new();
-    adapter.consume(|event: BeaconStateEvent, _| {
-        if let BeaconStateEvent::LocalGossipVerdict { result, .. } = event {
-            local_verdicts.push(result);
-        }
-    });
-    assert_eq!(local_verdicts, [Err(LocalGossipFailure::Unverifiable)]);
-    assert!(!tile.seen_attester_slashed.contains(0));
-    tile.reader.free();
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 2, 15), &mut adapter.producers);
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 3, 16), &mut adapter.producers);
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 17), &mut adapter.producers);
+
+    let mut expected: Vec<u8> = (0..14).collect();
+    expected.extend([15, 16]);
+    assert_eq!(parked_validators(&mut tile), expected, "14 evicted, 17 refused");
+    assert_eq!(tile.parked_slashings.end_slot(), 2);
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 0), "lost slashings are ignored");
+}
+
+#[test]
+fn a_parked_slashing_is_verified_only_from_an_unmuted_peer_and_clear_of_a_tick() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    for (peer, vi) in [(1, 0), (2, 1), (1, 2)] {
+        tile.on_gossip(slashing_from(&tile, &mut gossip, peer, vi), &mut adapter.producers);
+    }
+    let mut verify = |tile: &mut BeaconStateTile, valid| {
+        tile.leanvm_verifier = LeanVmVerifier::Fixed(valid);
+        let popped = tile.verify_parked_pq_slashing(&mut adapter.producers);
+        (popped, gossip_verdicts(&mut adapter))
+    };
 
     tile.ticker.set_since_genesis_ms(11_950);
     tile.ticker.tick();
-    let now = Instant::now();
-    adapter.begin_loop(IngestionTime::now());
-    tile.verify_parked_pq_slashing(&mut adapter, now);
-    assert_eq!(tile.parked_pq_slashings.len(), MAX_PARKED_PQ_SLASHINGS);
+    assert_eq!(verify(&mut tile, true), (false, (0, 0)), "a tick is due within one verify");
 
     tile.ticker.set_since_genesis_ms(1_000);
     tile.ticker.tick();
-    adapter.mark_work();
-    tile.verify_parked_pq_slashing(&mut adapter, now);
-    assert_eq!(tile.parked_pq_slashings.len(), MAX_PARKED_PQ_SLASHINGS);
+    assert_eq!(verify(&mut tile, false), (true, (0, 1)), "an invalid proof mutes peer 1");
+    assert_eq!(verify(&mut tile, true), (true, (1, 0)));
+    assert_eq!(verify(&mut tile, true), (true, (0, 0)), "peer 1 is muted");
+    assert_eq!([0, 1, 2].map(|vi| tile.seen_attester_slashed.contains(vi)), [false, true, false]);
 
-    adapter.begin_loop(IngestionTime::now());
-    tile.verify_parked_pq_slashing(&mut adapter, now);
-    assert_eq!(tile.parked_pq_slashings.len(), MAX_PARKED_PQ_SLASHINGS - 1);
-    assert_eq!(gossip_verdicts(&mut adapter), (1, 0));
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 3), &mut adapter.producers);
+    assert!(tile.parked_slashings.pop_front().is_none(), "muted on arrival");
+}
+
+/// Reads and releases `bytes` of later gossip, so the reader's tail moves
+/// past every unpinned entry before it.
+fn read_later_gossip(tile: &mut BeaconStateTile, gossip: &mut TProducer, bytes: usize) {
+    let topic = GossipTopic::VoluntaryExit;
+    for _ in 0..bytes / (64 * 1024) {
+        pq_gossip_msg(tile, gossip, &[0; 64 * 1024], topic);
+    }
+    let last = pq_gossip_msg(tile, gossip, &[0], topic);
+    drop(tile.reader.acquire(last.ssz));
+    tile.reader.free();
+}
+
+#[test]
+fn a_parked_slashing_stays_readable_behind_later_gossip() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
+    read_later_gossip(&mut tile, &mut gossip, 512 * 1024);
+
+    tile.ticker.set_since_genesis_ms(1_000);
+    tile.ticker.tick();
+    assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert!(tile.seen_attester_slashed.contains(0));
-    assert!(!tile.seen_attester_slashed.contains(1));
+    assert_eq!(tile.parked_slashings.end_slot(), 0);
+}
 
-    adapter.begin_loop(IngestionTime::now());
-    tile.verify_parked_pq_slashing(&mut adapter, now + PARKED_SLASHING_TTL);
-    assert!(tile.parked_pq_slashings.is_empty());
+#[test]
+fn a_parked_slashing_dropped_by_lag_eviction_is_ignored() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    adapter.consume(|_: PeerEvent, _| {});
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
+    // Past 90% of the 1 MiB test ring, the reader drops the pin.
+    read_later_gossip(&mut tile, &mut gossip, 960 * 1024);
+
+    tile.ticker.set_since_genesis_ms(1_000);
+    tile.ticker.tick();
+    assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
+    assert!(!tile.seen_attester_slashed.contains(0));
+    assert_eq!(tile.parked_slashings.end_slot(), 1, "lost as overwritten");
+}
+
+#[test]
+fn a_local_slashing_is_verified_at_once() {
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    let mut msg = slashing_from(&tile, &mut gossip, 1, 0);
+    msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
+    tile.on_gossip(msg, &mut adapter.producers);
+    assert!(tile.seen_attester_slashed.contains(0));
+    assert!(tile.parked_slashings.pop_front().is_none());
 }
 
 /// A vote for a block not yet seen waits for it unrelayed, then counts in

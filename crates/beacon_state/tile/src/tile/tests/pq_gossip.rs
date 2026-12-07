@@ -504,7 +504,7 @@ fn a_full_slashing_queue_drops_from_the_peer_holding_the_most() {
 }
 
 #[test]
-fn a_parked_slashing_is_verified_only_from_an_unmuted_peer_and_clear_of_a_tick() {
+fn a_parked_slashing_is_verified_only_from_an_unmuted_peer() {
     let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     for (peer, vi) in [(1, 0), (2, 1), (1, 2)] {
@@ -516,12 +516,6 @@ fn a_parked_slashing_is_verified_only_from_an_unmuted_peer_and_clear_of_a_tick()
         (popped, gossip_verdicts(&mut adapter))
     };
 
-    tile.ticker.set_since_genesis_ms(11_950);
-    tile.ticker.tick();
-    assert_eq!(verify(&mut tile, true), (false, (0, 0)), "a tick is due within one verify");
-
-    tile.ticker.set_since_genesis_ms(1_000);
-    tile.ticker.tick();
     assert_eq!(verify(&mut tile, false), (true, (0, 1)), "an invalid proof mutes peer 1");
     assert_eq!(verify(&mut tile, true), (true, (1, 0)));
     assert_eq!(verify(&mut tile, true), (true, (0, 0)), "peer 1 is muted");
@@ -551,8 +545,6 @@ fn a_parked_slashing_stays_readable_behind_later_gossip() {
     tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
     read_later_gossip(&mut tile, &mut gossip, 512 * 1024);
 
-    tile.ticker.set_since_genesis_ms(1_000);
-    tile.ticker.tick();
     assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert!(tile.seen_attester_slashed.contains(0));
     assert_eq!(tile.parked_slashings.end_slot(), 0);
@@ -567,8 +559,6 @@ fn a_parked_slashing_dropped_by_lag_eviction_is_ignored() {
     // Past 90% of the 1 MiB test ring, the reader drops the pin.
     read_later_gossip(&mut tile, &mut gossip, 960 * 1024);
 
-    tile.ticker.set_since_genesis_ms(1_000);
-    tile.ticker.tick();
     assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
     assert!(!tile.seen_attester_slashed.contains(0));
@@ -583,8 +573,6 @@ fn a_parked_slashing_of_a_validator_slashed_meanwhile_is_ignored() {
     tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
     slash_head(&mut tile, 0);
 
-    tile.ticker.set_since_genesis_ms(1_000);
-    tile.ticker.tick();
     assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert_eq!(gossip_verdicts(&mut adapter), (0, 0), "IGNORE, not REJECT");
 }
@@ -595,7 +583,6 @@ fn the_loop_verifies_parked_slashings_unmutes_at_slot_start_and_drops_them_on_sy
     tile.sync_target = SyncUpdate::Following;
     adapter.consume(|_: PeerEvent, _| {});
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
-    tile.ticker.set_since_genesis_ms(1_000);
     tile.loop_body(&mut adapter);
 
     tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);

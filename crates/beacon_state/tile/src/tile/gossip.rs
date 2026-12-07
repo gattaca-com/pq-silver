@@ -1,7 +1,6 @@
 use std::{
     cell::Cell,
     fmt::{self, Display},
-    time::Duration,
 };
 
 use flux::{spine::SpineProducers, timing::Instant};
@@ -72,8 +71,6 @@ use crate::{
 };
 
 pub(super) const VOTE_BATCH_CAP: usize = 1024;
-/// About 140 ms on a 4-vCPU devnet box.
-const ONE_STARK_VERIFY: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Copy)]
 pub(super) enum BidSignature<'a> {
@@ -2834,9 +2831,6 @@ impl BeaconStateTile {
     }
 
     pub(super) fn verify_parked_pq_slashing(&mut self, producers: &mut Producers) -> bool {
-        if self.ticker.until_next_tick() <= ONE_STARK_VERIFY {
-            return false;
-        }
         let Some(slashing) = self.parked_slashings.pop_front() else { return false };
         let m = slashing.msg;
         if self.muted_peers.ignores(m.stream_id) {

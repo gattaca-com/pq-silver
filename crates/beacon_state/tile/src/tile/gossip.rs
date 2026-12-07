@@ -48,7 +48,7 @@ use super::{
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
     held_blocks::BlockSourceMsg,
-    parked_slashings::{Lost, ParkedSlashing},
+    parked_slashings::ParkedSlashing,
     pending_envelopes::{BLOCK_WAIT_SLOTS, ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
     pq_aggregation::{VerifiedVote, claim},
     seen_aggregates::Coverage,
@@ -2819,10 +2819,8 @@ impl BeaconStateTile {
             .and_then(|()| self.check_pq_attester_slashing(data));
         match checked {
             Ok(()) => {
-                if let Some((dropped, lost)) =
-                    self.parked_slashings.park(ParkedSlashing { msg: m, pin })
-                {
-                    self.lose_pq_slashing(&dropped, lost);
+                if let Some(dropped) = self.parked_slashings.park(ParkedSlashing { msg: m, pin }) {
+                    dropped.log_lost("queue full");
                 }
             }
             Err(Feedback::Reject { reason, .. }) => self.reject_gossip(&m, data, reason, producers),
@@ -2837,7 +2835,7 @@ impl BeaconStateTile {
             return true;
         }
         let Ok((data, _)) = slashing.pin.buffer() else {
-            self.lose_pq_slashing(&slashing, Lost::Unreadable);
+            slashing.log_lost("unreadable");
             return true;
         };
         // State moved while it waited, e.g. a block slashed the validator:
@@ -2850,31 +2848,8 @@ impl BeaconStateTile {
 
     pub(super) fn drop_parked_pq_slashings(&mut self) {
         while let Some(slashing) = self.parked_slashings.pop_front() {
-            self.lose_pq_slashing(&slashing, Lost::Syncing);
+            slashing.log_lost("syncing");
         }
-    }
-
-    fn lose_pq_slashing(&mut self, slashing: &ParkedSlashing, lost: Lost) {
-        if !self.parked_slashings.lose() {
-            return;
-        }
-        let m = &slashing.msg;
-        let validator_count = self.head_validator_count();
-        let offenders = &mut self.stf_scratch.active;
-        offenders.clear();
-        if !matches!(lost, Lost::Unreadable) &&
-            let Ok((data, _)) = slashing.pin.buffer()
-        {
-            let _ = stf::attester_slashing_equivocators(data, validator_count, offenders);
-        }
-        silver_log::warn!(
-            msg_hash = ?m.msg_hash,
-            p2p_peer = m.stream_id.peer(),
-            ?lost,
-            since_receipt = %m.recv_ts.elapsed(),
-            ?offenders,
-            "PQ attester slashing lost"
-        );
     }
 
     fn check_pq_attester_slashing(&mut self, slashing: &[u8]) -> Result<(), Feedback> {
@@ -2910,15 +2885,6 @@ impl BeaconStateTile {
                 Feedback::reject("STARK proof invalid")
             }
         }
-    }
-
-    pub(super) fn report_shed_pq_gossip(&mut self, slot: Slot) {
-        let lost = self.parked_slashings.end_slot();
-        if !self.muted_peers.is_empty() || lost > 0 {
-            let muted = &self.muted_peers;
-            silver_log::warn!(slot, ?muted, lost, "PQ gossip shed in the slot before");
-        }
-        self.muted_peers.clear();
     }
 
     fn commit_pq_aggregate(

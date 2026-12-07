@@ -1202,7 +1202,7 @@ impl BeaconStateTile {
 
         match self.ticker.tick() {
             TickEvent::SlotStart(slot) => {
-                self.report_shed_pq_gossip(slot);
+                self.muted_peers.clear();
                 self.expire_orphans(slot, &mut adapter.producers);
                 self.pending_envelopes
                     .drop_signed_before((slot + 1).saturating_sub(BLOCK_WAIT_SLOTS));

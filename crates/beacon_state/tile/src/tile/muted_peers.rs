@@ -3,7 +3,7 @@ use silver_common::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
 
 /// Connections whose PQ proof failed this slot. Ignoring their later proofs
 /// unverified bounds one peer's burst to one verify per slot.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct MutedPeers(FxHashSet<usize>);
 
 impl MutedPeers {
@@ -15,10 +15,6 @@ impl MutedPeers {
 
     pub(super) fn ignores(&self, stream_id: P2pStreamId) -> bool {
         self.0.contains(&stream_id.peer())
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     pub(super) fn clear(&mut self) {

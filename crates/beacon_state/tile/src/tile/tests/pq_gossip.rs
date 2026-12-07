@@ -499,7 +499,6 @@ fn a_full_slashing_queue_drops_from_the_peer_holding_the_most() {
     let mut expected: Vec<u8> = (0..14).collect();
     expected.extend([15, 16]);
     assert_eq!(parked_validators(&mut tile), expected, "14 evicted, 17 refused");
-    assert_eq!(tile.parked_slashings.end_slot(), 2);
     assert_eq!(gossip_verdicts(&mut adapter), (0, 0), "lost slashings are ignored");
 }
 
@@ -547,7 +546,6 @@ fn a_parked_slashing_stays_readable_behind_later_gossip() {
 
     assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert!(tile.seen_attester_slashed.contains(0));
-    assert_eq!(tile.parked_slashings.end_slot(), 0);
 }
 
 #[test]
@@ -561,8 +559,7 @@ fn a_parked_slashing_dropped_by_lag_eviction_is_ignored() {
 
     assert!(tile.verify_parked_pq_slashing(&mut adapter.producers));
     assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
-    assert!(!tile.seen_attester_slashed.contains(0));
-    assert_eq!(tile.parked_slashings.end_slot(), 1, "lost as overwritten");
+    assert!(!tile.seen_attester_slashed.contains(0), "lost as unreadable");
 }
 
 #[test]
@@ -589,11 +586,12 @@ fn the_loop_verifies_parked_slashings_unmutes_at_slot_start_and_drops_them_on_sy
     tile.loop_body(&mut adapter);
     assert!(tile.seen_attester_slashed.contains(0), "verified by the loop");
 
-    tile.muted_peers.mute(slashing_from(&tile, &mut gossip, 2, 1).stream_id);
+    let peer = slashing_from(&tile, &mut gossip, 2, 1).stream_id;
+    tile.muted_peers.mute(peer);
     let next_slot = tile.ticker.slot_start(1).as_millis_u64();
     tile.ticker.set_since_genesis_ms(next_slot + 1_000);
     tile.loop_body(&mut adapter);
-    assert!(tile.muted_peers.is_empty(), "unmuted at slot start");
+    assert!(!tile.muted_peers.ignores(peer), "unmuted at slot start");
 
     tile.on_gossip(slashing_from(&tile, &mut gossip, 3, 2), &mut adapter.producers);
     tile.sync_target = SyncUpdate::SyncingHead { head_root: [0; 32], head_slot: 64 };
@@ -944,7 +942,7 @@ fn a_failed_proof_mutes_its_peer_until_the_next_slot() {
         }
     });
     assert_eq!(local, [Err(LocalGossipFailure::Invalid)], "the proof was verified");
-    assert!(tile.muted_peers.is_empty(), "local gossip is never muted");
+    assert!(!tile.muted_peers.ignores(LOCAL_GOSSIP_STREAM_ID), "local gossip is never muted");
 
     let mut send = |tile: &mut BeaconStateTile, msg, valid| {
         tile.leanvm_verifier = LeanVmVerifier::Fixed(valid);
@@ -956,7 +954,7 @@ fn a_failed_proof_mutes_its_peer_until_the_next_slot() {
     assert_eq!(send(&mut tile, msg, false), (0, 1));
     assert_eq!(send(&mut tile, msg, true), (0, 0), "muted: ignored unverified");
 
-    tile.report_shed_pq_gossip(AGGREGATE_SLOT + 2);
+    tile.muted_peers.clear();
     assert_eq!(send(&mut tile, msg, true), (1, 0), "unmuted at slot start");
 }
 

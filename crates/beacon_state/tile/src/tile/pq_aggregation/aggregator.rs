@@ -104,6 +104,15 @@ impl PqAggregator {
         self.storage.serve_all_roots();
     }
 
+    /// From now on, each local aggregate proof joins the sources of the block
+    /// proofs when its duty is due, as it would once its aggregator published
+    /// it and the node received it back. With no validator client nothing
+    /// publishes it, so the block proofs would merge only aggregates from
+    /// other nodes.
+    pub fn offer_own_aggregates(&mut self) {
+        self.storage.offer_own_aggregates();
+    }
+
     pub fn data_served(
         &mut self,
         slot: Slot,

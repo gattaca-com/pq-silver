@@ -473,11 +473,13 @@ impl BeaconStateTile {
     /// or asking for attestation data: every root a committee votes for counts
     /// as served. The beacon API serves the proofs as a duty's to any caller
     /// that asks. Every coming block also gets the proof a local proposal
-    /// would, merging the aggregates of all committees its block may pack;
-    /// no block is built, and the proof is dropped when its slot is pruned.
+    /// would, merging the aggregates of all committees its block may pack,
+    /// this node's own among them once due; no block is built, and the proof
+    /// is dropped when its slot is pruned.
     pub fn aggregate_all_committees(&mut self) {
         self.aggregator_subnets.aggregate_all();
         self.pq_aggregator.serve_all_roots();
+        self.pq_aggregator.offer_own_aggregates();
         self.pq_prove_every_block = true;
     }
 

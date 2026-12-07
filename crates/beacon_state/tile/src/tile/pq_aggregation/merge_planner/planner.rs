@@ -52,7 +52,8 @@ impl Planner {
     }
 
     /// Each bare live block proof takes its best aggregate, even while the
-    /// prover is busy. Brings the wake forward to the next gate.
+    /// prover is busy, after the due local aggregates join the sources. Brings
+    /// the wake forward to the next gate or due.
     pub(in super::super) fn seed(
         &mut self,
         storage: &mut PqStorage,
@@ -60,6 +61,9 @@ impl Planner {
         now: Nanos,
         producers: &mut Producers,
     ) {
+        if let Some(due) = storage.offer_due_aggregates(now) {
+            self.wake_by(due);
+        }
         let mut after = None;
         while let Some(slot) = storage.next_bare_block_proof(after) {
             after = Some(slot);
@@ -70,8 +74,12 @@ impl Planner {
             producers.produce(PqEvent::AggregateTaken { block_slot: slot, arrival });
         }
         if let Some(gate) = storage.view(stats, now).best_aggregate_gate() {
-            self.wake = Some(self.wake.map_or(gate, |held| held.min(gate)));
+            self.wake_by(gate);
         }
+    }
+
+    fn wake_by(&mut self, at: Nanos) {
+        self.wake = Some(self.wake.map_or(at, |held| held.min(at)));
     }
 
     #[cfg(test)]

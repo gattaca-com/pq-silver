@@ -423,7 +423,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             );
         } else {
             silver_log::warn!(
-                "pq_aggregate_all: proving every committee's votes with no validator client"
+                "pq_aggregate_all: proving every committee's votes and every block's proof with no validator client"
             );
         }
         beacon_state_tile.aggregate_all_committees();

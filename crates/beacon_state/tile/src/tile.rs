@@ -312,6 +312,8 @@ pub struct BeaconStateTile {
     pq_claims: Box<[Claim]>,
     arrival_timers: ArrivalTimers,
     aggregator_subnets: AggregatorSubnets,
+    /// Every coming block gets a proof, as a local proposal's would.
+    pq_prove_every_block: bool,
     leanvm_verifier: LeanVmVerifier,
     seen_proposer_preferences: SeenProposerPreferences,
     /// Resolved pending-buffer admission / eviction / fallback bounds.
@@ -434,6 +436,7 @@ impl BeaconStateTile {
                 .into_boxed_slice(),
             arrival_timers: ArrivalTimers::new(),
             aggregator_subnets: AggregatorSubnets::default(),
+            pq_prove_every_block: false,
             leanvm_verifier: LeanVmVerifier::default(),
             seen_proposer_preferences: SeenProposerPreferences::default(),
             pending_bounds: syncing.pending,
@@ -469,10 +472,13 @@ impl BeaconStateTile {
     /// on, as a local aggregator would, with no validator client subscribing
     /// or asking for attestation data: every root a committee votes for counts
     /// as served. The beacon API serves the proofs as a duty's to any caller
-    /// that asks.
+    /// that asks. Every coming block also gets the proof a local proposal
+    /// would, merging the aggregates of all committees its block may pack;
+    /// no block is built, and the proof is dropped when its slot is pruned.
     pub fn aggregate_all_committees(&mut self) {
         self.aggregator_subnets.aggregate_all();
         self.pq_aggregator.serve_all_roots();
+        self.pq_prove_every_block = true;
     }
 
     /// A read handle on the owned state, for wiring other tiles (lock-free
@@ -1071,12 +1077,14 @@ impl BeaconStateTile {
     /// Proposers are read off the head, so a new head may change them. A
     /// syncing head may not reach the coming slots.
     fn set_pq_local_proposals(&mut self, producers: &mut Producers) {
-        if self.sync_target.is_syncing() || !self.has_local_proposers() {
+        if self.sync_target.is_syncing() || !self.wants_pq_block_proofs() {
             return;
         }
         let wall_slot = self.ticker.current_slot();
         let window = PqAggregator::proposal_window(wall_slot);
-        let slots: Vec<_> = window.filter(|&slot| self.proposes_locally(slot)).collect();
+        let slots: Vec<_> = window
+            .filter(|&slot| self.pq_prove_every_block || self.proposes_locally(slot))
+            .collect();
         let is_gloas = self.spec.is_gloas_at_slot(wall_slot);
         self.pq_aggregator.set_local_proposals(&slots, is_gloas, &self.ticker, producers);
     }
@@ -1091,6 +1099,12 @@ impl BeaconStateTile {
         if let Some(event) = self.validator_custody.raise(balances, from_slot) {
             producers.produce(event);
         }
+    }
+
+    /// Whether a block of this node may want a proof: a local proposer, or
+    /// every block under `aggregate_all_committees`.
+    fn wants_pq_block_proofs(&self) -> bool {
+        self.pq_prove_every_block || self.has_local_proposers()
     }
 
     fn on_fc_lookahead(&mut self, _slot: Slot) {

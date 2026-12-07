@@ -2670,7 +2670,7 @@ impl BeaconStateTile {
         };
         self.arrival_timers.aggregate(votes.target.attestation_slot, &self.ticker);
 
-        let merges = self.has_local_proposers();
+        let merges = self.wants_pq_block_proofs();
 
         let data = SignedAggregateAndProofPqView::agg_data(signed);
         // One proof covers a block's attestations, so a vote the block may

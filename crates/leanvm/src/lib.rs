@@ -232,21 +232,14 @@ impl LeanVmTile {
 }
 
 /// The cores the prover may use: one hardware thread per physical core this
-/// process may run on, from CPU `first` on, in order. A core whose sibling
-/// thread lies below `first` is left out: a tile or the logger already runs
-/// there. The prover gains nothing from a second thread on a core.
-pub fn physical_cores(first: usize) -> Vec<usize> {
+/// process may run on, in CPU order, minus the physical cores of `taken`.
+/// The prover gains nothing from a second thread on a core, and one beside
+/// a tile slows that tile.
+pub fn physical_cores(taken: impl IntoIterator<Item = usize>) -> Vec<usize> {
     let mut allowed = flux::core_affinity::get_core_ids().unwrap_or_default();
     allowed.sort_unstable_by_key(|core| core.id);
-    let mut seen = HashSet::new();
-    allowed
-        .into_iter()
-        .map(|core| core.id)
-        .filter(|&cpu| {
-            let sibling = first_sibling(cpu);
-            sibling >= first && seen.insert(sibling)
-        })
-        .collect()
+    let mut seen: HashSet<_> = taken.into_iter().map(first_sibling).collect();
+    allowed.into_iter().map(|core| core.id).filter(|&cpu| seen.insert(first_sibling(cpu))).collect()
 }
 
 /// The lowest CPU sharing `cpu`'s physical core, `cpu` itself when the

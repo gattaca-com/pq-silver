@@ -134,7 +134,7 @@ fn run(args: Args) -> Result<String, String> {
         }
     }
 
-    let mut cores = silver_leanvm::physical_cores(0);
+    let mut cores = silver_leanvm::physical_cores([]);
     let count = leanvm_cores.get();
     if count > cores.len() {
         return Err(format!(

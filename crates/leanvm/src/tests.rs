@@ -366,17 +366,23 @@ fn prover_errors_map_to_refusal_codes() {
     }
 }
 
-/// Whatever the machine, one CPU per physical core, none below `first`.
+/// Whatever the machine, one CPU per physical core, none sharing a core with
+/// `taken`.
 #[test]
-fn physical_cores_take_one_thread_per_core_from_first_on() {
-    let all = super::physical_cores(0);
+fn physical_cores_take_one_thread_per_untaken_core() {
+    let all = super::physical_cores([]);
     assert!(!all.is_empty());
     let allowed = flux::core_affinity::get_core_ids().unwrap();
     let physical: HashSet<_> = allowed.iter().map(|core| super::first_sibling(core.id)).collect();
     assert_eq!(all.len(), physical.len());
-    let from_two = super::physical_cores(2);
-    let expected: Vec<_> = all.into_iter().filter(|&cpu| super::first_sibling(cpu) >= 2).collect();
-    assert_eq!(from_two, expected);
+
+    let taken = allowed.iter().map(|core| core.id).max().unwrap();
+    let rest = super::physical_cores([taken]);
+    let expected: Vec<_> = all
+        .into_iter()
+        .filter(|&cpu| super::first_sibling(cpu) != super::first_sibling(taken))
+        .collect();
+    assert_eq!(rest, expected);
 }
 
 fn test_cores() -> Vec<usize> {

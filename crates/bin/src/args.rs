@@ -29,8 +29,9 @@ pub struct Args {
     /// Builder API URL of the PBS sidecar, e.g. `http://localhost:18550`.
     #[arg(long)]
     pbs_endpoint: Option<String>,
-    /// How many cores the leanVM prover uses: the first physical cores after
-    /// the config's `tile_cores`. Default: all of them. 0: no prover.
+    /// How many cores the leanVM prover uses: the first physical cores that
+    /// the config's `tile_cores` and `background_core` leave free. Default:
+    /// all of them. 0: no prover.
     #[arg(long)]
     leanvm_cores: Option<usize>,
     /// Measurement families to export over OTLP gRPC, comma separated: `pq`,

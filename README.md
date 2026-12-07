@@ -180,7 +180,8 @@ On one core, a request can wait out an epoch transition, about 250 ms on mainnet
 Threads that are not tiles (logging, DNS lookups, disk I/O workers) run on `background_core`.
 Unset, they share Storage's core, so they use no core outside `tile_cores`; `tile_cores = [3]` runs everything on core 3.
 On a core that runs tiles they run only while those tiles sleep, except disk I/O workers.
-The leanVM prover takes the physical cores above `tile_cores` and `background_core`; `leanvm_cores` caps how many.
+The leanVM prover takes every physical core of the CPU set that `tile_cores` and `background_core` leave free.
+It skips the sibling hyperthreads of those cores. `leanvm_cores` caps how many it takes.
 
 ### PQ aggregation
 

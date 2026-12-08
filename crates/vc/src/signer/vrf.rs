@@ -29,7 +29,8 @@ const CACHE_LEN: usize = (SUBTREES + UPPER) * 32;
 /// The published state: a root, a slot (zero), and the slot's 31 siblings
 /// from leaf to root.
 const RECORD_LEN: usize = 32 + 4 + DEPTH * 32;
-const MAX_RECORDS: usize = 20_000;
+/// Bounds the download only: pq-devnet-2 publishes about 63,000 records.
+const MAX_RECORDS: usize = 1 << 17;
 const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
 const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
 

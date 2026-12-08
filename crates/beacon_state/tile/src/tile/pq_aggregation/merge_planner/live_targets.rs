@@ -51,6 +51,9 @@ pub(super) struct Window {
     /// When the merges owed to the other targets due by the deadline must
     /// start.
     pub horizon: Nanos,
+    /// As `horizon`, reserving only the other closes owed: a close must
+    /// not yield to another target's optional votes.
+    pub close_horizon: Nanos,
     pub has_proof: bool,
     pub merges: u32,
     pub close: Option<Close>,
@@ -103,22 +106,26 @@ impl<'s> LiveTargets<'s> {
         let rows = self.0;
         let owing = |live: &Live| live.waiting > 0 || live.close.is_some();
         rows.iter().enumerate().filter(move |(_, live)| owing(live)).map(move |(at, live)| {
-            let horizon = self.horizon(at, now);
+            let horizon = self.horizon(at, now, |_| true);
+            let close_horizon = match live.close {
+                Some(_) => self.horizon(at, now, |other| other.close.is_some()),
+                None => horizon,
+            };
             let Live { key, deadline, waiting, has_proof, merges, close, .. } = *live;
-            Window { key, deadline, horizon, has_proof, merges, waiting, close }
+            Window { key, deadline, horizon, close_horizon, has_proof, merges, waiting, close }
         })
     }
 
     /// One prover runs every owed merge, ties included. Scheduled backwards
-    /// from the row's deadline, the other rows due by then start by the
-    /// horizon. A row that can no longer end its merge in time reserves
-    /// nothing. When the rest cannot all fit, the row keeps room for its own
-    /// merge: the earliest deadline goes first.
-    fn horizon(&self, at: usize, now: Nanos) -> Nanos {
+    /// from the row's deadline, the other rows due by then that `reserves`
+    /// start by the horizon. A row that can no longer end its merge in time
+    /// reserves nothing. When the rest cannot all fit, the row keeps room for
+    /// its own merge: the earliest deadline goes first.
+    fn horizon(&self, at: usize, now: Nanos, reserves: impl Fn(&Live) -> bool) -> Nanos {
         let live = &self.0[at];
         let due_by = self.0.partition_point(|other| other.deadline <= live.deadline);
         let others = self.0[..due_by].iter().enumerate().rev().filter(|&(index, other)| {
-            index != at && other.deadline.saturating_sub(other.owed) > now
+            index != at && reserves(other) && other.deadline.saturating_sub(other.owed) > now
         });
         let start = others.fold(live.deadline, |start, (_, other)| {
             start.min(other.deadline).saturating_sub(other.owed)

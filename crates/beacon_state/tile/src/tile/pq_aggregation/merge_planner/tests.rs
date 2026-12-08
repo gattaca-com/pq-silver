@@ -19,15 +19,13 @@ use super::{
         },
     },
     policy::Percent,
-    queue::Source,
+    queue::{PickQueue, Source},
     *,
 };
 
 /// The position 0 aggregate proof is due 7.2 seconds into the slot.
 const AGGREGATE_DUE_MS: u64 = SLOT_MS + 7_200;
 
-const IDLE: bool = true;
-const AFTER_ANSWER: bool = false;
 const NORMAL: u64 = 2;
 const FAST: u64 = 100;
 
@@ -72,7 +70,7 @@ impl Lane {
     fn with_proved_vote() -> Self {
         let mut lane = Self::new(NORMAL);
         lane.votes(0..1);
-        let first = lane.send(IDLE).unwrap();
+        let first = lane.send().unwrap();
         assert!(lane.answer(first, Answer::Proof).is_ok());
         lane
     }
@@ -85,8 +83,12 @@ impl Lane {
             .map_or(0, |id| self.proofs.claims(id).len())
     }
 
+    /// The latest start of the merge committee `index` owes.
     fn latest_start(&self, index: u64) -> Nanos {
-        self.planner().latest_start(&TargetKey::AggregateProof(key(index)))
+        let (planner, key) = (self.planner(), TargetKey::AggregateProof(key(index)));
+        let (_, deadline) = planner.target(&key);
+        let waiting = planner.waiting(&key, &mut PickQueue::default());
+        deadline.saturating_sub(planner.owed(&key, waiting, self.policy))
     }
 
     /// A pull of the aggregate proof of committee 0, due at 7.2 s, 2 s before
@@ -102,22 +104,22 @@ impl Lane {
         let mut lane = Self::new(NORMAL);
         lane.vote_of(0, 0, 0);
         lane.vote_of(2, 2, 0);
-        let earlier = lane.send(IDLE).unwrap();
+        let earlier = lane.send().unwrap();
         assert_eq!(earlier.aggregate_key().committee_index, 0);
         assert!(lane.answer(earlier, Answer::Proof).is_ok());
-        let later = lane.send(AFTER_ANSWER).unwrap();
+        let later = lane.send().unwrap();
         assert_eq!(later.aggregate_key().committee_index, 2);
         assert!(lane.answer(later, Answer::Proof).is_ok());
         lane
     }
 
     /// An aggregate proof of one vote that, 500 ms before its deadline,
-    /// holds back a last merge of ten votes in an idle pass.
+    /// holds back a last merge of ten votes.
     fn holding_a_last_merge() -> Self {
         let mut lane = Self::with_proved_vote();
         lane.at(deadline() - Nanos::from_millis(500));
         lane.votes(1..11);
-        assert!(lane.send(IDLE).is_none(), "no further merge would fit after this one");
+        assert!(lane.send().is_none(), "no further merge would fit after this one");
         lane
     }
 }
@@ -129,8 +131,7 @@ fn a_slice_longer_than_the_request_is_a_bug() {
     lane.votes(0..1);
     let planner = lane.planner();
     let mut merge = Merge::default();
-    let pass =
-        planner.plan_next_merge(MergePolicy::default(), true, &mut Scratch::default(), &mut merge);
+    let pass = planner.plan_next_merge(MergePolicy::default(), &mut Scratch::default(), &mut merge);
     assert!(pass.sent.is_some());
     let mut body = vec![0; merge.shape().request_bytes + 1];
     merge.write(&mut body, planner.proofs, planner.sources);
@@ -158,7 +159,7 @@ fn without_a_proof_near_its_deadline_the_first_merge_takes_what_fits() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..100);
     lane.at(deadline() - Nanos::from_millis(200));
-    let sent = lane.send(IDLE).unwrap();
+    let sent = lane.send().unwrap();
     assert!((1..100).contains(&sent.shape.signatures));
     assert!(lane.answer(sent, Answer::Proof).is_ok());
     assert!(lane.now() <= deadline(), "{:?} > {:?}", lane.now(), deadline());
@@ -168,10 +169,10 @@ fn without_a_proof_near_its_deadline_the_first_merge_takes_what_fits() {
 fn votes_that_arrive_during_a_merge_go_in_the_next() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..1);
-    let first = lane.send(IDLE).unwrap();
+    let first = lane.send().unwrap();
     lane.votes(1..3);
     assert!(lane.answer(first, Answer::Proof).is_ok());
-    let second = lane.send(AFTER_ANSWER).unwrap();
+    let second = lane.send().unwrap();
     assert_eq!(second.shape.signatures, 2);
     assert_eq!(lane.answer(second, Answer::Proof), Ok(3));
 }
@@ -182,7 +183,7 @@ fn a_held_merge_sends_all_its_votes_and_ends_by_its_deadline() {
     for delay in [Nanos::ZERO, late] {
         let mut lane = Lane::holding_a_last_merge();
         lane.at(lane.wake.unwrap() + delay);
-        let last = lane.send(IDLE).unwrap();
+        let last = lane.send().unwrap();
         assert_eq!(last.shape.signatures, 10);
         let ends = lane.now() + lane.stats.cost().planned(&last.shape);
         assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
@@ -197,27 +198,40 @@ fn a_vote_that_arrives_during_a_hold_joins_the_merge() {
     let mut lane = Lane::holding_a_last_merge();
     let held = lane.wake.unwrap();
     lane.votes(11..12);
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
     let wake_at = lane.wake.unwrap();
     assert!(wake_at < held, "one more vote starts the merge earlier");
     lane.at(wake_at);
-    assert_eq!(lane.send(IDLE).unwrap().shape.signatures, 11);
+    assert_eq!(lane.send().unwrap().shape.signatures, 11);
 }
 
 #[test]
-fn straight_after_an_answer_the_last_merge_goes_out_at_once() {
-    let mut lane = Lane::with_proved_vote();
-    lane.at(deadline() - Nanos::from_millis(600));
-    lane.votes(1..11);
-    let last = lane.send(AFTER_ANSWER).expect("a held merge would start idle");
-    assert_eq!(last.shape.signatures, 10);
+fn tied_aggregate_proofs_each_prove_every_vote_by_their_deadline() {
+    const COMMITTEES: u64 = 16;
+    const VOTES: usize = 200;
+    let mut lane = Lane::new(FAST);
+    lane.policy = MergePolicy::reserve_top_up();
+    for index in 0..COMMITTEES {
+        (0..VOTES).for_each(|position| lane.vote_of(index, 0, position));
+    }
+    loop {
+        if let Some(sent) = lane.send() {
+            assert!(lane.answer(sent, Answer::Proof).is_ok());
+            continue;
+        }
+        let Some(wake) = lane.wake.filter(|&wake| wake < deadline()) else { break };
+        lane.at(wake);
+    }
+    assert!(lane.now() <= deadline(), "{:?} > {:?}", lane.now(), deadline());
+    let served: Vec<_> = (0..COMMITTEES).map(|index| lane.served(index)).collect();
+    assert_eq!(served, [VOTES; COMMITTEES as usize]);
 }
 
 #[test]
 fn a_merge_with_room_for_another_after_it_goes_out_at_once() {
     let mut lane = Lane::with_proved_vote();
     lane.votes(1..11);
-    assert_eq!(lane.send(IDLE).unwrap().shape.signatures, 10);
+    assert_eq!(lane.send().unwrap().shape.signatures, 10);
 }
 
 #[test]
@@ -228,7 +242,7 @@ fn a_slower_lane_shrinks_later_merges_and_the_last_answer_is_served() {
             lane.slowdown = 3;
         }
         lane.votes(1..2);
-        let second = lane.send(AFTER_ANSWER).unwrap();
+        let second = lane.send().unwrap();
         assert!(lane.answer(second, Answer::Proof).is_ok());
 
         lane.at(deadline() - Nanos::from_secs(2));
@@ -247,13 +261,13 @@ fn a_slower_lane_shrinks_later_merges_and_the_last_answer_is_served() {
 fn a_merge_that_ends_after_the_deadline_is_late_and_still_accepted() {
     let mut lane = Lane::with_proved_vote();
     lane.votes(1..50);
-    let last = lane.send(AFTER_ANSWER).unwrap();
+    let last = lane.send().unwrap();
     lane.slowdown = 20;
     assert_eq!(lane.served(0), 1, "a read at the deadline");
     let deadline = last.merge.deadline;
     assert_eq!(lane.answer(last, Answer::Proof), Ok(50));
     assert!(lane.now() > deadline, "late");
-    assert!(lane.send(AFTER_ANSWER).is_none(), "the aggregate proof is past its deadline");
+    assert!(lane.send().is_none(), "the aggregate proof is past its deadline");
 }
 
 #[test]
@@ -261,10 +275,10 @@ fn two_aggregate_proofs_of_one_deadline_both_merge() {
     let mut lane = Lane::new(NORMAL);
     lane.vote_of(1, 0, 0);
     (0..2).for_each(|position| lane.vote_of(0, 0, position));
-    let first = lane.send(IDLE).unwrap();
+    let first = lane.send().unwrap();
     assert_eq!(first.aggregate_key().committee_index, 0, "the most waiting votes");
     assert!(lane.answer(first, Answer::Proof).is_ok());
-    let second = lane.send(AFTER_ANSWER).unwrap();
+    let second = lane.send().unwrap();
     assert_eq!(second.aggregate_key().committee_index, 1);
     assert!(lane.answer(second, Answer::Proof).is_ok());
     assert_eq!((lane.served(0), lane.served(1)), (2, 1));
@@ -275,13 +289,13 @@ fn the_earlier_deadline_goes_first_and_a_later_merge_leaves_it_room() {
     let mut lane = Lane::new(NORMAL);
     lane.vote_of(2, 2, 0);
     lane.vote_of(0, 0, 0);
-    let first = lane.send(IDLE).unwrap();
+    let first = lane.send().unwrap();
     assert_eq!(first.aggregate_key().committee_index, 0, "due at 7.2 s, before 8.4 s");
     assert!(lane.answer(first, Answer::Proof).is_ok());
 
     lane.at(deadline() - Nanos::from_secs(1));
     (1..300).for_each(|position| lane.vote_of(2, 2, position));
-    let later = lane.send(IDLE).unwrap();
+    let later = lane.send().unwrap();
     assert_eq!(later.aggregate_key().committee_index, 2);
     assert!(lane.answer(later, Answer::Proof).is_ok());
     assert!(lane.now() <= lane.latest_start(0), "{:?} > {:?}", lane.now(), lane.latest_start(0));
@@ -293,7 +307,7 @@ fn past_its_latest_start_an_earlier_aggregate_proof_reserves_no_room() {
     lane.at(deadline() - Nanos::from_millis(100));
     assert!(lane.latest_start(0) < lane.now());
     lane.vote_of(2, 2, 1);
-    let later = lane.send(IDLE).expect("the earlier aggregate proof can no longer use the room");
+    let later = lane.send().expect("the earlier aggregate proof can no longer use the room");
     assert_eq!(later.aggregate_key().committee_index, 2);
 }
 
@@ -303,12 +317,12 @@ fn an_aggregate_proof_refused_for_an_earlier_reserve_merges_when_the_reserve_end
     let latest_start = lane.latest_start(0);
     lane.at(latest_start - Nanos::from_millis(100));
     lane.vote_of(2, 2, 1);
-    assert!(lane.send(IDLE).is_none(), "no merge of the later aggregate proof ends in time");
+    assert!(lane.send().is_none(), "no merge of the later aggregate proof ends in time");
     let wake_at = lane.wake.expect("the reserve ends");
     assert!(wake_at >= latest_start && wake_at - latest_start < TICK);
 
     lane.at(wake_at);
-    let later = lane.send(IDLE).expect("no event came, and the reserve ended");
+    let later = lane.send().expect("no event came, and the reserve ended");
     assert_eq!(later.aggregate_key().committee_index, 2);
     assert_eq!(later.shape.signatures, 1);
 }
@@ -318,12 +332,12 @@ fn failures_keep_the_proof_and_three_in_a_row_stop_the_aggregate_proof() {
     let mut lane = Lane::with_proved_vote();
     lane.votes(1..2);
     for answer in [Answer::Refusal, Answer::OtherClaims, Answer::Lost] {
-        let sent = lane.send(AFTER_ANSWER).unwrap();
+        let sent = lane.send().unwrap();
         assert_eq!(sent.shape.signatures, 1, "the vote is picked again");
         assert!(lane.answer(sent, answer).is_err());
         assert_eq!(lane.served(0), 1, "the proof stays");
     }
-    assert!(lane.send(AFTER_ANSWER).is_none(), "stopped");
+    assert!(lane.send().is_none(), "stopped");
     assert!(lane.wake.is_none());
 }
 
@@ -332,9 +346,9 @@ fn a_success_between_failures_resets_their_count() {
     let mut lane = Lane::new(NORMAL);
     for position in 0..4 {
         lane.votes(position..position + 1);
-        let failed = lane.send(IDLE).unwrap();
+        let failed = lane.send().unwrap();
         assert!(lane.answer(failed, Answer::Refusal).is_err());
-        let proved = lane.send(AFTER_ANSWER).unwrap();
+        let proved = lane.send().unwrap();
         assert!(lane.answer(proved, Answer::Proof).is_ok());
     }
     assert_eq!(lane.served(0), 4);
@@ -345,13 +359,13 @@ fn votes_on_chain_are_not_merged() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..3);
     lane.sources.include_on_chain(SLOT, &[0, 2], &mut lane.proofs);
-    let sent = lane.send(IDLE).unwrap();
+    let sent = lane.send().unwrap();
     assert_eq!(sent.shape.signatures, 1, "position 1 alone");
     assert_eq!(lane.answer(sent, Answer::Proof), Ok(1));
 
     lane.sources.include_on_chain(SLOT, &[3], &mut lane.proofs);
     lane.votes(3..4);
-    assert!(lane.send(IDLE).is_none(), "its only waiting vote is on chain");
+    assert!(lane.send().is_none(), "its only waiting vote is on chain");
     assert!(lane.wake.is_none());
 }
 
@@ -360,7 +374,7 @@ fn a_lost_overdue_merge_shrinks_the_next_merge_until_it_is_answered() {
     let after_a_lost_merge = |overdue: bool| {
         let mut lane = Lane::warm(NORMAL);
         lane.vote_of(0, 0, 0);
-        let lost = lane.send(IDLE).unwrap();
+        let lost = lane.send().unwrap();
         if overdue {
             let predicted = lane.stats.cost().predict(&lost.shape);
             assert!(lane.stats.overdue(predicted, predicted * 4u64));
@@ -369,7 +383,7 @@ fn a_lost_overdue_merge_shrinks_the_next_merge_until_it_is_answered() {
 
         lane.at(deadline() - Nanos::from_secs(2));
         (0..1_000).for_each(|position| lane.vote_of(1, 0, position));
-        let next = lane.send(IDLE).unwrap();
+        let next = lane.send().unwrap();
         assert_eq!(next.aggregate_key().committee_index, 1);
         let signatures = next.shape.signatures;
         assert!(lane.answer(next, Answer::Proof).is_ok());
@@ -385,13 +399,13 @@ fn an_early_pull_moves_only_the_aggregate_proofs_of_its_position() {
     let mut lane = Lane::new(NORMAL);
     lane.vote_of(0, 0, 0);
     lane.vote_of(2, 2, 0);
-    let first = lane.send(IDLE).unwrap().merge.deadline;
+    let first = lane.send().unwrap().merge.deadline;
     assert_eq!(first, deadline(), "committee 0 goes first");
     let latest_start = lane.latest_start(2);
 
     lane.pull_2_s_early();
     assert_eq!(lane.latest_start(2), latest_start);
-    let later = lane.send(IDLE).expect("committee 0 is at its deadline");
+    let later = lane.send().expect("committee 0 is at its deadline");
     assert_eq!(later.aggregate_key().committee_index, 2);
     assert_eq!(later.merge.deadline, first + Nanos::from_millis(1_200));
 }
@@ -412,7 +426,7 @@ impl Lane {
 
     fn merge_all(&mut self) -> Vec<TargetKey> {
         let mut merged = Vec::new();
-        while let Some(sent) = self.send(AFTER_ANSWER) {
+        while let Some(sent) = self.send() {
             merged.push(sent.merge.key);
             assert!(self.answer(sent, Answer::Proof).is_ok());
         }
@@ -425,7 +439,7 @@ fn without_a_local_proposal_aggregates_are_stored_and_nothing_is_sent() {
     let mut lane = Lane::new(NORMAL);
     lane.aggregate(SLOT, 0, 0..4);
     lane.take_best_aggregates();
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
     assert_eq!(lane.sources.slot(SLOT).unwrap().aggregates.indexed().count(), 1);
     assert!(lane.targets.block_proof(BLOCK, &lane.proofs).is_none());
 }
@@ -438,7 +452,7 @@ fn two_committees_merge_into_one_block_proof() {
     lane.aggregate(SLOT, 1, 0..4);
     lane.take_best_aggregates();
     assert_eq!(lane.block_groups(BLOCK), Some(1));
-    let sent = lane.send(IDLE).expect("the other committee waits");
+    let sent = lane.send().expect("the other committee waits");
     assert_eq!(sent.merge.key, TargetKey::BlockProof(BLOCK));
     assert_eq!(sent.shape.proofs, 2, "the running proof and the other aggregate");
     assert!(lane.answer(sent, Answer::Proof).is_ok());
@@ -457,9 +471,9 @@ fn a_better_aggregate_of_the_same_committee_merges_only_if_it_adds_votes() {
     lane.aggregate(SLOT, 0, 0..4);
     lane.take_best_aggregates();
     lane.aggregate(SLOT, 0, 1..3);
-    assert!(lane.send(IDLE).is_none(), "its votes are in the proof");
+    assert!(lane.send().is_none(), "its votes are in the proof");
     lane.aggregate(SLOT, 0, 2..6);
-    let sent = lane.send(IDLE).expect("two new votes");
+    let sent = lane.send().expect("two new votes");
     assert_eq!(sent.merge.new_votes, 2);
 }
 
@@ -471,10 +485,10 @@ fn an_aggregate_proof_with_the_earlier_deadline_goes_before_a_block_proof() {
     lane.aggregate(SLOT, 0, 0..4);
     lane.aggregate(SLOT, 1, 0..4);
     lane.take_best_aggregates();
-    let target = lane.send(IDLE).unwrap();
+    let target = lane.send().unwrap();
     assert_eq!(target.merge.key, TargetKey::AggregateProof(key(0)), "the earlier deadline");
     assert!(lane.answer(target, Answer::Proof).is_ok());
-    let block = lane.send(AFTER_ANSWER).unwrap();
+    let block = lane.send().unwrap();
     assert_eq!(block.merge.key, TargetKey::BlockProof(BLOCK));
 }
 
@@ -486,9 +500,9 @@ fn older_slots_wait_for_the_block_before() {
     lane.aggregate(SLOT - 1, 0, 0..4);
     lane.take_best_aggregates();
     assert_eq!(lane.block_groups(BLOCK), Some(1));
-    assert!(lane.send(IDLE).is_none(), "block BLOCK - 1 may include slot SLOT - 1");
+    assert!(lane.send().is_none(), "block BLOCK - 1 may include slot SLOT - 1");
     lane.import(BLOCK - 1);
-    let sent = lane.send(IDLE).expect("the older slot opened");
+    let sent = lane.send().expect("the older slot opened");
     assert_eq!(sent.shape.proofs, 2);
 }
 
@@ -499,13 +513,13 @@ fn without_the_block_before_older_slots_open_at_its_attestation_due_time() {
     lane.aggregate(SLOT, 0, 0..4);
     lane.aggregate(SLOT - 1, 0, 0..4);
     lane.take_best_aggregates();
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
     let due = lane.ticker.slot_start(BLOCK - 1) + Nanos::from_millis(3_999);
     assert_eq!(lane.wake, Some(due), "3333 bps of 12 s, in whole milliseconds");
     lane.at(due - TICK);
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
     lane.at(due);
-    assert_eq!(lane.send(IDLE).expect("the gate is open").shape.proofs, 2);
+    assert_eq!(lane.send().expect("the gate is open").shape.proofs, 2);
 }
 
 #[test]
@@ -516,7 +530,7 @@ fn votes_on_chain_are_no_gain() {
     lane.aggregate(SLOT, 0, 0..4);
     lane.aggregate(SLOT, 1, 0..4);
     lane.take_best_aggregates();
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
     assert_eq!(lane.block_groups(BLOCK), None, "an aggregate fully on chain is never taken");
     lane.aggregate(SLOT, 2, 2..6);
     lane.take_best_aggregates();
@@ -531,11 +545,11 @@ fn three_failures_stop_a_block_proof_and_its_initial_proof_is_still_served() {
     lane.aggregate(SLOT, 1, 0..4);
     lane.take_best_aggregates();
     for answer in [Answer::Refusal, Answer::OtherClaims, Answer::Lost] {
-        let sent = lane.send(AFTER_ANSWER).expect("the aggregate waits again");
+        let sent = lane.send().expect("the aggregate waits again");
         assert!(lane.answer(sent, answer).is_err());
         assert_eq!(lane.block_groups(BLOCK), Some(1), "the running proof stays");
     }
-    assert!(lane.send(AFTER_ANSWER).is_none(), "stopped");
+    assert!(lane.send().is_none(), "stopped");
     assert_eq!(lane.targets.block_proof(BLOCK, &lane.proofs).unwrap().1, b"proof");
 }
 
@@ -588,7 +602,7 @@ fn a_block_proof_and_its_aggregates_live_until_its_own_slot_is_pruned() {
     lane.take_best_aggregates();
     assert_eq!(lane.block_groups(BLOCK), Some(1), "aggregate taken after the prune");
     assert!(lane.targets.block_proof(BLOCK, &lane.proofs).is_some());
-    let sent = lane.send(IDLE).expect("the other aggregate waits");
+    let sent = lane.send().expect("the other aggregate waits");
     assert_eq!(sent.shape.proofs, 2, "the running proof and the other aggregate");
 
     lane.targets.prune_before(BLOCK, &mut lane.proofs);
@@ -604,7 +618,7 @@ fn an_early_read_moves_the_block_proof_deadline() {
     lane.aggregate(SLOT, 1, 0..4);
     lane.take_best_aggregates();
     let start = lane.ticker.slot_start(BLOCK);
-    let first = lane.send(IDLE).unwrap();
+    let first = lane.send().unwrap();
     assert_eq!(first.merge.deadline, start - gossip_clock_disparity(), "before any read");
     assert!(lane.answer(first, Answer::Proof).is_ok());
 
@@ -612,7 +626,7 @@ fn an_early_read_moves_the_block_proof_deadline() {
     lane.at(lane.ticker.slot_start(before) - Nanos::from_secs(2));
     lane.stats.block_proof_read(before, &lane.ticker);
     lane.aggregate(SLOT, 2, 0..4);
-    let second = lane.send(IDLE).expect("committee 2 waits");
+    let second = lane.send().expect("committee 2 waits");
     assert_eq!(second.merge.deadline, start - Nanos::from_secs(2));
 }
 
@@ -624,7 +638,7 @@ fn a_block_proof_names_at_most_four_data_of_a_slot() {
         lane.add_aggregate(aggregate_of(SLOT, data as usize, data, 0..4));
     }
     lane.take_best_aggregates();
-    while let Some(sent) = lane.send(AFTER_ANSWER) {
+    while let Some(sent) = lane.send() {
         assert!(lane.answer(sent, Answer::Proof).is_ok());
     }
     assert_eq!(lane.targets.block_proof(BLOCK, &lane.proofs).unwrap().0.len(), DATA_PER_SLOT);
@@ -647,7 +661,7 @@ fn only_the_four_leading_heads_of_a_slot_merge() {
     (0..20).for_each(|junk| lane.vote_for(100 + junk, 30 + junk as usize));
     (0..30).for_each(|position| lane.vote_for(1, position));
     let mut merged = Vec::new();
-    while let Some(sent) = lane.send(AFTER_ANSWER) {
+    while let Some(sent) = lane.send() {
         merged.push(sent.aggregate_key().data_root[0]);
         assert!(lane.answer(sent, Answer::Proof).is_ok());
     }
@@ -662,12 +676,12 @@ fn an_aggregate_proof_merges_once_its_head_leads() {
         (0..2).for_each(|vote| lane.vote_for(data, 2 * data as usize + vote));
     }
     lane.vote_for(5, 20);
-    while let Some(sent) = lane.send(AFTER_ANSWER) {
+    while let Some(sent) = lane.send() {
         assert_ne!(sent.aggregate_key().data_root[0], 5, "the fifth head does not lead");
         assert!(lane.answer(sent, Answer::Proof).is_ok());
     }
     (21..23).for_each(|position| lane.vote_for(5, position));
-    let sent = lane.send(IDLE).expect("the fifth head leads");
+    let sent = lane.send().expect("the fifth head leads");
     assert_eq!((sent.aggregate_key().data_root[0], sent.shape.signatures), (5, 3));
 }
 
@@ -701,10 +715,10 @@ fn a_gap_vote_merges_into_a_block_proof_without_aggregates_after_the_vote_gate()
     assert_eq!(lane.block_groups(BLOCK), None, "no eligible aggregate");
     let gate = lane.vote_gate();
     lane.at(gate - TICK);
-    assert!(lane.send(IDLE).is_none(), "aggregates may still bring the vote");
+    assert!(lane.send().is_none(), "aggregates may still bring the vote");
     assert_eq!(lane.wake, Some(gate));
     lane.at(gate);
-    let sent = lane.send(IDLE).expect("the gate is open");
+    let sent = lane.send().expect("the gate is open");
     assert_eq!((sent.merge.key, sent.shape.signatures), (TargetKey::BlockProof(BLOCK), 1));
     assert!(lane.answer(sent, Answer::Proof).is_ok());
     assert_eq!(lane.block_groups(BLOCK), Some(1));
@@ -718,7 +732,7 @@ fn a_gap_vote_an_aggregate_covers_before_the_gate_is_never_sent() {
     lane.aggregate(SLOT, 0, 0..4);
     lane.take_best_aggregates();
     lane.at(lane.vote_gate());
-    assert!(lane.send(IDLE).is_none(), "the aggregate taken covers every vote");
+    assert!(lane.send().is_none(), "the aggregate taken covers every vote");
     assert_eq!(lane.block_groups(BLOCK), Some(1));
 }
 
@@ -732,7 +746,7 @@ fn a_second_aggregate_of_a_heard_committee_competes_with_its_gap_votes() {
         lane.aggregate(SLOT, 0, 0..10 + new_votes);
         lane.gap_votes(SLOT, 0, 10..10 + new_votes);
         lane.at(lane.vote_gate());
-        let sent = lane.send(AFTER_ANSWER).unwrap();
+        let sent = lane.send().unwrap();
         assert_eq!((sent.shape.proofs, sent.shape.signatures), (proofs, signatures));
         assert_eq!(sent.merge.new_votes, new_votes);
     }
@@ -745,7 +759,7 @@ fn a_gap_vote_on_chain_is_not_merged() {
     lane.gap_votes(SLOT, 0, 0..3);
     lane.sources.include_on_chain(SLOT, &[0, 2], &mut lane.proofs);
     lane.at(lane.vote_gate());
-    assert_eq!(lane.send(IDLE).unwrap().shape.signatures, 1, "position 1 alone");
+    assert_eq!(lane.send().unwrap().shape.signatures, 1, "position 1 alone");
 }
 
 #[test]
@@ -755,14 +769,14 @@ fn gap_votes_of_an_older_slot_wait_for_the_block_before() {
     lane.gap_votes(SLOT, 0, 0..1);
     lane.gap_votes(SLOT - 2, 0, 0..1);
     lane.at(lane.vote_gate());
-    let first = lane.send(IDLE).unwrap();
+    let first = lane.send().unwrap();
     assert_eq!(first.shape.signatures, 1, "the vote of SLOT alone");
     assert!(lane.answer(first, Answer::Proof).is_ok());
-    assert!(lane.send(AFTER_ANSWER).is_none());
+    assert!(lane.send().is_none());
     let older_open = lane.ticker.slot_start(BLOCK - 1) + Nanos::from_millis(3_999);
     assert_eq!(lane.wake, Some(older_open));
     lane.at(older_open);
-    assert_eq!(lane.send(IDLE).unwrap().shape.signatures, 1, "the vote of SLOT - 2");
+    assert_eq!(lane.send().unwrap().shape.signatures, 1, "the vote of SLOT - 2");
 }
 
 #[test]
@@ -772,7 +786,7 @@ fn three_thousand_gap_votes_go_in_merges_of_at_most_max_signatures() {
     (0..2).for_each(|index| lane.gap_votes(SLOT, index, 0..1_500));
     lane.at(lane.vote_gate());
     let mut merged = 0;
-    while let Some(sent) = lane.send(AFTER_ANSWER) {
+    while let Some(sent) = lane.send() {
         assert!(sent.shape.signatures <= MAX_SIGNATURES);
         merged += sent.shape.signatures;
         assert!(lane.answer(sent, Answer::Proof).is_ok());
@@ -785,11 +799,11 @@ fn a_vote_with_a_duty_feeds_its_aggregate_proof_and_the_block_proof() {
     let mut lane = Lane::new(NORMAL);
     lane.propose(&[BLOCK]);
     lane.vote_of(0, 0, 0);
-    let target = lane.send(IDLE).unwrap();
+    let target = lane.send().unwrap();
     assert_eq!(target.merge.key, TargetKey::AggregateProof(key(0)));
     assert!(lane.answer(target, Answer::Proof).is_ok());
     lane.at(lane.vote_gate());
-    let block = lane.send(IDLE).unwrap();
+    let block = lane.send().unwrap();
     assert_eq!((block.merge.key, block.shape.signatures), (TargetKey::BlockProof(BLOCK), 1));
 }
 
@@ -827,7 +841,7 @@ fn after_a_junk_flood() -> Lane {
 fn a_junk_flood_cannot_lock_out_the_honest_gap_votes() {
     let mut lane = after_a_junk_flood();
     let mut first = true;
-    while let Some(sent) = lane.send(AFTER_ANSWER) {
+    while let Some(sent) = lane.send() {
         let (expected, shape) = (&sent.expected, &sent.shape);
         let honest = expected.iter().filter(|group| group.committee.data == honest_data());
         if first {
@@ -916,7 +930,7 @@ fn a_named_heads_votes_merge_past_larger_heads_the_proof_cannot_name() {
     lane.at(lane.vote_gate());
     let named = aggregate_of(SLOT, 1, 1, 0..4).group().committee.data;
     assert_eq!(offered_heads(&lane), [named]);
-    let sent = lane.send(AFTER_ANSWER).expect("the gap votes of a named head");
+    let sent = lane.send().expect("the gap votes of a named head");
     assert_eq!((sent.shape.signatures, sent.merge.new_votes), (2, 2));
 }
 
@@ -1004,7 +1018,6 @@ mod picking {
         running: Vec<Group>,
         running_proof: Vec<u8>,
         horizon: Nanos,
-        idle: bool,
     }
 
     impl Setup {
@@ -1016,13 +1029,7 @@ mod picking {
             let position = MAX_VALIDATORS_PER_COMMITTEE - 1;
             lane.sources.include_on_chain(SLOT + 2, &[position as u32], &mut lane.proofs);
             lane.add_aggregate(aggregate_of(SLOT + 2, 15, 99, position..position + 1));
-            Self {
-                lane,
-                running: Vec::new(),
-                running_proof: b"running".to_vec(),
-                horizon: FAR,
-                idle: false,
-            }
+            Self { lane, running: Vec::new(), running_proof: b"running".to_vec(), horizon: FAR }
         }
 
         fn with_full_aggregates() -> Self {
@@ -1073,7 +1080,7 @@ mod picking {
                     )
                     .unwrap();
             }
-            let sent = self.lane.send(self.idle)?;
+            let sent = self.lane.send()?;
             assert_eq!(sent.shape.request_bytes, sent.body.len());
             Some(sent)
         }
@@ -1122,16 +1129,13 @@ mod picking {
     fn no_pick_is_planned_to_end_after_the_horizon() {
         let vote_horizon = NOW + Nanos::from_millis(975);
         let rows = [
-            (false, false, false, vote_horizon),
-            (true, false, false, vote_horizon),
-            (true, true, false, vote_horizon),
-            (true, false, true, NOW + Nanos::from_secs(2)),
+            (false, false, vote_horizon),
+            (true, false, vote_horizon),
+            (true, true, NOW + Nanos::from_secs(2)),
         ];
-        let mut running_signatures = 0;
-        for (with_running, idle, with_aggregates, horizon) in rows {
+        for (with_running, with_aggregates, horizon) in rows {
             let mut setup = Setup::new(roomy());
             setup.horizon = horizon;
-            setup.idle = idle;
             if with_running {
                 setup.running = running_at(1, 0..1);
             }
@@ -1145,17 +1149,17 @@ mod picking {
 
             let mut merge = setup.pick();
             let picked_at = setup.lane.now();
-            if merge.is_none() && idle {
-                // A table step leaves time spare, so an idle merge into a proof holds.
+            if merge.is_none() {
+                // A table step leaves time spare, so a merge into a proof holds.
                 setup.lane.at(setup.lane.wake.expect("the merge is held"));
-                merge = setup.lane.send(idle);
+                merge = setup.lane.send();
             }
             let merge = merge.unwrap();
             let start = NOW + (setup.lane.now() - picked_at);
             let ends = start + setup.lane.stats.cost().planned(&merge.shape);
             assert!(
                 ends <= setup.horizon,
-                "running={with_running}, idle={idle}, aggregates={with_aggregates}: {ends:?} > {:?}",
+                "running={with_running}, aggregates={with_aggregates}: {ends:?} > {:?}",
                 setup.horizon
             );
             if with_aggregates {
@@ -1165,14 +1169,10 @@ mod picking {
                 assert!(signatures > 0);
                 let more = MergeShape { signatures: signatures + 1, ..*&merge.shape };
                 assert!(start + setup.lane.stats.cost().planned(&more) > setup.horizon);
-                if with_running && !idle {
-                    running_signatures = signatures;
+                if with_running {
                     let positions: Vec<_> =
                         picked(&merge).into_iter().map(|(_, _, position)| position).collect();
                     assert_eq!(positions, (0..signatures).collect::<Vec<_>>(), "in arrival order");
-                }
-                if idle {
-                    assert_eq!(signatures, running_signatures, "an idle start costs nothing more");
                 }
             }
         }
@@ -1502,7 +1502,7 @@ fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
     };
     lane.at(deadline() - plans(&lane, 175, 2) - Nanos::from_millis(2));
 
-    let sent = lane.send(IDLE).expect("a merge its reserve cut goes out at once");
+    let sent = lane.send().expect("a merge its reserve cut goes out at once");
     let signatures = sent.shape.signatures;
     assert!(signatures <= 175, "{signatures} votes cross the step");
     let ends = lane.now() + plans(&lane, signatures, sent.shape.log_inv_rate);
@@ -1512,7 +1512,7 @@ fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
 #[test]
 fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
     let mut lane = cold_lane(Some(Percent(100)));
-    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+    assert!(lane.send().is_none(), "a bare target holds its merge");
     let sent = lane.send_when_due();
     assert_eq!(sent.shape.signatures, 50);
     let top_up = MergeShape { signatures: 50, log_inv_rate: 2, ..MergeShape::default() };
@@ -1527,7 +1527,7 @@ fn a_split_start_holds_the_first_merge_until_it_and_an_equal_top_up_just_fit() {
 fn one_shot_holds_a_rate_two_merge_and_keeps_the_proof() {
     let mut lane = cold_lane(None);
     lane.policy = MergePolicy::one_shot();
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
 
     let sent = lane.send_when_due();
     assert_eq!(sent.shape.signatures, 50);
@@ -1537,8 +1537,8 @@ fn one_shot_holds_a_rate_two_merge_and_keeps_the_proof() {
     assert_eq!(lane.answer(sent, Answer::Proof), Ok(50));
 
     lane.votes(50..70);
-    assert!(lane.send(AFTER_ANSWER).is_none());
-    assert!(lane.send(IDLE).is_none());
+    assert!(lane.send().is_none());
+    assert!(lane.send().is_none());
     assert_eq!(lane.served(0), 50);
 }
 
@@ -1546,7 +1546,7 @@ fn one_shot_holds_a_rate_two_merge_and_keeps_the_proof() {
 #[test]
 fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {
     let mut lane = cold_lane(Some(Percent(0)));
-    assert!(lane.send(IDLE).is_none(), "a bare target holds its merge");
+    assert!(lane.send().is_none(), "a bare target holds its merge");
     let sent = lane.send_when_due();
     assert_eq!(sent.shape.signatures, 50);
     let model = lane.stats.cost();
@@ -1560,7 +1560,7 @@ fn a_split_of_0_holds_the_first_merge_for_one_one_vote_top_up() {
 fn a_larger_split_top_up_starts_the_first_merge_earlier() {
     let held_until = |percent| {
         let mut lane = cold_lane(Some(Percent(percent)));
-        assert!(lane.send(IDLE).is_none());
+        assert!(lane.send().is_none());
         lane.wake.unwrap()
     };
     assert!(held_until(200) < held_until(50));
@@ -1619,6 +1619,7 @@ mod budget {
             horizon,
             has_proof,
             merges,
+            close: None,
         }
     }
 
@@ -1627,7 +1628,7 @@ mod budget {
         let model = CostModel::default();
         let horizon = NOW + Nanos::from_millis(10);
         let budget = |has_proof| {
-            Budget::new(window(has_proof, horizon), true, NOW, &model, MergePolicy::default())
+            Budget::new(window(has_proof, horizon), NOW, &model, MergePolicy::default())
         };
         assert!(!budget(false).refuses(&signature_batch(1), 1));
         assert!(budget(false).refuses(&signature_batch(2), 2));
@@ -1640,14 +1641,14 @@ mod budget {
         let earlier = lane.latest_start(0);
         lane.at(earlier - Nanos::from_millis(100));
         lane.vote_of(2, 2, 1);
-        assert!(lane.send(IDLE).is_none(), "an empty merge is skipped");
+        assert!(lane.send().is_none(), "an empty merge is skipped");
         let retry = lane.wake.unwrap();
         assert!(retry >= earlier && retry - earlier < TICK, "{retry:?} vs {earlier:?}");
 
         let mut lane = Lane::with_proved_vote();
         lane.at(deadline() - Nanos::from_millis(1));
         lane.votes(1..2);
-        assert!(lane.send(IDLE).is_none(), "an empty merge is skipped");
+        assert!(lane.send().is_none(), "an empty merge is skipped");
         assert_eq!(lane.wake, None, "the horizon is the deadline");
     }
 
@@ -1658,7 +1659,7 @@ mod budget {
         let horizon = NOW + model.planned(&shape);
         let budget = |fit| {
             let policy = MergePolicy { fit: Percent(fit), ..MergePolicy::default() };
-            Budget::new(window(true, horizon), true, NOW, &model, policy)
+            Budget::new(window(true, horizon), NOW, &model, policy)
         };
         assert!(!budget(100).refuses(&shape, 1));
         assert!(budget(125).refuses(&shape, 1));
@@ -1695,14 +1696,14 @@ mod budget {
         let horizon = window(true, NOW + room);
         for (close, rate) in [(0, 1), (50, 2)] {
             let policy = MergePolicy { close: Percent(close), ..MergePolicy::default() };
-            let budget = Budget::new(horizon, true, NOW, &model, policy);
+            let budget = Budget::new(horizon, NOW, &model, policy);
             assert_eq!(budget.rated(shape).log_inv_rate, rate, "close={close}");
         }
     }
 
     fn rated(window: Window, shape: MergeShape) -> u8 {
         let model = CostModel::default();
-        Budget::new(window, true, NOW, &model, MergePolicy::default()).rated(shape).log_inv_rate
+        Budget::new(window, NOW, &model, MergePolicy::default()).rated(shape).log_inv_rate
     }
 
     #[test]
@@ -1731,7 +1732,7 @@ mod budget {
         let far = NOW + Nanos::from_secs(100);
         for (rate_1_from_mu, consumed) in [(Some(0), 1), (None, 2)] {
             let policy = MergePolicy { rate_1_from_mu, ..MergePolicy::default() };
-            let rated = |window| Budget::new(window, true, NOW, &model, policy).rated(shape);
+            let rated = |window| Budget::new(window, NOW, &model, policy).rated(shape);
             assert_eq!(rated(window(true, far)).log_inv_rate, consumed, "a consumed merge");
             assert_eq!(rated(window(true, horizon)).log_inv_rate, 2, "the last, rate {consumed}");
             let block = Window { key: TargetKey::BlockProof(BLOCK), ..window(true, far) };
@@ -1742,7 +1743,7 @@ mod budget {
     fn sized(horizon: Nanos, sizing: Sizing, taken: usize) -> usize {
         let model = CostModel::default();
         let policy = MergePolicy { sizing, ..MergePolicy::default() };
-        let budget = Budget::new(window(true, horizon), true, NOW, &model, policy);
+        let budget = Budget::new(window(true, horizon), NOW, &model, policy);
         budget.sized(0, taken, |votes| budget.rated(signature_batch(votes)))
     }
 
@@ -1777,7 +1778,7 @@ mod budget {
             split: Some(Percent(100)),
             ..MergePolicy::default()
         };
-        let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), true, NOW, &model, policy);
+        let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), NOW, &model, policy);
         assert_eq!(bare.sized(0, 6, |votes| bare.rated(signature_batch(votes))), 6);
     }
 
@@ -1796,13 +1797,13 @@ mod budget {
 fn a_top_up_prices_its_input_proof_by_the_plan_that_made_it() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..300);
-    let first = lane.send(IDLE).unwrap();
+    let first = lane.send().unwrap();
     let made = first.shape.output(first.shape.signatures);
     assert_eq!((made.mu, made.log_inv_rate), (24, 1));
     assert!(lane.answer(first, Answer::Proof).is_ok());
 
     lane.votes(300..310);
-    let top_up = lane.send(AFTER_ANSWER).unwrap();
+    let top_up = lane.send().unwrap();
     assert_eq!(top_up.shape.children, MergeShape::default().with_child(made).children);
 }
 
@@ -1810,7 +1811,86 @@ fn a_top_up_prices_its_input_proof_by_the_plan_that_made_it() {
 fn a_request_carries_the_rate_of_its_merge() {
     let mut lane = Lane::new(NORMAL);
     lane.votes(0..300);
-    let sent = lane.send(IDLE).unwrap();
+    let sent = lane.send().unwrap();
     assert_eq!(sent.shape.log_inv_rate, 1, "far from its deadline the merge is consumed");
     assert_eq!(sent.request.log_inv_rate, sent.shape.log_inv_rate);
+}
+
+mod close {
+    use super::*;
+
+    const CLOSE_COMMITTEE: usize = 300;
+
+    fn assert_close(shape: MergeShape, signatures: usize) {
+        assert_eq!((shape.proofs, shape.signatures, shape.log_inv_rate), (1, signatures, 2));
+    }
+
+    /// A lane whose committee-0 proof holds 300 votes at rate 1.
+    fn rate_1_proof(lane: &mut Lane) -> Nanos {
+        let first = lane.send().unwrap();
+        assert_eq!(first.shape.log_inv_rate, 1);
+        let deadline = first.merge.deadline;
+        assert!(lane.answer(first, Answer::Proof).is_ok());
+        deadline
+    }
+
+    #[test]
+    fn a_rate_1_proof_with_no_vote_waiting_is_closed_at_rate_2() {
+        let mut lane = Lane::new(NORMAL);
+        lane.votes(0..300);
+        let deadline = rate_1_proof(&mut lane);
+
+        assert!(lane.send().is_none(), "the close waits for votes");
+        assert!(lane.wake.is_some_and(|wake| wake < deadline));
+        let close = lane.send_when_due();
+        assert_close(close.shape, 0);
+        assert!(lane.answer(close, Answer::Proof).is_ok());
+        assert!(lane.now() <= deadline);
+
+        assert!(lane.send().is_none());
+        assert_eq!(lane.wake, None, "a rate-2 proof owes nothing");
+    }
+
+    #[test]
+    fn a_vote_during_the_held_close_joins_it() {
+        let mut lane = Lane::new(NORMAL);
+        lane.votes(0..300);
+        rate_1_proof(&mut lane);
+        assert!(lane.send().is_none());
+
+        lane.votes(300..301);
+        assert_close(lane.send_when_due().shape, 1);
+    }
+
+    #[test]
+    fn a_proof_of_the_whole_committee_is_closed_at_once() {
+        let mut lane = Lane::new(NORMAL);
+        for position in 0..CLOSE_COMMITTEE {
+            let single =
+                Single { slot: SLOT, index: 0, data: 1, position, committee_len: CLOSE_COMMITTEE };
+            lane.add_vote(single, Some(0));
+        }
+        rate_1_proof(&mut lane);
+        assert_close(lane.send().expect("no vote can join").shape, 0);
+    }
+
+    #[test]
+    fn a_close_that_no_longer_ends_by_the_deadline_is_not_sent() {
+        let mut lane = Lane::new(NORMAL);
+        lane.votes(0..300);
+        let deadline = rate_1_proof(&mut lane);
+        lane.at(deadline - Nanos::from_millis(1));
+        assert!(lane.send().is_none(), "the reader takes the rate-1 proof");
+    }
+
+    #[test]
+    fn a_held_close_leaves_the_lane_to_a_later_target() {
+        let mut lane = Lane::new(NORMAL);
+        (0..300).for_each(|position| lane.vote_of(0, 0, position));
+        rate_1_proof(&mut lane);
+
+        (0..20).for_each(|position| lane.vote_of(1, 1, position));
+        let later = lane.send().expect("the later target merges");
+        assert_eq!(later.merge.key, TargetKey::AggregateProof(key(1)));
+    }
 }

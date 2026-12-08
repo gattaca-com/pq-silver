@@ -6,14 +6,12 @@ use super::{
         proof_targets::TargetKey,
     },
     Merge, MergePolicy, Sent, Sizing, WAKE_SLACK,
-    live_targets::Window,
-    policy::Percent,
+    live_targets::{Close, Window},
 };
 
 /// What the next merge of one target may cost in this pass.
 pub(super) struct Budget<'a> {
     pub window: Window,
-    idle: bool,
     now: Nanos,
     model: &'a CostModel,
     policy: MergePolicy,
@@ -24,13 +22,12 @@ pub(super) struct Budget<'a> {
 impl<'a> Budget<'a> {
     pub(super) fn new(
         window: Window,
-        idle: bool,
         now: Nanos,
         model: &'a CostModel,
         policy: MergePolicy,
     ) -> Self {
         let growth_cap = policy.growth_cap(window.merges, model.longest_round_trip());
-        Self { window, idle, now, model, policy, growth_cap, rule_votes: None }
+        Self { window, now, model, policy, growth_cap, rule_votes: None }
     }
 
     /// Without a proof, a single input goes out even past the horizon. A
@@ -41,7 +38,7 @@ impl<'a> Budget<'a> {
             return shape.signatures > limit;
         }
         let planned = self.model.planned(shape);
-        let fitted = self.policy.fit.of(planned) + self.reserve(shape);
+        let fitted = self.policy.spends(self.model, shape, !self.window.has_proof);
         let late = (self.window.has_proof || inputs > 1) && fitted > self.time_left();
         late || (inputs > 1 && planned > self.growth_cap)
     }
@@ -99,7 +96,6 @@ impl<'a> Budget<'a> {
             horizon,
             deadline,
             predicted: self.model.predict(merge.shape()),
-            idle: self.idle,
             stretch: None,
         }
     }
@@ -134,48 +130,42 @@ impl<'a> Budget<'a> {
         self.model.planned(&self.window.key.one_input_merge(Some(shape.output(claims))))
     }
 
-    /// The plan, scaled by `fit`, of a last merge into the proof of `shape`
-    /// of `share` of its new votes, at least one.
-    fn follow_up(&self, shape: &MergeShape, share: Percent) -> Nanos {
-        let votes = (shape.signatures * share.0 as usize / 100).max(1);
-        let top_up = MergeShape { signatures: votes, ..MergeShape::default() };
-        let claims = shape.claims_in + shape.signatures;
-        self.policy.fit.of(self.model.planned(&top_up.with_child(shape.output(claims))))
-    }
-
-    /// The room a bare target's merge of `shape` leaves for the top-up its
-    /// split holds it for.
-    fn reserve(&self, shape: &MergeShape) -> Nanos {
-        match self.policy.split {
-            Some(share) if !self.window.has_proof => self.follow_up(shape, share),
-            _ => Nanos(0),
-        }
-    }
-
     fn closes(&self, shape: &MergeShape) -> bool {
-        self.follow_up(shape, self.policy.close) <= self.spare(shape)
+        self.policy.follow_up(self.model, shape, self.policy.close) <= self.spare(shape)
     }
 
     fn is_last(&self, shape: &MergeShape) -> bool {
         self.after(shape, shape.claims_in + shape.signatures) > self.spare(shape)
     }
 
-    /// Until when a merge waits, keeping the prover. Only an idle pass
-    /// waits: a bare target as its split says, a target with a proof while
-    /// no further merge would fit after it. A held merge would start idle
-    /// after an answer and exceed its plan. A bare merge the budget cut goes
-    /// out at once: waiting only shrinks its room.
-    pub(super) fn hold(&self, merge: &Merge) -> Option<Nanos> {
-        if !self.idle {
+    /// When the close the target owes starts. `None` when none is owed, or
+    /// when it no longer ends by the horizon: the reader then takes the
+    /// rate-1 proof.
+    pub(super) fn close_start(&self, merge: &Merge) -> Option<Nanos> {
+        let close = self.window.close?;
+        let planned = self.policy.fit.of(self.model.planned(merge.shape()));
+        if planned > self.time_left() {
             return None;
         }
+        let wait = self.time_left() - planned;
+        match close {
+            Close::Held if wait > WAKE_SLACK => Some(self.now + wait - WAKE_SLACK),
+            _ => Some(self.now),
+        }
+    }
+
+    /// Until when a merge waits, keeping the prover: a bare target as its
+    /// split says, a target with a proof while no further merge would fit
+    /// after it. A bare merge the budget cut goes out at once: waiting only
+    /// shrinks its room.
+    pub(super) fn hold(&self, merge: &Merge) -> Option<Nanos> {
         let spare = self.spare(merge.shape());
         let wait = if self.window.has_proof {
             (self.after(merge.shape(), merge.claims()) > spare).then_some(spare)?
         } else if merge.is_cut() || (self.policy.split.is_none() && !self.policy.one_shot) {
             return None;
         } else {
-            spare.saturating_sub(self.reserve(merge.shape()))
+            spare.saturating_sub(self.policy.reserve(self.model, merge.shape(), true))
         };
         (wait > WAKE_SLACK).then(|| self.now + wait - WAKE_SLACK)
     }

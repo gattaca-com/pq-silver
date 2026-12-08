@@ -119,6 +119,13 @@ impl AggregateTarget {
             .group(&self.committee)
             .map_or(0, |group| group.waiting(&covered, &entry.on_chain).count())
     }
+
+    /// No vote of the committee can join the proof.
+    pub(super) fn covers_committee(&self) -> bool {
+        self.proof.groups().any(|group| {
+            group.committee == self.committee && group.positions.count() == group.committee_len
+        })
+    }
 }
 
 /// The proof for a local proposal: stored aggregates and votes of the

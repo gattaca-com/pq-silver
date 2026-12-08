@@ -1,6 +1,8 @@
 use silver_common::Nanos;
 use silver_config::PqAggregatorStrategy;
 
+use super::super::cost_model::{CostModel, MergeShape};
+
 /// Integer, so 100 and 200 reproduce the unscaled and the doubled value
 /// exactly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +99,30 @@ impl MergePolicy {
 
     pub fn rolling() -> Self {
         Self { rule: true, ..Self::reserve_top_up() }
+    }
+
+    /// What a merge of `shape` takes of the prover: its plan scaled by `fit`,
+    /// and for a bare target the reserve its split holds.
+    pub(super) fn spends(self, model: &CostModel, shape: &MergeShape, bare: bool) -> Nanos {
+        self.fit.of(model.planned(shape)) + self.reserve(model, shape, bare)
+    }
+
+    /// The room a bare target's merge of `shape` leaves for the top-up its
+    /// split holds it for.
+    pub(super) fn reserve(self, model: &CostModel, shape: &MergeShape, bare: bool) -> Nanos {
+        match self.split {
+            Some(share) if bare => self.follow_up(model, shape, share),
+            _ => Nanos(0),
+        }
+    }
+
+    /// The plan, scaled by `fit`, of a last merge into the proof of `shape`
+    /// of `share` of its new votes, at least one.
+    pub(super) fn follow_up(self, model: &CostModel, shape: &MergeShape, share: Percent) -> Nanos {
+        let votes = (shape.signatures * share.0 as usize / 100).max(1);
+        let top_up = MergeShape { signatures: votes, ..MergeShape::default() };
+        let claims = shape.claims_in + shape.signatures;
+        self.fit.of(model.planned(&top_up.with_child(shape.output(claims))))
     }
 
     /// The longest plan of a multi-input merge into a proof of `merges`

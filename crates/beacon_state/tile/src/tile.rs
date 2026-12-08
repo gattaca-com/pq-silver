@@ -19,7 +19,7 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
-    DataColumnsEvent, DataKind, EngineResp, GossipTopic, HeadChange, HeadRoots, LeanVmReady,
+    DataColumnsEvent, DataKind, EngineResp, LOCAL_GOSSIP_STREAM_ID, ForkName, GossipTopic, HeadChange, HeadRoots, LeanVmReady,
     LeanVmResp, NewGossipMsg, Origin, PayloadResolution, PayloadValidationStatus, PqMeasurement,
     ProduceBlockFailure, PtcObservation, ReplayBlock, RequestId, RpcInbound, RpcResponse,
     RpcResponseInbound, SidecarBidResponse, SilverSpine, SyncNeed, SyncUpdate, TCacheError,
@@ -54,6 +54,7 @@ use crate::{
         fork_data_roots::ForkDataRoots,
         gossip::BatchedVote,
         leanvm_verifier::LeanVmVerifier,
+        muted_peers::MutedPeers,
         parked_slashings::ParkedSlashings,
         payload_attestation_pool::PayloadAttestationPool,
         payload_attributes::PayloadAttributes,
@@ -90,6 +91,7 @@ mod fork_choice;
 mod fork_data_roots;
 mod gossip;
 pub mod leanvm_verifier;
+mod muted_peers;
 mod orphan_pool;
 mod parked_slashings;
 mod payload_attestation_pool;
@@ -283,6 +285,8 @@ pub struct BeaconStateTile {
     seen_proposer_slashings: SeenIndices,
     seen_attester_slashed: SeenIndices,
     attester_slashing_sort_buf: Vec<u64>,
+    parked_slashings: ParkedSlashings,
+    muted_peers: MutedPeers,
     slashing_pool: SlashingPool,
     detection: SlashingDetection,
     proof_handoff_stalled: bool,
@@ -324,7 +328,6 @@ pub struct BeaconStateTile {
     sig_batch: bls::SigBatch,
     pending_blocks: PendingBlocks,
     /// Gloas: payload envelopes seen before their block entered fork choice.
-    parked_slashings: ParkedSlashings,
     pending_envelopes: PendingEnvelopes,
     /// Signature → block root.
     el_rejected_envelopes: FxHashMap<B256, B256>,
@@ -425,6 +428,8 @@ impl BeaconStateTile {
             seen_proposer_slashings: SeenIndices::new(val_cap),
             seen_attester_slashed: SeenIndices::new(val_cap),
             attester_slashing_sort_buf: Vec::with_capacity(2 * MAX_ATTESTING_INDICES),
+            parked_slashings: ParkedSlashings::default(),
+            muted_peers: MutedPeers::default(),
             slashing_pool: SlashingPool::default(),
             detection,
             proof_handoff_stalled: false,
@@ -447,7 +452,6 @@ impl BeaconStateTile {
             stf_scratch: stf::StfScratch::new(val_cap),
             sig_batch: bls::SigBatch::new(),
             pending_blocks: PendingBlocks::new(&syncing.pending),
-            parked_slashings: ParkedSlashings::default(),
             pending_envelopes: PendingEnvelopes::new(syncing.pending.max_dc),
             el_rejected_envelopes: FxHashMap::default(),
             envelope_arrivals: EnvelopeArrivals::default(),
@@ -1242,6 +1246,7 @@ impl BeaconStateTile {
 
         match self.ticker.tick() {
             TickEvent::SlotStart(slot) => {
+                self.muted_peers.clear();
                 self.expire_orphans(slot, &mut adapter.producers);
                 self.pending_envelopes
                     .drop_signed_before((slot + 1).saturating_sub(BLOCK_WAIT_SLOTS));
@@ -1371,15 +1376,18 @@ impl BeaconStateTile {
             GossipTopic::BeaconAttestation(_) |
             GossipTopic::SyncCommittee(_) |
             GossipTopic::PayloadAttestationMessage => return self.defer_vote(m, producers),
-            GossipTopic::BeaconAggregateAndProof => return self.defer_aggregate(m, producers),
+            GossipTopic::BeaconAggregateAndProof if m.domain.format() != ForkName::Pq => return self.defer_aggregate(m, producers),
             GossipTopic::SyncCommitteeContributionAndProof => {}
             _ => self.flush_aggregates(producers),
         }
+        let pq = m.domain.format() == ForkName::Pq;
+        let proven =
+            matches!(m.topic, GossipTopic::AttesterSlashing | GossipTopic::BeaconAggregateAndProof);
+        if pq && proven && self.muted_peers.ignores(m.stream_id) {
+            return;
+        }
         self.flush_votes(producers);
-        if m.domain.format() == silver_common::ForkName::Pq &&
-            m.topic == GossipTopic::AttesterSlashing &&
-            m.stream_id != silver_common::LOCAL_GOSSIP_STREAM_ID
-        {
+        if pq && m.topic == GossipTopic::AttesterSlashing && m.stream_id != LOCAL_GOSSIP_STREAM_ID {
             self.park_pq_slashing(m, producers);
             return;
         }

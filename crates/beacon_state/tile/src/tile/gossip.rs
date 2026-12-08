@@ -18,7 +18,7 @@ use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, ExecutionBlockHeader, GossipTopic,
     IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos,
-    NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, PqAggregateSample,
+    NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, Pending, PqAggregateSample,
     PqAggregateVerdict, PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed,
     TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
@@ -50,10 +50,10 @@ use super::{
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
-    parked_slashings::ParkedSlashing,
     payload_execution_requests::requests_layout_at,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
+    parked_slashings::ParkedSlashing,
     pq_aggregation::{VerifiedVote, claim},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
@@ -2821,40 +2821,6 @@ impl BeaconStateTile {
         Feedback::Accept
     }
 
-    pub(super) fn park_pq_slashing(&mut self, m: NewGossipMsg, producers: &mut Producers) {
-        let pin = self.reader.acquire_in::<PersistCaches>(m.ssz);
-        let Ok((data, _)) = pin.buffer() else { return };
-        let checked = self.precheck_pq_gossip(m.topic, data);
-        match checked {
-            Ok(()) => {
-                if let Some(dropped) = self.parked_slashings.park(ParkedSlashing { msg: m, pin }) {
-                    dropped.log_lost("queue full");
-                }
-            }
-            Err(Feedback::Reject { reason, .. }) => self.reject_gossip(&m, data, reason, producers),
-            Err(feedback) => Self::local_verdict(&m, feedback, producers),
-        }
-    }
-
-    pub(super) fn verify_parked_pq_slashing(&mut self, producers: &mut Producers) -> bool {
-        let Some(slashing) = self.parked_slashings.pop_front() else { return false };
-        let m = slashing.msg;
-        let Ok((data, _)) = slashing.pin.buffer() else {
-            slashing.log_lost("unreadable");
-            return true;
-        };
-        if self.precheck_pq_gossip(m.topic, data).is_ok() {
-            self.handle_pinned_gossip(slashing.pin, m, false, producers);
-        }
-        true
-    }
-
-    pub(super) fn drop_parked_pq_slashings(&mut self) {
-        while let Some(slashing) = self.parked_slashings.pop_front() {
-            slashing.log_lost("syncing");
-        }
-    }
-
     fn precheck_pq_gossip(&self, topic: GossipTopic, bytes: &[u8]) -> Result<(), Feedback> {
         use silver_common::ssz_view::{
             BeaconBlockHeaderView as Header, ProposerSlashingPqView as Slashing,
@@ -2936,7 +2902,7 @@ impl BeaconStateTile {
                 ),
                 Err(_) => Feedback::Ignore,
             },
-            GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(data),
+            GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(m.stream_id, data),
             _ => Feedback::Ignore,
         }
     }
@@ -3003,7 +2969,7 @@ impl BeaconStateTile {
             sample.vote = self.pq_aggregate_vote(signed);
         }
         let feedback = match self.precheck_pq_gossip(m.topic, signed) {
-            Ok(()) => self.handle_pq_aggregate(signed, &mut sample, producers),
+            Ok(()) => self.handle_pq_aggregate(m.stream_id, signed, &mut sample, producers),
             Err(feedback) => feedback,
         };
         sample.verdict = match feedback {
@@ -3040,6 +3006,7 @@ impl BeaconStateTile {
 
     fn handle_pq_aggregate(
         &mut self,
+        sender: P2pStreamId,
         signed: &[u8],
         sample: &mut PqAggregateSample,
         producers: &mut Producers,
@@ -3082,6 +3049,7 @@ impl BeaconStateTile {
         sample.proof_verify =
             Some(Nanos::from(sample.finished.internal().elapsed_since(verify_start)));
         if !valid {
+            self.muted_peers.mute(sender);
             return Feedback::reject("STARK proof invalid");
         }
         sample.pooled =
@@ -3200,32 +3168,78 @@ impl BeaconStateTile {
         Ok(position as u8)
     }
 
-    fn handle_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
+    pub(super) fn park_pq_slashing(&mut self, m: NewGossipMsg, producers: &mut Producers) {
+        let pin = self.reader.acquire_in::<PersistCaches>(m.ssz);
+        let Ok((data, _)) = pin.buffer() else { return };
+        let checked = (self.precheck_pq_gossip(m.topic, data))
+            .and_then(|()| self.check_pq_attester_slashing(data));
+        match checked {
+            Ok(()) => {
+                if let Some(dropped) = self.parked_slashings.park(ParkedSlashing { msg: m, pin }) {
+                    dropped.log_lost("queue full");
+                }
+            }
+            Err(Feedback::Reject { reason, .. }) => self.reject_gossip(&m, data, reason, producers),
+            Err(feedback) => Self::local_verdict(&m, feedback, producers),
+        }
+    }
+
+    pub(super) fn verify_parked_pq_slashing(&mut self, producers: &mut Producers) -> bool {
+        let Some(slashing) = self.parked_slashings.pop_front() else { return false };
+        let m = slashing.msg;
+        if self.muted_peers.ignores(m.stream_id) {
+            return true;
+        }
+        let Ok((data, _)) = slashing.pin.buffer() else {
+            slashing.log_lost("unreadable");
+            return true;
+        };
+        // State moved while it waited, e.g. a block slashed the validator:
+        // IGNORE, since the relaying peer checked it against older state.
+        if self.check_pq_attester_slashing(data).is_ok() {
+            self.handle_pinned_gossip(slashing.pin, m, false, producers);
+        }
+        true
+    }
+
+    pub(super) fn drop_parked_pq_slashings(&mut self) {
+        while let Some(slashing) = self.parked_slashings.pop_front() {
+            slashing.log_lost("syncing");
+        }
+    }
+
+    fn check_pq_attester_slashing(&mut self, slashing: &[u8]) -> Result<(), Feedback> {
         let view = self.state.read_view(self.canonical_state_id());
         if !view.is_pq() {
-            return Feedback::Ignore;
+            return Err(Feedback::Ignore);
         }
         let seen = |vi| self.seen_attester_slashed.contains(vi);
+        let sort_buf = &mut self.attester_slashing_sort_buf;
         let claims = &mut self.stf_scratch.stark;
-        match stf::validate_pq_attester_slashing_for_gossip(
-            &view,
-            slashing,
-            seen,
-            &mut self.attester_slashing_sort_buf,
-            claims,
-        ) {
-            Ok(true) => {}
-            Ok(false) => return Feedback::Ignore,
+        match stf::validate_pq_attester_slashing_for_gossip(&view, slashing, seen, sort_buf, claims)
+        {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Feedback::Ignore),
             Err(e) => {
                 silver_log::debug!(error = %e, "attester_slashing gossip rejected");
-                return Feedback::reject("attester slashing invalid");
+                Err(Feedback::reject("attester slashing invalid"))
             }
         }
+    }
+
+    fn handle_pq_attester_slashing(&mut self, sender: P2pStreamId, slashing: &[u8]) -> Feedback {
+        if let Err(feedback) = self.check_pq_attester_slashing(slashing) {
+            return feedback;
+        }
+        let view = self.state.read_view(self.canonical_state_id());
         let verifier = &mut self.leanvm_verifier;
         match verifier.stark_proofs_valid(&self.stf_scratch.stark, slashing, &view.validators) {
             Some(0) => Feedback::reject("attester slashing without a proof"),
             Some(_) => self.commit_pq_attester_slashing(slashing),
-            None => Feedback::reject("STARK proof invalid"),
+            None => {
+                self.muted_peers.mute(sender);
+                Feedback::reject("STARK proof invalid")
+            }
         }
     }
 

@@ -14,6 +14,17 @@ use super::{
     queue::PickQueue,
 };
 
+/// A rate-1 proof owes a merge at rate 2 before its read, so the reader
+/// takes the small proof. The close takes no new vote, but a vote that
+/// comes before it starts joins it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Close {
+    /// Held to its latest start, for votes to join.
+    Held,
+    /// No vote can join, so waiting gains nothing.
+    Now,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Live {
     deadline: Nanos,
@@ -23,6 +34,7 @@ pub(super) struct Live {
     latest_start: Nanos,
     has_proof: bool,
     merges: u32,
+    close: Option<Close>,
 }
 
 // At most four retained duty slots with their leading groups.
@@ -39,6 +51,7 @@ pub(super) struct Window {
     pub horizon: Nanos,
     pub has_proof: bool,
     pub merges: u32,
+    pub close: Option<Close>,
 }
 
 /// The targets with a deadline ahead, the earliest first, with ties favoring
@@ -74,26 +87,25 @@ impl<'s> LiveTargets<'s> {
             if deadline > view.now && !proof.is_stopped() {
                 let waiting = view.waiting(&key, pick);
                 let (latest_start, has_proof) = (view.latest_start(&key), proof.id.is_some());
-                let merges = proof.merges();
-                live.push(Live { deadline, waiting, key, latest_start, has_proof, merges });
+                let (merges, close) = (proof.merges(), view.close(&key));
+                live.push(Live { deadline, waiting, key, latest_start, has_proof, merges, close });
             }
         }
         live.sort_unstable_by_key(|live| (live.deadline, Reverse(live.waiting), live.key));
         Self(live)
     }
 
-    /// Targets with a waiting vote. A merge ends before the latest start of
-    /// each earlier target still ahead.
+    /// Targets with a waiting vote or a close owed. A merge ends before the
+    /// latest start of each earlier target still ahead.
     pub(super) fn windows(&self, now: Nanos) -> impl Iterator<Item = Window> + '_ {
         let rows = self.0;
-        rows.iter().filter(|live| live.waiting > 0).map(move |live| {
+        rows.iter().filter(|live| live.waiting > 0 || live.close.is_some()).map(move |live| {
             let earlier = rows.iter().take_while(|earlier| earlier.deadline < live.deadline);
             let horizon = (earlier.map(|earlier| earlier.latest_start))
                 .filter(|start| *start > now)
                 .fold(live.deadline, Nanos::min);
-            let (key, deadline, has_proof, merges) =
-                (live.key, live.deadline, live.has_proof, live.merges);
-            Window { key, deadline, horizon, has_proof, merges, waiting: live.waiting }
+            let Live { key, deadline, waiting, has_proof, merges, close, .. } = *live;
+            Window { key, deadline, horizon, has_proof, merges, waiting, close }
         })
     }
 

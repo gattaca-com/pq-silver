@@ -15,6 +15,8 @@ use crate::tile::Producers;
 
 struct InFlight {
     sent: Sent,
+    /// The request did not go out straight after an answer.
+    idle: bool,
     /// Since genesis, read once the request is written. A slow planner pass is
     /// not prover time.
     sent_at: Nanos,
@@ -39,11 +41,6 @@ enum ProverState {
 }
 
 pub(super) struct TcacheFull;
-
-pub(super) struct Draft<'a> {
-    pub merge: &'a mut Merge,
-    pub idle: bool,
-}
 
 pub(super) struct ProverClient {
     state: ProverState,
@@ -73,13 +70,11 @@ impl ProverClient {
 
     /// The buffer a pass fills. `None` while a request is in flight or the
     /// prover is not ready.
-    pub(super) fn draft(&mut self) -> Option<Draft<'_>> {
-        let idle = match self.state {
-            ProverState::Idle => true,
-            ProverState::Warm => false,
-            ProverState::NotReady | ProverState::Busy { .. } => return None,
-        };
-        Some(Draft { merge: &mut self.merge, idle })
+    pub(super) fn draft(&mut self) -> Option<&mut Merge> {
+        match self.state {
+            ProverState::Idle | ProverState::Warm => Some(&mut self.merge),
+            ProverState::NotReady | ProverState::Busy { .. } => None,
+        }
     }
 
     /// The pass sent nothing, so the next request starts idle.
@@ -99,6 +94,7 @@ impl ProverClient {
         producers: &mut Producers,
     ) -> Result<(), TcacheFull> {
         debug_assert!(matches!(self.state, ProverState::Idle | ProverState::Warm));
+        let idle = matches!(self.state, ProverState::Idle);
         let request_id = self.next_request_id;
         let request = storage.write_request(&self.merge, request_id, tcache).ok_or(TcacheFull)?;
         storage.pin(&self.merge);
@@ -113,7 +109,7 @@ impl ProverClient {
             signatures: shape.signatures as u16,
             claims_in: shape.claims_in as u32,
             predicted: sent.predicted,
-            idle: sent.idle,
+            idle,
         });
         storage.report(&self.merge, request_id, producers);
         producers.produce(PqMeasurement::MergeSent {
@@ -126,7 +122,7 @@ impl ProverClient {
             vote_slots: self.merge.vote_slots(),
             extends: self.merge.running_id().is_some(),
         });
-        let in_flight = InFlight { sent, sent_at, timer_start };
+        let in_flight = InFlight { sent, idle, sent_at, timer_start };
         self.state = ProverState::Busy { request_id, in_flight };
         producers.produce(request);
         Ok(())
@@ -187,8 +183,8 @@ impl ProverClient {
         let proof_len = response.as_ref().map_or(0, |proof| proof.proof().len());
         let finished = storage.settle(&in_flight.sent.key, response, &self.merge);
         let round_trip = now.saturating_sub(in_flight.sent_at);
-        let sent = in_flight.sent;
-        Some(Settled { request_id, sent, shape, round_trip, finished, refusal, proof_len })
+        let (sent, idle) = (in_flight.sent, in_flight.idle);
+        Some(Settled { request_id, sent, idle, shape, round_trip, finished, refusal, proof_len })
     }
 
     /// The prediction and the age of the request in flight.
@@ -215,6 +211,7 @@ impl ProverClient {
 pub(super) struct Settled {
     request_id: u64,
     pub sent: Sent,
+    idle: bool,
     pub shape: MergeShape,
     pub round_trip: Nanos,
     /// The claims of the target's proof, or why the merge failed.
@@ -269,7 +266,7 @@ impl Settled {
         let slot = Some(sent.key.slot());
         let covered = sent.stretch.map(|s| s.covered);
         let q = sent.stretch.map_or(q, |s| s.factor);
-        let (groups, new_votes, idle) = (sent.groups, sent.new_votes, sent.idle);
+        let (groups, new_votes, idle) = (sent.groups, sent.new_votes, self.idle);
         let slack_ms = sent.horizon.as_millis() - now.as_millis();
         silver_log::debug!(
             target,

@@ -7,7 +7,7 @@ pub(super) use self::planner::NextMerge;
 pub use self::policy::{MergePolicy, Sizing};
 use self::{
     budget::Budget,
-    live_targets::{Live, LiveTargets, MAX_LIVE},
+    live_targets::{Close, Live, LiveTargets, MAX_LIVE},
     pick::NamedData,
     queue::PickQueue,
 };
@@ -121,9 +121,10 @@ impl MergePlanner<'_> {
     }
 
     /// The planner picks the target with the earliest deadline and a
-    /// waiting vote, and plans a merge to end by its horizon. A held merge
-    /// keeps the lane: the pass returns, and no later target is tried before
-    /// the wake.
+    /// waiting vote or a close owed, and plans a merge to end by its
+    /// horizon. A held merge keeps the lane: the pass returns, and no later
+    /// target is tried before the wake. A held close does not: later targets
+    /// already leave room for one more input into it.
     pub(super) fn plan_next_merge(
         &self,
         policy: MergePolicy,
@@ -146,6 +147,7 @@ impl MergePlanner<'_> {
             };
             let mut budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
             if policy.rule &&
+                window.waiting > 0 &&
                 let TargetKey::AggregateProof(key) = window.key &&
                 let Some(history) = &self.stats.rule
             {
@@ -227,8 +229,15 @@ impl MergePlanner<'_> {
             }
             self.pick(&budget, queue, merge);
             if merge.is_empty() {
-                if window.horizon < window.deadline {
-                    Self::wake(&mut wake, window.horizon);
+                match budget.close_start(merge) {
+                    Some(at) if at <= self.now => {
+                        return Pass { sent: Some(budget.sent(merge)), wake };
+                    }
+                    Some(at) => Self::wake(&mut wake, at),
+                    None if window.horizon < window.deadline => {
+                        Self::wake(&mut wake, window.horizon);
+                    }
+                    None => {}
                 }
                 continue;
             }
@@ -329,6 +338,15 @@ impl MergePlanner<'_> {
                 coverage.new_votes(aggregates.map(|(_, row)| row), votes, proof, self.sources)
             }
         }
+    }
+
+    /// A seeded block proof's rate is only guessed from its size, so only
+    /// aggregate proofs owe a close.
+    fn close(&self, key: &TargetKey) -> Option<Close> {
+        let TargetKey::AggregateProof(key) = key else { return None };
+        let target = self.aggregate_proof(key);
+        let rate_1 = self.proofs.child(target.proof.id?).log_inv_rate == 1;
+        rate_1.then(|| if target.covers_committee() { Close::Now } else { Close::Held })
     }
 
     /// The latest time a merge of one more input into `key` may start and

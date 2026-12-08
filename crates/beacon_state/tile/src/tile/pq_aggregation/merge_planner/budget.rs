@@ -144,10 +144,11 @@ impl<'a> Budget<'a> {
     pub(super) fn close_start(&self, merge: &Merge) -> Option<Nanos> {
         let close = self.window.close?;
         let planned = self.policy.fit.of(self.model.planned(merge.shape()));
-        if planned > self.time_left() {
+        let time_left = self.window.close_horizon.saturating_sub(self.now);
+        if planned > time_left {
             return None;
         }
-        let wait = self.time_left() - planned;
+        let wait = time_left - planned;
         match close {
             Close::Held if wait > WAKE_SLACK => Some(self.now + wait - WAKE_SLACK),
             _ => Some(self.now),

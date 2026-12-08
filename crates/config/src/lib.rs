@@ -109,6 +109,7 @@ fn default_supported_protocols() -> Vec<String> {
         StreamProtocol::DataColumnSidecarsByRange.multiselect_string(),
         StreamProtocol::BeaconBlocksByRoot.multiselect_string(),
         StreamProtocol::DataColumnSidecarsByRoot.multiselect_string(),
+        StreamProtocol::Waggle.multiselect_string(),
     ]
 }
 

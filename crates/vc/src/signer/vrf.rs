@@ -29,7 +29,6 @@ const CACHE_LEN: usize = (SUBTREES + UPPER) * 32;
 /// The published state: a root, a slot (zero), and the slot's 31 siblings
 /// from leaf to root.
 const RECORD_LEN: usize = 32 + 4 + DEPTH * 32;
-const MAX_RECORDS: usize = 20_000;
 const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
 const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
 
@@ -255,6 +254,9 @@ impl VrfKey {
 /// restart with every tree cached never needs it.
 pub struct VrfSource {
     roots: HashMap<XMSSPubkey, Node>,
+    /// Bounds the published state, which holds a record per genesis key at
+    /// its index, zeroed for keys it leaves out.
+    genesis_keys: usize,
     state_url: Option<String>,
     states: Option<VrfStates>,
 }
@@ -262,7 +264,7 @@ pub struct VrfSource {
 impl VrfSource {
     pub fn new(registry: &[(XMSSPubkey, Node)], state_url: Option<String>) -> Self {
         let roots = registry.iter().copied().collect();
-        Self { roots, state_url, states: None }
+        Self { roots, genesis_keys: registry.len(), state_url, states: None }
     }
 
     /// Keeps only `ours`' roots, so the published state keeps only their
@@ -277,7 +279,8 @@ impl VrfSource {
     fn upper(&mut self, root: &Node) -> Option<[Node; UPPER]> {
         if self.states.is_none() {
             let url = self.state_url.as_deref()?;
-            match VrfStates::fetch(url, |root| self.roots.values().any(|ours| ours == root)) {
+            let ours = |root: &Node| self.roots.values().any(|ours| ours == root);
+            match VrfStates::fetch(url, self.genesis_keys, ours) {
                 Ok(fetched) => self.states = Some(fetched),
                 Err(error) => silver_log::warn!(url, error, "VRF states not fetched"),
             }
@@ -301,8 +304,12 @@ pub struct VrfStates(HashMap<Node, [Node; UPPER]>);
 impl VrfStates {
     /// Reads the whole artifact once. Keeps only the records of roots
     /// `wanted`.
-    pub fn fetch(source: &str, wanted: impl Fn(&Node) -> bool) -> Result<Self, String> {
-        let bytes = Source::parse(source).read(None, RECORD_LEN * MAX_RECORDS)?;
+    pub fn fetch(
+        source: &str,
+        max_records: usize,
+        wanted: impl Fn(&Node) -> bool,
+    ) -> Result<Self, String> {
+        let bytes = Source::parse(source).read(None, RECORD_LEN * max_records)?;
         let (records, []) = bytes.as_chunks::<RECORD_LEN>() else {
             return Err(format!("not whole {RECORD_LEN}-byte records"));
         };
@@ -392,12 +399,14 @@ pub mod tests {
         let path = dir.path().join("keys.vrf");
         fs::write(&path, &record).unwrap();
 
-        let states = VrfStates::fetch(path.to_str().unwrap(), |_| true).unwrap();
+        let states = VrfStates::fetch(path.to_str().unwrap(), 1, |_| true).unwrap();
         assert_eq!(states.upper(&tree.root()), Some(&upper()));
+        fs::write(&path, [&record[..], &record[..]].concat()).unwrap();
+        assert!(VrfStates::fetch(path.to_str().unwrap(), 1, |_| true).is_err(), "too many records");
         record[32] = 1;
         fs::write(&path, &record).unwrap();
         assert!(
-            VrfStates::fetch(&format!("file://{}", path.display()), |_| true).is_err(),
+            VrfStates::fetch(&format!("file://{}", path.display()), 1, |_| true).is_err(),
             "slot one"
         );
     }

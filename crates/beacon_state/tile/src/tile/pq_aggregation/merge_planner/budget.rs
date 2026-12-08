@@ -6,7 +6,7 @@ use super::{
         proof_targets::TargetKey,
     },
     Merge, MergePolicy, Sent, Sizing, WAKE_SLACK,
-    live_targets::Window,
+    live_targets::{Close, Window},
     policy::Percent,
 };
 
@@ -158,6 +158,23 @@ impl<'a> Budget<'a> {
 
     fn is_last(&self, shape: &MergeShape) -> bool {
         self.after(shape, shape.claims_in + shape.signatures) > self.spare(shape)
+    }
+
+    /// When the close the target owes starts. `None` when none is owed, or
+    /// when it no longer ends by the horizon: the reader then takes the
+    /// rate-1 proof. A held close ignores `idle`: it is planned as a late
+    /// start anyway.
+    pub(super) fn close_start(&self, merge: &Merge) -> Option<Nanos> {
+        let close = self.window.close?;
+        let planned = self.policy.fit.of(self.model.planned(merge.shape()));
+        if planned > self.time_left() {
+            return None;
+        }
+        let wait = self.time_left() - planned;
+        match close {
+            Close::Held if wait > WAKE_SLACK => Some(self.now + wait - WAKE_SLACK),
+            _ => Some(self.now),
+        }
     }
 
     /// Until when a merge waits, keeping the prover. Only an idle pass

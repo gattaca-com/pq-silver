@@ -1619,6 +1619,7 @@ mod budget {
             horizon,
             has_proof,
             merges,
+            close: None,
         }
     }
 
@@ -1813,4 +1814,83 @@ fn a_request_carries_the_rate_of_its_merge() {
     let sent = lane.send(IDLE).unwrap();
     assert_eq!(sent.shape.log_inv_rate, 1, "far from its deadline the merge is consumed");
     assert_eq!(sent.request.log_inv_rate, sent.shape.log_inv_rate);
+}
+
+mod close {
+    use super::*;
+
+    const CLOSE_COMMITTEE: usize = 300;
+
+    fn assert_close(shape: MergeShape, signatures: usize) {
+        assert_eq!((shape.proofs, shape.signatures, shape.log_inv_rate), (1, signatures, 2));
+    }
+
+    /// A lane whose committee-0 proof holds 300 votes at rate 1.
+    fn rate_1_proof(lane: &mut Lane) -> Nanos {
+        let first = lane.send(IDLE).unwrap();
+        assert_eq!(first.shape.log_inv_rate, 1);
+        let deadline = first.merge.deadline;
+        assert!(lane.answer(first, Answer::Proof).is_ok());
+        deadline
+    }
+
+    #[test]
+    fn a_rate_1_proof_with_no_vote_waiting_is_closed_at_rate_2() {
+        let mut lane = Lane::new(NORMAL);
+        lane.votes(0..300);
+        let deadline = rate_1_proof(&mut lane);
+
+        assert!(lane.send(AFTER_ANSWER).is_none(), "the close waits for votes");
+        assert!(lane.wake.is_some_and(|wake| wake < deadline));
+        let close = lane.send_when_due();
+        assert_close(close.shape, 0);
+        assert!(lane.answer(close, Answer::Proof).is_ok());
+        assert!(lane.now() <= deadline);
+
+        assert!(lane.send(IDLE).is_none());
+        assert_eq!(lane.wake, None, "a rate-2 proof owes nothing");
+    }
+
+    #[test]
+    fn a_vote_during_the_held_close_joins_it() {
+        let mut lane = Lane::new(NORMAL);
+        lane.votes(0..300);
+        rate_1_proof(&mut lane);
+        assert!(lane.send(AFTER_ANSWER).is_none());
+
+        lane.votes(300..301);
+        assert_close(lane.send_when_due().shape, 1);
+    }
+
+    #[test]
+    fn a_proof_of_the_whole_committee_is_closed_at_once() {
+        let mut lane = Lane::new(NORMAL);
+        for position in 0..CLOSE_COMMITTEE {
+            let single =
+                Single { slot: SLOT, index: 0, data: 1, position, committee_len: CLOSE_COMMITTEE };
+            lane.add_vote(single, Some(0));
+        }
+        rate_1_proof(&mut lane);
+        assert_close(lane.send(AFTER_ANSWER).expect("no vote can join").shape, 0);
+    }
+
+    #[test]
+    fn a_close_that_no_longer_ends_by_the_deadline_is_not_sent() {
+        let mut lane = Lane::new(NORMAL);
+        lane.votes(0..300);
+        let deadline = rate_1_proof(&mut lane);
+        lane.at(deadline - Nanos::from_millis(1));
+        assert!(lane.send(IDLE).is_none(), "the reader takes the rate-1 proof");
+    }
+
+    #[test]
+    fn a_held_close_leaves_the_lane_to_a_later_target() {
+        let mut lane = Lane::new(NORMAL);
+        (0..300).for_each(|position| lane.vote_of(0, 0, position));
+        rate_1_proof(&mut lane);
+
+        (0..20).for_each(|position| lane.vote_of(1, 1, position));
+        let later = lane.send(AFTER_ANSWER).expect("the later target merges");
+        assert_eq!(later.merge.key, TargetKey::AggregateProof(key(1)));
+    }
 }

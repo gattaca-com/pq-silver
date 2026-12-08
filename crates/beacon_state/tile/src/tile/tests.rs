@@ -8577,17 +8577,18 @@ mod pq_aggregator {
         let mut rig =
             block_merge_after_training(Nanos::from_secs_f64(probe_round_trip.as_secs() * scale));
         assert!(rig.requests().is_empty(), "the block merge is held");
-        let held_until = rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().latest_start;
+        let held_until = rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().held_until;
+        let held_until = held_until.unwrap();
 
         let producers = &mut rig.adapter.producers;
         rig.tile.pq_aggregator.on_block_proof_read(SLOT + 1, &rig.tile.ticker, producers);
         rig.send_next();
         assert!(rig.requests().is_empty(), "the shorter hold is still ahead");
-        let latest_start =
-            rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().latest_start;
-        assert!(latest_start < held_until, "the read brings the hold forward");
+        let released = rig.tile.pq_aggregator.next_merge(&rig.tile.ticker).unwrap().held_until;
+        let released = released.unwrap();
+        assert!(released < held_until, "the read brings the hold forward");
 
-        rig.at(latest_start - Nanos::from_millis(1));
+        rig.at(released);
         rig.send_next();
         let merge = rig.request();
         assert_eq!(rig.tags(&merge), [2, 3]);

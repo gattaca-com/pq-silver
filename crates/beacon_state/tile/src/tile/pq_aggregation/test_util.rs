@@ -367,7 +367,7 @@ impl Lane {
         positions.for_each(|position| self.vote_of(0, 0, position));
     }
 
-    pub(super) fn send(&mut self, idle: bool) -> Option<Sent> {
+    pub(super) fn send(&mut self) -> Option<Sent> {
         let planner = MergePlanner {
             sources: &self.sources,
             proofs: &self.proofs,
@@ -377,7 +377,7 @@ impl Lane {
             now: self.now(),
         };
         let mut merge = Merge::default();
-        let pass = planner.plan_next_merge(self.policy, idle, &mut self.scratch, &mut merge);
+        let pass = planner.plan_next_merge(self.policy, &mut self.scratch, &mut merge);
         self.wake = pass.wake;
         let plan = pass.sent?;
         let mut written = vec![0xAA; merge.shape().request_bytes];
@@ -442,7 +442,7 @@ impl Lane {
 
     pub(super) fn send_when_due(&mut self) -> Sent {
         loop {
-            if let Some(sent) = self.send(true) {
+            if let Some(sent) = self.send() {
                 return sent;
             }
             let wake_at = self.wake.expect("a merge is held back");

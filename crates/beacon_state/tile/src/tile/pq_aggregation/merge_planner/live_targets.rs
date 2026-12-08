@@ -10,7 +10,7 @@ use super::{
         proof_targets::{BlockTarget, TargetKey, pool},
         proved::{DATA_PER_SLOT, POOL_SLOTS},
     },
-    MergePlanner,
+    MergePlanner, MergePolicy,
     queue::PickQueue,
 };
 
@@ -30,8 +30,9 @@ pub(super) struct Live {
     deadline: Nanos,
     waiting: usize,
     key: TargetKey,
-    /// Of one more input, so a later target's merge leaves room for it.
-    latest_start: Nanos,
+    /// The prover time it still needs, so another target's merge leaves
+    /// room for it.
+    owed: Nanos,
     has_proof: bool,
     merges: u32,
     close: Option<Close>,
@@ -47,7 +48,8 @@ pub(super) struct Window {
     pub waiting: usize,
     pub key: TargetKey,
     pub deadline: Nanos,
-    /// The deadline, or the latest start of an earlier-deadline target.
+    /// When the merges owed to the other targets due by the deadline must
+    /// start.
     pub horizon: Nanos,
     pub has_proof: bool,
     pub merges: u32,
@@ -66,11 +68,11 @@ impl<'s> LiveTargets<'s> {
         view: &MergePlanner<'_>,
         live: &'s mut ArrayVec<Live, MAX_LIVE>,
         pick: &mut PickQueue,
-        one_shot: bool,
+        policy: MergePolicy,
     ) -> Self {
         live.clear();
         let aggregate_proofs = (view.targets.aggregate_proofs().iter()).filter(|(key, target)| {
-            if one_shot && target.proof.id.is_some() {
+            if policy.one_shot && target.proof.id.is_some() {
                 return false;
             }
             view.sources.slot(key.slot).is_some_and(|entry| {
@@ -86,27 +88,42 @@ impl<'s> LiveTargets<'s> {
             let (proof, deadline) = view.target(&key);
             if deadline > view.now && !proof.is_stopped() {
                 let waiting = view.waiting(&key, pick);
-                let (latest_start, has_proof) = (view.latest_start(&key), proof.id.is_some());
+                let (owed, has_proof) = (view.owed(&key, waiting, policy), proof.id.is_some());
                 let (merges, close) = (proof.merges(), view.close(&key));
-                live.push(Live { deadline, waiting, key, latest_start, has_proof, merges, close });
+                live.push(Live { deadline, waiting, key, owed, has_proof, merges, close });
             }
         }
         live.sort_unstable_by_key(|live| (live.deadline, Reverse(live.waiting), live.key));
         Self(live)
     }
 
-    /// Targets with a waiting vote or a close owed. A merge ends before the
-    /// latest start of each earlier target still ahead.
+    /// Targets with a waiting vote or a close owed. A merge ends by its
+    /// horizon.
     pub(super) fn windows(&self, now: Nanos) -> impl Iterator<Item = Window> + '_ {
         let rows = self.0;
-        rows.iter().filter(|live| live.waiting > 0 || live.close.is_some()).map(move |live| {
-            let earlier = rows.iter().take_while(|earlier| earlier.deadline < live.deadline);
-            let horizon = (earlier.map(|earlier| earlier.latest_start))
-                .filter(|start| *start > now)
-                .fold(live.deadline, Nanos::min);
+        let owing = |live: &Live| live.waiting > 0 || live.close.is_some();
+        rows.iter().enumerate().filter(move |(_, live)| owing(live)).map(move |(at, live)| {
+            let horizon = self.horizon(at, now);
             let Live { key, deadline, waiting, has_proof, merges, close, .. } = *live;
             Window { key, deadline, horizon, has_proof, merges, waiting, close }
         })
+    }
+
+    /// One prover runs every owed merge, ties included. Scheduled backwards
+    /// from the row's deadline, the other rows due by then start by the
+    /// horizon. A row that can no longer end its merge in time reserves
+    /// nothing. When the rest cannot all fit, the row keeps room for its own
+    /// merge: the earliest deadline goes first.
+    fn horizon(&self, at: usize, now: Nanos) -> Nanos {
+        let live = &self.0[at];
+        let due_by = self.0.partition_point(|other| other.deadline <= live.deadline);
+        let others = self.0[..due_by].iter().enumerate().rev().filter(|&(index, other)| {
+            index != at && other.deadline.saturating_sub(other.owed) > now
+        });
+        let start = others.fold(live.deadline, |start, (_, other)| {
+            start.min(other.deadline).saturating_sub(other.owed)
+        });
+        if start > now { start } else { (now + live.owed).min(live.deadline) }
     }
 
     /// The clock opens the older slots of a block proof, and the votes of its

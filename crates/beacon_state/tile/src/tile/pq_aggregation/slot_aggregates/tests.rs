@@ -242,7 +242,7 @@ fn an_aggregate_that_would_pass_max_request_len_is_left_out() {
         lane.proofs.release(old);
         aggregate.proof = id;
     }
-    let sent = lane.send(false).unwrap();
+    let sent = lane.send().unwrap();
     assert_eq!(sent.shape.proofs, 1);
     assert_eq!(sent.shape.request_bytes, sent.body.len());
 }

@@ -1,6 +1,6 @@
 use flux::utils::ArrayVec;
 use silver_beacon_state_data::Slot;
-use silver_common::Nanos;
+use silver_common::{Nanos, leanvm::MAX_SIGNATURES};
 
 #[cfg(test)]
 pub(super) use self::planner::NextMerge;
@@ -14,6 +14,7 @@ use self::{
 pub(super) use self::{pick::Merge, planner::Planner};
 use super::{
     bits::Bits,
+    cost_model::MergeShape,
     proof_sources::ProofSources,
     proof_store::ProofStore,
     proof_targets::{AggregateTarget, BlockTarget, LeafKey, ProofTargets, TargetKey, pool},
@@ -47,8 +48,6 @@ pub(super) struct Sent {
     pub deadline: Nanos,
     pub predicted: Nanos,
     pub stretch: Option<super::cost_model::Stretch>,
-    /// The request does not go out straight after an answer.
-    pub idle: bool,
 }
 
 pub(super) struct Pass {
@@ -128,13 +127,12 @@ impl MergePlanner<'_> {
     pub(super) fn plan_next_merge(
         &self,
         policy: MergePolicy,
-        idle: bool,
         scratch: &mut Scratch,
         merge: &mut Merge,
     ) -> Pass {
         let held = scratch.held.take();
         let queue = &mut scratch.pick;
-        let live = LiveTargets::fill(self, &mut scratch.live, queue, policy.one_shot);
+        let live = LiveTargets::fill(self, &mut scratch.live, queue, policy);
         let mut wake = None;
         if let Some(gate) = live.gate(self) {
             Self::wake(&mut wake, gate);
@@ -145,14 +143,13 @@ impl MergePlanner<'_> {
             } else {
                 policy
             };
-            let mut budget = Budget::new(window, idle, self.now, self.stats.cost(), policy);
+            let mut budget = Budget::new(window, self.now, self.stats.cost(), policy);
             if policy.rule &&
                 window.waiting > 0 &&
                 let TargetKey::AggregateProof(key) = window.key &&
                 let Some(history) = &self.stats.rule
             {
-                if idle &&
-                    let Some(held) = held &&
+                if let Some(held) = held &&
                     held.key == window.key &&
                     held.horizon == window.horizon &&
                     held.merges == window.merges &&
@@ -349,12 +346,20 @@ impl MergePlanner<'_> {
         rate_1.then(|| if target.covers_committee() { Close::Now } else { Close::Held })
     }
 
-    /// The latest time a merge of one more input into `key` may start and
-    /// still end by the deadline.
-    fn latest_start(&self, key: &TargetKey) -> Nanos {
-        let (proof, deadline) = self.target(key);
+    /// The prover time `key` still needs, as its policy spends it: a merge
+    /// of its `waiting` votes, at least one, into an aggregate proof, or of
+    /// one input into a block proof.
+    fn owed(&self, key: &TargetKey, waiting: usize, policy: MergePolicy) -> Nanos {
+        let (proof, _) = self.target(key);
         let running = proof.id.map(|id| self.proofs.child(id));
-        deadline.saturating_sub(self.stats.cost().planned(&key.one_input_merge(running)))
+        let one_input = key.one_input_merge(running);
+        let shape = match key {
+            TargetKey::AggregateProof(_) => {
+                MergeShape { signatures: waiting.clamp(1, MAX_SIGNATURES), ..one_input }
+            }
+            TargetKey::BlockProof(_) => one_input,
+        };
+        policy.spends(self.stats.cost(), &shape, proof.id.is_none())
     }
 
     /// Makes the planner run again by the first millisecond at or after `at`.

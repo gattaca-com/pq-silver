@@ -1617,6 +1617,7 @@ mod budget {
             key,
             deadline: NOW + Nanos::from_millis(10),
             horizon,
+            close_horizon: horizon,
             has_proof,
             merges,
             close: None,
@@ -1892,5 +1893,32 @@ mod close {
         (0..20).for_each(|position| lane.vote_of(1, 1, position));
         let later = lane.send().expect("the later target merges");
         assert_eq!(later.merge.key, TargetKey::AggregateProof(key(1)));
+    }
+
+    #[test]
+    fn tied_rate_1_proofs_are_each_closed_by_their_deadline() {
+        let mut lane = Lane::new(NORMAL);
+        for index in 0..2 {
+            (0..300).for_each(|position| lane.vote_of(index, 0, position));
+        }
+        let mut rate_1 = 0;
+        loop {
+            if let Some(sent) = lane.send() {
+                rate_1 += usize::from(sent.shape.log_inv_rate == 1);
+                assert!(lane.answer(sent, Answer::Proof).is_ok());
+                continue;
+            }
+            let Some(wake) = lane.wake.filter(|&wake| wake < deadline()) else { break };
+            lane.at(wake);
+        }
+        assert_eq!(rate_1, 2, "each first merge is consumed");
+        assert!(lane.now() <= deadline(), "{:?} > {:?}", lane.now(), deadline());
+        let rates: Vec<_> = (0..2)
+            .map(|index| {
+                let id = lane.targets.aggregate_proofs()[&key(index)].proof.id.unwrap();
+                lane.proofs.child(id).log_inv_rate
+            })
+            .collect();
+        assert_eq!(rates, [2, 2]);
     }
 }

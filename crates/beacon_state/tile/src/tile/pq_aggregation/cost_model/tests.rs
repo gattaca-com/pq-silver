@@ -328,12 +328,23 @@ fn rate_1_proves_faster_and_costs_its_consumer_more() {
     assert!((20.0..200.0).contains(&extra), "{extra}");
 }
 
-/// On the bench one input proof costs 110–125 votes of in-step time.
+/// On the bench one input proof costs 110–125 votes of in-step time. A
+/// fresh merge's Keccak table holds `2^15` rows from 88 votes to 175.
 #[test]
 fn an_input_proof_costs_a_hundred_votes_or_more() {
     let model = CostModel::default();
-    let votes_per_proof = model.proof_seconds(700) / model.signature_seconds();
+    let in_step = (model.seconds(&votes(175)) - model.seconds(&votes(88))) / (175 - 88) as f64;
+    let votes_per_proof = model.proof_seconds(700) / in_step;
     assert!((100.0..=160.0).contains(&votes_per_proof), "{votes_per_proof}");
+}
+
+/// Merged in one batch, votes cross Keccak table steps, so an input proof
+/// costs about as much as 70 of them.
+#[test]
+fn an_input_proof_costs_about_seventy_batched_votes() {
+    let model = CostModel::default();
+    let votes_per_proof = model.proof_seconds(125) / model.signature_seconds();
+    assert!((60.0..=80.0).contains(&votes_per_proof), "{votes_per_proof}");
 }
 
 /// Round trips from one leanVM core: each slot proves one vote fresh, then

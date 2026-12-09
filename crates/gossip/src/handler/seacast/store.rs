@@ -44,6 +44,16 @@ const DEFERRED: usize = 1024;
 /// Aggregates known by their ids alone, from what peers told of them.
 const TOLD_IDS: usize = 1024;
 
+/// Of the group a buffer is of: the block its chunks name, the chunks taken
+/// from peers and the first peers they came from.
+pub(super) struct Origin<'a> {
+    pub slot: u64,
+    pub block: &'a [u8],
+    pub descriptor: &'a SegmentDescriptor,
+    pub received: u16,
+    pub peers: &'a [u16],
+}
+
 /// A chunk's frame, or a body, where it lies. A chunk of an assembly is cut
 /// at its data: the head is in `heads`, the data in `data` or `parity`.
 ///
@@ -790,15 +800,15 @@ impl Store {
         Some((peer as usize, self.chunk(at, index as usize)?))
     }
 
-    /// Of the group `buf` is of: its slot, the block its chunks name, its
-    /// descriptor, the chunks taken from peers and the first peers they came
-    /// from.
-    pub(super) fn origin(
-        &self,
-        buf: &Buf,
-    ) -> Option<(u64, &[u8], &SegmentDescriptor, u16, &[u16])> {
+    pub(super) fn origin(&self, buf: &Buf) -> Option<Origin<'_>> {
         let a = self.assembly(buf.assembly as usize)?;
-        Some((a.slot, &a.context[8..], &a.d, a.received, &a.from[..a.senders as usize]))
+        Some(Origin {
+            slot: a.slot,
+            block: &a.context[8..],
+            descriptor: &a.d,
+            received: a.received,
+            peers: &a.from[..a.senders as usize],
+        })
     }
 
     /// The slot the chunks of `buf`'s group name, as their frames carry it.

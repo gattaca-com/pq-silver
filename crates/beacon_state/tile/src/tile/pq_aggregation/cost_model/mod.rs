@@ -1,6 +1,9 @@
 use std::{array, collections::VecDeque};
 
-use silver_common::{Nanos, leanvm::ProofLen};
+use silver_common::{
+    Nanos,
+    leanvm::{MAX_SIGNATURES, ProofLen},
+};
 
 pub(super) use self::trace_shape::{ChildProof, TableRows};
 
@@ -27,8 +30,6 @@ const COLD_MARGIN: f64 = 1.2;
 const DEFAULT_SECONDS: [f64; TERMS] = [0.049_4, 2.278e-6, 3.171e-8, 1.264e-7, 1.824e-5, 6.754e-9];
 /// leanVM's rate until the planner picks one.
 pub(super) const DEFAULT_LOG_INV_RATE: u8 = 2;
-/// A fresh merge's Keccak table holds `2^15` rows from 88 votes to 175.
-const KECCAK_2_15_VOTES: (usize, usize) = (88, 175);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct MergeShape {
@@ -188,11 +189,11 @@ impl CostModel {
         self.seconds(&empty.with_child(ChildProof::fresh(claims))) - self.seconds(&empty)
     }
 
-    /// A vote's cost while the Keccak table holds it.
+    /// A vote's share of a full signature batch. A batch pays each Keccak
+    /// table step it crosses, so a vote costs 70% more than inside one table.
     pub(super) fn signature_seconds(&self) -> f64 {
-        let votes = |signatures| MergeShape { signatures, ..MergeShape::default() };
-        let (first, last) = KECCAK_2_15_VOTES;
-        (self.seconds(&votes(last)) - self.seconds(&votes(first))) / (last - first) as f64
+        let full = MergeShape { signatures: MAX_SIGNATURES, ..MergeShape::default() };
+        self.seconds(&full) / MAX_SIGNATURES as f64
     }
 
     pub(super) fn seconds(&self, shape: &MergeShape) -> f64 {

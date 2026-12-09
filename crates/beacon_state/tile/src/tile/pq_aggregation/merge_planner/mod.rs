@@ -8,7 +8,7 @@ pub use self::policy::{MergePolicy, Sizing};
 use self::{
     block_proof_filter::BlockProofFilter,
     budget::Budget,
-    live_targets::{Close, Live, LiveTargets, MAX_LIVE},
+    live_targets::{Close, Live, LiveTargets, MAX_LIVE, Window},
     queue::PickQueue,
 };
 pub(super) use self::{pick::Merge, planner::Planner};
@@ -123,9 +123,9 @@ impl MergePlanner<'_> {
 
     /// The planner picks the target with the earliest deadline and a
     /// waiting vote or a close owed, and plans a merge to end by its
-    /// horizon. A held merge keeps the lane: the pass returns, and no later
-    /// target is tried before the wake. A held close does not: later targets
-    /// already leave room for one more input into it.
+    /// horizon. A held merge lends the prover until its start: a later
+    /// target's merge must end by then. A held close does not cap them:
+    /// later targets already leave room for one more input into it.
     pub(super) fn plan_next_merge(
         &self,
         policy: MergePolicy,
@@ -139,7 +139,16 @@ impl MergePlanner<'_> {
         if let Some(gate) = live.gate(self) {
             Self::wake(&mut wake, gate);
         }
+        let mut held_start = None;
         for window in live.windows(self.now) {
+            let window = match held_start {
+                Some(start) => Window {
+                    horizon: window.horizon.min(start),
+                    close_horizon: window.close_horizon.min(start),
+                    ..window
+                },
+                None => window,
+            };
             let policy = if policy.one_shot && matches!(window.key, TargetKey::BlockProof(_)) {
                 MergePolicy::reserve_top_up()
             } else {
@@ -242,7 +251,8 @@ impl MergePlanner<'_> {
             }
             if let Some(at) = budget.hold(merge) {
                 Self::wake(&mut wake, at);
-                return Pass { sent: None, wake };
+                held_start = Some(held_start.map_or(at, |start| start.min(at)));
+                continue;
             }
             return Pass { sent: Some(budget.sent(merge)), wake };
         }

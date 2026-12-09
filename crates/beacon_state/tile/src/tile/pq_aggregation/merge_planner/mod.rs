@@ -6,9 +6,9 @@ use silver_common::{Nanos, leanvm::MAX_SIGNATURES};
 pub(super) use self::planner::NextMerge;
 pub use self::policy::{MergePolicy, Sizing};
 use self::{
+    block_proof_filter::BlockProofFilter,
     budget::Budget,
     live_targets::{Close, Live, LiveTargets, MAX_LIVE},
-    pick::NamedData,
     queue::PickQueue,
 };
 pub(super) use self::{pick::Merge, planner::Planner};
@@ -20,11 +20,11 @@ use super::{
     proof_targets::{AggregateTarget, BlockTarget, LeafKey, ProofTargets, TargetKey, pool},
     running_proof::RunningProof,
     slot_aggregates::StoredAggregate,
-    slot_votes::VoteGroup,
     stats::Stats,
 };
-use crate::tile::IDLE_WAKE;
+use crate::{stf::ChainCheckpoints, tile::IDLE_WAKE};
 
+mod block_proof_filter;
 mod budget;
 mod chain;
 mod live_targets;
@@ -82,6 +82,7 @@ pub(super) struct MergePlanner<'a> {
     /// The newest slot whose block imported.
     pub imported: Slot,
     pub now: Nanos,
+    pub head: Option<ChainCheckpoints>,
 }
 
 impl MergePlanner<'_> {
@@ -100,7 +101,8 @@ impl MergePlanner<'_> {
                 .then(right.group.committee.slot().cmp(&left.group.committee.slot()))
                 .then(right.arrival.cmp(&left.arrival))
         };
-        self.block_aggregates(slot)
+        self.block_proof_filter(slot)
+            .aggregates()
             .map(|(_, row)| row)
             .filter(|stored| stored.useful != Bits::default())
             .max_by(order)
@@ -281,43 +283,15 @@ impl MergePlanner<'_> {
         }
     }
 
-    fn block_aggregates(&self, slot: Slot) -> impl Iterator<Item = (usize, &StoredAggregate)> {
-        self.block(slot)
-            .input_slots(slot, self.now, self.imported)
-            .filter_map(|input| self.sources.slot(input))
-            .flat_map(|entry| entry.aggregates.indexed())
-    }
-
-    /// The heads block `slot` can name in its open vote slots. A proof never
-    /// drops a head, so these are the heads it names, then the leading heads
-    /// of each slot, the oldest slot first, while the data cap admits them.
-    ///
-    /// A leading head whose votes are all on chain keeps its place. A head
-    /// outside the lead then waits, though the proof has room for it.
-    fn block_heads(&self, slot: Slot) -> NamedData {
-        let block = self.block(slot);
-        let slots = block.vote_slots(slot, self.now, self.imported);
-        let mut named = NamedData::of(&block.proof);
-        for slot in slots {
-            let Some(entry) = self.sources.slot(slot) else { continue };
-            for data in entry.votes.leading() {
-                if named.admits(data) {
-                    named.add(data);
-                }
-            }
+    fn block_proof_filter(&self, slot: Slot) -> BlockProofFilter<'_> {
+        BlockProofFilter {
+            slot,
+            block: self.block(slot),
+            sources: self.sources,
+            head: self.head,
+            now: self.now,
+            imported: self.imported,
         }
-        named
-    }
-
-    fn block_vote_groups(&self, slot: Slot) -> impl Iterator<Item = VoteGroup<'_>> {
-        let slots = move || self.block(slot).vote_slots(slot, self.now, self.imported);
-        let heads = self.block_heads(slot).into_heads();
-        heads.filter(move |(slot, _)| slots().any(|open| open == *slot)).flat_map(|(slot, data)| {
-            self.sources
-                .slot(slot)
-                .into_iter()
-                .flat_map(move |entry| entry.votes.head_groups(&data))
-        })
     }
 
     /// Votes `key` may merge at `now` that are neither in its proof nor on
@@ -329,8 +303,8 @@ impl MergePlanner<'_> {
                 self.sources.slot(target.slot).map_or(0, |entry| aggregate_proof.waiting(entry))
             }
             TargetKey::BlockProof(slot) => {
-                let (aggregates, votes) =
-                    (self.block_aggregates(*slot), self.block_vote_groups(*slot));
+                let filter = self.block_proof_filter(*slot);
+                let (aggregates, votes) = (filter.aggregates(), filter.vote_groups());
                 let proof = &self.block(*slot).proof;
                 coverage.new_votes(aggregates.map(|(_, row)| row), votes, proof, self.sources)
             }

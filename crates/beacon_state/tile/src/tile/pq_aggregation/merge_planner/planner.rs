@@ -7,7 +7,7 @@ use super::{
     super::{pq_storage::PqStorage, stats::Stats},
     Merge, MergePolicy, Scratch, Sent,
 };
-use crate::tile::Producers;
+use crate::{stf::ChainCheckpoints, tile::Producers};
 
 /// The merge the next pass plans, and until when it holds it.
 #[cfg(test)]
@@ -25,6 +25,8 @@ pub(in super::super) struct Planner {
     /// the prover is busy, so a held merge is not lost.
     wake: Option<Nanos>,
     scratch: Box<Scratch>,
+    /// Local blocks build on the head chain.
+    head: Option<ChainCheckpoints>,
 }
 
 impl Planner {
@@ -38,6 +40,13 @@ impl Planner {
 
     pub(in super::super) fn mark(&mut self) {
         self.due = true;
+    }
+
+    pub(in super::super) fn set_head_checkpoints(&mut self, head: Option<ChainCheckpoints>) {
+        if self.head != head {
+            self.head = head;
+            self.mark();
+        }
     }
 
     /// Whether a pass runs now. Clears the mark, and the wake if it is due.
@@ -61,13 +70,13 @@ impl Planner {
         let mut after = None;
         while let Some(slot) = storage.next_bare_block_proof(after) {
             after = Some(slot);
-            let view = storage.view(stats, now);
+            let view = storage.view(stats, now, self.head);
             let Some(best) = view.best_aggregate(slot) else { continue };
             let (id, group, arrival) = (best.proof, best.group, best.arrival);
             storage.take_best_aggregate(slot, id, group);
             producers.produce(PqEvent::AggregateTaken { block_slot: slot, arrival });
         }
-        if let Some(gate) = storage.view(stats, now).best_aggregate_gate() {
+        if let Some(gate) = storage.view(stats, now, self.head).best_aggregate_gate() {
             self.wake = Some(self.wake.map_or(gate, |held| held.min(gate)));
         }
     }
@@ -80,7 +89,7 @@ impl Planner {
         now: Nanos,
     ) -> Option<NextMerge> {
         let mut merge = Merge::default();
-        let view = storage.view(stats, now);
+        let view = storage.view(stats, now, self.head);
         let pass = view.plan_next_merge(self.policy, &mut Box::default(), &mut merge);
         if merge.is_empty() {
             return None;
@@ -98,7 +107,7 @@ impl Planner {
         now: Nanos,
         draft: &mut Merge,
     ) -> Option<Sent> {
-        let view = storage.view(stats, now);
+        let view = storage.view(stats, now, self.head);
         let pass = view.plan_next_merge(self.policy, &mut self.scratch, draft);
         self.wake = pass.wake;
         pass.sent

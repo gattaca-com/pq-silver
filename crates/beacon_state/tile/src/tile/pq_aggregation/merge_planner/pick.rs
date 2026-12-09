@@ -124,17 +124,13 @@ impl MergePlanner<'_> {
                 }
             }
             TargetKey::BlockProof(slot) => {
-                for (index, stored) in self.block_aggregates(*slot) {
+                let filter = self.block_proof_filter(*slot);
+                for (index, stored) in filter.aggregates() {
                     let entry = self.sources.slot(stored.group.committee.slot()).unwrap();
                     let head_votes = entry.votes.head_votes(&stored.group.committee.data);
                     scratch.queue_aggregate(index, stored, head_votes, running, model);
                 }
-                scratch.queue_block_votes(
-                    self.block_vote_groups(*slot),
-                    self.sources,
-                    running,
-                    model,
-                );
+                scratch.queue_block_votes(filter.vote_groups(), self.sources, running, model);
             }
         }
         while let Some(candidate) = scratch.pop() {

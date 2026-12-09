@@ -1,22 +1,21 @@
 use std::array;
 
 use silver_beacon_state_data::{
-    B256, Checkpoint, Epoch, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, SLOTS_PER_EPOCH, Slot,
-    StateReadView, TIMELY_TARGET_FLAG,
+    B256, Epoch, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, SLOTS_PER_EPOCH, Slot, StateReadView,
+    TIMELY_TARGET_FLAG,
 };
 use silver_common::ssz_view::{AttestationDataView, AttestationPqView};
 
 use crate::{
+    error::AttestationError,
     stf::{
-        AttestedCommittees, EFFECTIVE_BALANCE_INCREMENT, ParsedAttestationData, ShufflingRef,
-        voted_block_slot,
+        AttestedCommittees, ChainCheckpoints, EFFECTIVE_BALANCE_INCREMENT, ParsedAttestationData,
+        ShufflingRef, TargetMatch, voted_block_slot,
     },
     validate::validate_attestation_data_view,
 };
 
 /// What a block on the parent state pays for each attester of a vote candidate.
-/// A matching target puts the attesters on the parent's chain at the target
-/// epoch, so their committees match the parent's shuffling.
 pub(super) struct AttestationRewards<'a> {
     /// The parent's state advanced into the block's epoch.
     pre_state: &'a StateReadView<'a>,
@@ -24,8 +23,7 @@ pub(super) struct AttestationRewards<'a> {
     parent_root: B256,
     block_slot: Slot,
     current_epoch: Epoch,
-    /// Indexed by whether the target is the current epoch.
-    justified: [Checkpoint; 2],
+    checkpoints: ChainCheckpoints,
     /// Gloas: the parent's payload availability once the block has applied
     /// its parent's payload; `None` before Gloas.
     parent_payload_available: Option<bool>,
@@ -48,8 +46,6 @@ impl<'a> AttestationRewards<'a> {
         let parent_payload_available = pre_state
             .post_gloas_fork()
             .then(|| builds_on_full_parent || slot_state.payload_available(parent_slot));
-        let epoch = pre_state.epoch.state();
-        let justified = [epoch.previous_justified_checkpoint, epoch.current_justified_checkpoint];
         let flags_weight = array::from_fn(|mask| {
             let flags = PARTICIPATION_FLAGS.iter().zip(PARTICIPATION_WEIGHTS);
             flags.filter(|&(&flag, _)| mask as u8 & flag != 0).map(|(_, weight)| weight).sum()
@@ -60,7 +56,7 @@ impl<'a> AttestationRewards<'a> {
             parent_root,
             block_slot,
             current_epoch: block_slot / SLOTS_PER_EPOCH,
-            justified,
+            checkpoints: ChainCheckpoints::new(pre_state),
             parent_payload_available,
             parent_slot,
             min_inclusion_delay: pre_state.epoch.min_attestation_inclusion_delay(pre_state.imm),
@@ -93,8 +89,9 @@ impl<'a> AttestationRewards<'a> {
         Some(available as u64)
     }
 
-    /// `None` when the block may not include the vote candidate.
-    fn earned_flags(&self, data: AttestationDataView) -> Option<u8> {
+    /// The flags the vote candidate earns, or why the block may not include
+    /// it.
+    fn earned_flags(&self, data: AttestationDataView) -> Result<u8, AttestationError> {
         let previous_epoch = self.current_epoch.saturating_sub(1);
         let min_inclusion_delay = self.min_inclusion_delay;
         validate_attestation_data_view(
@@ -104,26 +101,24 @@ impl<'a> AttestationRewards<'a> {
             previous_epoch,
             self.parent_payload_available.is_some(),
             min_inclusion_delay,
-        )
-        .ok()?;
+        )?;
+        let target = self.checkpoints.check(data)?;
         let vote = ParsedAttestationData::parse(data);
-        let is_current = vote.target_epoch == self.current_epoch;
-        vote.check_source(self.justified[is_current as usize]).ok()?;
-        let flags = vote
-            .flags(
-                |slot| self.root_at(slot),
-                self.block_slot,
-                self.payload_index(vote.att_slot),
-                min_inclusion_delay,
-            )
-            .ok()?;
-        (flags & TIMELY_TARGET_FLAG != 0).then_some(flags)
+        let flags = vote.flags(
+            |slot| self.root_at(slot),
+            self.block_slot,
+            self.payload_index(vote.att_slot),
+            min_inclusion_delay,
+        )?;
+        debug_assert_eq!(flags & TIMELY_TARGET_FLAG != 0, target == TargetMatch::Matching);
+        Ok(flags)
     }
 
     /// Each committee member's base reward increments times the weight of the
     /// flags it still lacks. The base reward per increment is common to
     /// all, so it is left out. Zero for a committee the block may not
-    /// include.
+    /// include, and for another target: nothing checked that its signers
+    /// sit in the parent's committees.
     pub(super) fn weigh(
         &self,
         data: AttestationDataView,
@@ -131,9 +126,12 @@ impl<'a> AttestationRewards<'a> {
         weights: &mut [u64],
     ) {
         weights.fill(0);
-        let Some(earned) = self.earned_flags(data) else {
+        let Ok(earned) = self.earned_flags(data) else {
             return;
         };
+        if earned & TIMELY_TARGET_FLAG == 0 {
+            return;
+        }
         let is_current = data.target_epoch() == self.current_epoch;
         let shuffling = self.shuffling.for_target(is_current);
         if committee_index as usize >= shuffling.committees_per_slot ||
@@ -168,29 +166,27 @@ impl<'a> AttestationRewards<'a> {
     }
 
     /// What including `attestation`, an `AttestationPq`, pays for the
-    /// attesters it credits. `None` when the block may not include it.
-    pub(super) fn attestation_value(&self, attestation: &[u8]) -> Option<u64> {
+    /// attesters it credits, or why the block may not include it.
+    pub(super) fn attestation_value(&self, attestation: &[u8]) -> Result<u64, AttestationError> {
         let data = AttestationPqView::data(attestation);
         let earned = self.earned_flags(data)?;
         let is_current = data.target_epoch() == self.current_epoch;
         let shuffling = self.shuffling.for_target(is_current);
-        if !shuffling.indices_in_range(self.pre_state.validators.count()) {
-            return None;
-        }
-        let committees = AttestedCommittees::new(attestation, true, shuffling).ok()?;
+        let committees = AttestedCommittees::new(attestation, true, shuffling)?;
+        committees.check_indices_addressable(self.pre_state.validators.count())?;
         let value = committees
             .attesters()
             .map(|validator| self.unearned_weight(earned, is_current, validator as usize))
             .sum();
-        Some(value)
+        Ok(value)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconState, EpochState, EpochStateFinalized, Fork, SLOTS_PER_HISTORICAL_ROOT, StateId,
-        TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG, ValSeed, gloas::GLOAS_FORK_VERSION,
+        BeaconState, Checkpoint, EpochState, EpochStateFinalized, Fork, SLOTS_PER_HISTORICAL_ROOT,
+        StateId, TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG, ValSeed, gloas::GLOAS_FORK_VERSION,
         pq::PQ_FORK_VERSION,
     };
     use silver_common::ssz_view::ATTESTATION_DATA_SIZE;
@@ -211,16 +207,20 @@ mod tests {
     const SOURCE_TARGET_HEAD: u64 = 14 + 26 + 14;
 
     fn state(participation: &[(u32, u8)]) -> (BeaconState, StateId) {
-        state_at_fork(participation, Fork::default())
+        state_at_fork(participation, Fork::default(), CURRENT_JUSTIFIED)
     }
 
     fn gloas_state() -> (BeaconState, StateId) {
         let fork = Fork { current_version: GLOAS_FORK_VERSION, ..Fork::default() };
-        state_at_fork(&[], fork)
+        state_at_fork(&[], fork, CURRENT_JUSTIFIED)
     }
 
     /// Validator `i` holds `i + 1` increments of effective balance.
-    fn state_at_fork(participation: &[(u32, u8)], fork: Fork) -> (BeaconState, StateId) {
+    fn state_at_fork(
+        participation: &[(u32, u8)],
+        fork: Fork,
+        current_justified: Checkpoint,
+    ) -> (BeaconState, StateId) {
         let seeds: Vec<_> = (0..VALIDATORS as u64)
             .map(|i| ValSeed {
                 effective_balance: (i + 1) * EFFECTIVE_BALANCE_INCREMENT,
@@ -230,7 +230,7 @@ mod tests {
             .collect();
         let epoch_base = EpochStateFinalized::from_state(EpochState {
             finalized_checkpoint: Checkpoint { epoch: EPOCH, root: [0; 32] },
-            current_justified_checkpoint: CURRENT_JUSTIFIED,
+            current_justified_checkpoint: current_justified,
             previous_justified_checkpoint: PREVIOUS_JUSTIFIED,
             fork,
             ..Default::default()
@@ -242,6 +242,7 @@ mod tests {
             view.current_participation.set(validator, flags);
             view.previous_participation.set(validator, flags);
         }
+        view.slot.state_mut().latest_block_root = PARENT_ROOT;
         let id = view.commit(epoch_idx, longtail_idx);
         (st.bs, id)
     }
@@ -411,9 +412,9 @@ mod tests {
     /// A PQ pre-state advanced to the block's slot. The parent sits one slot
     /// back with its payload missing. The slots before it, back to the epoch
     /// start, are empty after a block there whose payload arrived.
-    fn pq_state_over_a_skipped_slot() -> (BeaconState, StateId) {
+    fn pq_state_over_a_skipped_slot(current_justified: Checkpoint) -> (BeaconState, StateId) {
         let fork = Fork { current_version: PQ_FORK_VERSION, ..Fork::default() };
-        let (bs, state_id) = state_at_fork(&[], fork);
+        let (bs, state_id) = state_at_fork(&[], fork, current_justified);
         let StateId { epoch_idx, longtail_idx, .. } = state_id;
         let mut st = TestState { bs, state_id };
         let (mut view, _, _) = st.view();
@@ -434,7 +435,7 @@ mod tests {
     /// so it is that block's payload status the vote must claim.
     #[test]
     fn pq_head_needs_the_payload_status_of_the_block_it_votes_for() {
-        let state = pq_state_over_a_skipped_slot();
+        let state = pq_state_over_a_skipped_slot(CURRENT_JUSTIFIED);
         let slot = BLOCK_SLOT - 2;
         let paid =
             |index| weights_of(&state, &with_index(vote(slot, PARENT_ROOT), index), 0, false);
@@ -447,7 +448,7 @@ mod tests {
     /// a delay of two does it earn the head flag.
     #[test]
     fn pq_attestation_value_sums_the_attesters_it_credits() {
-        let (bs, id) = pq_state_over_a_skipped_slot();
+        let (bs, id) = pq_state_over_a_skipped_slot(CURRENT_JUSTIFIED);
         let pre_state = bs.read_view(id);
         let shuffled: Vec<_> = (0..VALIDATORS as u32).collect();
         let shuffling = ShufflingRef {
@@ -465,10 +466,47 @@ mod tests {
         };
 
         let [first, second] = increments(BLOCK_SLOT - 2);
-        assert_eq!(value(BLOCK_SLOT - 2, &[1]), Some(second * SOURCE_TARGET_HEAD));
-        assert_eq!(value(BLOCK_SLOT - 2, &[0, 1]), Some((first + second) * SOURCE_TARGET_HEAD));
+        assert_eq!(value(BLOCK_SLOT - 2, &[1]).ok(), Some(second * SOURCE_TARGET_HEAD));
+        assert_eq!(
+            value(BLOCK_SLOT - 2, &[0, 1]).ok(),
+            Some((first + second) * SOURCE_TARGET_HEAD)
+        );
         let [first, second] = increments(BLOCK_SLOT - 3);
-        assert_eq!(value(BLOCK_SLOT - 3, &[0, 1]), Some((first + second) * (14 + 26)));
-        assert_eq!(value(BLOCK_SLOT - 1, &[0, 1]), None, "inside the inclusion delay");
+        assert_eq!(value(BLOCK_SLOT - 3, &[0, 1]).ok(), Some((first + second) * (14 + 26)));
+        assert!(value(BLOCK_SLOT - 1, &[0, 1]).is_err(), "inside the inclusion delay");
+    }
+
+    /// Another target pays source only when the source is justified at the
+    /// epoch before it. An older source does not pin the target's
+    /// committees, so the block may not include it.
+    #[test]
+    fn pq_other_target_needs_the_source_of_the_epoch_before() {
+        let slot = BLOCK_SLOT - 2;
+        let value = |current_justified: Checkpoint| {
+            let (bs, id) = pq_state_over_a_skipped_slot(current_justified);
+            let pre_state = bs.read_view(id);
+            let shuffled: Vec<_> = (0..VALIDATORS as u32).collect();
+            let shuffling = ShufflingRef {
+                curr: EpochShuffling::with_committees_per_slot(&shuffled, 1),
+                prev: EpochShuffling::with_committees_per_slot(&shuffled, 1),
+            };
+            let rewards =
+                AttestationRewards::new(&pre_state, shuffling, PARENT_ROOT, BLOCK_SLOT, false);
+            let mut data = with_index(vote(slot, PARENT_ROOT), 1);
+            data[48..56].copy_from_slice(&current_justified.epoch.to_le_bytes());
+            data[56..88].copy_from_slice(&current_justified.root);
+            data[96] ^= 1;
+            let attestation =
+                AttestationPqView::encode_one_committee(&data, 0, 2, [0, 1].into_iter()).unwrap();
+            rewards.attestation_value(&attestation)
+        };
+
+        let [first, second] = increments(slot);
+        assert_eq!(value(CURRENT_JUSTIFIED).ok(), Some((first + second) * 14));
+        let old_source = Checkpoint { epoch: EPOCH - 2, root: [7; 32] };
+        assert!(matches!(
+            value(old_source),
+            Err(AttestationError::OtherTargetUnderOldSource { .. })
+        ));
     }
 }

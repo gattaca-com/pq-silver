@@ -21,6 +21,7 @@ use super::{
     slot_aggregates::AggregateRefused,
     stats::Stats,
 };
+use crate::stf::ChainCheckpoints;
 
 pub(super) const SLOT: Slot = 40;
 pub(super) const SLOT_MS: u64 = SLOT * 12_000;
@@ -276,6 +277,7 @@ pub(super) struct Lane {
     pub(super) slowdown: u64,
     pub(super) wake: Option<Nanos>,
     pub(super) policy: MergePolicy,
+    pub(super) head: Option<ChainCheckpoints>,
 }
 
 impl Lane {
@@ -313,6 +315,7 @@ impl Lane {
             slowdown: 1,
             wake: None,
             policy: MergePolicy::default(),
+            head: None,
         }
     }
 
@@ -328,6 +331,7 @@ impl Lane {
             stats: &self.stats,
             imported: self.imported,
             now: self.now(),
+            head: self.head,
         }
     }
 
@@ -375,6 +379,7 @@ impl Lane {
             stats: &self.stats,
             imported: self.imported,
             now: self.now(),
+            head: self.head,
         };
         let mut merge = Merge::default();
         let pass = planner.plan_next_merge(self.policy, &mut self.scratch, &mut merge);

@@ -39,7 +39,7 @@ use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 use crate::{
     error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
-    ssz_hash, stf,
+    ssz_hash, stf::{self, ChainCheckpoints},
     tile::{
         aggregator_subnets::AggregatorSubnets,
         arrival_timers::ArrivalTimers,
@@ -629,6 +629,8 @@ impl BeaconStateTile {
         );
 
         self.state.publish_state_id(anchor);
+        let checkpoints = ChainCheckpoints::new(&self.state.read_view(anchor));
+        self.pq_aggregator.set_head_checkpoints(Some(checkpoints));
 
         self.assert_within_weak_subjectivity();
         self.assert_committee_counts_fit_genesis();
@@ -984,6 +986,20 @@ impl BeaconStateTile {
             self.post_shufflings(emit);
         }
         self.state.publish_state_id(self.last_applied);
+        self.publish_head_checkpoints();
+    }
+
+    /// A late block leaves the head in the epoch before the wall's newest
+    /// votes. While syncing, the wall epoch would cost an epoch transition
+    /// per synced block.
+    fn publish_head_checkpoints(&mut self) {
+        let chain = if self.sync_target.is_syncing() {
+            self.last_applied
+        } else {
+            self.epoch_start_state(self.last_applied, self.ticker.current_slot())
+        };
+        let checkpoints = ChainCheckpoints::new(&self.state.read_view(chain));
+        self.pq_aggregator.set_head_checkpoints(Some(checkpoints));
     }
 
     fn announce_head_change(&mut self, producers: &mut Producers) {

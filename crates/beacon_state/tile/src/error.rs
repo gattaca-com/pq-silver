@@ -370,6 +370,10 @@ pub enum AttestationError {
         b256_hex(got_root)
     )]
     SourceMismatch { expected_epoch: u64, expected_root: B256, got_epoch: u64, got_root: B256 },
+    #[error(
+        "target root off the chain under source epoch {source_epoch}, not {target_epoch} - 1: committees may differ"
+    )]
+    OtherTargetUnderOldSource { target_epoch: u64, source_epoch: u64 },
     #[error("committee with no participating bits")]
     EmptyCommittee,
     #[error("bitlist length mismatch: expected={expected} got={got}")]

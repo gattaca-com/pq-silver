@@ -3,7 +3,10 @@ use std::ops::Range;
 use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
 use silver_common::{
     leanvm::MAX_SIGNATURES,
-    ssz_view::{ATTESTATION_DATA_SIZE, MAX_ATTESTATIONS_PQ, MAX_VALIDATORS_PER_COMMITTEE},
+    ssz_view::{
+        ATTESTATION_DATA_SIZE, AttestationDataView, AttestationPqView, MAX_ATTESTATIONS_PQ,
+        MAX_VALIDATORS_PER_COMMITTEE,
+    },
     ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY,
 };
 
@@ -14,6 +17,7 @@ use super::{
         cost_model::MergeShape,
         proof_targets::LeafKey,
         proved::DATA_PER_SLOT,
+        slot_votes::VoteGroup,
         test_util::{
             Answer, Lane, SLOT, SLOT_MS, Single, aggregate_of, answer, group_of, visit_groups,
         },
@@ -888,7 +892,7 @@ fn a_block_proof_merge_gets_at_most_max_groups_vote_groups() {
 fn offered_votes<'a>(planner: &MergePlanner<'a>) -> Vec<VoteGroup<'a>> {
     let mut queue = PickQueue::default();
     queue.queue_block_votes(
-        planner.block_vote_groups(BLOCK),
+        planner.block_proof_filter(BLOCK).vote_groups(),
         planner.sources,
         &planner.block(BLOCK).proof,
         planner.stats.cost(),
@@ -932,6 +936,29 @@ fn a_named_heads_votes_merge_past_larger_heads_the_proof_cannot_name() {
     assert_eq!(offered_heads(&lane), [named]);
     let sent = lane.send().expect("the gap votes of a named head");
     assert_eq!((sent.shape.signatures, sent.merge.new_votes), (2, 2));
+}
+
+/// Data 2 votes for another target than the head chain's, as a fork's
+/// attesters do.
+#[test]
+fn a_block_proof_takes_only_data_its_chain_packs_with_the_target_flag() {
+    let mut lane = Lane::new(NORMAL);
+    lane.propose(&[BLOCK]);
+    for data in 1..=2 {
+        lane.add_aggregate(aggregate_of(SLOT, data as usize, data, 0..4));
+        (0..16).for_each(|index| lane.gap_vote(SLOT, index, data.into(), 10 + data as usize));
+    }
+    let canonical = aggregate_of(SLOT, 1, 1, 0..4).group().committee.data;
+    lane.head = Some(ChainCheckpoints::matching(AttestationDataView::new(&canonical)));
+
+    lane.take_best_aggregates();
+    lane.at(lane.vote_gate());
+    assert_eq!(offered_heads(&lane), [canonical]);
+    lane.merge_all();
+    let (attestations, _) = lane.targets.block_proof(BLOCK, &lane.proofs).unwrap();
+    let data =
+        attestations.iter().map(|attestation| *AttestationPqView::data(attestation).as_bytes());
+    assert!(data.eq([canonical]));
 }
 
 #[test]

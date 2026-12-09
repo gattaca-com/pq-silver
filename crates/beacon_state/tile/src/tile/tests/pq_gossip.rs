@@ -7,7 +7,7 @@ use silver_beacon_state_data::{
     },
 };
 use silver_common::{
-    ClObjectKind, ForkName, GossipDomain, LeanVmReq, ProposerPreparation, SlotSubnets,
+    ClObjectKind, ForkName, GossipDomain, LeanVmReq, PqPooled, ProposerPreparation, SlotSubnets,
     compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_view::{
@@ -820,23 +820,32 @@ impl PqAggregate {
 }
 
 /// A local proposal can take a proven aggregate as its block proof.
-/// This includes aggregates published by this node.
+/// This includes aggregates published by this node, and a head whose last
+/// block came late in the epoch before. An aggregate the head cannot pack is
+/// still stored, for a block on another chain.
 #[test]
 fn a_proven_aggregate_serves_a_local_proposal() {
     let key = SecretKey::new(&[7; 32]);
     let block = AGGREGATE_SLOT + 2;
-    let cases =
-        [(true, false, true), (false, false, true), (true, true, true), (true, false, false)];
-    for (local, published_here, justified_source) in cases {
+    let cases = [
+        (true, false, true, AGGREGATE_SLOT),
+        (false, false, true, AGGREGATE_SLOT),
+        (true, true, true, AGGREGATE_SLOT),
+        (true, false, false, AGGREGATE_SLOT),
+        (true, false, true, AGGREGATE_SLOT - 1),
+    ];
+    for (local, published_here, justified_source, head_slot) in cases {
         let (mut tile, mut gossip, _spine, mut adapter) =
             pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
         adapter.consume(|_: LeanVmReq, _| {});
+        adapter.subscribe_broadcast::<PqMeasurement>();
         let mut aggregate = PqAggregate::of_committee_zero_votes(&mut tile, 1);
         if !justified_source {
             aggregate.signed[SOURCE_ROOT_AT] ^= 1;
         }
         aggregate.sign(&key, LeafOffset::AggregateAndProof);
-        tile.last_applied = tile.epoch_start_state(tile.last_applied, AGGREGATE_SLOT);
+        tile.last_applied = tile.state_at(tile.canonical_state_id(), head_slot);
+        tile.publish_head_state(|_| {});
         let proposer = tile.proposer_on_head(block).expect("within the lookahead");
         if local {
             let mut preparation = [0; ProposerPreparation::SIZE];
@@ -865,6 +874,19 @@ fn a_proven_aggregate_serves_a_local_proposal() {
         tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
         tile.handle_gossip(msg.ssz, msg, false, &mut adapter.producers);
         adapter.consume(|_: LeanVmReq, _| {});
+        let mut pooled = Vec::new();
+        adapter.consume(|measurement: PqMeasurement, _| {
+            if let PqMeasurement::Aggregate(sample) = measurement {
+                pooled.push(sample.pooled);
+            }
+        });
+        assert!(
+            matches!(
+                (local, &pooled[..]),
+                (true, [PqPooled::Stored]) | (false, [PqPooled::Unwanted])
+            ),
+            "local {local}, justified source {justified_source}: {pooled:?}"
+        );
 
         tile.pq_aggregator.on_prover_ready(true);
         let tcache = &mut tile.events_producer;
@@ -876,7 +898,8 @@ fn a_proven_aggregate_serves_a_local_proposal() {
         assert_eq!(
             proof.is_some(),
             local && justified_source,
-            "local {local}, published here {published_here}, justified source {justified_source}"
+            "local {local}, published here {published_here}, justified source {justified_source}, \
+             head slot {head_slot}"
         );
         if let Some((attestations, proof)) = proof {
             assert_eq!((attestations.len(), proof), (1, &b"proof"[..]));
@@ -1052,6 +1075,7 @@ impl GapVote {
     fn new(block: Option<Slot>, unknown_root: bool) -> Self {
         let key = SecretKey::new(&[7; 32]);
         let (mut tile, mut gossip, spine, mut adapter) = pq_tile(&key.public_key(), 0, Self::SLOT);
+        tile.pq_aggregator.set_head_checkpoints(None);
         tile.unknown_root_pq_votes.on_slot(Self::SLOT);
         adapter.consume(|_: PeerEvent, _| {});
         adapter.consume(|_: SyncNeed, _| {});

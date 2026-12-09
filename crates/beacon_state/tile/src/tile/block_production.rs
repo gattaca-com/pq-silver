@@ -18,12 +18,13 @@ use silver_common::{
     RandaoReveal, SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead, TCacheReader,
     TRead,
     block_contents::BLOCK_CONTENTS_FIXED,
+    hex32,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT, BuilderBidFuluView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_ATTESTATIONS_PQ,
-        SYNC_AGGREGATE_SIZE, SignedBuilderBidFuluView, SignedExecutionPayloadBidView, VRFProof,
-        XMSS_SIGNATURE_SIZE,
+        AttestationPqView, BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT,
+        BuilderBidFuluView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
+        MAX_ATTESTATIONS_PQ, SYNC_AGGREGATE_SIZE, SignedBuilderBidFuluView,
+        SignedExecutionPayloadBidView, VRFProof, XMSS_SIGNATURE_SIZE,
     },
     wei_saturating,
 };
@@ -240,16 +241,26 @@ impl PackedOperations {
             );
             return;
         }
-        let value: Option<u64> =
-            attestations.iter().map(|attestation| rewards.attestation_value(attestation)).sum();
-        let Some(value) = value else {
-            silver_log::warn!(
-                slot = block_slot,
-                attestations = attestations.len(),
-                "merge holds an attestation the block may not include; packed no attestations"
-            );
-            return;
-        };
+        let mut value = 0;
+        for attestation in &attestations {
+            match rewards.attestation_value(attestation) {
+                Ok(paid) => value += paid,
+                Err(error) => {
+                    let data = AttestationPqView::data(attestation);
+                    silver_log::warn!(
+                        slot = block_slot,
+                        attestations = attestations.len(),
+                        vote_slot = data.slot(),
+                        target_epoch = data.target_epoch(),
+                        target_root = hex32(data.target_root()),
+                        source_epoch = data.source_epoch(),
+                        error = %error,
+                        "merge holds an attestation the block may not include; packed no attestations"
+                    );
+                    return;
+                }
+            }
+        }
         if value == 0 {
             return;
         }

@@ -18,7 +18,7 @@ use super::{
     slot_votes::VoteRefused,
     stats::Stats,
 };
-use crate::tile::Producers;
+use crate::{stf::ChainCheckpoints, tile::Producers};
 
 #[derive(Default)]
 pub(super) struct PqStorage {
@@ -32,7 +32,12 @@ pub(super) struct PqStorage {
 }
 
 impl PqStorage {
-    pub(super) fn view<'a>(&'a self, stats: &'a Stats, now: Nanos) -> MergePlanner<'a> {
+    pub(super) fn view<'a>(
+        &'a self,
+        stats: &'a Stats,
+        now: Nanos,
+        head: Option<ChainCheckpoints>,
+    ) -> MergePlanner<'a> {
         MergePlanner {
             sources: &self.sources,
             proofs: &self.proofs,
@@ -40,6 +45,7 @@ impl PqStorage {
             stats,
             imported: self.block_imported,
             now,
+            head,
         }
     }
 

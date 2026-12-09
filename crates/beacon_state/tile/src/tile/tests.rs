@@ -8079,6 +8079,7 @@ mod pq_aggregator {
             sink.consume(|_: LeanVmReq, _| {});
             sink.consume(|_: BeaconApiResponse, _| {});
             tile.consume_shared(&mut adapter);
+            tile.pq_aggregator.set_head_checkpoints(None);
             // The block of `SLOT` imported 1 s into the slot.
             tile.pq_aggregator.on_block_imported(SLOT);
             Self { tile, gossip, adapter, sink, _spine: spine }

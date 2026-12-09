@@ -240,7 +240,10 @@ impl<'a> AttestedCommittees<'a> {
         Ok(())
     }
 
-    fn check_indices_addressable(&self, validators_count: usize) -> Result<(), AttestationError> {
+    pub(crate) fn check_indices_addressable(
+        &self,
+        validators_count: usize,
+    ) -> Result<(), AttestationError> {
         if self.shuffling.indices_in_range(validators_count) {
             return Ok(());
         }

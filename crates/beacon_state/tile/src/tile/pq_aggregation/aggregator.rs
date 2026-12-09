@@ -23,7 +23,7 @@ use super::{
     slot_aggregates::AggregateRefused,
     stats::Stats,
 };
-use crate::{counters::BeaconStateCounters, tile::Producers};
+use crate::{counters::BeaconStateCounters, stf::ChainCheckpoints, tile::Producers};
 
 /// Events change state. Only `send_next` sends requests to leanVM.
 #[derive(Default)]
@@ -298,6 +298,11 @@ impl PqAggregator {
         }
         self.storage.prune_before(floor);
         self.planner.mark();
+    }
+
+    /// `None` admits every data: for a test with no chain behind its votes.
+    pub(crate) fn set_head_checkpoints(&mut self, head: Option<ChainCheckpoints>) {
+        self.planner.set_head_checkpoints(head);
     }
 
     /// An import can open older votes and aggregates for the next block proof.

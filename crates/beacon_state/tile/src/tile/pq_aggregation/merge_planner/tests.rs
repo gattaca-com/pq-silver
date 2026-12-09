@@ -496,6 +496,30 @@ fn an_aggregate_proof_with_the_earlier_deadline_goes_before_a_block_proof() {
     assert_eq!(block.merge.key, TargetKey::BlockProof(BLOCK));
 }
 
+/// A bare aggregate proof holds its first merge for a top-up. The prover
+/// is idle until then, so a block proof merges if it ends by the held start.
+#[test]
+fn a_held_aggregate_proof_lends_the_prover_to_a_block_proof() {
+    let mut lane = Lane::new(NORMAL);
+    lane.policy = MergePolicy::reserve_top_up();
+    lane.votes(0..1);
+    assert!(lane.send().is_none(), "the aggregate proof holds its first merge");
+    let held_start = lane.wake.unwrap();
+
+    lane.propose(&[BLOCK]);
+    lane.aggregate(SLOT, 0, 0..4);
+    lane.aggregate(SLOT, 1, 0..4);
+    lane.take_best_aggregates();
+    let block = lane.send().expect("the block proof takes the idle prover");
+    assert_eq!(block.merge.key, TargetKey::BlockProof(BLOCK));
+    let ends = lane.now() + lane.stats.cost().planned(&block.shape);
+    assert!(ends <= held_start, "{ends:?} > {held_start:?}");
+
+    assert!(lane.answer(block, Answer::Proof).is_ok());
+    let held = lane.send_when_due();
+    assert_eq!(held.merge.key, TargetKey::AggregateProof(key(0)));
+}
+
 #[test]
 fn older_slots_wait_for_the_block_before() {
     let mut lane = Lane::new(NORMAL);
@@ -1281,6 +1305,18 @@ mod picking {
             (group.slot, group.committee.index, group.committee.data[DATA_MARKER_AT]),
             (SLOT, 0, 2)
         );
+    }
+
+    /// A merge of many votes crosses Keccak table steps, so an aggregate
+    /// of 90 new votes outranks 90 raw votes.
+    #[test]
+    fn an_aggregate_outranks_as_many_raw_votes() {
+        let mut setup = Setup::new(tight());
+        setup.running = running_at(1, 0..1);
+        setup.votes(SLOT, 3, 1, 0..90);
+        setup.aggregate(aggregate_of(SLOT, 2, 1, 0..90));
+        let merge = setup.pick().unwrap();
+        assert_eq!(counts(&setup, &merge), (1, 0, 90));
     }
 
     #[test]

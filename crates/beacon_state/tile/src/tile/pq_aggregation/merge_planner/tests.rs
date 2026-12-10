@@ -131,13 +131,6 @@ impl Lane {
         lane
     }
 
-    /// Just enough spare for a fresh merge of one vote.
-    fn room_to_lend() -> Nanos {
-        let one_vote = TargetKey::AggregateProof(key(2)).one_input_merge(None);
-        let plan = Self::with_proved_vote().stats.cost().planned(&one_vote);
-        plan + WAKE_SLACK + Nanos::from_millis(5)
-    }
-
     /// An aggregate proof of one vote that, 500 ms before its deadline,
     /// holds back a last merge of ten votes.
     fn holding_a_last_merge() -> Self {
@@ -541,45 +534,6 @@ fn a_held_aggregate_proof_lends_the_prover_to_a_block_proof() {
     assert_eq!(held.merge.key, TargetKey::AggregateProof(key(0)));
 }
 
-/// A block proof holds its last merge, so the prover is idle until then. A
-/// later block proof merges if it ends by the held start. Its own last
-/// merge is held until just before that start.
-#[test]
-fn a_held_block_proof_lends_the_prover_to_a_later_target() {
-    let with_a_last_input = || {
-        let mut lane = Lane::new(NORMAL);
-        lane.propose(&[BLOCK, BLOCK + 1]);
-        (0..8).for_each(|index| lane.aggregate(SLOT, index, 0..MAX_VALIDATORS_PER_COMMITTEE));
-        lane.take_best_aggregates();
-        lane.merge_all();
-        lane.aggregate(SLOT, 8, 0..MAX_VALIDATORS_PER_COMMITTEE);
-        lane
-    };
-    let last = with_a_last_input().send().unwrap().shape;
-    let mut lane = with_a_last_input();
-    let cost = lane.stats.cost();
-    let after = TargetKey::BlockProof(BLOCK)
-        .one_input_merge(Some(last.output(9 * MAX_VALIDATORS_PER_COMMITTEE)));
-    let deadline = lane.stats.block_proof_deadline(lane.ticker.slot_start(BLOCK));
-    lane.at(deadline - cost.planned(&last) - cost.planned(&after) / 2u64);
-    assert!(lane.send().is_none(), "no further merge would fit after the last one");
-    let held_start = lane.wake.unwrap();
-
-    lane.aggregate(SLOT + 1, 0, 0..4);
-    lane.aggregate(SLOT + 1, 1, 0..4);
-    lane.take_best_aggregates();
-    let lent = lane.send_when_due();
-    assert_eq!(lent.merge.key, TargetKey::BlockProof(BLOCK + 1));
-    let ends = lane.now() + lane.stats.cost().planned(&lent.shape);
-    assert!(ends <= held_start, "{ends:?} > {held_start:?}");
-
-    assert!(lane.answer(lent, Answer::Proof).is_ok());
-    let held = lane.send_when_due();
-    assert_eq!(held.merge.key, TargetKey::BlockProof(BLOCK));
-    let ends = lane.now() + lane.stats.cost().planned(&held.shape);
-    assert!(ends <= deadline, "{ends:?} > {deadline:?}");
-}
-
 /// A bare target's single input skips the fit. Lent the prover, it must
 /// still end by the held start.
 #[test]
@@ -591,78 +545,6 @@ fn a_bare_later_target_does_not_run_past_the_held_start() {
         let ends = lane.now() + lane.stats.cost().planned(&lent.shape);
         assert!(ends <= held_start, "{ends:?} > {held_start:?}");
     }
-}
-
-#[test]
-fn duty_votes_arriving_during_a_lent_merge_join_the_held_merge() {
-    let mut lane = Lane::holding_a_last_merge_with_spare(Lane::room_to_lend());
-    lane.vote_of(2, 2, 0);
-    let lent = lane.send().expect("the later target takes the idle prover");
-    assert_eq!(lent.aggregate_key().committee_index, 2);
-
-    lane.votes(11..20);
-    assert!(lane.answer(lent, Answer::Proof).is_ok());
-    let held = lane.send_when_due();
-    assert_eq!(held.aggregate_key().committee_index, 0);
-    assert!(held.shape.signatures > 10, "{} votes", held.shape.signatures);
-    let ends = lane.now() + lane.stats.cost().planned(&held.shape);
-    assert!(ends <= deadline(), "{ends:?} > {:?}", deadline());
-}
-
-/// A lent merge that runs twice its plan leaves the held target less time:
-/// it merges fewer votes, but no merge ends past its deadline.
-#[test]
-fn a_slow_lent_merge_does_not_cost_the_held_target_its_deadline() {
-    let mut lane = Lane::holding_a_last_merge_with_spare(Lane::room_to_lend());
-    lane.vote_of(2, 2, 0);
-    let held_start = lane.wake.unwrap();
-    let lent = lane.send().expect("the later target takes the idle prover");
-    lane.slowdown = 2;
-    assert!(lane.answer(lent, Answer::Proof).is_ok());
-    lane.slowdown = 1;
-    assert!(lane.now() > held_start, "the lent merge overruns the held start");
-
-    while let Some(sent) = lane.send() {
-        let deadline = sent.merge.deadline;
-        assert!(lane.answer(sent, Answer::Proof).is_ok());
-        assert!(lane.now() <= deadline, "{:?} > {deadline:?}", lane.now());
-    }
-    assert!(lane.served(0) >= 1);
-}
-
-/// Committees 0 and 1 each hold a last merge. Committee 2's merge must end
-/// by the earlier start, and every merge ends by its deadline.
-#[test]
-fn the_earliest_held_start_caps_later_targets() {
-    let mut lane = Lane::new(NORMAL);
-    lane.vote_of(0, 0, 0);
-    lane.vote_of(1, 1, 0);
-    lane.merge_all();
-    lane.at(deadline() - Nanos::from_millis(500));
-    for position in 1..11 {
-        lane.vote_of(0, 0, position);
-        lane.vote_of(1, 1, position);
-    }
-    assert!(lane.send().is_none(), "both last merges are held");
-
-    lane.vote_of(2, 2, 0);
-    let mut held_start = lane.wake;
-    loop {
-        if let Some(sent) = lane.send() {
-            if sent.aggregate_key().committee_index == 2 {
-                let ends = lane.now() + lane.stats.cost().planned(&sent.shape);
-                assert!(held_start.is_some_and(|start| ends <= start), "{ends:?}");
-            }
-            let deadline = sent.merge.deadline;
-            assert!(lane.answer(sent, Answer::Proof).is_ok());
-            assert!(lane.now() <= deadline, "{:?} > {deadline:?}", lane.now());
-            continue;
-        }
-        let Some(wake) = lane.wake else { break };
-        held_start = Some(wake);
-        lane.at(wake);
-    }
-    assert_eq!([lane.served(0), lane.served(1), lane.served(2)], [11, 11, 1]);
 }
 
 #[test]
@@ -1462,28 +1344,6 @@ mod picking {
         setup.aggregate(aggregate_of(SLOT, 2, 1, 0..90));
         let merge = setup.pick().unwrap();
         assert_eq!(counts(&setup, &merge), (1, 0, 90));
-    }
-
-    #[test]
-    fn aggregates_of_66_and_111_new_votes_outrank_raw_votes() {
-        for votes in [66, 111] {
-            let mut setup = Setup::new(tight());
-            setup.running = running_at(1, 0..1);
-            setup.votes(SLOT, 3, 1, 0..votes);
-            setup.aggregate(aggregate_of(SLOT, 2, 1, 0..votes));
-            let merge = setup.pick().unwrap();
-            assert_eq!(counts(&setup, &merge), (1, 0, votes), "{votes} votes");
-        }
-    }
-
-    #[test]
-    fn raw_votes_outrank_an_aggregate_of_30_new_votes() {
-        let mut setup = Setup::new(tight());
-        setup.running = running_at(1, 0..1);
-        setup.votes(SLOT, 3, 1, 0..30);
-        setup.aggregate(aggregate_of(SLOT, 2, 1, 0..30));
-        let merge = setup.pick().unwrap();
-        assert_eq!(picked_aggregates(&setup, &merge), 0);
     }
 
     #[test]

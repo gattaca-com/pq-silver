@@ -254,8 +254,8 @@ impl VrfKey {
 /// restart with every tree cached never needs it.
 pub struct VrfSource {
     roots: HashMap<XMSSPubkey, Node>,
-    /// Bounds the published state, which holds a record per genesis key at
-    /// its index, zeroed for keys it leaves out.
+    /// The published state holds a record per key at its index, zeroed for
+    /// keys it leaves out. Records past the genesis keys name no key here.
     genesis_keys: usize,
     state_url: Option<String>,
     states: Option<VrfStates>,
@@ -302,14 +302,14 @@ pub fn genesis_registry(genesis_state: &Path) -> Result<Vec<(XMSSPubkey, Node)>,
 pub struct VrfStates(HashMap<Node, [Node; UPPER]>);
 
 impl VrfStates {
-    /// Reads the whole artifact once. Keeps only the records of roots
-    /// `wanted`.
+    /// Reads the artifact's first `max_records` records once. Keeps only
+    /// the records of roots `wanted`.
     pub fn fetch(
         source: &str,
         max_records: usize,
         wanted: impl Fn(&Node) -> bool,
     ) -> Result<Self, String> {
-        let bytes = Source::parse(source).read(None, RECORD_LEN * max_records)?;
+        let bytes = Source::parse(source).read_prefix(RECORD_LEN * max_records)?;
         let (records, []) = bytes.as_chunks::<RECORD_LEN>() else {
             return Err(format!("not whole {RECORD_LEN}-byte records"));
         };
@@ -401,8 +401,15 @@ pub mod tests {
 
         let states = VrfStates::fetch(path.to_str().unwrap(), 1, |_| true).unwrap();
         assert_eq!(states.upper(&tree.root()), Some(&upper()));
-        fs::write(&path, [&record[..], &record[..]].concat()).unwrap();
-        assert!(VrfStates::fetch(path.to_str().unwrap(), 1, |_| true).is_err(), "too many records");
+        let mut past_genesis = record.clone();
+        past_genesis[0] ^= 1;
+        let past_root: Node = past_genesis[..32].try_into().unwrap();
+        fs::write(&path, [&record[..], &past_genesis[..]].concat()).unwrap();
+        let states = VrfStates::fetch(path.to_str().unwrap(), 1, |_| true).unwrap();
+        assert_eq!(states.upper(&tree.root()), Some(&upper()));
+        assert_eq!(states.upper(&past_root), None, "a record past the genesis keys");
+        let states = VrfStates::fetch(path.to_str().unwrap(), 3, |_| true).unwrap();
+        assert_eq!(states.upper(&past_root), Some(&upper()), "a file short of the genesis keys");
         record[32] = 1;
         fs::write(&path, &record).unwrap();
         assert!(

@@ -55,7 +55,7 @@ use silver_common::{
 
 use self::{
     host::{Env, Host, Level1, NO_SEAT},
-    store::{Buf, NoPool, Store, StoreCodec},
+    store::{Buf, NoPool, Origin, Store, StoreCodec},
     wire::{Out, PeerStreams, Scratch},
     woof::{AggregateId, ChunkTree, Chunking, Header},
 };
@@ -79,7 +79,7 @@ struct Kind {
     /// one.
     context: fn(&[u8]) -> Option<Context>,
     /// What a local body's chunks carry beside the frame.
-    meta: Option<fn(&[u8]) -> Option<Meta>>,
+    meta: Option<ReadMeta>,
     /// The groups are ranked by their claims: of those of a slot and
     /// committee one is forwarded.
     covers: bool,
@@ -87,6 +87,8 @@ struct Kind {
 
 /// The head of a payload chunk's frame: `slot | beacon_block_root`.
 pub(super) type Context = [u8; CONTEXT_BYTES];
+
+type ReadMeta = fn(&[u8]) -> Option<Meta>;
 
 /// What an aggregate's chunks carry beside the frame, to a peer that is not
 /// known to have it: the aggregator's claim, as
@@ -1833,7 +1835,7 @@ impl GossipHandler {
                     let new = hash.is_some();
                     let core = self.seacast.core.as_ref();
                     let store = core.map(|core| &core.catalog.types[kind].codec.store);
-                    let Some((slot, block, d, received, peers)) =
+                    let Some(Origin { slot, block, descriptor: d, received, peers }) =
                         store.and_then(|store| store.origin(&body))
                     else {
                         continue;

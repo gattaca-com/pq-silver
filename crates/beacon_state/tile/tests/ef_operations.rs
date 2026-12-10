@@ -47,6 +47,14 @@ fn gloas_cfg() -> silver_beacon_state_data::SpecConfig {
     cfg
 }
 
+/// Pinned PQ cases whose expected post-state predates a spec change this client
+/// already follows.
+/// Each one comes back once the vectors are regenerated from that change.
+const SUPERSEDED: &[&str] = &[
+    // ethereum/consensus-specs#5942: preregistrations are processed before deposits.
+    "pq/operations/parent_execution_payload/pyspec_tests/parent_payload_deposit_first_for_same_pubkey",
+];
+
 fn operations_handler_fork(
     fork: &str,
     handler_name: &str,
@@ -80,6 +88,10 @@ fn operations_handler_cases(
     let mut fail = 0;
     let mut skip = 0;
     for (name, dir) in &cases {
+        if SUPERSEDED.iter().any(|case| dir.ends_with(case)) {
+            skip += 1;
+            continue;
+        }
         let pre_path = dir.join("pre.ssz_snappy");
         let post_path = dir.join("post.ssz_snappy");
         let op_path = dir.join(format!("{operation_file}.ssz_snappy"));

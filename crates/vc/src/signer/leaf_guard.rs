@@ -1,6 +1,6 @@
 use std::{
-    fs::{File, OpenOptions},
-    io::Read,
+    fs::{File, OpenOptions, TryLockError},
+    io::{self, Read},
     os::unix::fs::{FileExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -26,6 +26,9 @@ struct Signed {
 /// Refuses to sign two roots at one leaf, which would expose that leaf and
 /// let anyone forge at it. Within a class, leaves only ascend, so the last
 /// one signed is the whole record.
+///
+/// `open` locks each record, so no other guard signs with the same leaves.
+/// A lock lasts while the file `open` returned for it stays open.
 pub struct LeafGuard {
     signed: Vec<[Signed; CLASSES]>,
 }
@@ -34,6 +37,8 @@ impl LeafGuard {
     /// Opens each key's record, creating a missing one only if `create`: a
     /// record lost while its key signed elsewhere would let a leaf sign twice.
     /// It must move with the key.
+    /// Each record is locked while its returned file stays open.
+    /// A record that is already locked is refused.
     pub fn open(
         paths: impl IntoIterator<Item = PathBuf>,
         create: bool,
@@ -100,7 +105,7 @@ fn class_of(leaf: u32) -> Option<usize> {
     }
 }
 
-fn open_record(path: &Path) -> std::io::Result<([Signed; CLASSES], File)> {
+fn open_record(path: &Path) -> io::Result<([Signed; CLASSES], File)> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -108,6 +113,11 @@ fn open_record(path: &Path) -> std::io::Result<([Signed; CLASSES], File)> {
         .truncate(false)
         .mode(0o600)
         .open(path)?;
+    // Locked before the read, so no other guard changes the record after it.
+    file.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "already locked"),
+        TryLockError::Error(error) => error,
+    })?;
     let mut bytes = [0; RECORD_LEN];
     match file.metadata()?.len() {
         0 => {
@@ -117,7 +127,7 @@ fn open_record(path: &Path) -> std::io::Result<([Signed; CLASSES], File)> {
         len if len == RECORD_LEN as u64 => file.read_exact(&mut bytes)?,
         len => {
             let why = format!("{len} bytes, expected {RECORD_LEN}");
-            return Err(std::io::Error::other(why));
+            return Err(io::Error::other(why));
         }
     }
     let record = std::array::from_fn(|class| {
@@ -182,5 +192,18 @@ mod tests {
         std::fs::write(dir.path().join("b.leaves"), [0; 7]).unwrap();
         assert!(LeafGuard::open([dir.path().join("b.leaves")], true).is_err());
         assert!(LeafGuard::open([dir.path().join("c.leaves")], false).is_err(), "not created");
+    }
+
+    #[test]
+    fn a_record_signs_for_one_guard_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = guard(dir.path());
+        let Err(Error::ConfigError(why)) = LeafGuard::open([dir.path().join("a.leaves")], false)
+        else {
+            panic!("a second guard on a held record");
+        };
+        assert!(why.ends_with("already locked"), "{why}");
+        drop(held);
+        assert!(LeafGuard::open([dir.path().join("a.leaves")], false).is_ok(), "released");
     }
 }

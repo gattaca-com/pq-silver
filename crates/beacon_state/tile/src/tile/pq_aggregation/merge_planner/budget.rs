@@ -17,6 +17,9 @@ pub(super) struct Budget<'a> {
     policy: MergePolicy,
     growth_cap: Nanos,
     pub(super) rule_votes: Option<usize>,
+    /// The horizon is a held merge's start. Running past it delays that
+    /// merge, so even a single input must end by it.
+    pub(super) lent: bool,
 }
 
 impl<'a> Budget<'a> {
@@ -27,19 +30,20 @@ impl<'a> Budget<'a> {
         policy: MergePolicy,
     ) -> Self {
         let growth_cap = policy.growth_cap(window.merges, model.longest_round_trip());
-        Self { window, now, model, policy, growth_cap, rule_votes: None }
+        Self { window, now, model, policy, growth_cap, rule_votes: None, lent: false }
     }
 
-    /// Without a proof, a single input goes out even past the horizon. A
-    /// bare target's merge keeps the room its start reserves for top-ups, so
-    /// a held merge stops under a trace step that would spend that room.
+    /// Without a proof, a single input goes out even past the horizon,
+    /// unless the prover is lent. A bare target's merge keeps the room its
+    /// start reserves for top-ups, so a held merge stops under a trace step
+    /// that would spend that room.
     pub(super) fn refuses(&self, shape: &MergeShape, inputs: usize) -> bool {
         if let Some(limit) = self.rule_votes {
             return shape.signatures > limit;
         }
         let planned = self.model.planned(shape);
         let fitted = self.policy.spends(self.model, shape, !self.window.has_proof);
-        let late = (self.window.has_proof || inputs > 1) && fitted > self.time_left();
+        let late = (self.window.has_proof || inputs > 1 || self.lent) && fitted > self.time_left();
         late || (inputs > 1 && planned > self.growth_cap)
     }
 

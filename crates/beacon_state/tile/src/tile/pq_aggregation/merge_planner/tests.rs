@@ -580,6 +580,19 @@ fn a_held_block_proof_lends_the_prover_to_a_later_target() {
     assert!(ends <= deadline, "{ends:?} > {deadline:?}");
 }
 
+/// A bare target's single input skips the fit. Lent the prover, it must
+/// still end by the held start.
+#[test]
+fn a_bare_later_target_does_not_run_past_the_held_start() {
+    let mut lane = Lane::holding_a_last_merge_with_spare(WAKE_SLACK + Nanos::from_millis(5));
+    let held_start = lane.wake.unwrap();
+    lane.vote_of(2, 2, 0);
+    if let Some(lent) = lane.send() {
+        let ends = lane.now() + lane.stats.cost().planned(&lent.shape);
+        assert!(ends <= held_start, "{ends:?} > {held_start:?}");
+    }
+}
+
 #[test]
 fn duty_votes_arriving_during_a_lent_merge_join_the_held_merge() {
     let mut lane = Lane::holding_a_last_merge_with_spare(Lane::room_to_lend());

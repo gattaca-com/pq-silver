@@ -155,6 +155,7 @@ impl MergePlanner<'_> {
                 policy
             };
             let mut budget = Budget::new(window, self.now, self.stats.cost(), policy);
+            budget.lent = held_start.is_some();
             if policy.rule &&
                 window.waiting > 0 &&
                 let TargetKey::AggregateProof(key) = window.key &&

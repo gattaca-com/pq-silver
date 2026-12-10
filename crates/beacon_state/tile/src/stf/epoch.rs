@@ -627,6 +627,13 @@ fn apply_pending_deposit(
         view.balances.set(v, balance.saturating_add(deposit.amount));
         return;
     }
+    // A PQ registry creates no validator with BLS withdrawal credentials.
+    // The deposit is dropped without a refund, legacy or not.
+    if scheme == KeyScheme::Xmss &&
+        deposit.withdrawal_credentials.prefix() == common::Withdrawals::BLS_PREFIX
+    {
+        return;
+    }
     let idx = match scheme {
         KeyScheme::Bls => {
             if !is_valid_deposit_signature(

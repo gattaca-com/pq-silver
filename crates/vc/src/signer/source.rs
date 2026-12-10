@@ -37,6 +37,19 @@ impl Source {
             }
         }
     }
+
+    /// The first `len` bytes, or the whole artifact if it is shorter.
+    pub fn read_prefix(&self, len: usize) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Http { agent, url } => get_prefix(agent, url, len),
+            Self::File(path) => {
+                read_file_prefix(path, len).map_err(|e| format!("{}: {e}", path.display()))
+            }
+        }
+    }
 }
 
 /// A ranged request must be answered with only that range, so a server that
@@ -65,6 +78,29 @@ fn get(
     if bytes.len() > max {
         return Err(format!("{url} sent more than {max} bytes"));
     }
+    Ok(bytes)
+}
+
+/// A server that ignores `Range` sends the whole artifact, of which only
+/// `len` bytes are read.
+fn get_prefix(agent: &ureq::Agent, url: &str, len: usize) -> Result<Vec<u8>, String> {
+    let response = agent
+        .get(url)
+        .set("Accept-Encoding", "identity")
+        .set("Range", &format!("bytes=0-{}", len - 1))
+        .call()
+        .map_err(|e| e.to_string())?;
+    if !matches!(response.status(), 200 | 206) {
+        return Err(format!("HTTP {} from {url}, expected 200 or 206", response.status()));
+    }
+    let mut bytes = Vec::new();
+    response.into_reader().take(len as u64).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+fn read_file_prefix(path: &Path, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(len as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 

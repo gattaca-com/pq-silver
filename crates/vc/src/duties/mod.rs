@@ -140,7 +140,7 @@ impl Duties {
             SignAnswer::VrfProof(_) | SignAnswer::Refused => None,
         };
         match request.purpose {
-            SignPurpose::Attestation { validator_index, committee_index } => {
+            SignPurpose::Attestation { validator_index, committee_index, .. } => {
                 if let (Some(signature), Some(data)) =
                     (signature, self.attestations.signed_json(slot))
                 {
@@ -413,6 +413,7 @@ impl Duties {
                 let purpose = SignPurpose::Attestation {
                     validator_index: duty.validator_index,
                     committee_index: duty.committee_index,
+                    source_epoch: view.source_epoch(),
                 };
                 signs.sign(slot, purpose, validators.pubkey(duty.key), leaf, signing_root);
             }
@@ -734,8 +735,16 @@ mod tests {
         };
         let asked = signing.iter().map(|request| (request.pubkey, request.purpose));
         assert!(asked.eq([
-            (PUBKEY_A, SignPurpose::Attestation { validator_index: 7, committee_index: 3 }),
-            (PUBKEY_B, SignPurpose::Attestation { validator_index: 9, committee_index: 4 }),
+            (PUBKEY_A, SignPurpose::Attestation {
+                validator_index: 7,
+                committee_index: 3,
+                source_epoch: 1
+            }),
+            (PUBKEY_B, SignPurpose::Attestation {
+                validator_index: 9,
+                committee_index: 4,
+                source_epoch: 1
+            }),
         ]));
         assert!(signing.iter().all(|request| request.work == work && request.slot == SLOT));
 

@@ -221,6 +221,7 @@ pub(super) mod tests {
             let mut gossip = GossipHandler::new(
                 TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
                 TCache::producer(TCacheId::ControlProcessing, 1 << 12),
+                TCache::producer(TCacheId::PqInput, 1 << 12),
                 protobuf,
                 Some(silver_common::GossipDomain::new([1, 2, 3, 4], format)),
                 Duration::from_secs(12),

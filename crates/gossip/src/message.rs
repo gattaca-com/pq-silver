@@ -16,6 +16,22 @@ use crate::{GossipHandlerEvent, control::copy_idontwants_to_protobuf_output, ded
 
 const IDONTWANT_MESSAGE_LEN_THRESHOLD: usize = 1000;
 
+/// PQ votes and aggregates have their own ring, as the aggregator pins them
+/// for several slots.
+pub(super) fn is_pq_input(topic: GossipTopic, format: ForkName) -> bool {
+    format == ForkName::Pq &&
+        matches!(topic, GossipTopic::BeaconAttestation(_) | GossipTopic::BeaconAggregateAndProof)
+}
+
+pub(super) fn ssz_ring<'a>(
+    topic: GossipTopic,
+    format: ForkName,
+    incoming: &'a mut TProducer,
+    pq_input: &'a mut TProducer,
+) -> &'a mut TProducer {
+    if is_pq_input(topic, format) { pq_input } else { incoming }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_incoming(
     topic_string: &str,
@@ -26,6 +42,7 @@ pub(super) fn handle_incoming(
     dedup_cache: &mut DedupCache,
     incoming_gossip_publish: &mut TProducer,
     data_columns_publish: Option<&mut TProducer>,
+    pq_input_publish: &mut TProducer,
     mcache_publish: &mut TProducer,
     emit: &mut impl FnMut(GossipHandlerEvent),
 ) -> Result<(), Error> {
@@ -79,10 +96,10 @@ pub(super) fn handle_incoming(
     let (publish, ssz_cache, mut reservation) = match retained {
         Some((producer, reservation)) => (producer, SszCache::DataColumns, reservation),
         None => {
-            let reservation = incoming_gossip_publish
-                .reserve(len, false)
-                .ok_or(Error::BufferTooSmall)
-                .inspect_err(|e| {
+            let publish =
+                ssz_ring(topic, domain.format(), incoming_gossip_publish, pq_input_publish);
+            let reservation =
+                publish.reserve(len, false).ok_or(Error::BufferTooSmall).inspect_err(|e| {
                     silver_log::error!(
                         ?e,
                         len,
@@ -90,7 +107,7 @@ pub(super) fn handle_incoming(
                         "failed to reserve incoming gossip SSZ"
                     );
                 })?;
-            (incoming_gossip_publish, SszCache::Gossip, reservation)
+            (publish, SszCache::Gossip, reservation)
         }
     };
 
@@ -315,10 +332,89 @@ mod tests {
             &mut DedupCache::default(),
             &mut ssz,
             None,
+            &mut TCache::producer(TCacheId::PqInput, 1 << 16),
             &mut protobuf,
             &mut |_| panic!("a dropped topic emits no event"),
         );
         assert!(matches!(result, Err(Error::TopicNotInFork)));
+    }
+
+    /// The message `handle_incoming` emits for `bytes` on `topic`.
+    fn route(
+        topic: GossipTopic,
+        format: ForkName,
+        bytes: &[u8],
+        ssz: &mut TProducer,
+        pq_input: &mut TProducer,
+    ) -> Result<NewGossipMsg, Error> {
+        let mut protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], format)));
+        let wire = topic.to_wire("00000000");
+        let compressed = snap::raw::Encoder::new().compress_vec(bytes).unwrap();
+        let stream = P2pStreamId::new(1, 3, StreamProtocol::GossipSubV13, true);
+        let mut message = None;
+        handle_incoming(
+            &wire,
+            domains.parse(&wire),
+            &compressed,
+            &stream,
+            Nanos::now(),
+            &mut DedupCache::default(),
+            ssz,
+            None,
+            pq_input,
+            &mut protobuf,
+            &mut |event| {
+                if let GossipHandlerEvent::NewGossip(msg) = event {
+                    message = Some(msg);
+                }
+            },
+        )?;
+        Ok(message.expect("the message enters validation"))
+    }
+
+    /// The aggregator pins PQ votes and aggregates, so they get their own
+    /// ring. Other gossip, and votes before the PQ fork, go with the rest.
+    #[test]
+    fn pq_votes_and_aggregates_route_to_pq_input() {
+        let cases = [
+            (GossipTopic::BeaconAttestation(0), ForkName::Pq, TCacheId::PqInput),
+            (GossipTopic::BeaconAggregateAndProof, ForkName::Pq, TCacheId::PqInput),
+            (GossipTopic::BeaconBlock, ForkName::Pq, TCacheId::ControlProcessing),
+            (GossipTopic::BeaconAttestation(0), ForkName::Fulu, TCacheId::ControlProcessing),
+        ];
+        for (topic, format, ring) in cases {
+            let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
+            let mut pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
+            let bytes = vec![0x11; topic.min_uncompressed_size(format)];
+            let message = route(topic, format, &bytes, &mut ssz, &mut pq_input).unwrap();
+            assert_eq!(message.ssz.id(), ring, "{topic:?} in {format:?}");
+            let written = if ring == TCacheId::PqInput { &pq_input } else { &ssz };
+            assert_eq!(written.read_buffer(message.ssz).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn a_full_pq_input_refuses_pq_gossip_while_other_gossip_flows() {
+        let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
+        let mut pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
+        let _held =
+            Box::new(TCacheReader::single(pq_input.cache_ref(), "", TReadMode::Strict).unwrap());
+        for size in [1024, 8] {
+            while let Some(mut reservation) = pq_input.reserve(size, true) {
+                reservation.buffer().unwrap().fill(0);
+                reservation.flush().unwrap();
+            }
+        }
+        let vote = GossipTopic::BeaconAttestation(0);
+        let bytes = vec![0x11; vote.min_uncompressed_size(ForkName::Pq)];
+        let refused = route(vote, ForkName::Pq, &bytes, &mut ssz, &mut pq_input);
+        assert!(matches!(refused, Err(Error::BufferTooSmall)));
+
+        let block = GossipTopic::BeaconBlock;
+        let bytes = vec![0x22; block.min_uncompressed_size(ForkName::Pq)];
+        let message = route(block, ForkName::Pq, &bytes, &mut ssz, &mut pq_input).unwrap();
+        assert_eq!(ssz.read_buffer(message.ssz).unwrap(), bytes);
     }
 
     #[test]
@@ -386,6 +482,7 @@ mod tests {
                 &mut dedup,
                 &mut ssz,
                 None,
+                &mut TCache::producer(TCacheId::PqInput, 1 << 16),
                 &mut protobuf,
                 &mut |event| events.push(event),
             );
@@ -441,6 +538,7 @@ mod tests {
             &mut DedupCache::default(),
             &mut ssz,
             Some(&mut columns),
+            &mut TCache::producer(TCacheId::PqInput, 1 << 16),
             &mut protobuf,
             &mut |event| {
                 if let GossipHandlerEvent::NewGossip(msg) = event {
@@ -477,6 +575,7 @@ mod tests {
                 &mut dedup,
                 ssz,
                 None,
+                &mut TCache::producer(TCacheId::PqInput, 1 << 16),
                 &mut protobuf,
                 &mut |event| events.push(event),
             );
@@ -551,6 +650,7 @@ mod tests {
                 &mut dedup,
                 &mut ssz,
                 None,
+                &mut TCache::producer(TCacheId::PqInput, 1 << 16),
                 &mut relay,
                 &mut |event| events.push(event),
             )

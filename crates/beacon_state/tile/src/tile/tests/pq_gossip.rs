@@ -1,28 +1,31 @@
+use std::collections::BTreeSet;
+
 use silver_beacon_state_data::{
-    AGGREGATORS_PER_COMMITTEE, BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork,
-    HashFormat, ValidatorsGroup, X_COMMITTEE_COUNT_STAGE_EPOCHS,
+    BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork, HashFormat, ValidatorsGroup,
+    X_COMMITTEE_COUNT_STAGE_EPOCHS,
     pq::PQ_FORK_VERSION,
     xmss::{
         LeafOffset, SignatureCheck, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
     },
 };
 use silver_common::{
-    ClObjectKind, ForkName, GossipDomain, LeanVmReq, PqPooled, ProposerPreparation, SlotSubnets,
-    WoofAggregateInput, compute_subnet_for_attestation,
+    ClObjectKind, ForkName, GossipDomain, PQ_KEYS_PER_MESSAGE, PqInput, PqPooled,
+    ProposerPreparation, SlotSubnets, WoofAggregateInput, compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
-        BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
-        SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE, SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
+        ATTESTATION_PQ_FIXED, BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN,
+        EXECUTION_PAYLOAD_FIXED_GLOAS, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+        PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE, SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE,
+        SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
+        XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
 };
 use silver_crypto_simd::xmss::SecretKey;
 use silver_slashing::Selection;
 use silver_ssz::ssz_view::{
-    AttestationPqView, INDEXED_ATTESTATION_PQ_FIXED, SignedAggregateAndProofPqView,
-    SingleAttestationPqView,
+    AttestationPqView, INDEXED_ATTESTATION_PQ_FIXED, ProvedAttestationView,
+    SignedAggregateAndProofPqView, SingleAttestationPqView,
 };
 
 use super::*;
@@ -67,6 +70,26 @@ fn pq_tile_rotating(
 ) -> (BeaconStateTile, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
     let (mut tile, gossip, _rpc, spine, adapter) =
         tile_with_producers_on(wall_slot, BeaconState::empty_test(0), pq_spec());
+    arm_pq_state(&mut tile, pubkey, slot, committee_counts);
+    (tile, gossip, spine, adapter)
+}
+
+/// A PQ tile with the producer of the `PqOutput` ring it serves proofs from.
+fn pq_tile_serving(
+    slot: Slot,
+) -> (BeaconStateTile, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+    let (mut tile, producers) = make_tile_with_rings(slot, BeaconState::empty_test(0), pq_spec());
+    let (spine, adapter) = spine_adapter(&tile);
+    arm_pq_state(&mut tile, &SecretKey::new(&[7; 32]).public_key(), slot, &[]);
+    (tile, producers.pq_output, spine, adapter)
+}
+
+fn arm_pq_state(
+    tile: &mut BeaconStateTile,
+    pubkey: &XMSSPubkey,
+    slot: Slot,
+    committee_counts: &[u64],
+) {
     let checkpoint = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
     let epoch_base = EpochStateFinalized::from_state(EpochState {
         fork: Fork {
@@ -88,8 +111,7 @@ fn pq_tile_rotating(
         state.immutable.pq_fork_epoch = 0;
         state.immutable.x_committee_counts = committee_counts.into();
     }
-    arm_tile_state(&mut tile, state, &seeds, slot);
-    (tile, gossip, spine, adapter)
+    arm_tile_state(tile, state, &seeds, slot);
 }
 
 fn pq_gossip_msg(
@@ -115,6 +137,12 @@ fn gossip_verdicts(adapter: &mut SpineAdapter<SilverSpine>) -> (usize, usize) {
         _ => {}
     });
     verdicts
+}
+
+fn forwarded_votes(adapter: &mut SpineAdapter<SilverSpine>) -> usize {
+    let mut votes = 0;
+    adapter.consume(|input: PqInput, _| votes += matches!(input, PqInput::Vote { .. }) as usize);
+    votes
 }
 
 /// One state serves three epochs, each split by its own rotation stage: in
@@ -614,7 +642,7 @@ fn a_local_slashing_is_verified_at_once() {
 }
 
 /// A vote for a block not yet seen waits for it unrelayed, then counts in
-/// fork choice and reaches the aggregator of its subnet.
+/// fork choice and goes to the aggregator of its subnet.
 #[test]
 fn unknown_root_vote_is_merged_once_its_block_imports() {
     let key = SecretKey::new(&[7; 32]);
@@ -626,7 +654,7 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     tile.unknown_root_pq_votes.on_slot(wall_slot);
     adapter.consume(|_: PeerEvent, _| {});
     adapter.consume(|_: SyncNeed, _| {});
-    adapter.consume(|_: LeanVmReq, _| {});
+    adapter.consume(|_: PqInput, _| {});
     let validator = (0..VALIDATORS as u32)
         .find(|&validator| find_committee_for(&tile, validator).0 == wall_slot)
         .expect("a validator attests at the wall slot");
@@ -642,7 +670,6 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     }
     .encode(&mut subscription);
     tile.aggregator_subnets.record(&subscription);
-    tile.pq_aggregator.on_prover_ready(true);
 
     let msg = pq_gossip_msg(&tile, &mut gossip, &bytes, GossipTopic::BeaconAttestation(subnet));
     tile.on_gossip(msg, &mut adapter.producers);
@@ -654,28 +681,22 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     let mut needs = Vec::new();
     adapter.consume(|need: SyncNeed, _| needs.push(need));
     assert_eq!(needs, [SyncNeed::missing_block(late, wall_slot)]);
-    let mut requests = 0;
-    adapter.consume(|_: LeanVmReq, _| requests += 1);
-    assert_eq!(requests, 0);
+    assert_eq!(forwarded_votes(&mut adapter), 0);
 
     tile.fork_choice
         .on_block(BlockImport { slot: wall_slot, ..anchor_child(late, tile.last_applied) });
-    let data_root = hash_attestation_data(SingleAttestationPqView::data(&bytes).as_bytes());
-    tile.pq_aggregator.data_served(wall_slot, data_root, &tile.ticker, &mut adapter.producers);
     tile.promote_unknown_root_votes(&mut adapter.producers);
-    tile.pq_aggregator.send_next(&tile.ticker, &mut tile.events_producer, &mut adapter.producers);
     let validator_count = tile.head_validator_count();
     tile.fork_choice.drain_pending_votes(validator_count, wall_slot + 1);
     assert_eq!(voted_weight(&mut tile, late), MAX_EFFECTIVE_BALANCE);
     assert!(buffered(&tile).is_none(), "promoted once");
-    adapter.consume(|_: LeanVmReq, _| requests += 1);
-    assert_eq!(requests, 1, "the vote goes to the prover");
+    assert_eq!(forwarded_votes(&mut adapter), 1, "the vote goes to the aggregator");
 }
 
 /// A subscribed aggregator duty is scheduled once, with its committee as the
-/// shuffling has it. It expires as the aggregator prunes its slot.
+/// shuffling has it.
 #[test]
-fn a_subscribed_aggregator_duty_is_scheduled_then_expires() {
+fn a_subscribed_aggregator_duty_is_scheduled_once() {
     let key = SecretKey::new(&[7; 32]);
     let wall_slot = 30;
     let (mut tile, _gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, wall_slot);
@@ -691,42 +712,29 @@ fn a_subscribed_aggregator_duty_is_scheduled_then_expires() {
         .encode(&mut encoded);
         encoded
     };
-    adapter.subscribe_broadcast::<PqMeasurement>();
+    adapter.consume(|_: PqInput, _| {});
     tile.aggregator_subnets.record(&subscription(wall_slot));
     tile.aggregator_subnets.record(&subscription(wall_slot + 1));
 
-    let mut measurements = Vec::new();
+    let mut duties = Vec::new();
     tile.schedule_aggregator_duties(wall_slot, &mut adapter.producers);
     tile.schedule_aggregator_duties(wall_slot, &mut adapter.producers);
-    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    adapter.consume(|input: PqInput, _| {
+        if let PqInput::AggregatorDuty { .. } = input {
+            duties.push(input);
+        }
+    });
     let [
-        PqMeasurement::AggregateDuty {
-            slot,
-            committee,
-            due,
-            committee_len,
-            committees_per_slot,
-            ..
+        PqInput::AggregatorDuty {
+            slot, committee, due, committee_len, committees_per_slot, ..
         },
-    ] = measurements[..]
+    ] = duties[..]
     else {
-        panic!("one duty is due: {measurements:?}")
+        panic!("one duty is due: {duties:?}")
     };
     assert_eq!((slot, committee), (wall_slot, 0));
     assert_eq!((committee_len as usize, committees_per_slot), (VALIDATORS / 32, 1));
     assert_eq!(due, tile.ticker.pq_aggregate_due(wall_slot, 1));
-
-    measurements.clear();
-    for floor in [wall_slot, wall_slot + 1] {
-        tile.pq_aggregator.prune_before(floor, &tile.ticker, &mut adapter.producers);
-    }
-    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
-    let [PqMeasurement::AggregateDutyExpired { slot, committee, cutoff, .. }] = measurements[..]
-    else {
-        panic!("the scheduled duty expires once: {measurements:?}")
-    };
-    assert_eq!((slot, committee), (wall_slot, 0));
-    assert_eq!(cutoff, tile.ticker.slot_start(wall_slot + 2));
 }
 
 const AGGREGATE_SLOT: Slot = 2 * SLOTS_PER_EPOCH;
@@ -743,11 +751,11 @@ struct PqAggregate {
 
 impl PqAggregate {
     fn of_committee_zero(tile: &mut BeaconStateTile) -> Self {
-        Self::of_committee_zero_votes(tile, usize::MAX)
+        Self::of_committee(tile, 0, usize::MAX)
     }
 
-    /// The first `votes` positions of committee zero, or all it has.
-    fn of_committee_zero_votes(tile: &mut BeaconStateTile, votes: usize) -> Self {
+    /// The first `votes` positions of `committee`, or all it has.
+    fn of_committee(tile: &mut BeaconStateTile, committee: usize, votes: usize) -> Self {
         let stub = tile.last_applied;
         let state_id = tile.epoch_start_state(stub, AGGREGATE_SLOT);
         let view = tile.state.read_view(state_id);
@@ -776,14 +784,15 @@ impl PqAggregate {
         );
         let aggregator = (0..VALIDATORS as u64)
             .find(|&validator| {
-                let mut selected = view.aggregators(AGGREGATE_SLOT, 0).expect("within the window");
+                let mut selected =
+                    view.aggregators(AGGREGATE_SLOT, committee).expect("within the window");
                 selected.any(|selected| selected == validator)
             })
-            .expect("committee zero has an aggregator");
+            .expect("the committee has an aggregator");
         let mut indices = Vec::new();
         let epoch = AGGREGATE_SLOT / SLOTS_PER_EPOCH;
         let shuffling = stf::EpochShuffling::from_state(&view, epoch, &mut indices);
-        let committee_len = shuffling.committee(AGGREGATE_SLOT, 0).len();
+        let committee_len = shuffling.committee(AGGREGATE_SLOT, committee).len();
 
         let mut data = [0u8; 128];
         data[..8].copy_from_slice(&AGGREGATE_SLOT.to_le_bytes());
@@ -793,7 +802,8 @@ impl PqAggregate {
         data[96..].copy_from_slice(&root);
         let votes = votes.min(committee_len);
         let aggregate =
-            AttestationPqView::encode_one_committee(&data, 0, committee_len, 0..votes).unwrap();
+            AttestationPqView::encode_one_committee(&data, committee, committee_len, 0..votes)
+                .unwrap();
 
         let mut signed = vec![0; SIGNED_PQ_FIXED];
         signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
@@ -820,92 +830,105 @@ impl PqAggregate {
     }
 }
 
-/// A local proposal can take a proven aggregate as its block proof.
-/// This includes aggregates published by this node, and a head whose last
-/// block came late in the epoch before. An aggregate the head cannot pack is
-/// still stored, for a block on another chain.
+/// The shufflings that `pq_inputs` carries: aggregates, then committee
+/// ranges of `slot` and `committee` with their members.
+fn sent_shufflings(
+    adapter: &mut SpineAdapter<SilverSpine>,
+    slot: Slot,
+    committee: u16,
+) -> (Vec<(u64, PqPooled)>, Vec<(u64, Vec<u32>)>) {
+    let (mut aggregates, mut ranges) = (Vec::new(), Vec::new());
+    adapter.consume(|input: PqInput, _| match input {
+        PqInput::Aggregate { shuffling, sample, .. } => aggregates.push((shuffling, sample.pooled)),
+        PqInput::Committee { slot: at, shuffling, committee: index, len, validators, .. }
+            if (at, index) == (slot, committee) =>
+        {
+            ranges.push((shuffling, validators[..usize::from(len)].to_vec()));
+        }
+        _ => {}
+    });
+    (aggregates, ranges)
+}
+
+fn prepare_local_proposer(tile: &mut BeaconStateTile) {
+    let mut preparation = [0; ProposerPreparation::SIZE];
+    ProposerPreparation { validator_index: 0, fee_recipient: [1; 20] }.encode(&mut preparation);
+    tile.proposer_preparations.record(&preparation, 2);
+}
+
+/// A verified aggregate goes to the aggregator, tagged with the shuffling
+/// the feed sends its committee under, while a validator here proposes.
+/// Otherwise it is measured as unwanted.
 #[test]
-fn a_proven_aggregate_serves_a_local_proposal() {
+fn a_verified_aggregate_is_forwarded_only_while_a_validator_here_proposes() {
     let key = SecretKey::new(&[7; 32]);
-    let block = AGGREGATE_SLOT + 2;
-    let cases = [
-        (true, false, true, AGGREGATE_SLOT),
-        (false, false, true, AGGREGATE_SLOT),
-        (true, true, true, AGGREGATE_SLOT),
-        (true, false, false, AGGREGATE_SLOT),
-        (true, false, true, AGGREGATE_SLOT - 1),
-    ];
-    for (local, published_here, justified_source, head_slot) in cases {
+    for local in [true, false] {
         let (mut tile, mut gossip, _spine, mut adapter) =
             pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
-        adapter.consume(|_: LeanVmReq, _| {});
+        adapter.consume(|_: PqInput, _| {});
         adapter.subscribe_broadcast::<PqMeasurement>();
-        let mut aggregate = PqAggregate::of_committee_zero_votes(&mut tile, 1);
-        if !justified_source {
-            aggregate.signed[SOURCE_ROOT_AT] ^= 1;
-        }
+        let mut aggregate = PqAggregate::of_committee(&mut tile, 0, 1);
         aggregate.sign(&key, LeafOffset::AggregateAndProof);
-        tile.last_applied = tile.state_at(tile.canonical_state_id(), head_slot);
-        tile.publish_head_state(|_| {});
-        let proposer = tile.proposer_on_head(block).expect("within the lookahead");
         if local {
-            let mut preparation = [0; ProposerPreparation::SIZE];
-            ProposerPreparation { validator_index: proposer, fee_recipient: [1; 20] }
-                .encode(&mut preparation);
-            tile.proposer_preparations.record(&preparation, 2);
-            tile.set_pq_local_proposals(&mut adapter.producers);
-        } else {
-            // The target exists, so only the claims not kept leave it empty.
-            tile.pq_aggregator.set_local_proposals(
-                &[block],
-                false,
-                &tile.ticker,
-                &mut adapter.producers,
-            );
+            prepare_local_proposer(&mut tile);
         }
-
-        assert_eq!(tile.proposes_locally(block), local);
 
         let signed = &aggregate.signed;
-        let topic = GossipTopic::BeaconAggregateAndProof;
-        let mut msg = pq_gossip_msg(&tile, &mut gossip, signed, topic);
-        if published_here {
-            msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
-        }
+        let msg = pq_gossip_msg(&tile, &mut gossip, signed, GossipTopic::BeaconAggregateAndProof);
         tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
         tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
-        adapter.consume(|_: LeanVmReq, _| {});
-        let mut pooled = Vec::new();
+        tile.feed_pq_tables(AGGREGATE_SLOT, &mut adapter.producers);
+        let (forwarded, ranges) = sent_shufflings(&mut adapter, AGGREGATE_SLOT, 0);
+        let mut measured = Vec::new();
         adapter.consume(|measurement: PqMeasurement, _| {
             if let PqMeasurement::Aggregate(sample) = measurement {
-                pooled.push(sample.pooled);
+                measured.push(sample.pooled);
             }
         });
-        assert!(
-            matches!(
-                (local, &pooled[..]),
-                (true, [PqPooled::Stored]) | (false, [PqPooled::Unwanted])
-            ),
-            "local {local}, justified source {justified_source}: {pooled:?}"
-        );
 
-        tile.pq_aggregator.on_prover_ready(true);
-        let tcache = &mut tile.events_producer;
-        tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut adapter.producers);
-        let mut requests = 0;
-        adapter.consume(|_: LeanVmReq, _| requests += 1);
-        assert_eq!(requests, 0, "one aggregate needs no request");
-        let proof = tile.pq_aggregator.block_proof(block);
-        assert_eq!(
-            proof.is_some(),
-            local && justified_source,
-            "local {local}, published here {published_here}, justified source {justified_source}, \
-             head slot {head_slot}"
-        );
-        if let Some((attestations, proof)) = proof {
-            assert_eq!((attestations.len(), proof), (1, &b"proof"[..]));
+        if local {
+            let fed = ranges.first().map(|&(shuffling, _)| shuffling);
+            assert!(fed.is_some(), "the feed sends committee zero");
+            assert!(
+                matches!(forwarded[..], [(shuffling, PqPooled::NotReached)] if Some(shuffling) == fed),
+                "{forwarded:?} under {fed:?}"
+            );
+            assert!(measured.is_empty(), "the aggregator measures it");
+        } else {
+            assert!(forwarded.is_empty());
+            assert!(matches!(measured[..], [PqPooled::Unwanted]), "{measured:?}");
         }
     }
+}
+
+/// An aggregate of committee 1 goes under the shuffling the feed sends that
+/// committee with, whose members are the committee's.
+#[test]
+fn an_aggregate_of_another_committee_is_forwarded_under_its_committees_shuffling() {
+    const COMMITTEE: usize = 1;
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, mut gossip, _spine, mut adapter) =
+        pq_tile_rotating(&key.public_key(), 0, AGGREGATE_SLOT + 1, &[2]);
+    adapter.consume(|_: PqInput, _| {});
+    let mut aggregate = PqAggregate::of_committee(&mut tile, COMMITTEE, usize::MAX);
+    aggregate.sign(&key, LeafOffset::AggregateAndProof);
+    prepare_local_proposer(&mut tile);
+
+    let signed = &aggregate.signed;
+    let msg = pq_gossip_msg(&tile, &mut gossip, signed, GossipTopic::BeaconAggregateAndProof);
+    tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
+    tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+    tile.feed_pq_tables(AGGREGATE_SLOT, &mut adapter.producers);
+    let (forwarded, ranges) = sent_shufflings(&mut adapter, AGGREGATE_SLOT, COMMITTEE as u16);
+
+    let state_id = tile.aggregate_state(AGGREGATE_SLOT);
+    let view = tile.state.read_view(state_id);
+    let mut indices = Vec::new();
+    let shuffling = stf::EpochShuffling::from_state(&view, 2, &mut indices);
+    let members = shuffling.committee(AGGREGATE_SLOT, COMMITTEE).to_vec();
+    let [(fed, ref fed_members), ..] = ranges[..] else { panic!("committee 1 is fed: {ranges:?}") };
+    assert_eq!(fed_members, &members);
+    assert!(matches!(forwarded[..], [(shuffling, _)] if shuffling == fed), "{forwarded:?}");
 }
 
 #[test]
@@ -1203,21 +1226,15 @@ impl GapVote {
     fn new(block: Option<Slot>, unknown_root: bool) -> Self {
         let key = SecretKey::new(&[7; 32]);
         let (mut tile, mut gossip, spine, mut adapter) = pq_tile(&key.public_key(), 0, Self::SLOT);
-        tile.pq_aggregator.set_head_checkpoints(None);
         tile.unknown_root_pq_votes.on_slot(Self::SLOT);
         adapter.consume(|_: PeerEvent, _| {});
         adapter.consume(|_: SyncNeed, _| {});
-        adapter.consume(|_: LeanVmReq, _| {});
+        adapter.consume(|_: PqInput, _| {});
         let mut preparation = [0; ProposerPreparation::SIZE];
         ProposerPreparation { validator_index: 0, fee_recipient: [1; 20] }.encode(&mut preparation);
         tile.proposer_preparations.record(&preparation, 2);
         if let Some(block) = block {
-            tile.pq_aggregator.set_local_proposals(
-                &[block],
-                false,
-                &tile.ticker,
-                &mut adapter.producers,
-            );
+            tile.local_proposal_slots.set(&[block]);
         }
 
         let validator = (0..VALIDATORS as u32)
@@ -1246,33 +1263,21 @@ impl GapVote {
         assert_eq!(votes.attesters.len(), 1);
         assert!(votes.aggregated.is_empty());
     }
-
-    fn requests_at_the_vote_gate(&mut self) -> usize {
-        let tile = &mut self.tile;
-        let gate = tile.ticker.pq_aggregate_due(Self::SLOT, AGGREGATORS_PER_COMMITTEE as u64 - 1);
-        tile.ticker.set_since_genesis_ms(gate.as_millis_u64());
-        tile.pq_aggregator.on_prover_ready(true);
-        let tcache = &mut tile.events_producer;
-        tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut self.adapter.producers);
-        let mut requests = 0;
-        self.adapter.consume(|_: LeanVmReq, _| requests += 1);
-        requests
-    }
 }
 
 #[test]
-fn a_vote_with_no_duty_is_stored_for_a_local_block_that_wants_its_slot() {
+fn a_vote_with_no_duty_is_forwarded_for_a_local_block_that_wants_its_slot() {
     let wants = Some(GapVote::WANTS_SLOT);
-    assert_eq!(GapVote::new(wants, false).requests_at_the_vote_gate(), 1);
-    let no_block = GapVote::new(None, false).requests_at_the_vote_gate();
+    assert_eq!(forwarded_votes(&mut GapVote::new(wants, false).adapter), 1);
+    let no_block = forwarded_votes(&mut GapVote::new(None, false).adapter);
     assert_eq!(no_block, 0, "no local block wants the slot");
 }
 
 #[test]
-fn a_buffered_vote_with_no_duty_is_stored_once_its_block_imports() {
+fn a_buffered_vote_with_no_duty_is_forwarded_once_its_block_imports() {
     let mut gap_vote = GapVote::new(Some(GapVote::WANTS_SLOT), true);
     gap_vote.import_the_unknown_block();
-    assert_eq!(gap_vote.requests_at_the_vote_gate(), 1);
+    assert_eq!(forwarded_votes(&mut gap_vote.adapter), 1);
 }
 
 #[test]
@@ -1280,4 +1285,161 @@ fn the_buffer_keeps_no_vote_with_no_duty_without_a_block_that_can_include_it() {
     for proposal in [None, Some(GapVote::SLOT + 1)] {
         GapVote::new(proposal, true).assert_buffered_attester_only();
     }
+}
+
+/// What the Beacon API serves is the record the aggregator wrote, read
+/// through the `PqProof` the tile pinned.
+#[test]
+fn serve_aggregate_returns_the_pinned_record() {
+    let slot = 3;
+    let (mut tile, mut pq_output, mut spine, mut adapter) = pq_tile_serving(slot);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: BeaconApiResponse, _| {});
+    tile.consume_shared(&mut adapter);
+    let key = LeafKey { slot, committee_index: 0, data_root: [4; 32] };
+    let attestation =
+        AttestationPqView::encode_one_committee(&[5; ATTESTATION_DATA_SIZE], 0, 4, [1, 3]).unwrap();
+    let proof = b"aggregate proof";
+    let read = pq_output
+        .write_with(ProvedAttestationView::len(&attestation, proof), |out| {
+            ProvedAttestationView::write(out, &attestation, proof)
+        })
+        .unwrap();
+    let target = TargetKey::AggregateProof(key);
+    sink.produce(PqProof { target, claims: 2, read });
+    tile.consume_shared(&mut adapter);
+
+    tile.serve_aggregate(9, slot, 0, key.data_root, None, &mut adapter.producers);
+
+    let mut served = None;
+    sink.consume(|response: BeaconApiResponse, _| {
+        if let BeaconApiResponse::AggregateAttestation { request_id: 9, ssz } = response {
+            served = ssz;
+        }
+    });
+    let pin = tile.reader.acquire_strict(served.expect("a served record")).unwrap();
+    let (record, _) = pin.buffer().unwrap();
+    assert_eq!(ProvedAttestationView::attestation(record), attestation);
+    assert_eq!(ProvedAttestationView::proof(record), proof);
+}
+
+/// The aggregator admits every vote until it learns the chain's checkpoints.
+#[test]
+fn the_first_loop_sends_the_head_checkpoints() {
+    let (mut tile, _producers) = make_tile_with_rings(1, BeaconState::empty_test(0), pq_spec());
+    let (mut spine, mut adapter) = spine_adapter(&tile);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let sent = |sink: &mut SpineAdapter<SilverSpine>| {
+        let mut heads = Vec::new();
+        sink.consume(|input: PqInput, _| {
+            if let PqInput::HeadCheckpoints(head) = input {
+                heads.push(head);
+            }
+        });
+        heads
+    };
+    sent(&mut sink);
+    let anchor = ChainCheckpoints::new(&tile.state.read_view(tile.last_applied));
+
+    tile.loop_body(&mut adapter);
+    assert_eq!(sent(&mut sink), [anchor]);
+
+    tile.loop_body(&mut adapter);
+    assert_eq!(sent(&mut sink), []);
+}
+
+/// Each slot's committees go out the slot before and again at it, beside a
+/// round of validator keys.
+#[test]
+fn the_slot_hooks_send_each_slots_committees_twice_and_cycle_the_keys() {
+    let slot = 3;
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, _gossip, mut spine, mut adapter) = pq_tile(&key.public_key(), slot, slot);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let sent = |sink: &mut SpineAdapter<SilverSpine>| {
+        let (mut committees, mut keys) = (BTreeSet::new(), Vec::new());
+        sink.consume(|input: PqInput, _| match input {
+            PqInput::Committee { slot, committee, offset, len, .. } => {
+                committees.insert((slot, committee, offset, len));
+            }
+            PqInput::ValidatorKeys { first, len, .. } => keys.push(first..first + u32::from(len)),
+            _ => {}
+        });
+        (committees, keys)
+    };
+    sent(&mut sink);
+    let slots = |committees: &BTreeSet<(Slot, u16, u16, u8)>| {
+        committees.iter().map(|&(slot, ..)| slot).collect::<BTreeSet<_>>()
+    };
+    let of_slot = |committees: &BTreeSet<(Slot, u16, u16, u8)>, at: Slot| {
+        committees.iter().filter(|&&(slot, ..)| slot == at).copied().collect::<Vec<_>>()
+    };
+
+    tile.feed_pq_tables(slot, &mut adapter.producers);
+    let (before, first_keys) = sent(&mut sink);
+    tile.feed_pq_tables(slot + 1, &mut adapter.producers);
+    let (at, second_keys) = sent(&mut sink);
+
+    assert_eq!(slots(&before), BTreeSet::from([slot, slot + 1]));
+    assert_eq!(slots(&at), BTreeSet::from([slot + 1, slot + 2]));
+    assert!(!of_slot(&before, slot + 1).is_empty());
+    assert_eq!(of_slot(&before, slot + 1), of_slot(&at, slot + 1), "sent before and at its slot");
+    let members: u32 = before.iter().filter(|c| c.0 == slot).map(|c| u32::from(c.3)).sum();
+    assert!(members > 0, "the slot's committees name its members");
+    assert_eq!(first_keys.first().map(|range| range.start), Some(0));
+    assert!(first_keys.windows(2).all(|pair| pair[0].end == pair[1].start), "contiguous");
+    assert_eq!(first_keys.last().map(|range| range.end), Some(VALIDATORS as u32), "every key");
+    assert_eq!(second_keys, [0..PQ_KEYS_PER_MESSAGE as u32], "the cycle wraps to the start");
+}
+
+/// An included attestation of two committees marks each on its own, under
+/// the shuffling the feed sends those committees with.
+#[test]
+fn an_included_attestation_is_marked_per_committee() {
+    const VOTE_SLOT: Slot = 3;
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, _gossip, _spine, mut adapter) =
+        pq_tile_rotating(&key.public_key(), 0, VOTE_SLOT + 2, &[2]);
+    adapter.consume(|_: PqInput, _| {});
+    let state_id = tile.last_applied;
+    let lens: Vec<_> = {
+        let view = tile.state.read_view(state_id);
+        let mut indices = Vec::new();
+        let shuffling = stf::EpochShuffling::from_state(&view, 0, &mut indices);
+        assert_eq!(shuffling.committees_per_slot, 2);
+        (0..2).map(|index| shuffling.committee(VOTE_SLOT, index).len()).collect()
+    };
+    // Member 1 of committee 0 and member 0 of committee 1, then the delimiter.
+    let attested = [1, lens[0]];
+    let mut bits = vec![0u8; (lens[0] + lens[1]) / 8 + 1];
+    for bit in attested.into_iter().chain([lens[0] + lens[1]]) {
+        bits[bit / 8] |= 1 << (bit % 8);
+    }
+    let mut attestation = Vec::from((ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+    let mut data = [0u8; ATTESTATION_DATA_SIZE];
+    data[..8].copy_from_slice(&VOTE_SLOT.to_le_bytes());
+    attestation.extend_from_slice(&data);
+    let mut committee_bits = vec![0; ATTESTATION_PQ_FIXED - 4 - ATTESTATION_DATA_SIZE];
+    committee_bits[0] = 0b11;
+    attestation.extend_from_slice(&committee_bits);
+    attestation.extend_from_slice(&bits);
+    let mut attestations = Vec::from(4u32.to_le_bytes());
+    attestations.extend_from_slice(&attestation);
+
+    tile.forward_on_chain(VOTE_SLOT + 1, state_id, &attestations, &mut adapter.producers);
+    tile.feed_pq_tables(VOTE_SLOT, &mut adapter.producers);
+    let (mut marks, mut fed) = (Vec::new(), BTreeSet::new());
+    adapter.consume(|input: PqInput, _| match input {
+        PqInput::OnChain { slot, shuffling, committee, bits } => {
+            let set = (0..8 * bits.len()).filter(|&bit| bits[bit / 8] >> (bit % 8) & 1 == 1);
+            marks.push((slot, shuffling, committee, set.collect::<Vec<_>>()));
+        }
+        PqInput::Committee { slot: VOTE_SLOT, shuffling, .. } => {
+            fed.insert(shuffling);
+        }
+        _ => {}
+    });
+
+    let [shuffling] = fed.into_iter().collect::<Vec<_>>()[..] else { panic!("one shuffling") };
+    assert_eq!(marks, [(VOTE_SLOT, shuffling, 0, vec![1]), (VOTE_SLOT, shuffling, 1, vec![0])]);
 }

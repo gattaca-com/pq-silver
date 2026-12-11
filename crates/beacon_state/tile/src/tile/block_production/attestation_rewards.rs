@@ -4,13 +4,16 @@ use silver_beacon_state_data::{
     B256, Epoch, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, SLOTS_PER_EPOCH, Slot, StateReadView,
     TIMELY_TARGET_FLAG,
 };
-use silver_common::ssz_view::{AttestationDataView, AttestationPqView};
+use silver_common::{
+    ChainCheckpoints, TargetMatch,
+    ssz_view::{AttestationDataView, AttestationPqView},
+};
 
 use crate::{
     error::AttestationError,
     stf::{
-        AttestedCommittees, ChainCheckpoints, EFFECTIVE_BALANCE_INCREMENT, ParsedAttestationData,
-        ShufflingRef, TargetMatch, voted_block_slot,
+        AttestedCommittees, EFFECTIVE_BALANCE_INCREMENT, ParsedAttestationData, ShufflingRef,
+        voted_block_slot,
     },
     validate::validate_attestation_data_view,
 };
@@ -189,10 +192,17 @@ mod tests {
         StateId, TIMELY_HEAD_FLAG, TIMELY_SOURCE_FLAG, ValSeed, gloas::GLOAS_FORK_VERSION,
         pq::PQ_FORK_VERSION,
     };
-    use silver_common::ssz_view::ATTESTATION_DATA_SIZE;
+    use silver_common::{
+        PqProof, TCache, TCacheId, TCacheProducer, TCacheReader, TReadMode, TargetKey,
+        ssz_view::{ATTESTATION_DATA_SIZE, ProvedAttestationView},
+    };
 
     use super::*;
-    use crate::{stf::EpochShuffling, test_state::TestState};
+    use crate::{
+        stf::EpochShuffling,
+        test_state::TestState,
+        tile::{block_production::PackedOperations, served_proofs::ServedProofs},
+    };
 
     const EPOCH: Epoch = 10;
     /// The pre-state sits at the epoch start; slots from here hold the
@@ -474,6 +484,44 @@ mod tests {
         let [first, second] = increments(BLOCK_SLOT - 3);
         assert_eq!(value(BLOCK_SLOT - 3, &[0, 1]).ok(), Some((first + second) * (14 + 26)));
         assert!(value(BLOCK_SLOT - 1, &[0, 1]).is_err(), "inside the inclusion delay");
+    }
+
+    /// The block proof the aggregator wrote to `PqOutput` packs as the
+    /// block's attestations and proof.
+    #[test]
+    fn pack_merge_packs_a_pinned_block_record() {
+        let (bs, id) = pq_state_over_a_skipped_slot(CURRENT_JUSTIFIED);
+        let pre_state = bs.read_view(id);
+        let shuffled: Vec<_> = (0..VALIDATORS as u32).collect();
+        let shuffling = ShufflingRef {
+            curr: EpochShuffling::with_committees_per_slot(&shuffled, 1),
+            prev: EpochShuffling::with_committees_per_slot(&shuffled, 1),
+        };
+        let rewards =
+            AttestationRewards::new(&pre_state, shuffling, PARENT_ROOT, BLOCK_SLOT, false);
+        let attestations = [BLOCK_SLOT - 2, BLOCK_SLOT - 3].map(|slot| {
+            let data = with_index(vote(slot, PARENT_ROOT), 1);
+            AttestationPqView::encode_one_committee(&data, 0, 2, [0, 1]).unwrap()
+        });
+        let list = ProvedAttestationView::encode_attestation_list(&attestations);
+        let proof = b"block proof";
+        let mut producer = TCache::producer(TCacheId::PqOutput, 1 << 16);
+        let mut reader =
+            TCacheReader::single(producer.cache_ref(), "served", TReadMode::Sliding).unwrap();
+        let read = producer
+            .write_with(ProvedAttestationView::len(&list, proof), |out| {
+                ProvedAttestationView::write(out, &list, proof)
+            })
+            .unwrap();
+        let mut served = ServedProofs::default();
+        let target = TargetKey::BlockProof(BLOCK_SLOT);
+        served.take(PqProof { target, claims: 4, read }, &mut reader);
+        let mut packed = PackedOperations::default();
+
+        packed.pack_merge(&served, &rewards, BLOCK_SLOT);
+
+        assert_eq!(packed.attestations, list);
+        assert_eq!(packed.proof, proof);
     }
 
     /// Another target pays source only when the source is justified at the

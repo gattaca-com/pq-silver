@@ -323,6 +323,7 @@ impl PublisherStack {
             GossipHandler::new(
                 gossip_tcaches,
                 ssz_producer,
+                TCache::producer(TCacheId::PqInput, 32),
                 protobuf_producer,
                 None,
                 Duration::from_secs(12),
@@ -460,6 +461,7 @@ impl EchoStack {
         let compression = GossipHandler::new(
             gossip_tcaches,
             ssz_producer,
+            TCache::producer(TCacheId::PqInput, 32),
             protobuf_producer,
             boot_domain,
             Duration::from_secs(12),

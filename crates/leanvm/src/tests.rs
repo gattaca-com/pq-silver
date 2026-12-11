@@ -9,22 +9,29 @@ use std::{
 use flux::{spine::SpineAdapter, tile::Tile};
 use shimvm::{
     AggregateClaims, AggregateProof, Limits, ProveError,
+    lean_sphincs::LeanSphincsPublicKey,
     lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
 };
+use silver_beacon_state_data::{Slot, SpecConfig};
 use silver_common::{
-    LeanVmReady, LeanVmReq, LeanVmResp, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
-    TCacheRead, TCacheReader, TCacheTable, TProducer, TReadMode,
+    Nanos, PqInput, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
+    TCacheReader, TCacheTable, TProducer, TReadMode, TargetKey,
     leanvm::{
-        MAX_PROOFS, MAX_SIGNATURES, ProofBody, ProofLen, RequestBody, SIGNED_CLAIM_SIZE,
-        SignedClaim,
+        Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE, claim,
     },
+    ssz_view::ProvedAttestationView,
     test_util::ShmemDir,
+    ticker::SlotTicker,
 };
 
 use super::{
-    LOG_INV_RATE, LeanVmTile, MAX_QUEUED_AGGREGATES, Prover, ProverConfig, check_limits,
-    decode_claim, read_request, refusal_code,
+    Aggregation, LOG_INV_RATE, LeanVmTile, MergeInputs, MergePolicy, ProverConfig, check_limits,
+    decode_claim, merge_proof, prove, refusal_code, start_prover,
 };
+use crate::pq_aggregation::test_util::{aggregate_inputs, attestation_in};
+
+const SLOT: Slot = 40;
+const RING: usize = 1 << 22;
 
 struct Injector;
 impl Tile<SilverSpine> for Injector {
@@ -37,156 +44,115 @@ struct Rig {
     tile: LeanVmTile,
     adapter: SpineAdapter<SilverSpine>,
     injector: SpineAdapter<SilverSpine>,
-    handoff: TProducer,
-    responses: TCacheReader,
-    answers: Vec<(u64, Answer)>,
-    ready_events: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Answer {
-    Proven(ProofLen, Vec<u8>),
-    Refused(RefusalCode),
-    NoAnswer,
+    inputs: TProducer,
+    served: TCacheReader,
+    ticker: SlotTicker,
 }
 
 impl Rig {
-    fn new(cores: Vec<usize>) -> Self {
+    /// No prover cores, and a frozen clock 1 s into `SLOT`.
+    fn new(policy: MergePolicy) -> Self {
         let base = ShmemDir::new().unwrap();
         let mut spine = Box::new(SilverSpine::new_with_base_dir(base.path(), None));
-        let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 24);
-        let out = TCache::producer(TCacheId::LeanVmProcessing, 1 << 24);
-        let out_ref = out.cache_ref();
-        let tcaches = TCacheTable::from_iter([handoff.cache_ref(), out_ref]);
-        let mut tile = LeanVmTile::new(cores, ProverConfig::default(), tcaches, out);
+        let inputs = TCache::producer(TCacheId::PqInput, RING);
+        let output = TCache::producer(TCacheId::PqOutput, RING);
+        let served =
+            TCacheReader::single(output.cache_ref(), "test_served", TReadMode::Sliding).unwrap();
+        let refs = [inputs.cache_ref(), output.cache_ref()];
+        let spec = SpecConfig { pq_fork_epoch: 1, ..SpecConfig::mainnet() };
+        let mut ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
+        ticker.set_since_genesis_ms(SLOT * 12_000 + 1_000);
+        let tcaches = TCacheTable::from_iter(refs);
+        let config = ProverConfig::default();
+        let mut tile = LeanVmTile::new(Vec::new(), config, tcaches, output, ticker.clone(), policy);
         let mut adapter = SpineAdapter::connect_tile(&tile, &mut *spine);
         tile.on_attach(&mut adapter);
         let mut injector = SpineAdapter::connect_tile(&Injector, &mut *spine);
-        injector.consume(|_: LeanVmResp, _| {});
-        injector.consume(|_: LeanVmReady, _| {});
+        injector.consume(|_: PqProof, _| {});
         assert!(tile.try_init(&mut adapter));
-        let responses = TCacheReader::single(out_ref, "test", TReadMode::Sliding).unwrap();
-        Self {
-            _base: base,
-            _spine: spine,
-            tile,
-            adapter,
-            injector,
-            handoff,
-            responses,
-            answers: Vec::new(),
-            ready_events: 0,
-        }
-    }
-
-    fn warm_without_proving() -> Self {
-        let mut rig = Self::new(Vec::new());
-        rig.tile.prover = Prover::WarmWithoutHandle;
-        rig
+        Self { _base: base, _spine: spine, tile, adapter, injector, inputs, served, ticker }
     }
 
     fn crank(&mut self) {
+        self.inputs.loop_start();
         self.tile.loop_body(&mut self.adapter);
-        self.read_answers();
     }
 
-    fn read_answers(&mut self) {
-        let Self { injector, responses, answers, ready_events, .. } = self;
-        injector.consume(|resp: LeanVmResp, _| {
-            let answer = match resp {
-                LeanVmResp::Proven { claims, proof, body, .. } => {
-                    let acquired = responses.acquire(body);
-                    Answer::Proven(
-                        ProofLen { claims, proof },
-                        acquired.buffer().unwrap().0.to_vec(),
-                    )
-                }
-                LeanVmResp::Refused { reason, .. } => Answer::Refused(reason),
-                LeanVmResp::NoAnswer { .. } => Answer::NoAnswer,
-            };
-            answers.push((resp.request_id(), answer));
-        });
-        injector.consume(|_: LeanVmReady, _| *ready_events += 1);
+    fn at(&mut self, time: Nanos) {
+        self.ticker.set_since_genesis_ms(time.as_millis_u64());
+        self.tile.set_ticker(self.ticker.clone());
     }
 
-    fn prepare(
-        &mut self,
-        request_id: u64,
-        signatures: &[SignedClaim],
-        proofs: &[(ProofLen, &[u8])],
-    ) -> LeanVmReq {
-        let mut children = [ProofLen::default(); MAX_PROOFS];
-        for (next, &(len, _)) in children.iter_mut().zip(proofs) {
-            *next = len;
-        }
-        let bytes =
-            size_of_val(signatures) + proofs.iter().map(|(len, _)| len.bytes()).sum::<usize>();
-        let body = self
-            .handoff
-            .write_with(bytes, |out| {
-                RequestBody::write(out, signatures, proofs.iter().map(|&(_, bytes)| bytes));
+    fn proofs(&mut self) -> Vec<(TargetKey, Vec<u8>)> {
+        let mut proofs = Vec::new();
+        self.injector.consume(|proof: PqProof, _| proofs.push(proof));
+        (proofs.into_iter())
+            .map(|proof| {
+                let pin = self.served.acquire(proof.read);
+                (proof.target, pin.buffer().unwrap().0.to_vec())
             })
-            .unwrap();
-        self.handoff.loop_start();
-        LeanVmReq {
-            request_id,
-            signatures: signatures.len() as u16,
-            proofs: proofs.len() as u8,
-            log_inv_rate: 2,
-            children,
-            body,
-        }
-    }
-
-    fn lap(&mut self, read: TCacheRead) {
-        for _ in 0..5 {
-            self.handoff.write_with(1 << 22, |out| out.fill(0)).unwrap();
-            self.handoff.loop_start();
-            // The reader takes the producer's floor snapshot, then applies it on the next
-            // pass.
-            self.crank();
-            self.crank();
-        }
-        assert!(self.handoff.read_buffer(read).is_err());
-    }
-
-    fn answer(&mut self, request_id: u64) -> Answer {
-        let deadline = Instant::now() + Duration::from_secs(300);
-        loop {
-            if let Some(index) = self.answers.iter().position(|(id, _)| *id == request_id) {
-                return self.answers.swap_remove(index).1;
-            }
-            assert!(Instant::now() < deadline, "no answer to {request_id}");
-            self.crank();
-        }
+            .collect()
     }
 }
 
 #[test]
-fn without_a_prover_every_request_is_answered_none() {
-    let mut rig = Rig::new(Vec::new());
-    for request_id in [1, 2] {
-        let request = rig.prepare(request_id, &[[0; SIGNED_CLAIM_SIZE]], &[]);
-        rig.injector.produce(request);
+fn wait_sources_wakes_the_tile_for_the_next_pass() {
+    let mut rig = Rig::new(MergePolicy::reserve_top_up());
+    let fds = &mut Vec::new();
+    assert!(rig.tile.wait_sources(fds).is_none(), "nothing to do");
+    rig.tile.aggregator.on_prover_ready(true);
+    assert!(rig.tile.wait_sources(fds).unwrap() <= Instant::now(), "a marked pass runs at once");
+    rig.crank();
+    assert!(rig.tile.wait_sources(fds).is_none());
+
+    let output = &mut rig.tile.output.producer;
+    for chunk in [4096, 16] {
+        while output.write_with(chunk, |_| {}).is_some() {}
     }
-    // If this request reaches the decoder, it gets `InvalidInput`.
-    let empty = rig.prepare(3, &[], &[]);
-    rig.injector.produce(empty);
-    assert_eq!(rig.answer(1), Answer::NoAnswer);
-    assert_eq!(rig.answer(2), Answer::NoAnswer);
-    assert_eq!(rig.answer(3), Answer::NoAnswer);
-    assert_eq!(rig.ready_events, 0);
+    rig.injector.produce(PqInput::LocalProposal { slot: SLOT + 2, is_gloas: false });
+    let attestation = attestation_in(SLOT, 0, 0..1);
+    let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], [2; 32], b"child");
+    inputs.into_iter().for_each(|input| rig.injector.produce(input));
+    rig.crank();
+    let hold = rig.tile.aggregator.next_pass().expect("the seed waits for room in PqOutput");
+    let until_hold = Duration::from(hold - rig.ticker.since_genesis());
+    let before = Instant::now();
+    let wake = rig.tile.wait_sources(fds).unwrap();
+    assert!(wake >= before + until_hold && wake <= Instant::now() + until_hold);
 }
 
 #[test]
-fn signatures_of_a_request_reach_lean_vm_unchanged() {
+fn without_a_prover_a_bare_block_proof_is_seeded_and_published() {
+    let mut rig = Rig::new(MergePolicy::default());
+    let block = SLOT + 2;
+    rig.injector.produce(PqInput::LocalProposal { slot: block, is_gloas: false });
+    let attestation = attestation_in(SLOT, 0, 0..1);
+    let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], [2; 32], b"child");
+    inputs.into_iter().for_each(|input| rig.injector.produce(input));
+    rig.crank();
+    let gate = rig.ticker.slot_start(block - 1) + Nanos::from_millis(3_999);
+    rig.at(gate);
+    rig.crank();
+    let [(target, record)] = &rig.proofs()[..] else { panic!("one block proof") };
+    assert_eq!(*target, TargetKey::BlockProof(block));
+    assert_eq!(ProvedAttestationView::proof(record), b"child");
+}
+
+fn signature_bytes(signature: &LeanXmssSignature) -> [u8; XMSS_SIGNATURE_SIZE] {
+    signature.to_bytes().try_into().unwrap()
+}
+
+#[test]
+fn signatures_of_a_merge_reach_lean_vm_unchanged() {
     let (secret, key) = lean_xmss::key_gen(&[7; lean_xmss::SECRET_KEY_LEN]);
     let message = [8; lean_xmss::MESSAGE_LEN];
     secret.prepare(7);
     let signature = lean_xmss::sign(&secret, &message, 7);
-    let mut rig = Rig::new(Vec::new());
-    let request = rig.prepare(1, &[signed_claim(key, message, &signature)], &[]);
-    let decoded = read_request(&mut rig.tile.reader, request).unwrap();
+    let claim = claim(&key.to_bytes(), &message);
+    let bytes = signature_bytes(&signature);
+    let inputs =
+        MergeInputs { signatures: vec![(&claim, &bytes)], children: Vec::new(), log_inv_rate: 2 };
+    let Ok(decoded) = Aggregation::decode(inputs, 1) else { panic!("decodes") };
 
     assert!(decoded.children.is_empty());
     let [(decoded_key, decoded_message, decoded_signature)] = decoded.signatures.as_slice() else {
@@ -197,148 +163,54 @@ fn signatures_of_a_request_reach_lean_vm_unchanged() {
 }
 
 #[test]
-fn a_request_proves_at_its_own_rate() {
-    let mut rig = Rig::new(Vec::new());
-    let request = rig.prepare(1, &[[0; SIGNED_CLAIM_SIZE]], &[]);
+fn a_merge_proves_at_its_own_rate() {
     for log_inv_rate in [1, 2, 3] {
-        let request = LeanVmReq { log_inv_rate, ..request };
-        let decoded = read_request(&mut rig.tile.reader, request).unwrap();
+        let inputs = MergeInputs { signatures: Vec::new(), children: Vec::new(), log_inv_rate };
+        let Ok(decoded) = Aggregation::decode(inputs, 1) else { panic!("decodes") };
         assert_eq!(decoded.log_inv_rate, usize::from(log_inv_rate));
     }
 }
 
 #[test]
 fn a_child_that_is_no_proof_is_refused() {
-    let len = ProofLen { claims: 1, proof: 1 };
-    let mut child = vec![0; len.bytes()];
-    ProofBody::write(&mut child, [[7; 64]].into_iter(), b"p");
-    let mut rig = Rig::warm_without_proving();
-    let request = rig.prepare(1, &[], &[(len, &child)]);
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(1), Answer::Refused(RefusalCode::InvalidChild));
+    let claims = [[7; 64]];
+    let inputs = MergeInputs {
+        signatures: Vec::new(),
+        children: vec![(&claims[..], &b"p"[..])],
+        log_inv_rate: 2,
+    };
+    assert!(matches!(Aggregation::decode(inputs, 1), Err(RefusalCode::InvalidChild)));
 }
 
 #[test]
-fn a_forged_count_is_refused_without_reading_the_body() {
-    let mut rig = Rig::warm_without_proving();
-    let mut request = rig.prepare(1, &[[0; SIGNED_CLAIM_SIZE]], &[]);
-    rig.lap(request.body);
-    request.proofs = MAX_PROOFS as u8 + 1;
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(1), Answer::Refused(RefusalCode::Malformed));
-
-    let request = LeanVmReq { request_id: 2, signatures: 0, proofs: 0, ..request };
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(2), Answer::Refused(RefusalCode::InvalidInput));
-}
-
-#[test]
-fn a_truncated_request_is_refused() {
-    let len = ProofLen { claims: 1, proof: 1 };
-    let mut child = vec![0; len.bytes()];
-    ProofBody::write(&mut child, [[7; 64]].into_iter(), b"p");
-    let mut rig = Rig::warm_without_proving();
-    let mut request = rig.prepare(1, &[], &[(len, &child)]);
-    request.children[0].proof += 1;
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(1), Answer::Refused(RefusalCode::Malformed));
-}
-
-#[test]
-fn unsorted_child_claims_are_refused() {
-    let len = ProofLen { claims: 2, proof: 1 };
-    let mut child = vec![0; len.bytes()];
-    ProofBody::write(&mut child, [[2; 64], [1; 64]].into_iter(), b"p");
-    let mut rig = Rig::warm_without_proving();
-    let request = rig.prepare(1, &[], &[(len, &child)]);
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(1), Answer::Refused(RefusalCode::Malformed));
-}
-
-#[test]
-fn lapped_and_unopened_requests_get_no_answer() {
-    let mut rig = Rig::warm_without_proving();
-    let request = rig.prepare(1, &[[0; SIGNED_CLAIM_SIZE]], &[]);
-    rig.lap(request.body);
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(1), Answer::NoAnswer);
-
-    let body = rig.tile.producer.write_with(SIGNED_CLAIM_SIZE, |out| out.fill(0)).unwrap();
-    rig.injector.produce(LeanVmReq { request_id: 2, body, ..request });
-    assert_eq!(rig.answer(2), Answer::NoAnswer);
-}
-
-#[test]
-fn a_request_past_the_queue_cap_gets_no_answer() {
-    let mut rig = Rig::warm_without_proving();
-    let extra = MAX_QUEUED_AGGREGATES as u64 + 1;
-    for request_id in 1..=extra {
-        let request = rig.prepare(request_id, &[[0; SIGNED_CLAIM_SIZE]], &[]);
-        rig.injector.produce(request);
-    }
-    rig.tile.intake(&mut rig.adapter);
-    rig.tile.publish(&mut rig.adapter);
-    rig.read_answers();
-    assert_eq!(rig.answers, [(extra, Answer::NoAnswer)]);
-}
-
-#[test]
-fn a_refusal_needs_no_response_tcache() {
-    let mut rig = Rig::warm_without_proving();
-    let capacity = rig.tile.producer.cache_ref().max_payload_len();
-    let _held = rig.tile.producer.reserve(capacity, false).unwrap();
-    assert!(rig.tile.producer.reserve(1, false).is_none());
-
-    let mut request = rig.prepare(1, &[[0; SIGNED_CLAIM_SIZE]], &[]);
-    request.signatures = MAX_SIGNATURES as u16 + 1;
-    rig.injector.produce(request);
-    assert_eq!(rig.answer(1), Answer::Refused(RefusalCode::Malformed));
-}
-
-#[test]
-fn the_response_body_carries_only_claims_and_proof() {
-    let mut rig = Rig::new(Vec::new());
-    let key = lean_xmss::LeanXmssPublicKey::from_bytes(&[1; lean_xmss::PUB_KEY_SIZE]);
+fn a_proof_carries_its_claims_in_the_aggregators_encoding() {
+    let key = LeanXmssPublicKey::from_bytes(&[1; lean_xmss::PUB_KEY_SIZE]);
     let claims = AggregateClaims {
         lean_xmss: vec![(key, [2; lean_xmss::MESSAGE_LEN])],
         ..AggregateClaims::default()
     };
-    let LeanVmResp::Proven { request_id: 7, claims, proof, body } =
-        rig.tile.write_proven(7, &claims, b"proof")
-    else {
-        panic!("expected a proven response");
-    };
-    let acquired = rig.responses.acquire(body);
-    let (bytes, _) = acquired.buffer().unwrap();
-    let split = ProofLen { claims, proof }.split(bytes).unwrap();
-    assert_eq!(split.claims().as_flattened(), [&[1; 32][..], &[2; 32]].concat());
-    assert_eq!(split.proof(), b"proof");
+    let proof = merge_proof(7, &claims, b"proof".to_vec()).unwrap();
+    let mut claim = [1; 64];
+    claim[32..].fill(2);
+    assert_eq!(proof.claims, [claim]);
+    assert_eq!(proof.proof, b"proof");
 }
 
 #[test]
-fn output_outside_the_response_format_is_refused() {
-    use shimvm::lean_sphincs::LeanSphincsPublicKey;
-    use silver_common::leanvm::{MAX_PROOF_CLAIMS, MAX_STARK_PROOF_SIZE};
-
-    let mut rig = Rig::new(Vec::new());
+fn output_the_aggregator_cannot_hold_is_refused() {
     let mut claims = AggregateClaims { da_commitment: Some([1; 32]), ..AggregateClaims::default() };
-    let refused = |response| {
-        assert!(matches!(response, LeanVmResp::Refused {
-            request_id: 7,
-            reason: RefusalCode::ProvingFailed
-        }));
-    };
-    refused(rig.tile.write_proven(7, &claims, b"proof"));
+    let refused = |proved: Result<_, _>| assert!(matches!(proved, Err(RefusalCode::ProvingFailed)));
+    refused(merge_proof(7, &claims, b"proof".to_vec()));
     claims.da_commitment = None;
     claims.lean_sphincs.push((LeanSphincsPublicKey::from_bytes(&[1; 32]), [2; 32]));
-    refused(rig.tile.write_proven(7, &claims, b"proof"));
+    refused(merge_proof(7, &claims, b"proof".to_vec()));
     claims.lean_sphincs.clear();
 
-    let key = lean_xmss::LeanXmssPublicKey::from_bytes(&[1; lean_xmss::PUB_KEY_SIZE]);
+    let key = LeanXmssPublicKey::from_bytes(&[1; lean_xmss::PUB_KEY_SIZE]);
     claims.lean_xmss = vec![(key, [2; 32]); MAX_PROOF_CLAIMS + 1];
-    refused(rig.tile.write_proven(7, &claims, b"proof"));
+    refused(merge_proof(7, &claims, b"proof".to_vec()));
     claims.lean_xmss.truncate(1);
-    refused(rig.tile.write_proven(7, &claims, &vec![0; MAX_STARK_PROOF_SIZE + 1]));
+    refused(merge_proof(7, &claims, vec![0; MAX_STARK_PROOF_SIZE + 1]));
 }
 
 #[test]
@@ -390,68 +262,45 @@ fn test_cores() -> Vec<usize> {
     cores.split(',').map(|core| core.trim().parse().unwrap()).collect()
 }
 
-/// An `aggregate` response's claims and proof.
-fn proof_parts(len: ProofLen, bytes: &[u8]) -> (AggregateClaims, &[u8]) {
-    let body = len.split(bytes).unwrap();
-    let lean_xmss = body.claims().iter().map(decode_claim).collect();
-    (AggregateClaims { lean_xmss, ..AggregateClaims::default() }, body.proof())
+fn aggregate_claims(claims: &[Claim]) -> AggregateClaims {
+    let lean_xmss = claims.iter().map(decode_claim).collect();
+    AggregateClaims { lean_xmss, ..AggregateClaims::default() }
 }
 
-fn signed_claim(
-    key: LeanXmssPublicKey,
-    message: lean_xmss::Message,
-    signature: &LeanXmssSignature,
-) -> SignedClaim {
-    let mut record = [0; SIGNED_CLAIM_SIZE];
-    let (key_bytes, rest) = record.split_at_mut(lean_xmss::PUB_KEY_SIZE);
-    let (message_bytes, signature_bytes) = rest.split_at_mut(lean_xmss::MESSAGE_LEN);
-    key_bytes.copy_from_slice(&key.to_bytes());
-    message_bytes.copy_from_slice(&message);
-    signature_bytes.copy_from_slice(&signature.to_bytes());
-    record
-}
-
-/// Four keys sign one message; the tile proves two of them, then merges that
-/// proof with the other two. Each proof verifies against its claims, and not
-/// against one claim short.
+/// Four keys sign one message; the prover proves two of them, then merges
+/// that proof with the other two. Each proof verifies against its claims,
+/// and not against one claim short.
 #[test]
 #[ignore = "proves with the real prover: set LEANVM_TEST_CORES"]
-fn the_tile_proves_and_merges() {
+fn the_prover_proves_and_merges() {
     let message = [7; lean_xmss::MESSAGE_LEN];
-    let signatures: Vec<_> = (0..4u8)
+    let signed: Vec<_> = (0..4u8)
         .map(|k| {
             let (secret_key, public_key) = lean_xmss::key_gen(&[k; lean_xmss::SECRET_KEY_LEN]);
             secret_key.prepare(7);
-            signed_claim(public_key, message, &lean_xmss::sign(&secret_key, &message, 7))
+            let signature = lean_xmss::sign(&secret_key, &message, 7);
+            (claim(&public_key.to_bytes(), &message), signature_bytes(&signature))
         })
         .collect();
-    let mut rig = Rig::new(test_cores());
-    rig.crank();
-    assert_eq!(rig.ready_events, 1);
-
-    let request = rig.prepare(1, &signatures[..2], &[]);
-    rig.injector.produce(request);
-    let Answer::Proven(first_len, first) = rig.answer(1) else { panic!("expected a proof") };
-    let (claims, proof) = proof_parts(first_len, &first);
-    assert_eq!(claims.lean_xmss.len(), 2);
-
-    let request = rig.prepare(2, &signatures[2..], &[(first_len, &first)]);
-    let decoded = read_request(&mut rig.tile.reader, request).unwrap();
-    let [(child_claims, child_proof)] = decoded.children.as_slice() else {
-        panic!("expected one child");
+    let signatures = |range: std::ops::Range<usize>| {
+        signed[range].iter().map(|(claim, signature)| (claim, signature)).collect()
     };
-    assert_eq!(child_claims, &claims);
-    assert_eq!(child_proof.to_bytes(), proof);
-    rig.injector.produce(request);
-    let Answer::Proven(merged_len, merged) = rig.answer(2) else {
-        panic!("expected a merge proof")
-    };
-    let (union, merged_proof) = proof_parts(merged_len, &merged);
-    assert_eq!(union.lean_xmss.len(), 4);
+    let mut prover = start_prover(ProverConfig::default(), &test_cores());
 
-    eprintln!("leaf proof {} bytes, merge proof {} bytes", proof.len(), merged_proof.len());
-    for (claims, proof) in [(claims, proof), (union, merged_proof)] {
-        let proof = AggregateProof::from_bytes(proof).expect("a proof");
+    let inputs =
+        MergeInputs { signatures: signatures(0..2), children: Vec::new(), log_inv_rate: 2 };
+    let first = prove(&mut prover, 1, inputs).expect("a proof");
+    assert_eq!(first.claims.len(), 2);
+
+    let children = vec![(&first.claims[..], &first.proof[..])];
+    let inputs = MergeInputs { signatures: signatures(2..4), children, log_inv_rate: 2 };
+    let merged = prove(&mut prover, 2, inputs).expect("a merge proof");
+    assert_eq!(merged.claims.len(), 4);
+
+    eprintln!("leaf proof {} bytes, merge proof {} bytes", first.proof.len(), merged.proof.len());
+    for proved in [first, merged] {
+        let proof = AggregateProof::from_bytes(&proved.proof).expect("a proof");
+        let claims = aggregate_claims(&proved.claims);
         assert!(proof.verify(&claims));
         let mut fewer = claims;
         fewer.lean_xmss.pop();

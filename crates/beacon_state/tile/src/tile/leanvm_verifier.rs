@@ -3,15 +3,13 @@ use shimvm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
 #[cfg(any(test, feature = "ef_tests"))]
 use silver_beacon_state_data::xmss::SignatureCheck;
 use silver_beacon_state_data::{ValidatorsView, pq::xmss_pubkey};
+use silver_common::leanvm::{Claim, claim};
 #[cfg(any(test, feature = "ef_tests"))]
 use silver_common::ssz_view::XMSS_SIGNATURE_SIZE;
 #[cfg(any(test, feature = "ef_tests"))]
 use silver_crypto_simd::xmss::leaf_index;
 
-use crate::{
-    stf::StarkClaims,
-    tile::pq_aggregation::{Claim, claim},
-};
+use crate::stf::StarkClaims;
 
 /// Verifies leanVM proofs on the tile's thread, so a verify blocks the loop
 /// for its duration.

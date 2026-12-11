@@ -29,7 +29,7 @@ use crate::{
     field_budget::rpc_within_field_budget,
     generated::RPCView,
     mcache::MessageCache,
-    message::{copy_compressed_to_protobuf_output, handle_incoming},
+    message::{copy_compressed_to_protobuf_output, handle_incoming, is_pq_input},
     publish_budget::{Admission, PublishBudget},
 };
 
@@ -49,6 +49,7 @@ pub use seacast::SeacastTuning;
 ///    - produces `NewIHaveMsg`s on spine
 pub struct GossipHandler {
     incoming_gossip_publish: TProducer,
+    pq_input_publish: TProducer,
     domains: ActiveDomains,
     dedup_cache: DedupCache,
 
@@ -85,6 +86,7 @@ impl GossipHandler {
     pub fn new(
         tcaches: TCacheTable,
         ssz_gossip_publish: TProducer,
+        pq_input_publish: TProducer,
         protobuf_gossip_publish: TProducer,
         domain: Option<GossipDomain>,
         slot_duration: Duration,
@@ -93,6 +95,7 @@ impl GossipHandler {
 
         Ok(Self {
             incoming_gossip_publish: ssz_gossip_publish,
+            pq_input_publish,
             domains: ActiveDomains::new(domain),
             dedup_cache: DedupCache::default(),
             mcache_publish: protobuf_gossip_publish,
@@ -244,13 +247,19 @@ impl GossipHandler {
         let msg_id = msg_id_valid_snappy(&wire, ssz);
         let fast_hash = self.dedup_cache.contains_fast(&wire, compressed).ok();
 
-        let (ssz_read, ssz_reservation) = match ssz_read {
+        let pq_input = is_pq_input(topic, domain.format());
+        // The aggregator pins only `PqInput`, so a PQ vote or aggregate is
+        // copied there whatever ring the caller wrote it to.
+        let (ssz_read, ssz_reservation) = match ssz_read.filter(|_| !pq_input) {
             Some(read) => (read, None),
             None => {
-                let mut reservation = self
-                    .incoming_gossip_publish
-                    .reserve(ssz.len(), false)
-                    .ok_or(Error::BufferTooSmall)?;
+                let publish = if pq_input {
+                    &mut self.pq_input_publish
+                } else {
+                    &mut self.incoming_gossip_publish
+                };
+                let mut reservation =
+                    publish.reserve(ssz.len(), false).ok_or(Error::BufferTooSmall)?;
                 reservation.write_all(ssz)?;
                 (reservation.descriptor(), Some(reservation))
             }
@@ -314,6 +323,7 @@ impl GossipHandler {
 
     pub fn loop_start(&mut self) {
         self.incoming_gossip_publish.loop_start();
+        self.pq_input_publish.loop_start();
         self.mcache_publish.loop_start();
     }
 
@@ -680,6 +690,7 @@ impl GossipHandler {
                             &mut self.dedup_cache,
                             &mut self.incoming_gossip_publish,
                             data_columns.as_deref_mut().map(ColumnIngress::producer_mut),
+                            &mut self.pq_input_publish,
                             &mut self.mcache_publish,
                             emit,
                         ) {
@@ -813,7 +824,8 @@ impl ExtensionTracker {
 #[cfg(test)]
 mod tests {
     use silver_common::{
-        ForkName, TCache, TCacheId, TCacheProducer, TCacheTable, ssz_view::SINGLE_ATT_SIZE,
+        ForkName, TCache, TCacheId, TCacheProducer, TCacheReader, TCacheTable, TReadMode,
+        ssz_view::SINGLE_ATT_SIZE,
     };
 
     use super::*;
@@ -856,6 +868,7 @@ mod tests {
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+            TCache::producer(TCacheId::PqInput, 1 << 16),
             protobuf,
             Some(old),
             Duration::from_secs(12),
@@ -893,6 +906,7 @@ mod tests {
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+            TCache::producer(TCacheId::PqInput, 1 << 16),
             protobuf,
             None,
             Duration::from_secs(12),
@@ -963,6 +977,40 @@ mod tests {
         assert_eq!(tracker.first_rpc(&v13_stream(2, 4), || true), Some(true));
     }
 
+    /// The aggregator pins only `PqInput`, so a local PQ aggregate is copied
+    /// there from the ring the Beacon API wrote it to.
+    #[test]
+    fn a_local_pq_aggregate_is_copied_into_pq_input() {
+        let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
+        let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
+        let pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
+        let pq_input_reader =
+            TCacheReader::single(pq_input.cache_ref(), "pq_input_test", TReadMode::Sliding);
+        let mut pq_input_reader = pq_input_reader.unwrap();
+        let mut handler = GossipHandler::new(
+            TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
+            TCache::producer(TCacheId::ControlProcessing, 1 << 12),
+            pq_input,
+            protobuf,
+            Some(GossipDomain::new([1, 2, 3, 4], ForkName::Pq)),
+            Duration::from_secs(12),
+        )
+        .unwrap();
+        handler.open_tcaches().unwrap();
+        let mut api = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
+        let ssz = [7; 600];
+        let api_read = api.write_with(ssz.len(), |out| out.copy_from_slice(&ssz)).unwrap();
+
+        let topic = GossipTopic::BeaconAggregateAndProof;
+        let validation = BroadcastValidation::Gossip;
+        handler.inject_local(topic, &ssz, Some(api_read), validation, Nanos::now()).unwrap();
+        let Some(GossipHandlerEvent::NewGossip(message)) = handler.pop_event() else {
+            panic!("the aggregate enters validation")
+        };
+        assert_eq!(message.ssz.id(), TCacheId::PqInput);
+        assert_eq!(pq_input_reader.acquire(message.ssz).buffer().unwrap().0, ssz);
+    }
+
     #[test]
     fn local_injection_uses_inbound_tcaches_without_precaching() {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
@@ -985,6 +1033,7 @@ mod tests {
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf_producer.cache_ref()]),
             ssz_producer,
+            TCache::producer(TCacheId::PqInput, 1 << 12),
             protobuf_producer,
             Some(GossipDomain::new([1, 2, 3, 4], silver_common::ForkName::Fulu)),
             Duration::from_secs(12),

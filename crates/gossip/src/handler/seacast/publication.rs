@@ -18,6 +18,7 @@ use silver_common::{
 use super::{
     AGGREGATES, ChunkTree, Chunking, Core, GossipHandler, GossipHandlerEvent, Header, woof,
 };
+use crate::message::ssz_ring;
 
 // Four aggregator duties per committee. Each preparation owns at most one
 // proof.
@@ -259,8 +260,14 @@ impl GossipHandler {
         }
         let hash = msg_id_valid_snappy("woof local submission", header);
         let len = 4 + header.len() + entry.proof.len();
-        let ssz = self
-            .incoming_gossip_publish
+        let topic = GossipTopic::BeaconAggregateAndProof;
+        let ring = ssz_ring(
+            topic,
+            core.domain.format(),
+            &mut self.incoming_gossip_publish,
+            &mut self.pq_input_publish,
+        );
+        let ssz = ring
             .write_with(len, |out| {
                 out[..4].copy_from_slice(&(header.len() as u32).to_le_bytes());
                 out[4..4 + header.len()].copy_from_slice(header);
@@ -275,7 +282,7 @@ impl GossipHandler {
         });
         Ok(Some(NewGossipMsg {
             stream_id: LOCAL_GOSSIP_STREAM_ID,
-            topic: GossipTopic::BeaconAggregateAndProof,
+            topic,
             domain: core.domain,
             ssz_cache: SszCache::Gossip,
             woof_aggregate: silver_common::WoofAggregateInput::Local,

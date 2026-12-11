@@ -765,7 +765,8 @@ fn hooks(hooks: &mut KeyValues) {
          LeanVmVerifier::verify returned, for an accepted aggregate. For any other verdict the \
          clock is read after the handler returns, in handle_pq_aggregate_gossip. The handler runs \
          on the tile thread and reads state from in-memory views: it waits on no lock or fetch. \
-         closed.at is read in handle_pq_aggregate_gossip after the merge-input store resolves. \
+         closed.at is read in handle_pq_aggregate_gossip. For an aggregate a local block \
+         wants, PqAggregator reads it once its merge-input store resolves. \
          vote.committee.members is the committee length the bitlist was matched to; its \
          state_root is not_exposed: the handler does not hold the root of the state it read. \
          vote.signers is not_exposed above 2048 data bits. Reason other covers a repeated \
@@ -775,8 +776,8 @@ fn hooks(hooks: &mut KeyValues) {
     hooks.str(
         "usable",
         "unavailable: no clock is read where a proof enters the pool block production reads. \
-         PqAggregator::add_aggregate \
-         (crates/beacon_state/tile/src/tile/pq_aggregation/aggregator.rs) stores a merge input, \
+         PqAggregator::store_aggregate \
+         (crates/leanvm/src/pq_aggregation/aggregator.rs) stores a merge input, \
          and a block packs the proof only after a later merge, so pq.usable is not_exposed. \
          pool_outcome inserted and not_inserted report that store. not_applicable covers a node \
          without a local proposer and a vote the next block cannot pack: the hook does not \
@@ -784,17 +785,17 @@ fn hooks(hooks: &mut KeyValues) {
     );
     hooks.str(
         "backend_start",
-        "LeanVmTile::loop_body (crates/leanvm/src/lib.rs) before Aggregation::prove",
+        "ProverClient::run (crates/leanvm/src/pq_aggregation/prover_client.rs) before prove",
     );
     hooks.str(
         "backend_finish",
-        "LeanVmTile::loop_body (crates/leanvm/src/lib.rs) after Aggregation::prove returned",
+        "ProverClient::run (crates/leanvm/src/pq_aggregation/prover_client.rs) after prove returned",
     );
     hooks.str(
         "backend_scope",
-        "one Aggregation::prove call (crates/leanvm/src/lib.rs) on decoded inputs: \
-         lean_vm::aggregate, then proof serialization and one log call. Excludes request \
-         decoding, response framing and the spine queues. A refused call may end before \
+        "one prove call (crates/leanvm/src/lib.rs) on the pinned inputs: Aggregation::decode, \
+         lean_vm::aggregate, then proof serialization and one log call. Excludes the spine \
+         queues. A refused call may end before \
          lean_vm::aggregate, so its started and backend_finished are not_exposed. Reason other \
          covers every failure but a pruned target. Each call is its own plan: the planner \
          decides one call at a time.",

@@ -37,6 +37,12 @@ impl ShufflingId {
         })
     }
 
+    /// Enough of the dependent root to tell apart the shufflings one epoch
+    /// takes on competing forks.
+    pub fn tag(&self) -> u64 {
+        u64::from_le_bytes(*self.dependent_root.first_chunk().expect("32 bytes"))
+    }
+
     pub fn decision_slot(&self) -> Slot {
         (self.epoch.saturating_sub(1) * SLOTS_PER_EPOCH).saturating_sub(1)
     }

@@ -15,7 +15,8 @@ pub enum TCacheId {
     BoundaryProcessing,
     BeaconStateHandoff,
     ProposedColumns,
-    LeanVmProcessing,
+    PqInput,
+    PqOutput,
     /// The SEACAST store: group assemblies, written and read by Control alone.
     #[cfg(feature = "seacast")]
     ControlSeacast,
@@ -25,7 +26,7 @@ pub enum TCacheId {
 }
 
 impl TCacheId {
-    pub const COUNT: usize = 13 + 2 * cfg!(feature = "seacast") as usize;
+    pub const COUNT: usize = Self::BASE.len() + 2 * cfg!(feature = "seacast") as usize;
     pub const ALL: [Self; Self::COUNT] = {
         let mut all = [Self::NetworkIngress; Self::COUNT];
         let mut index = 0;
@@ -40,7 +41,7 @@ impl TCacheId {
         }
         all
     };
-    const BASE: [Self; 13] = [
+    const BASE: [Self; Self::PqOutput as usize + 1] = [
         Self::NetworkIngress,
         Self::NetworkProcessing,
         Self::ClusterInbound,
@@ -53,7 +54,8 @@ impl TCacheId {
         Self::BoundaryProcessing,
         Self::BeaconStateHandoff,
         Self::ProposedColumns,
-        Self::LeanVmProcessing,
+        Self::PqInput,
+        Self::PqOutput,
     ];
 
     pub fn from_index(index: u64) -> Option<Self> {
@@ -75,7 +77,8 @@ impl TCacheId {
             Self::BoundaryProcessing => "boundary_processing",
             Self::BeaconStateHandoff => "beacon_state_handoff",
             Self::ProposedColumns => "proposed_columns",
-            Self::LeanVmProcessing => "leanvm_processing",
+            Self::PqInput => "pq_input",
+            Self::PqOutput => "pq_output",
             #[cfg(feature = "seacast")]
             Self::ControlSeacast => "control_seacast",
             #[cfg(feature = "seacast")]

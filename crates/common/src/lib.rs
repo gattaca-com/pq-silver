@@ -26,6 +26,7 @@ pub use crate::{
 mod block_root;
 mod builder_bid;
 pub mod cell_store;
+mod chain_checkpoints;
 mod client_version;
 pub mod column_util;
 mod custody;
@@ -50,6 +51,7 @@ mod node_chain;
 mod spine;
 pub use block_root::{block_root, block_root_fulu, block_root_gloas, block_root_pq, body_root};
 pub use builder_bid::{BuilderBid, BuilderTerms};
+pub use chain_checkpoints::{ChainCheckpoints, CheckpointMismatch, TargetMatch};
 pub use client_version::ClientVersion;
 pub use custody::{Custody, CustodyChange};
 pub use node_chain::NodeChain;

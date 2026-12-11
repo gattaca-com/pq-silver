@@ -1,0 +1,399 @@
+use flux::{spine::SpineProducers, utils::ArrayVec};
+use silver_beacon_state_data::Slot;
+use silver_common::{
+    PqEvent, PqMergeVotes, PqVoteSlots,
+    leanvm::{MAX_GROUPS, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_SIGNATURES, XMSS_SIGNATURE_SIZE},
+    ssz_view::{ATTESTATION_DATA_SIZE, AttestationDataView, MAX_ATTESTATIONS_PQ},
+};
+
+use super::{
+    super::{
+        bits::Bits,
+        claims::Claim,
+        cost_model::MergeShape,
+        proof_sources::ProofSources,
+        proof_store::{ProofId, ProofStore},
+        proved::DATA_PER_SLOT,
+        running_proof::{ProvedGroup, RunningProof, VisitMember},
+        slot_aggregates::StoredAggregate,
+        slot_votes::{StoredVote, VoteGroup},
+    },
+    MergePlanner, TargetKey,
+    budget::{Budget, last_passing},
+    queue::{PickQueue, Source, Touched},
+};
+use crate::Producers;
+
+/// What the prover takes for one merge, read in place from the pinned
+/// inputs.
+pub struct MergeInputs<'a> {
+    pub signatures: Vec<(&'a Claim, &'a [u8; XMSS_SIGNATURE_SIZE])>,
+    pub children: Vec<(&'a [Claim], &'a [u8])>,
+    pub log_inv_rate: u8,
+}
+
+/// An input whose bytes the ring reused: the attestation slot of a vote or
+/// an aggregate, `None` for the running proof.
+pub(in super::super) struct LostInput(pub Option<Slot>);
+
+/// The attestation data a proof names. A
+/// block packs no proof that names more than `MAX_ATTESTATIONS_PQ`. A
+/// running proof never drops one, so the first data in stay.
+#[derive(Default)]
+pub(super) struct NamedData(ArrayVec<[u8; ATTESTATION_DATA_SIZE], MAX_ATTESTATIONS_PQ>);
+
+impl NamedData {
+    pub(super) fn of(running: &RunningProof) -> Self {
+        let mut named = Self::default();
+        for group in running.groups() {
+            named.add(&group.committee.data);
+        }
+        named
+    }
+
+    /// Data already named always fits.
+    pub(super) fn admits(&self, data: &[u8; ATTESTATION_DATA_SIZE]) -> bool {
+        let slot = AttestationDataView::new(data).slot();
+        self.0.contains(data) ||
+            (self.0.len() < MAX_ATTESTATIONS_PQ &&
+                self.0
+                    .iter()
+                    .filter(|named| AttestationDataView::new(named).slot() == slot)
+                    .count() <
+                    DATA_PER_SLOT)
+    }
+
+    pub(super) fn add(&mut self, data: &[u8; ATTESTATION_DATA_SIZE]) {
+        if !self.0.contains(data) {
+            self.0.push(*data);
+        }
+    }
+
+    pub(super) fn into_heads(self) -> impl Iterator<Item = (Slot, [u8; ATTESTATION_DATA_SIZE])> {
+        self.0.into_iter().map(|data| (AttestationDataView::new(&data).slot(), data))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ProofPick {
+    id: ProofId,
+    arrival: u64,
+    aggregate: ProvedGroup,
+    new_positions: Bits,
+}
+
+#[derive(Clone, Copy)]
+struct VotePick {
+    slot: Slot,
+    index: usize,
+    positions: Bits,
+}
+
+impl VotePick {
+    fn votes<'a>(
+        &self,
+        group: VoteGroup<'a>,
+    ) -> impl Iterator<Item = &'a StoredVote> + use<'a, '_> {
+        group.votes().filter(|vote| self.positions.contains(vote.position()))
+    }
+}
+
+#[derive(Default)]
+pub struct Merge {
+    running: Option<ProofId>,
+    proofs: ArrayVec<ProofPick, MAX_PROOFS>,
+    votes: ArrayVec<VotePick, MAX_GROUPS>,
+    shape: MergeShape,
+    new_votes: usize,
+    /// Of the proof the answer must hold.
+    groups: usize,
+    claims: usize,
+    data: NamedData,
+    /// The budget refused an input every cap allowed.
+    cut: bool,
+}
+
+impl MergePlanner<'_> {
+    /// Takes inputs by new votes per marginal predicted second, the best
+    /// first, while every cap, the fit and the growth guard allow. A pick
+    /// changes only the gains of its own committee, so only those are ranked
+    /// again.
+    pub(super) fn pick(&self, budget: &Budget<'_>, scratch: &mut PickQueue, merge: &mut Merge) {
+        let key = &budget.window.key;
+        let (running, _) = self.target(key);
+        let model = self.stats.cost();
+        merge.start(running, self.proofs);
+        scratch.clear();
+        match key {
+            TargetKey::AggregateProof(key) => {
+                if let Some(entry) = self.sources.slot(key.slot) &&
+                    let Some(group) = entry.votes.group(&self.aggregate_proof(key).committee)
+                {
+                    scratch.queue_votes(group, &entry.on_chain, running, model);
+                }
+            }
+            TargetKey::BlockProof(slot) => {
+                let filter = self.block_proof_filter(*slot);
+                for (index, stored) in filter.aggregates() {
+                    let entry = self.sources.slot(stored.group.committee.slot()).unwrap();
+                    let head_votes = entry.votes.head_votes(&stored.group.committee.data);
+                    scratch.queue_aggregate(index, stored, head_votes, running, model);
+                }
+                scratch.queue_block_votes(filter.vote_groups(), self.sources, running, model);
+            }
+        }
+        while let Some(candidate) = scratch.pop() {
+            let entry = self.sources.slot(candidate.slot).unwrap();
+            let covered = scratch.touched_mut(candidate.touched);
+            let taken = merge.taken();
+            match candidate.source {
+                Source::Aggregate(index) => {
+                    merge.add_aggregate(entry.aggregates.at(index), covered, self.proofs, budget);
+                }
+                Source::Votes(index) => {
+                    let group = entry.votes.at(index);
+                    merge.add_votes(group, covered, &candidate.useful, budget);
+                }
+            }
+            if merge.taken() > taken {
+                scratch.rerank(candidate.touched);
+            }
+        }
+    }
+}
+
+impl Merge {
+    fn start(&mut self, running: &RunningProof, proofs: &ProofStore) {
+        self.running = running.id;
+        self.proofs.clear();
+        self.votes.clear();
+        let empty = MergeShape::default();
+        (self.shape, self.claims) = match running.id {
+            Some(id) => (empty.with_child(proofs.child(id)), proofs.len(id).claims as usize),
+            None => (empty, 0),
+        };
+        self.groups = running.groups().len();
+        self.data = NamedData::of(running);
+        self.new_votes = 0;
+        self.cut = false;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.taken() == 0
+    }
+
+    fn taken(&self) -> usize {
+        self.proofs.len() + self.shape.signatures
+    }
+
+    pub fn shape(&self) -> &MergeShape {
+        &self.shape
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.cut
+    }
+
+    pub(super) fn new_votes(&self) -> usize {
+        self.new_votes
+    }
+
+    pub(super) fn groups_len(&self) -> usize {
+        self.groups
+    }
+
+    /// Of the proof the answer must hold.
+    pub(super) fn claims(&self) -> usize {
+        self.claims
+    }
+
+    /// Tells surfer what the merge takes: each picked aggregate, and each
+    /// committee's picked votes.
+    pub fn report(&self, merge_id: u64, sources: &ProofSources, producers: &mut Producers) {
+        let request_id = merge_id;
+        for picked in self.proofs.iter() {
+            let (arrival, new_votes) = (picked.arrival, picked.new_positions.count() as u16);
+            producers.produce(PqEvent::MergeProof { request_id, arrival, new_votes });
+        }
+        for picked in self.votes.iter() {
+            let Some(entry) = sources.slot(picked.slot) else { continue };
+            let committee = entry.votes.at(picked.index).committee().index as u16;
+            let positions = picked.positions.words();
+            producers.produce(PqMergeVotes { request_id, slot: picked.slot, committee, positions });
+        }
+    }
+
+    pub fn running_id(&self) -> Option<ProofId> {
+        self.running
+    }
+
+    /// How many attestation data the merged proof names.
+    pub fn named_data(&self) -> usize {
+        self.data.0.len()
+    }
+
+    /// The slots of the votes the merged proof covers.
+    pub fn vote_slots(&self) -> PqVoteSlots {
+        PqVoteSlots::of(self.data.0.iter().map(|data| AttestationDataView::new(data).slot()))
+    }
+
+    pub fn visit_members(
+        &self,
+        proofs: &ProofStore,
+        sources: &ProofSources,
+        visit: &mut VisitMember<'_>,
+    ) -> bool {
+        for picked in self.proofs.iter() {
+            let group = &picked.aggregate;
+            let mut records = group
+                .records(proofs, picked.id)
+                .filter(|&(position, _, _)| picked.new_positions.contains(position));
+            if !records.all(|(position, _, claim)| {
+                visit(&group.committee, group.committee_len, position, claim)
+            }) {
+                return false;
+            }
+        }
+        for picked in self.votes.iter() {
+            let Some(entry) = sources.slot(picked.slot) else { return false };
+            let group = entry.votes.at(picked.index);
+            let committee = group.committee();
+            let mut votes = picked.votes(group);
+            if !votes
+                .all(|vote| visit(&committee, group.committee_len(), vote.position(), vote.claim()))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub fn proof_ids(&self) -> impl Iterator<Item = ProofId> + use<'_> {
+        self.running.into_iter().chain(self.proofs.iter().map(|picked| picked.id))
+    }
+
+    pub(in super::super) fn inputs<'a>(
+        &self,
+        proofs: &'a ProofStore,
+        sources: &'a ProofSources,
+    ) -> Result<MergeInputs<'a>, LostInput> {
+        let running = self.running.into_iter().map(|id| (id, None));
+        let picked =
+            self.proofs.iter().map(|picked| (picked.id, Some(picked.aggregate.committee.slot())));
+        let children = running
+            .chain(picked)
+            .map(|(id, slot)| Ok((proofs.claims(id), proofs.proof(id).ok_or(LostInput(slot))?)))
+            .collect::<Result<_, _>>()?;
+        let mut signatures = Vec::with_capacity(self.shape.signatures);
+        for picked in self.votes.iter() {
+            let lost = || LostInput(Some(picked.slot));
+            let entry = sources.slot(picked.slot).ok_or_else(lost)?;
+            for vote in picked.votes(entry.votes.at(picked.index)) {
+                signatures.push((vote.claim(), vote.signature().ok_or_else(lost)?));
+            }
+        }
+        Ok(MergeInputs { signatures, children, log_inv_rate: self.shape.log_inv_rate })
+    }
+
+    fn add_aggregate(
+        &mut self,
+        stored: &StoredAggregate,
+        touched: &mut Touched,
+        proofs: &ProofStore,
+        budget: &Budget<'_>,
+    ) {
+        let len = proofs.len(stored.proof);
+        let covered = &touched.covered;
+        let (claims, gain) =
+            (stored.group.positions.count_outside(covered), stored.useful.count_outside(covered));
+        let opens = usize::from(touched.covered == Bits::default());
+        let shape = budget.rated(self.shape.with_proof(len));
+        if shape.proofs > MAX_PROOFS ||
+            self.groups + opens > MAX_GROUPS ||
+            !self.data.admits(&stored.group.committee.data)
+        {
+            return;
+        }
+        // Each claim needs a member, so with valid input `MAX_GROUPS`
+        // binds before this cap does.
+        if self.claims + claims > MAX_PROOF_CLAIMS {
+            return;
+        }
+        if budget.refuses(&shape, self.taken() + 1) {
+            self.cut = true;
+            return;
+        }
+        let new_positions = stored.group.positions.outside(covered);
+        self.commit(shape, touched, &new_positions, claims, gain);
+        let (id, arrival, aggregate) = (stored.proof, stored.arrival, stored.group);
+        self.proofs.push(ProofPick { id, arrival, aggregate, new_positions });
+    }
+
+    /// Takes the longest prefix of the waiting votes that every check allows.
+    /// A picked aggregate may have covered some of them since they waited.
+    fn add_votes(
+        &mut self,
+        group: VoteGroup<'_>,
+        touched: &mut Touched,
+        useful: &Bits,
+        budget: &Budget<'_>,
+    ) {
+        let covered = &touched.covered;
+        let opens = usize::from(touched.covered == Bits::default());
+        if self.groups + opens > MAX_GROUPS || !self.data.admits(&group.committee().data) {
+            return;
+        }
+        // Each claim needs a member, so with valid input `MAX_GROUPS` binds
+        // before this cap does.
+        let claims = MAX_PROOF_CLAIMS.saturating_sub(self.claims);
+        let signatures = MAX_SIGNATURES.saturating_sub(self.shape.signatures);
+        let limit = claims.min(signatures).min(useful.count_outside(covered));
+        let refused =
+            |count| budget.refuses(&self.with_signatures(count, budget), self.taken() + count);
+        if limit == 0 {
+            return;
+        }
+        if refused(1) {
+            self.cut = true;
+            return;
+        }
+
+        let taken = last_passing(1, limit + 1, |count| !refused(count));
+        let taken =
+            budget.sized(self.new_votes, taken, |count| self.with_signatures(count, budget));
+        self.cut |= taken < limit;
+
+        let positions = group
+            .votes()
+            .map(|vote| vote.position())
+            .filter(|&position| useful.contains(position) && !covered.contains(position))
+            .take(taken)
+            .collect();
+        self.commit(self.with_signatures(taken, budget), touched, &positions, taken, taken);
+        self.votes.push(VotePick { slot: group.slot(), index: group.index, positions });
+    }
+
+    fn with_signatures(&self, count: usize, budget: &Budget<'_>) -> MergeShape {
+        budget.rated(MergeShape { signatures: self.shape.signatures + count, ..self.shape })
+    }
+
+    /// Adds `claims` new claims at `positions` of a committee.
+    /// Of those, `gain` are votes not on chain.
+    fn commit(
+        &mut self,
+        shape: MergeShape,
+        touched: &mut Touched,
+        positions: &Bits,
+        claims: usize,
+        gain: usize,
+    ) {
+        debug_assert!(*positions != Bits::default());
+        self.shape = shape;
+        self.data.add(&touched.committee.data);
+        self.groups += usize::from(touched.covered == Bits::default());
+        touched.covered.union_with(positions);
+        self.claims += claims;
+        self.new_votes += gain;
+    }
+}

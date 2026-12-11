@@ -26,7 +26,7 @@ use silver_common::{
     TCacheReader, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
-    leanvm::MAX_RESPONSE_LEN,
+    leanvm::MAX_STARK_PROOF_SIZE,
     profiler::enable_profiler,
     set_attestation_subnets_pq,
     ssz_view::NUMBER_OF_COLUMNS,
@@ -86,8 +86,10 @@ const CONTROL_RPC_TCACHE_SIZE: usize = 1 << 20;
 /// two-million-validator set, so the two the validator API serves never wait
 /// on the one being written.
 const BEACON_STATE_TCACHE_SIZE: usize = 1 << 25;
-const LEANVM_TCACHE_SIZE: usize = 1 << 24;
-const _: () = assert!(MAX_RESPONSE_LEN < LEANVM_TCACHE_SIZE);
+/// Proofs the leanVM tile serves, each at most one STARK proof and its
+/// attestations, from the oldest live target's to the newest.
+const PQ_OUTPUT_TCACHE_SIZE: usize = 1 << 27;
+const _: () = assert!(PQ_OUTPUT_TCACHE_SIZE >= 64 * MAX_STARK_PROOF_SIZE);
 /// Every column of a full block is about 6 MiB.
 const PROPOSED_COLUMNS_TCACHE_SIZE: usize = 1 << 24;
 const _: () = assert!(
@@ -212,7 +214,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         TCache::producer(TCacheId::BeaconStateHandoff, BEACON_STATE_TCACHE_SIZE);
     let proposed_columns_producer =
         TCache::producer(TCacheId::ProposedColumns, PROPOSED_COLUMNS_TCACHE_SIZE);
-    let leanvm_producer = TCache::producer(TCacheId::LeanVmProcessing, LEANVM_TCACHE_SIZE);
+    let pq_input_producer = TCache::producer(TCacheId::PqInput, config.pq_input_tcache_size());
+    let pq_output_producer = TCache::producer(TCacheId::PqOutput, PQ_OUTPUT_TCACHE_SIZE);
 
     // Tiles.
     let keypair = Keypair::load_or_create(Path::new(&chain_config.data_dir))?;
@@ -360,7 +363,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         beacon_state_handoff_producer.cache_ref(),
         control_slot_producer.cache_ref(),
         proposed_columns_producer.cache_ref(),
-        leanvm_producer.cache_ref(),
+        pq_input_producer.cache_ref(),
+        pq_output_producer.cache_ref(),
     ]);
 
     let p2p_context = Context {
@@ -381,6 +385,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut gossip_handler = GossipHandler::new(
         tcaches,
         control_processing_producer,
+        pq_input_producer,
         control_gossip_producer,
         Some(silver_common::GossipDomain::new(fork_digest, spec.fork_at_slot(boot_wall_slot))),
         Duration::from_millis(spec.slot_duration_ms()),
@@ -469,6 +474,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let checkpoint = boot_checkpoint.decompose(&chain_config.spec);
     control_tile
         .set_gossip_clock(ticker.clone(), &checkpoint.state().immutable.genesis_validators_root);
+    let leanvm_ticker = ticker.clone();
     let mut beacon_state_tile = BeaconStateTile::new(
         ticker,
         spec.clone(),
@@ -481,8 +487,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.engine_config().get_payload_timeout(),
         ValidatorCustody::new(local_enr.node_id(), custody_group_count),
         config.surround_epochs(),
-    )
-    .with_merge_policy(config.pq_aggregator_strategy.into());
+    );
     beacon_state_tile.set_aggregate_coverage_check(aggregate_coverage_check);
     let state_reader = beacon_state_tile.reader();
 
@@ -562,7 +567,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         silver_log::info!(?leanvm_cores, "leanVM prover cores");
     }
-    // Without a prover the tile only answers each request `None`, unpinned.
+    // Without a prover the tile only stores inputs and seeds block proofs,
+    // unpinned.
     let leanvm_tile_config = match leanvm_cores.first() {
         Some(&core) => TileConfig::new(core, Some(ThreadNiceness::Highest)),
         None => TileConfig::background(None, Some(flux::timing::Duration::from_millis(1))),
@@ -578,7 +584,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             beacon_state_tile.reader(),
         )?;
     }
-    let leanvm_tile = LeanVmTile::new(leanvm_cores, prover_config, tcaches, leanvm_producer);
+    let leanvm_tile = LeanVmTile::new(
+        leanvm_cores,
+        prover_config,
+        tcaches,
+        pq_output_producer,
+        leanvm_ticker,
+        config.pq_aggregator_strategy.into(),
+    );
 
     let tiles = Tiles {
         network: network_tile,
@@ -589,8 +602,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         api: application_boundary_tile,
     };
     SilverSpine::new(None).start(None, None, |spine| {
-        tiles.attach(tile_cores, spine);
+        // First, so it subscribes to `pq_inputs` before the beacon state tile
+        // sends its first round of validator keys.
         attach_tile(leanvm_tile, spine, leanvm_tile_config);
+        tiles.attach(tile_cores, spine);
         // `start` pinned this thread to the CPU set's last core. Moved only
         // now: tile threads inherit its scheduling policy.
         silver_log::boot_in_background();

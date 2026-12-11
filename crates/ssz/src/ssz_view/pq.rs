@@ -216,9 +216,30 @@ pub struct ProvedAttestationView;
 impl ProvedAttestationView {
     pub const FIXED: usize = 4 + 4;
 
-    pub fn write_offsets(out: &mut [u8], attestation_len: usize) {
+    /// A block's attestations as one SSZ list, the `attestation` a block
+    /// proof carries.
+    pub fn encode_attestation_list(attestations: &[Vec<u8>]) -> Vec<u8> {
+        let mut list = Vec::new();
+        let mut at = 4 * attestations.len();
+        for attestation in attestations {
+            list.extend_from_slice(&(at as u32).to_le_bytes());
+            at += attestation.len();
+        }
+        attestations.iter().for_each(|attestation| list.extend_from_slice(attestation));
+        list
+    }
+
+    pub fn len(attestation: &[u8], proof: &[u8]) -> usize {
+        Self::FIXED + attestation.len() + proof.len()
+    }
+
+    /// `out` is `len(attestation, proof)` bytes.
+    pub fn write(out: &mut [u8], attestation: &[u8], proof: &[u8]) {
+        let proof_at = Self::FIXED + attestation.len();
         out[..4].copy_from_slice(&(Self::FIXED as u32).to_le_bytes());
-        out[4..8].copy_from_slice(&((Self::FIXED + attestation_len) as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&(proof_at as u32).to_le_bytes());
+        out[Self::FIXED..proof_at].copy_from_slice(attestation);
+        out[proof_at..].copy_from_slice(proof);
     }
 
     #[inline]
@@ -687,6 +708,24 @@ impl SignedAggregateHeaderPqView {
             u32_le(buf, 0) as usize == SIGNED_PQ_FIXED &&
             u32_le(buf, SIGNED_PQ_FIXED + 8) as usize == AGGREGATE_HEADER_PQ_FIXED &&
             AttestationPqView::check_canonical(&buf[HEADER_AGGREGATE_PQ_START..])
+    }
+}
+
+// -- A WOOF aggregate, as SEACAST hands it on ------------------------
+//
+//   [0..4)      header length `n`
+//   [4..4+n)    SignedAggregateHeader
+//   [4+n..)     proof
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct WoofAggregatePqView;
+
+impl WoofAggregatePqView {
+    /// The header and the proof. `None` if the header length overruns `buf`.
+    pub fn split(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (len, body) = buf.split_first_chunk::<4>()?;
+        body.split_at_checked(u32::from_le_bytes(*len) as usize)
     }
 }
 

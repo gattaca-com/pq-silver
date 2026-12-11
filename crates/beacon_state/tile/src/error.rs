@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{B256, BLSPubkey, BidBuilderError, BlockBodyError, Slot};
-use silver_common::ssz_hash_gloas::RequestCountOutOfBounds;
+use silver_common::{CheckpointMismatch, ssz_hash_gloas::RequestCountOutOfBounds};
 use silver_slashing::Offence;
 use thiserror::Error;
 
@@ -373,6 +373,25 @@ pub enum AttestationError {
     EmptyCommittee,
     #[error("bitlist length mismatch: expected={expected} got={got}")]
     BitlistLenMismatch { expected: usize, got: usize },
+}
+
+impl From<CheckpointMismatch> for AttestationError {
+    fn from(mismatch: CheckpointMismatch) -> Self {
+        match mismatch {
+            CheckpointMismatch::TargetEpochOutOfWindow { target, prev, curr } => {
+                Self::TargetEpochOutOfWindow { target, prev, curr }
+            }
+            CheckpointMismatch::SourceMismatch {
+                expected_epoch,
+                expected_root,
+                got_epoch,
+                got_root,
+            } => Self::SourceMismatch { expected_epoch, expected_root, got_epoch, got_root },
+            CheckpointMismatch::OtherTargetUnderOldSource { target_epoch, source_epoch } => {
+                Self::OtherTargetUnderOldSource { target_epoch, source_epoch }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Error)]

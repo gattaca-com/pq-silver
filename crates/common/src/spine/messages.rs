@@ -323,7 +323,8 @@ pub enum BeaconApiResponse {
         /// A block's root, when Beacon State relayed it or already had it.
         block_root: Option<[u8; 32]>,
     },
-    /// `ssz` points into the `beacon_state` tcache.
+    /// `ssz` points into the `beacon_state` tcache, or into `PqOutput` for a
+    /// PQ aggregate.
     AggregateAttestation {
         request_id: u64,
         ssz: Option<TCacheRead>,
@@ -1955,12 +1956,6 @@ pub enum ELSyncStatus {
 #[repr(C)]
 pub struct EngineHealthEvent {
     pub sync_status: ELSyncStatus,
-}
-
-#[derive(Clone, Copy, Debug, TypeHash)]
-#[repr(C)]
-pub struct LeanVmReady {
-    pub allows_rate_1: bool,
 }
 
 impl BeaconStateEvent {

@@ -18,8 +18,10 @@ use silver_common::{
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, GossipTopic, IngestionTime,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId, Nanos,
     NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, PqAggregateSample,
-    PqAggregateVerdict, PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed,
-    TCacheRead, TRead, VerdictStanding, WoofAggregateInput, compute_subnet_for_attestation, hex32,
+    PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqMeasurement, PqPooled, PqVote,
+    SignedBlockLayout, SyncNeed, TCacheRead, TRead, VerdictStanding, WoofAggregateInput,
+    compute_subnet_for_attestation, hex32,
+    leanvm::claim,
     metrics::timed,
     ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
@@ -38,10 +40,10 @@ use silver_common::{
 };
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::{
-    AttestationPqView, MAX_STARK_PROOF_SIZE, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
-    SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView, SignedAggregateHeaderPqView,
-    SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView, SingleAttestationPqView,
-    XMSSPubkey, bitvector_word,
+    ATTESTATION_PQ_FIXED, AttestationPqView, MAX_STARK_PROOF_SIZE,
+    PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView,
+    SignedAggregateHeaderPqView, SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView,
+    SingleAttestationPqView, WoofAggregatePqView, XMSSPubkey, bitvector_word,
 };
 
 use super::{
@@ -52,7 +54,6 @@ use super::{
     held_blocks::BlockSourceMsg,
     parked_slashings::ParkedSlashing,
     pending_envelopes::{BLOCK_WAIT_SLOTS, ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
-    pq_aggregation::{VerifiedVote, claim},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
     shuffling_cache::ShufflingRequest,
@@ -170,6 +171,8 @@ struct CheckedAttestation {
 
 pub(crate) struct PreparedPqAttestation {
     buf: [u8; SINGLE_ATT_PQ_SIZE],
+    /// The vote in `PqInput`, held while it may still be aggregated.
+    pin: TRead,
     pubkey: XMSSPubkey,
     signing_root: B256,
     data_root: B256,
@@ -178,17 +181,32 @@ pub(crate) struct PreparedPqAttestation {
 }
 
 impl PreparedPqAttestation {
-    fn verified_vote(&self) -> VerifiedVote<'_> {
-        VerifiedVote {
-            single: &self.buf,
+    fn event(&self) -> PqEvent {
+        let checked = &self.checked;
+        PqEvent::Vote {
+            slot: checked.target.attestation_slot,
+            committee: SingleAttestationPqView::committee_index(&self.buf) as u16,
+            data: PqEvent::data_id(&self.data_root),
+            position: checked.committee_position as u16,
+            committee_len: checked.committee_len as u16,
+            validator: checked.attester,
+        }
+    }
+
+    fn input(&self, last_position: Option<u64>, at: Nanos) -> PqInput {
+        let checked = &self.checked;
+        PqInput::Vote(PqVote {
+            read: self.pin.to_read(),
+            at,
+            validator: checked.attester,
+            committee_position: checked.committee_position as u32,
+            committee_len: checked.committee_len as u32,
+            committees_per_slot: checked.committees_per_slot as u32,
+            last_position,
             data_root: self.data_root,
             message: self.signing_root,
             pubkey: self.pubkey,
-            validator: self.checked.attester,
-            committee_position: self.checked.committee_position,
-            committee_len: self.checked.committee_len,
-            committees_per_slot: self.checked.committees_per_slot,
-        }
+        })
     }
 }
 
@@ -331,11 +349,18 @@ pub(super) struct BatchedVote {
     pub pin: TRead,
 }
 
+/// What the PQ aggregator needs beside the aggregate's gossip bytes.
+struct PqAggregateForward {
+    shuffling: u64,
+    message: B256,
+}
+
 struct PqAggregateVotes {
     target: stf::VoteTarget,
     committee_index: u64,
     data_root: B256,
     aggregator_index: usize,
+    shuffling: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -364,8 +389,7 @@ impl<'a> PqAggregateMessage<'a> {
             });
         }
         use SignedAggregateHeaderPqView as View;
-        let (len, body) = bytes.split_first_chunk::<4>()?;
-        let (header, proof) = body.split_at_checked(u32::from_le_bytes(*len) as usize)?;
+        let (header, proof) = WoofAggregatePqView::split(bytes)?;
         if !View::check_size(header) || proof.len() > MAX_STARK_PROOF_SIZE {
             return None;
         }
@@ -458,6 +482,7 @@ impl BeaconStateTile {
     fn prepare_pq_attestation(
         &mut self,
         data: &[u8],
+        pin: &TRead,
         subnet: u64,
     ) -> Result<PreparedPqAttestation, Feedback> {
         let buf: &[u8; SINGLE_ATT_PQ_SIZE] = data.try_into().expect("checked PQ attestation size");
@@ -482,6 +507,7 @@ impl BeaconStateTile {
         );
         Ok(PreparedPqAttestation {
             buf: *buf,
+            pin: pin.clone(),
             pubkey: *pubkey,
             signing_root,
             data_root,
@@ -849,7 +875,8 @@ impl BeaconStateTile {
             let prepared =
                 self.precheck_pq_gossip(vote.topic, data).and_then(|()| match vote.topic {
                     GossipTopic::BeaconAttestation(subnet) => {
-                        self.prepare_pq_attestation(data, subnet).map(PreparedPqVote::Attestation)
+                        let prepared = self.prepare_pq_attestation(data, &pin, subnet);
+                        prepared.map(PreparedPqVote::Attestation)
                     }
                     GossipTopic::PayloadAttestationMessage => {
                         self.prepare_pq_ptc(data).map(PreparedPqVote::Ptc)
@@ -878,10 +905,10 @@ impl BeaconStateTile {
         let checked = p.checked;
         let target = checked.target;
         self.arrival_timers.attestation(target.attestation_slot, &self.ticker);
-        self.pq_aggregator.note_vote(&p.verified_vote(), producers);
+        producers.produce(p.event());
         self.seen_attesters.mark(target.target_epoch, checked.attester as usize);
         let proves = self.aggregator_subnets.aggregates(target.attestation_slot, p.subnet) ||
-            self.pq_aggregator.block_wants_votes(target.attestation_slot);
+            self.local_proposal_slots.block_wants_votes(target.attestation_slot);
         if checked.attested.is_ready() {
             self.record_votes(target, std::slice::from_ref(&checked.attester));
             if proves {
@@ -910,8 +937,8 @@ impl BeaconStateTile {
     fn aggregate_pq_vote(&mut self, p: &PreparedPqAttestation, producers: &mut Producers) {
         let slot = p.checked.target.attestation_slot;
         let position = self.aggregator_subnets.last_position(slot, p.subnet);
-        if position.is_some() || self.pq_aggregator.block_wants_votes(slot) {
-            self.pq_aggregator.add_vote(&p.verified_vote(), position, &self.ticker, producers);
+        if position.is_some() || self.local_proposal_slots.block_wants_votes(slot) {
+            producers.produce(p.input(position, self.ticker.since_genesis()));
         }
     }
 
@@ -2593,7 +2620,7 @@ impl BeaconStateTile {
         producers: &mut Producers,
     ) -> Feedback {
         if m.topic == GossipTopic::BeaconAggregateAndProof {
-            return self.handle_pq_aggregate_gossip(m, data, producers);
+            return self.handle_pq_aggregate_gossip(m, pin, data, producers);
         }
         if let Err(feedback) = self.precheck_pq_gossip(m.topic, data) {
             return feedback;
@@ -2641,7 +2668,7 @@ impl BeaconStateTile {
             .is_some_and(|mut selected| selected.any(|index| index == validator))
     }
 
-    fn aggregate_state(&mut self, slot: Slot) -> StateId {
+    pub(super) fn aggregate_state(&mut self, slot: Slot) -> StateId {
         let head = self.canonical_state_id();
         let head_epoch = self.slot_state_at(head).slot / SLOTS_PER_EPOCH;
         if head_epoch + MIN_SEED_LOOKAHEAD < slot / SLOTS_PER_EPOCH {
@@ -2666,10 +2693,12 @@ impl BeaconStateTile {
         }
     }
 
-    /// Validates an aggregate and publishes the measurement of it.
+    /// Validates an aggregate and publishes the measurement of it. The
+    /// aggregator publishes it instead for an aggregate it is sent.
     fn handle_pq_aggregate_gossip(
         &mut self,
         m: &NewGossipMsg,
+        pin: &TRead,
         signed: &[u8],
         producers: &mut Producers,
     ) -> Feedback {
@@ -2687,13 +2716,19 @@ impl BeaconStateTile {
             pooled: PqPooled::NotReached,
             vote: None,
         };
+        let mut forward = None;
         let feedback = match PqAggregateMessage::read(m, signed) {
             Some(message) => {
                 sample.vote = self.pq_aggregate_vote(message.attestation, message.proof.len());
                 match check_pq_aggregate_fields(message.attestation) {
-                    Ok(()) => {
-                        self.handle_pq_aggregate(m.stream_id, message, &mut sample, producers)
-                    }
+                    Ok(()) => self.handle_pq_aggregate(
+                        m.stream_id,
+                        pin,
+                        message,
+                        &mut sample,
+                        &mut forward,
+                        producers,
+                    ),
                     Err(feedback) => feedback,
                 }
             }
@@ -2712,10 +2747,15 @@ impl BeaconStateTile {
         if feedback != Feedback::Accept {
             sample.finished = sample.closed;
         }
-        // A reassembled WOOF delivery has a synthetic local stream, but
-        // its decoded sample cannot belong to an origin publication.
-        if m.woof_aggregate != WoofAggregateInput::Reassembled {
-            producers.produce(PqMeasurement::Aggregate(sample));
+        match forward {
+            Some(PqAggregateForward { shuffling, message }) => {
+                let (read, woof) = (pin.to_read(), m.woof_aggregate);
+                producers.produce(PqInput::Aggregate { read, shuffling, message, woof, sample });
+            }
+            // A reassembled WOOF delivery has a synthetic local stream, but
+            // its decoded sample cannot belong to an origin publication.
+            None if m.woof_aggregate == WoofAggregateInput::Reassembled => {}
+            None => producers.produce(PqMeasurement::Aggregate(sample)),
         }
         feedback
     }
@@ -2738,11 +2778,14 @@ impl BeaconStateTile {
         Some(vote)
     }
 
+    /// Sets `forward` for an aggregate a local block wants.
     fn handle_pq_aggregate(
         &mut self,
         sender: P2pStreamId,
+        pin: &TRead,
         message: PqAggregateMessage<'_>,
         sample: &mut PqAggregateSample,
+        forward: &mut Option<PqAggregateForward>,
         producers: &mut Producers,
     ) -> Feedback {
         sample.started = Some(IngestionTime::now());
@@ -2773,12 +2816,8 @@ impl BeaconStateTile {
         let domain = Self::attester_domain(&self.spec, &mut self.fork_data_roots, &view, data);
         let (_, attestation_root) = self.attestation_root_memo.roots(data.as_bytes(), &domain);
         let attesters = &self.stf_scratch.active;
-        let claims = attesters.iter().map(|&attester| {
-            claim(xmss_pubkey(view.validators.pubkey(attester as usize)), &attestation_root)
-        });
-        if merges && let Some(out) = self.pq_claims.get_mut(..attesters.len()) {
-            out.iter_mut().zip(claims.clone()).for_each(|(out, claim)| *out = claim);
-        }
+        let pubkey = |attester: u32| xmss_pubkey(view.validators.pubkey(attester as usize));
+        let claims = attesters.iter().map(|&attester| claim(pubkey(attester), &attestation_root));
         let verify_start = Instant::now();
         let valid = self.leanvm_verifier.verify(claims, message.proof);
         sample.finished = IngestionTime::now();
@@ -2788,8 +2827,13 @@ impl BeaconStateTile {
             self.muted_peers.mute(sender);
             return Feedback::reject("STARK proof invalid");
         }
-        sample.pooled =
-            self.commit_pq_aggregate(message, votes, position, coverage, merges, producers);
+        *forward = merges.then_some(PqAggregateForward {
+            shuffling: votes.shuffling,
+            message: attestation_root,
+        });
+        sample.pooled = if merges { PqPooled::NotReached } else { PqPooled::Unwanted };
+        let arrival = forward.is_some().then(|| pin.seq());
+        self.commit_pq_aggregate(message, votes, position, coverage, arrival, producers);
         Feedback::Accept
     }
 
@@ -2848,6 +2892,7 @@ impl BeaconStateTile {
             return Err(Feedback::Ignore);
         };
 
+        let shuffling_tag = request.id().tag();
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(Feedback::reject("aggregate committee index out of range"));
@@ -2874,6 +2919,7 @@ impl BeaconStateTile {
             committee_index: committee_index as u64,
             data_root,
             aggregator_index,
+            shuffling: shuffling_tag,
         };
         Ok((state_id, votes, coverage))
     }
@@ -3012,15 +3058,16 @@ impl BeaconStateTile {
         }
     }
 
+    /// `arrival` names an aggregate forwarded to the aggregator.
     fn commit_pq_aggregate(
         &mut self,
         message: PqAggregateMessage<'_>,
         aggregate: PqAggregateVotes,
         position: u8,
         coverage: Coverage,
-        merges: bool,
+        arrival: Option<u64>,
         producers: &mut Producers,
-    ) -> PqPooled {
+    ) {
         let target = aggregate.target;
         let (slot, committee_index) = (target.attestation_slot, aggregate.committee_index);
         let bits = AttestationPqView::aggregation_bits(message.attestation);
@@ -3036,34 +3083,23 @@ impl BeaconStateTile {
                 self.ticker.current_slot(),
             );
         }
-        let attesters = &self.stf_scratch.active;
         let attestation = message.attestation;
-        let arrival = merges
-            .then(|| {
-                self.pq_aggregator.add_aggregate(
-                    attestation,
-                    attesters,
-                    self.pq_claims.get(..attesters.len()).unwrap_or_default(),
-                    message.proof,
-                    &self.ticker,
-                )
-            })
-            .flatten();
-        let pooled = match (merges, arrival) {
-            (false, _) => PqPooled::Unwanted,
-            (true, None) => PqPooled::Refused,
-            (true, Some(_)) => PqPooled::Stored,
+        if attestation.len() < ATTESTATION_PQ_FIXED {
+            return;
+        }
+        let Some((committee, _)) = AttestationPqView::one_committee_positions(attestation) else {
+            return
         };
-        let aggregator = aggregate.aggregator_index as u32;
-        self.pq_aggregator.note_aggregate(
-            attestation,
-            aggregator,
+        producers.produce(PqEvent::Aggregate {
+            slot: AttestationPqView::data(attestation).slot(),
+            committee: committee as u16,
+            aggregator: aggregate.aggregator_index as u32,
             position,
-            attesters.len(),
+            attesters: self.stf_scratch.active.len() as u16,
+            committee_len: merkle::bitlist_len(AttestationPqView::aggregation_bits(attestation))
+                as u16,
             arrival,
-            producers,
-        );
-        pooled
+        });
     }
 
     fn commit_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {

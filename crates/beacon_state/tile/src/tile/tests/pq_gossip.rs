@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use silver_beacon_state_data::{
     BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork, HashFormat, ValidatorsGroup,
     X_COMMITTEE_COUNT_STAGE_EPOCHS,
@@ -825,8 +827,9 @@ impl PqAggregate {
     }
 }
 
-/// A verified aggregate goes to the aggregator with its members while a
-/// validator here proposes. Otherwise it is measured as unwanted.
+/// A verified aggregate goes to the aggregator, one message naming its slot,
+/// committee and aggregator, while a validator here proposes. Otherwise it is
+/// measured as unwanted.
 #[test]
 fn a_verified_aggregate_is_forwarded_only_while_a_validator_here_proposes() {
     let key = SecretKey::new(&[7; 32]);
@@ -848,13 +851,11 @@ fn a_verified_aggregate_is_forwarded_only_while_a_validator_here_proposes() {
         let msg = pq_gossip_msg(&tile, &mut gossip, signed, GossipTopic::BeaconAggregateAndProof);
         tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
         tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
-        let (mut forwarded, mut members) = (Vec::new(), Vec::new());
-        adapter.consume(|input: PqInput, _| match input {
-            PqInput::Aggregate { count, sample, .. } => forwarded.push((count, sample.pooled)),
-            PqInput::AggregateMembers { members: chunk, len } => {
-                members.extend_from_slice(&chunk[..len as usize])
+        let mut forwarded = Vec::new();
+        adapter.consume(|input: PqInput, _| {
+            if let PqInput::Aggregate { slot, committee, aggregator, sample, .. } = input {
+                forwarded.push((slot, committee, aggregator, sample.pooled));
             }
-            _ => {}
         });
         let mut measured = Vec::new();
         adapter.consume(|measurement: PqMeasurement, _| {
@@ -864,11 +865,14 @@ fn a_verified_aggregate_is_forwarded_only_while_a_validator_here_proposes() {
         });
 
         if local {
-            assert!(matches!(forwarded[..], [(1, PqPooled::NotReached)]), "{forwarded:?}");
-            assert_eq!(members.len(), 1);
+            let aggregator = aggregate.aggregator as u32;
+            assert!(
+                matches!(forwarded[..], [(AGGREGATE_SLOT, 0, a, PqPooled::NotReached)] if a == aggregator),
+                "{forwarded:?}"
+            );
             assert!(measured.is_empty(), "the aggregator measures it");
         } else {
-            assert!(forwarded.is_empty() && members.is_empty());
+            assert!(forwarded.is_empty());
             assert!(matches!(measured[..], [PqPooled::Unwanted]), "{measured:?}");
         }
     }
@@ -1289,4 +1293,49 @@ fn the_first_loop_sends_the_head_checkpoints() {
 
     tile.loop_body(&mut adapter);
     assert_eq!(sent(&mut sink), []);
+}
+
+/// Each slot's committees go out the slot before and again at it, beside a
+/// round of validator keys.
+#[test]
+fn the_slot_hooks_send_each_slots_committees_twice_and_cycle_the_keys() {
+    let slot = 3;
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, _gossip, mut spine, mut adapter) = pq_tile(&key.public_key(), slot, slot);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let sent = |sink: &mut SpineAdapter<SilverSpine>| {
+        let (mut committees, mut keys) = (BTreeSet::new(), Vec::new());
+        sink.consume(|input: PqInput, _| match input {
+            PqInput::Committee { slot, committee, offset, len, .. } => {
+                committees.insert((slot, committee, offset, len));
+            }
+            PqInput::ValidatorKeys { first, len, .. } => keys.push(first..first + u32::from(len)),
+            _ => {}
+        });
+        (committees, keys)
+    };
+    sent(&mut sink);
+    let slots = |committees: &BTreeSet<(Slot, u16, u16, u8)>| {
+        committees.iter().map(|&(slot, ..)| slot).collect::<BTreeSet<_>>()
+    };
+    let of_slot = |committees: &BTreeSet<(Slot, u16, u16, u8)>, at: Slot| {
+        committees.iter().filter(|&&(slot, ..)| slot == at).copied().collect::<Vec<_>>()
+    };
+
+    tile.feed_pq_tables(slot, &mut adapter.producers);
+    let (before, first_keys) = sent(&mut sink);
+    tile.feed_pq_tables(slot + 1, &mut adapter.producers);
+    let (at, second_keys) = sent(&mut sink);
+
+    assert_eq!(slots(&before), BTreeSet::from([slot, slot + 1]));
+    assert_eq!(slots(&at), BTreeSet::from([slot + 1, slot + 2]));
+    assert!(!of_slot(&before, slot + 1).is_empty());
+    assert_eq!(of_slot(&before, slot + 1), of_slot(&at, slot + 1), "sent before and at its slot");
+    let members: u32 = before.iter().filter(|c| c.0 == slot).map(|c| u32::from(c.3)).sum();
+    assert!(members > 0, "the slot's committees name its members");
+    for keys in [&first_keys, &second_keys] {
+        assert_eq!(keys.first().map(|range| range.start), Some(0));
+        assert!(keys.windows(2).all(|pair| pair[0].end == pair[1].start), "contiguous");
+        assert_eq!(keys.last().map(|range| range.end), Some(VALIDATORS as u32), "every key");
+    }
 }

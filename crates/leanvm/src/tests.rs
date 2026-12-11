@@ -140,8 +140,8 @@ fn without_a_prover_a_bare_block_proof_is_seeded_and_published() {
     rig.injector
         .produce(PqInput::LocalProposals { slots: [block].into_iter().collect(), is_gloas: false });
     let attestation = attestation_in(SLOT, 0, 0..1);
-    let chunked = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], [2; 32], b"child");
-    chunked.into_iter().for_each(|input| rig.injector.produce(input));
+    let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], [2; 32], b"child");
+    inputs.into_iter().for_each(|input| rig.injector.produce(input));
     rig.crank();
     let gate = rig.ticker.slot_start(block - 1) + Nanos::from_millis(3_999);
     rig.at(gate);

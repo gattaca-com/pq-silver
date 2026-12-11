@@ -13,19 +13,20 @@ use silver_common::{
     EngineNewPayloadReq, EngineReq, PqInput, PqMeasurement, SignedBlockLayout, StfGate, StfStamp,
     SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
-    ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
+    ssz_view::{self, AttestationPqView, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
 
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers,
     gossip::EnvelopeCheck,
     pending_envelopes::{ParkedEnvelope, ParkedKind},
+    shuffling_cache::ShufflingRequest,
 };
 use crate::{
     Error,
     error::{BlockError, PrecheckError, RejectReason},
     fork_choice::{BlockImport, ExecutionStatus, ForkChoiceNode, PayloadStatus},
-    stf::{self, BlockInput},
+    stf::{self, BlockInput, for_each_ssz_list_item},
 };
 
 /// Fulu proposer selection via `proposer_lookahead`, fixed at the state's
@@ -703,7 +704,7 @@ impl BeaconStateTile {
             index: parsed.header.proposer_index,
             execution_block_hash: None,
         };
-        self.forward_pq_block(parsed.header.slot, &applied.votes, producers);
+        self.forward_pq_block(&parsed, applied.id, data, producers);
         let imported = self.import_block(parsed, applied, data, |event| producers.produce(event));
         if let Some(at) = imported {
             producers.produce(PqMeasurement::BlockImported { object, at });
@@ -711,16 +712,49 @@ impl BeaconStateTile {
     }
 
     /// A local block proof may take older votes after an import, but not
-    /// those the block already included.
-    fn forward_pq_block(&mut self, slot: Slot, votes: &stf::BlockVotes, producers: &mut Producers) {
+    /// those the block already included: one `OnChain` per committee of each
+    /// included attestation.
+    fn forward_pq_block(
+        &mut self,
+        parsed: &ParsedBlock,
+        state_id: StateId,
+        data: &[u8],
+        producers: &mut Producers,
+    ) {
+        let slot = parsed.header.slot;
         producers.produce(PqInput::BlockImported { slot });
         if !self.spec.is_pq_at_slot(slot) || !self.has_local_proposers() {
             return;
         }
-        for (vote, validators) in votes.votes.iter() {
-            let (slot, count) = (vote.target.attestation_slot, validators.len() as u32);
-            producers.produce(PqInput::OnChain { slot, count });
-            PqInput::validator_chunks(validators).for_each(|chunk| producers.produce(chunk));
+        let body = BodyOffsets::validated(parsed.layout.body(data), parsed.fork.body_fork());
+        let Some(attestations) = body.ok().and_then(|body| body.attestations()) else { return };
+        let view = self.state.read_view(state_id);
+        let listed = for_each_ssz_list_item(
+            attestations,
+            |_, _| (),
+            |attestation| {
+                let data = AttestationPqView::data(attestation);
+                let Some(request) = ShufflingRequest::new(&view, data.target_epoch()) else {
+                    silver_log::debug!(
+                        slot,
+                        vote_slot = data.slot(),
+                        "no shuffling for an included PQ vote"
+                    );
+                    return Ok(());
+                };
+                let shuffling = self.shuffling_cache.get(request);
+                let Ok(committees) = stf::AttestedCommittees::new(attestation, true, &shuffling)
+                else {
+                    return Ok(());
+                };
+                for (committee, attested) in committees.attested_by_committee() {
+                    producers.produce(PqInput::on_chain(data.slot(), committee as u16, attested));
+                }
+                Ok(())
+            },
+        );
+        if listed.is_err() {
+            silver_log::warn!(slot, "imported block lists malformed PQ attestations");
         }
     }
 

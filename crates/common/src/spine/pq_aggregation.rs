@@ -9,7 +9,10 @@ use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_P
 use super::{
     PqAggregateSample, PqEvent, PqTarget, TCacheRead, WoofAggregateInput, leanvm::MAX_GROUPS,
 };
-use crate::{ChainCheckpoints, declare_counters, ssz_view::MAX_COMMITTEES_PER_SLOT_PQ};
+use crate::{
+    ChainCheckpoints, declare_counters,
+    ssz_view::{MAX_COMMITTEES_PER_SLOT_PQ, MAX_VALIDATORS_PER_COMMITTEE},
+};
 
 /// Attestation slots a block proof may cover. A merge tells `MAX_GROUPS`
 /// committees apart. Votes 2 to 5 slots old still earn the timely-source flag.
@@ -106,28 +109,15 @@ impl FromIterator<Slot> for ProposalSlots {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
-#[repr(C)]
-pub struct PqMember {
-    pub validator: u32,
-    pub pubkey: B256,
-}
+pub const PQ_COMMITTEE_RANGE: usize = 120;
+pub const PQ_KEYS_PER_MESSAGE: usize = 13;
+const ON_CHAIN_BYTES: usize = MAX_VALIDATORS_PER_COMMITTEE / 8;
 
-pub const PQ_MEMBERS_PER_CHUNK: usize = 4;
-pub const PQ_VALIDATORS_PER_CHUNK: usize = 39;
-
-// A chunk takes a queue slot no larger than a vote's.
-const VOTE_SIZE: usize = size_of::<TCacheRead>() +
-    size_of::<Nanos>() +
-    4 * size_of::<u32>() +
-    size_of::<Option<u64>>() +
-    3 * size_of::<B256>();
-const _: () = assert!(size_of::<[PqMember; PQ_MEMBERS_PER_CHUNK]>() < VOTE_SIZE);
-const _: () = assert!(size_of::<[u32; PQ_VALIDATORS_PER_CHUNK]>() < VOTE_SIZE);
+/// The size `Aggregate` set before v3. No variant may grow it.
+const _: () = assert!(size_of::<PqInput>() <= 504);
 
 /// What the beacon state tile tells the PQ aggregator. Times since genesis
 /// are stamped where the input happened, as an input may wait out a proof.
-#[expect(clippy::large_enum_variant, reason = "carried by value in a spine queue slot")]
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C, u8)]
 pub enum PqInput {
@@ -146,19 +136,19 @@ pub enum PqInput {
         message: B256,
         pubkey: B256,
     },
-    /// A verified aggregate a local block wants. `read` is its signed
-    /// aggregate in `PqInput`, framed as `woof` says. Its `count` members
-    /// follow in `AggregateMembers` chunks, in attestation order.
+    /// A verified aggregate a local block wants, of one committee. `read` is
+    /// its signed aggregate in `PqInput`, holding the bits of its members.
+    /// `position` is the aggregator's place among the committee's
+    /// aggregators. The aggregate is framed as `woof` says.
     Aggregate {
         read: TCacheRead,
-        count: u32,
-        woof: WoofAggregateInput,
+        slot: Slot,
         message: B256,
+        aggregator: u32,
+        committee: u16,
+        position: u8,
+        woof: WoofAggregateInput,
         sample: PqAggregateSample,
-    },
-    AggregateMembers {
-        members: [PqMember; PQ_MEMBERS_PER_CHUNK],
-        len: u8,
     },
     DataServed {
         slot: Slot,
@@ -181,15 +171,26 @@ pub enum PqInput {
     BlockImported {
         slot: Slot,
     },
-    /// The `count` validators whose votes of `slot` a block included follow
-    /// in `OnChainValidators` chunks.
+    /// One included attestation's bits for one committee of `slot`: the
+    /// members whose votes a block included.
     OnChain {
         slot: Slot,
-        count: u32,
+        committee: u16,
+        bits: [u8; ON_CHAIN_BYTES],
     },
-    OnChainValidators {
-        validators: [u32; PQ_VALIDATORS_PER_CHUNK],
+    /// Members `offset..offset + len` of a committee of `slot`.
+    Committee {
+        slot: Slot,
+        committee: u16,
+        offset: u16,
         len: u8,
+        validators: [u32; PQ_COMMITTEE_RANGE],
+    },
+    /// The public keys of validators `first..first + len`.
+    ValidatorKeys {
+        first: u32,
+        len: u8,
+        keys: [B256; PQ_KEYS_PER_MESSAGE],
     },
     PruneBefore {
         floor: Slot,
@@ -201,26 +202,33 @@ pub enum PqInput {
 }
 
 impl PqInput {
-    /// The chunks that follow the `Aggregate` of `members`.
-    pub fn member_chunks(members: &[PqMember]) -> impl Iterator<Item = Self> + '_ {
-        members.chunks(PQ_MEMBERS_PER_CHUNK).map(|chunk| {
-            let mut members = [PqMember::default(); PQ_MEMBERS_PER_CHUNK];
-            members[..chunk.len()].copy_from_slice(chunk);
-            Self::AggregateMembers { members, len: chunk.len() as u8 }
+    /// `attested` holds one flag per committee member, in committee order.
+    pub fn on_chain(slot: Slot, committee: u16, attested: impl Iterator<Item = bool>) -> Self {
+        let mut bits = [0; ON_CHAIN_BYTES];
+        for (position, _) in attested.enumerate().filter(|(_, attested)| *attested) {
+            bits[position / 8] |= 1 << (position % 8);
+        }
+        Self::OnChain { slot, committee, bits }
+    }
+
+    /// One message per `PQ_COMMITTEE_RANGE` members of a committee.
+    pub fn committee_ranges(
+        slot: Slot,
+        committee: u16,
+        members: &[u32],
+    ) -> impl Iterator<Item = Self> + '_ {
+        members.chunks(PQ_COMMITTEE_RANGE).enumerate().map(move |(index, range)| {
+            let mut validators = [0; PQ_COMMITTEE_RANGE];
+            validators[..range.len()].copy_from_slice(range);
+            let (offset, len) = ((index * PQ_COMMITTEE_RANGE) as u16, range.len() as u8);
+            Self::Committee { slot, committee, offset, len, validators }
         })
     }
 
-    /// The chunks that follow the `OnChain` of `validators`.
-    pub fn validator_chunks(validators: &[u32]) -> impl Iterator<Item = Self> + '_ {
-        validators.chunks(PQ_VALIDATORS_PER_CHUNK).map(|chunk| {
-            let mut validators = [0; PQ_VALIDATORS_PER_CHUNK];
-            validators[..chunk.len()].copy_from_slice(chunk);
-            Self::OnChainValidators { validators, len: chunk.len() as u8 }
-        })
-    }
-
-    pub fn is_chunk(&self) -> bool {
-        matches!(self, Self::AggregateMembers { .. } | Self::OnChainValidators { .. })
+    pub fn validator_keys(first: u32, keys: impl Iterator<Item = B256>) -> Self {
+        let mut taken = [[0; 32]; PQ_KEYS_PER_MESSAGE];
+        let len = taken.iter_mut().zip(keys).map(|(out, key)| *out = key).count();
+        Self::ValidatorKeys { first, len: len as u8, keys: taken }
     }
 }
 
@@ -245,5 +253,8 @@ declare_counters! {
         // Source slots cleared because their `PqInput` pins spanned more
         // than half the ring.
         PqInputSlotsCleared,
+        // Aggregates and on-chain marks dropped for a committee member or a
+        // key the validator tables lack.
+        PqTableHoles,
     }
 }

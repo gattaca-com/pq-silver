@@ -2,8 +2,9 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
     AcquiredRead, IngestionTime, LeafKey, Nanos, PqAggregateSample, PqAggregationCounters, PqEvent,
-    PqInput, PqMeasurement, PqMember, PqMergeFailure, PqPooled, PqProof, ProposalSlots,
-    RefusalCode, TCacheRead, TCacheReader, TargetKey, WoofAggregateInput,
+    PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, ProposalSlots, RefusalCode,
+    TCacheRead, TCacheReader, TargetKey, WoofAggregateInput,
+    merkle::bitlist_len,
     ssz_view::{
         ATTESTATION_PQ_FIXED, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE,
         SignedAggregateAndProofPqView, SignedAggregateHeaderPqView, WoofAggregatePqView,
@@ -16,12 +17,12 @@ use super::{
     attestation_root::Candidate,
     claim,
     merge_planner::{LostInput, MergeInputs, MergePolicy, Planner},
-    pending_input::{Chunked, PendingInput},
     pq_storage::PqStorage,
     proof_record::ProofOutput,
     prover_client::{MergeProof, ProverClient, Ran},
     slot_aggregates::{AggregateInput, AggregateRefused},
     stats::Stats,
+    validator_tables::{ValidatorTables, set_positions},
 };
 #[cfg(test)]
 use super::{cost_model::MergeShape, merge_planner::NextMerge};
@@ -40,7 +41,7 @@ pub struct PqAggregator {
     planner: Planner,
     prover: ProverClient,
     stats: Stats,
-    pending: Option<PendingInput>,
+    tables: ValidatorTables,
     /// The length of a record `PqOutput` refused, until it has room.
     unserved: Option<usize>,
 }
@@ -89,11 +90,6 @@ impl PqAggregator {
         ticker: &SlotTicker,
         producers: &mut Producers,
     ) {
-        if !input.is_chunk() &&
-            let Some(lost) = self.pending.take()
-        {
-            self.drop_pending(lost, "a chunk after it was lost", producers);
-        }
         match input {
             PqInput::Vote {
                 read,
@@ -127,28 +123,35 @@ impl PqAggregator {
                 self.add_vote(&vote, last_position, at, ticker, producers);
                 self.bound_pin_span(read.seq());
             }
-            PqInput::Aggregate { read, count, woof, message, sample } => {
+            PqInput::Aggregate {
+                read,
+                slot,
+                message,
+                aggregator,
+                committee,
+                position,
+                woof,
+                sample,
+            } => {
                 // A reassembled WOOF delivery's sample belongs to no origin
                 // publication.
                 let sample = (woof != WoofAggregateInput::Reassembled).then_some(sample);
-                let Some(pin) = acquire(reader, read) else {
-                    resolve_sample(sample, false, producers);
-                    return;
-                };
-                let members = Chunked::new(count);
-                let pending = PendingInput::Aggregate { pin, woof, message, sample, members };
-                self.continue_with(pending, ticker, producers);
-            }
-            PqInput::AggregateMembers { .. } | PqInput::OnChainValidators { .. } => {
-                let Some(mut pending) = self.pending.take() else {
-                    silver_log::warn!("PQ input chunk without its input");
-                    return;
-                };
-                if pending.extend(&input) {
-                    self.continue_with(pending, ticker, producers);
-                } else {
-                    self.drop_pending(pending, "a chunk out of order", producers);
-                }
+                let stored = acquire(reader, read).is_some_and(|pin| {
+                    let stored =
+                        self.store_aggregate(&pin, woof, slot, committee, &message, ticker);
+                    if !stored {
+                        silver_log::debug!(
+                            slot,
+                            committee,
+                            aggregator,
+                            position,
+                            "PQ aggregate not stored"
+                        );
+                    }
+                    self.bound_pin_span(pin.seq());
+                    stored
+                });
+                resolve_sample(sample, stored, producers);
             }
             PqInput::DataServed { slot, data_root } => {
                 self.data_served(slot, data_root, ticker, producers)
@@ -181,9 +184,23 @@ impl PqAggregator {
                 self.storage.on_block_imported(slot);
                 self.planner.mark();
             }
-            PqInput::OnChain { slot, count } => {
-                let validators = Chunked::new(count);
-                self.continue_with(PendingInput::OnChain { slot, validators }, ticker, producers);
+            PqInput::OnChain { slot, committee, bits } => {
+                if self.tables.is_below_floor(slot) {
+                    return;
+                }
+                let positions = set_positions(&bits, 8 * bits.len());
+                if let Some(validators) = self.tables.validators(slot, committee, positions) &&
+                    self.storage.include_on_chain(slot, &validators)
+                {
+                    self.planner.mark();
+                }
+            }
+            PqInput::Committee { slot, committee, offset, len, validators } => {
+                let validators = &validators[..usize::from(len).min(validators.len())];
+                self.tables.add_committee(slot, committee, usize::from(offset), validators);
+            }
+            PqInput::ValidatorKeys { first, len, keys } => {
+                self.tables.add_keys(first, &keys[..usize::from(len).min(keys.len())]);
             }
             PqInput::PruneBefore { floor } => self.prune_before(floor, ticker, producers),
             PqInput::ProofRead { target, at } => self.proof_read(target, at, ticker),
@@ -301,50 +318,14 @@ impl PqAggregator {
         }
     }
 
-    /// Holds `pending` until its last chunk arrives.
-    fn continue_with(
-        &mut self,
-        pending: PendingInput,
-        ticker: &SlotTicker,
-        producers: &mut Producers,
-    ) {
-        if !pending.is_complete() {
-            self.pending = Some(pending);
-            return;
-        }
-        match pending {
-            PendingInput::Aggregate { pin, woof, message, sample, members } => {
-                let members = members.into_items();
-                let stored = self.store_aggregate(&pin, woof, &members, &message, ticker);
-                resolve_sample(sample, stored, producers);
-                self.bound_pin_span(pin.seq());
-            }
-            PendingInput::OnChain { slot, validators } => {
-                if self.storage.include_on_chain(slot, &validators.into_items()) {
-                    self.planner.mark();
-                }
-            }
-        }
-    }
-
-    fn drop_pending(&mut self, lost: PendingInput, reason: &str, producers: &mut Producers) {
-        match lost {
-            PendingInput::Aggregate { pin, sample, .. } => {
-                silver_log::warn!(seq = pin.seq(), reason, "PQ aggregate dropped");
-                resolve_sample(sample, false, producers);
-            }
-            PendingInput::OnChain { slot, .. } => {
-                silver_log::warn!(slot, reason, "on-chain PQ votes dropped");
-            }
-        }
-    }
-
-    /// Only a newly stored aggregate triggers a pass.
+    /// Only a newly stored aggregate triggers a pass. Its members are the set
+    /// bits of its committee, resolved through the validator tables.
     fn store_aggregate(
         &mut self,
         pin: &AcquiredRead,
         woof: WoofAggregateInput,
-        members: &[PqMember],
+        slot: Slot,
+        committee: u16,
         message: &B256,
         ticker: &SlotTicker,
     ) -> bool {
@@ -361,17 +342,26 @@ impl PqAggregator {
             silver_log::warn!(seq = pin.seq(), "PQ aggregate lost to the PqInput ring");
             return false;
         };
-        let attesters: Vec<_> = members.iter().map(|member| member.validator).collect();
-        let claims: Vec<_> = members.iter().map(|member| claim(&member.pubkey, message)).collect();
-        let slot = (attestation.len() >= ATTESTATION_PQ_FIXED)
-            .then(|| AttestationPqView::data(attestation).slot());
-        if let Some(slot) = slot &&
-            slot > ticker.current_slot().saturating_add(1)
-        {
-            PqAggregationCounters::PqMergeClaimsOffered.add(claims.len() as u64);
+        if attestation.len() < ATTESTATION_PQ_FIXED {
+            silver_log::error!(slot, "verified aggregate does not fit a merge");
+            return false;
+        }
+        let bits = AttestationPqView::aggregation_bits(attestation);
+        let positions = || set_positions(bits, bitlist_len(bits));
+        if slot > ticker.current_slot().saturating_add(1) {
+            PqAggregationCounters::PqMergeClaimsOffered.add(positions().count() as u64);
             silver_log::debug!(slot, "aggregate ahead of the PQ source window");
             return false;
         }
+        let Some(members) = self
+            .tables
+            .validators(slot, committee, positions())
+            .and_then(|validators| self.tables.with_keys(validators))
+        else {
+            return false;
+        };
+        let attesters: Vec<_> = members.iter().map(|&(validator, _)| validator).collect();
+        let claims: Vec<_> = members.iter().map(|(_, pubkey)| claim(pubkey, message)).collect();
         let input = AggregateInput {
             attestation,
             attesters: &attesters,
@@ -385,10 +375,10 @@ impl PqAggregator {
                 return true;
             }
             Err(AggregateRefused::Malformed) => {
-                silver_log::error!(?slot, "verified aggregate does not fit a merge");
+                silver_log::error!(slot, "verified aggregate does not fit a merge");
             }
             Err(refused) => {
-                silver_log::debug!(?slot, ?refused, "aggregate not stored");
+                silver_log::debug!(slot, ?refused, "aggregate not stored");
             }
         }
         false
@@ -416,6 +406,7 @@ impl PqAggregator {
             producers.produce(PqMeasurement::BlockDutyExpired { block_slot, at, cutoff });
         }
         self.storage.prune_before(floor);
+        self.tables.prune_before(floor);
         self.planner.mark();
     }
 

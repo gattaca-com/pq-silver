@@ -9,7 +9,7 @@ use super::{
 };
 
 pub(super) const SOURCE_SLOTS: usize = POOL_SLOTS as usize + 4;
-const VALIDATOR_INDEX_CAP: usize = 1 << 22;
+pub(super) const VALIDATOR_INDEX_CAP: usize = 1 << 22;
 
 #[derive(Default)]
 pub(super) struct OnChain {

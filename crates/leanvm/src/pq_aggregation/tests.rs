@@ -6,7 +6,10 @@ use silver_common::{
     IngestionTime, LeafKey, Nanos, PqAggregationCounters, PqEvent, PqInput, PqMeasurement,
     PqPooled, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheReader,
     TCacheTable, TProducer, TReadMode, TargetKey,
-    ssz_view::{AttestationPqView, ProvedAttestationView, SINGLE_ATT_PQ_SIZE, bitvector_word},
+    ssz_view::{
+        AttestationPqView, MAX_COMMITTEES_PER_SLOT_PQ, ProvedAttestationView, SINGLE_ATT_PQ_SIZE,
+        bitvector_word,
+    },
     test_util::ShmemDir,
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
@@ -21,6 +24,8 @@ use super::{
 const SLOT: Slot = 40;
 const DATA_ROOT: B256 = [0xDD; 32];
 const COMMITTEE_LEN: usize = 8;
+/// Apart from the committees the test aggregates name.
+const ON_CHAIN_COMMITTEE: u16 = MAX_COMMITTEES_PER_SLOT_PQ as u16 - 1;
 /// Every voter signs it, so a claim is told apart by its key alone.
 const MESSAGE: B256 = [0xEE; 32];
 const RING: usize = 1 << 22;
@@ -314,13 +319,15 @@ impl Rig {
 
     fn add_aggregate(&mut self, attestation: &[u8], attesters: &[u32], tags: &[u8], proof: &[u8]) {
         let inputs = &mut self.inputs;
-        let chunked = aggregate_inputs(inputs, attestation, attesters, tags, MESSAGE, proof);
-        chunked.into_iter().for_each(|input| self.input(input));
+        let inputs = aggregate_inputs(inputs, attestation, attesters, tags, MESSAGE, proof);
+        inputs.into_iter().for_each(|input| self.input(input));
     }
 
+    /// Marks `validators` on chain through a committee of their own.
     fn on_chain(&mut self, slot: Slot, validators: &[u32]) {
-        self.input(PqInput::OnChain { slot, count: validators.len() as u32 });
-        PqInput::validator_chunks(validators).for_each(|chunk| self.input(chunk));
+        let ranges = PqInput::committee_ranges(slot, ON_CHAIN_COMMITTEE, validators);
+        ranges.for_each(|range| self.input(range));
+        self.input(PqInput::on_chain(slot, ON_CHAIN_COMMITTEE, validators.iter().map(|_| true)));
     }
 
     /// Also drops the proofs the beacon state tile prunes.
@@ -1124,7 +1131,7 @@ fn a_forwarded_aggregate_is_sampled_once_with_its_pool_store() {
 }
 
 #[test]
-fn an_aggregate_assembles_its_members_from_chunks() {
+fn an_aggregate_resolves_its_members_from_the_tables() {
     let mut rig = Rig::new();
     let block = SLOT + 2;
     rig.propose(&[block]);
@@ -1140,69 +1147,67 @@ fn an_aggregate_assembles_its_members_from_chunks() {
     assert_eq!(rig.tags(), (1..=14).collect::<Vec<u8>>(), "the members' claims");
 }
 
+/// A table message lost to a lapped queue leaves a hole. The aggregate that
+/// needs it is dropped and counted; a resend of the message fills it.
 #[test]
-fn an_aggregate_missing_a_chunk_is_dropped() {
-    let mut rig = Rig::new();
-    let block = SLOT + 2;
-    rig.propose(&[block]);
-    rig.sink.consume(|_: PqMeasurement, _| {});
-    let tags: Vec<u8> = (1..=9).collect();
-    let attestation = attestation_in(SLOT, 0, 0..9);
-    let attesters: Vec<u32> = (0..9).collect();
-    let mut chunked =
-        aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"child");
-    chunked.remove(2);
-    chunked.into_iter().for_each(|input| rig.input(input));
-    rig.input(PqInput::BlockImported { slot: SLOT });
-    rig.pass();
-    assert!(rig.block_proof(block).is_none());
+fn a_table_hole_drops_the_aggregate_until_a_resend_fills_it() {
+    let lost_committee: fn(&PqInput) -> bool =
+        |input| matches!(input, PqInput::Committee { offset: 4, .. });
+    let lost_key: fn(&PqInput) -> bool =
+        |input| matches!(input, PqInput::ValidatorKeys { first: 4, .. });
+    for lost in [lost_committee, lost_key] {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        rig.sink.consume(|_: PqMeasurement, _| {});
+        let tags: Vec<u8> = (1..=9).collect();
+        let attestation = attestation_in(SLOT, 0, 0..9);
+        let attesters: Vec<u32> = (0..9).collect();
+        let mut aggregate =
+            || aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"a");
+        let (first, second) = (aggregate(), aggregate());
+        let holes = PqAggregationCounters::PqTableHoles.get();
+        first.iter().filter(|input| !lost(input)).for_each(|&input| rig.input(input));
+        rig.pass();
+        assert!(rig.block_proof(block).is_none());
+        assert!(PqAggregationCounters::PqTableHoles.get() > holes, "the hole is counted");
+        let mut pooled = Vec::new();
+        rig.sink.consume(|measurement: PqMeasurement, _| {
+            if let PqMeasurement::Aggregate(sample) = measurement {
+                pooled.push(sample.pooled);
+            }
+        });
+        assert!(matches!(pooled[..], [PqPooled::Refused]), "{pooled:?}");
 
-    let mut pooled = Vec::new();
-    rig.sink.consume(|measurement: PqMeasurement, _| {
-        if let PqMeasurement::Aggregate(sample) = measurement {
-            pooled.push(sample.pooled);
-        }
-    });
-    assert!(matches!(pooled[..], [PqPooled::Refused]), "{pooled:?}");
-
-    rig.aggregate(SLOT, &tags);
-    assert!(rig.block_proof(block).is_some(), "the next aggregate is assembled");
+        first.iter().filter(|input| lost(input)).for_each(|&input| rig.input(input));
+        rig.input(*second.last().unwrap());
+        rig.pass();
+        assert!(rig.block_proof(block).is_some(), "the resend filled the hole");
+    }
 }
 
 #[test]
-fn a_chunk_of_another_input_drops_the_pending_one() {
-    let mut rig = Rig::new();
+fn an_on_chain_mark_resolves_through_the_tables() {
     let block = SLOT + 2;
-    rig.propose(&[block]);
-    let attestation = attestation_in(SLOT, 0, 0..1);
-    let chunked = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], MESSAGE, b"child");
-    rig.input(chunked[0]);
-    PqInput::validator_chunks(&[0]).for_each(|chunk| rig.input(chunk));
-    rig.input(chunked[1]);
-    rig.pass();
-    assert!(rig.block_proof(block).is_none(), "neither the aggregate nor a stray chunk lands");
-}
-
-#[test]
-fn on_chain_validators_missing_a_chunk_mark_nothing() {
-    let block = SLOT + 2;
-    for lose_a_chunk in [false, true] {
+    for hole in [false, true] {
         let mut rig = Rig::new();
         rig.propose(&[block]);
         rig.store_vote(SLOT, DATA_ROOT, 2, None);
         rig.input(PqInput::BlockImported { slot: SLOT + 1 });
-        let validators: Vec<u32> = (100..140).chain([2]).collect();
-        rig.input(PqInput::OnChain { slot: SLOT, count: validators.len() as u32 });
-        let mut chunks: Vec<_> = PqInput::validator_chunks(&validators).collect();
-        assert_eq!(chunks.len(), 2);
-        if lose_a_chunk {
-            chunks.pop();
+        let validators: Vec<u32> = (100..300).chain([2]).collect();
+        let mut ranges: Vec<_> =
+            PqInput::committee_ranges(SLOT, ON_CHAIN_COMMITTEE, &validators).collect();
+        assert_eq!(ranges.len(), 2);
+        if hole {
+            ranges.pop();
         }
-        chunks.into_iter().for_each(|chunk| rig.input(chunk));
+        ranges.into_iter().for_each(|range| rig.input(range));
+        let attested = validators.iter().map(|_| true);
+        rig.input(PqInput::on_chain(SLOT, ON_CHAIN_COMMITTEE, attested));
         rig.ready();
         rig.open_vote_gate();
         let merged = rig.merges().into_iter().map(|merge| merge.tags).collect::<Vec<_>>();
-        let expected: &[Vec<u8>] = if lose_a_chunk { &[vec![2]] } else { &[] };
-        assert_eq!(merged, expected, "a chunk lost: {lose_a_chunk}");
+        let expected: &[Vec<u8>] = if hole { &[vec![2]] } else { &[] };
+        assert_eq!(merged, expected, "a hole: {hole}");
     }
 }

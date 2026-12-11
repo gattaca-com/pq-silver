@@ -188,6 +188,7 @@ pub struct PqAggregateSample {
     /// Submitted through the beacon API, not received over gossip.
     pub local: bool,
     pub verdict: PqAggregateVerdict,
+    pub pooled: PqPooled,
     pub ssz_len: u32,
     /// `None`: a stateless check ended the validation.
     pub started: Option<IngestionTime>,
@@ -195,7 +196,6 @@ pub struct PqAggregateSample {
     /// Read last, once the pool store has resolved.
     pub closed: IngestionTime,
     pub proof_verify: Option<Nanos>,
-    pub pooled: PqPooled,
     /// `None`: the SSZ layout check failed.
     pub vote: Option<PqAggregateVote>,
 }
@@ -212,7 +212,7 @@ pub enum PqAggregateVerdict {
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
-#[repr(C)]
+#[repr(u8)]
 pub enum PqPooled {
     /// Validation did not accept the aggregate.
     NotReached,

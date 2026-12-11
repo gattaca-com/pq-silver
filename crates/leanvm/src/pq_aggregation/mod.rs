@@ -13,7 +13,6 @@ mod claims;
 mod cost_model;
 mod deadline_tracker;
 mod merge_planner;
-mod pending_input;
 mod pq_storage;
 mod proof_record;
 mod proof_sources;
@@ -30,6 +29,7 @@ mod stats;
 pub(super) mod test_util;
 #[cfg(test)]
 mod tests;
+mod validator_tables;
 
 pub use aggregator::PqAggregator;
 use claims::{Claim, VerifiedVote, claim};

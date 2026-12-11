@@ -18,7 +18,7 @@ use silver_common::{
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, GossipTopic, IngestionTime,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId, Nanos,
     NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, PqAggregateSample,
-    PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqMeasurement, PqMember, PqPooled,
+    PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqMeasurement, PqPooled,
     SignedBlockLayout, SyncNeed, TCacheRead, TRead, VerdictStanding, WoofAggregateInput,
     compute_subnet_for_attestation, hex32,
     leanvm::claim,
@@ -351,8 +351,11 @@ pub(super) struct BatchedVote {
 
 /// What the PQ aggregator needs beside the aggregate's gossip bytes.
 struct PqAggregateForward {
-    members: Vec<PqMember>,
+    slot: Slot,
     message: B256,
+    aggregator: u32,
+    committee: u16,
+    position: u8,
 }
 
 struct PqAggregateVotes {
@@ -2667,7 +2670,7 @@ impl BeaconStateTile {
             .is_some_and(|mut selected| selected.any(|index| index == validator))
     }
 
-    fn aggregate_state(&mut self, slot: Slot) -> StateId {
+    pub(super) fn aggregate_state(&mut self, slot: Slot) -> StateId {
         let head = self.canonical_state_id();
         let head_epoch = self.slot_state_at(head).slot / SLOTS_PER_EPOCH;
         if head_epoch + MIN_SEED_LOOKAHEAD < slot / SLOTS_PER_EPOCH {
@@ -2747,10 +2750,18 @@ impl BeaconStateTile {
             sample.finished = sample.closed;
         }
         match forward {
-            Some(PqAggregateForward { members, message }) => {
-                let (read, count, woof) = (pin.to_read(), members.len() as u32, m.woof_aggregate);
-                producers.produce(PqInput::Aggregate { read, count, woof, message, sample });
-                PqInput::member_chunks(&members).for_each(|chunk| producers.produce(chunk));
+            Some(PqAggregateForward { slot, message, aggregator, committee, position }) => {
+                let (read, woof) = (pin.to_read(), m.woof_aggregate);
+                producers.produce(PqInput::Aggregate {
+                    read,
+                    slot,
+                    message,
+                    aggregator,
+                    committee,
+                    position,
+                    woof,
+                    sample,
+                });
             }
             // A reassembled WOOF delivery has a synthetic local stream, but
             // its decoded sample cannot belong to an origin publication.
@@ -2827,10 +2838,12 @@ impl BeaconStateTile {
             self.muted_peers.mute(sender);
             return Feedback::reject("STARK proof invalid");
         }
-        *forward = merges.then(|| {
-            let member = |&validator: &u32| PqMember { validator, pubkey: *pubkey(validator) };
-            let members = attesters.iter().map(member).collect();
-            PqAggregateForward { members, message: attestation_root }
+        *forward = merges.then_some(PqAggregateForward {
+            slot: votes.target.attestation_slot,
+            message: attestation_root,
+            aggregator: votes.aggregator_index as u32,
+            committee: votes.committee_index as u16,
+            position,
         });
         sample.pooled = if merges { PqPooled::NotReached } else { PqPooled::Unwanted };
         let arrival = forward.is_some().then(|| pin.seq());

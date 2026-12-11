@@ -56,6 +56,7 @@ use crate::{
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
+        pq_table_feed::KeyCycle,
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
@@ -95,6 +96,7 @@ mod payload_attributes;
 mod payload_execution_requests;
 mod payload_publication;
 mod pending_envelopes;
+mod pq_table_feed;
 mod proposer_preparations;
 mod seen_aggregates;
 mod seen_proposer_preferences;
@@ -317,6 +319,7 @@ pub struct BeaconStateTile {
     local_proposal_slots: LocalProposalSlots,
     /// New head checkpoints the PQ aggregator has not been sent.
     unsent_head_checkpoints: Option<ChainCheckpoints>,
+    pq_key_cycle: KeyCycle,
     arrival_timers: ArrivalTimers,
     aggregator_subnets: AggregatorSubnets,
     leanvm_verifier: LeanVmVerifier,
@@ -440,6 +443,7 @@ impl BeaconStateTile {
             served_proofs: ServedProofs::default(),
             local_proposal_slots: LocalProposalSlots::default(),
             unsent_head_checkpoints: None,
+            pq_key_cycle: KeyCycle::default(),
             arrival_timers: ArrivalTimers::new(),
             aggregator_subnets: AggregatorSubnets::default(),
             leanvm_verifier: LeanVmVerifier::default(),
@@ -1142,6 +1146,7 @@ impl BeaconStateTile {
         self.served_proofs.prune_before(floor);
         self.local_proposal_slots.prune_before(floor);
         producers.produce(PqInput::PruneBefore { floor });
+        self.feed_pq_tables(slot, producers);
         self.set_pq_local_proposals(producers);
         self.payload_bids_pool.on_slot(slot);
         self.seen_proposer_preferences.on_slot(slot);

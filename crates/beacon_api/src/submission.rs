@@ -347,6 +347,7 @@ pub(crate) fn failure_message(failure: LocalGossipFailure) -> &'static str {
             "the node cannot verify it against its view of the chain"
         }
         LocalGossipFailure::Internal => "the node could not publish it",
+        LocalGossipFailure::ChunkTableFull => "the node's SEACAST chunk table is full",
     }
 }
 

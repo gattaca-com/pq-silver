@@ -15,9 +15,9 @@ use silver_common::{
 };
 
 use super::{
-    Claim, MergeInputs, MergePolicy, MergeProof, PqAggregator, ProofOutput,
+    MergeInputs, MergePolicy, MergeProof, PqAggregator, ProofOutput,
     aggregator::OUTPUT_RETRY,
-    claims::claim,
+    claims::{Claim, claim},
     test_util::{TEST_SHUFFLING, aggregate_inputs, attestation_in, signature_batch},
 };
 
@@ -231,8 +231,9 @@ impl Rig {
     }
 
     fn propose(&mut self, slots: &[Slot]) {
-        let slots = slots.iter().copied().collect();
-        self.input(PqInput::LocalProposals { slots, is_gloas: false });
+        for &slot in slots {
+            self.input(PqInput::LocalProposal { slot, is_gloas: false });
+        }
     }
 
     fn open_vote_gate(&mut self) {

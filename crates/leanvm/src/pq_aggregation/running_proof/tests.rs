@@ -8,7 +8,6 @@ use super::{
     super::{
         proof_record::ProofRecord,
         proof_sources::ProofSources,
-        prover_client::MergeProof,
         test_util::{Group, answer, group, group_of, running_of, settle_running, visit_groups},
     },
     *,
@@ -27,8 +26,8 @@ fn aggregate_record(running: &RunningProof, proofs: &ProofStore) -> Option<Vec<u
         TargetKey::AggregateProof(LeafKey { slot: SLOT, committee_index: 0, data_root: [0; 32] });
     let record = ProofRecord::of(&key, &running.groups)?;
     let proof = proofs.proof(running.id?)?;
-    let mut out = vec![0; record.len(proof)];
-    record.write(&mut out, proof);
+    let mut out = vec![0; ProvedAttestationView::len(&record.head, proof)];
+    ProvedAttestationView::write(&mut out, &record.head, proof);
     Some(out)
 }
 

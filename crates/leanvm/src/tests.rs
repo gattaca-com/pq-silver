@@ -16,7 +16,9 @@ use silver_beacon_state_data::{B256, Slot, SpecConfig};
 use silver_common::{
     Nanos, PqInput, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
     TCacheReader, TCacheTable, TProducer, TReadMode, TargetKey,
-    leanvm::{Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE},
+    leanvm::{
+        Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE, claim,
+    },
     ssz_view::{ProvedAttestationView, SINGLE_ATT_PQ_SIZE},
     test_util::ShmemDir,
     ticker::SlotTicker,
@@ -24,7 +26,7 @@ use silver_common::{
 
 use super::{
     Aggregation, LOG_INV_RATE, LeanVmTile, MergeInputs, MergePolicy, ProverConfig, check_limits,
-    decode_claim, encode_claim, merge_proof, prove, refusal_code, start_prover,
+    decode_claim, merge_proof, prove, refusal_code, start_prover,
 };
 use crate::pq_aggregation::test_util::{aggregate_inputs, attestation_in};
 
@@ -137,8 +139,7 @@ fn wait_sources_wakes_the_tile_for_the_next_pass() {
 fn without_a_prover_a_bare_block_proof_is_seeded_and_published() {
     let mut rig = Rig::new(MergePolicy::default());
     let block = SLOT + 2;
-    rig.injector
-        .produce(PqInput::LocalProposals { slots: [block].into_iter().collect(), is_gloas: false });
+    rig.injector.produce(PqInput::LocalProposal { slot: block, is_gloas: false });
     let attestation = attestation_in(SLOT, 0, 0..1);
     let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], [2; 32], b"child");
     inputs.into_iter().for_each(|input| rig.injector.produce(input));
@@ -161,7 +162,7 @@ fn signatures_of_a_merge_reach_lean_vm_unchanged() {
     let message = [8; lean_xmss::MESSAGE_LEN];
     secret.prepare(7);
     let signature = lean_xmss::sign(&secret, &message, 7);
-    let claim = encode_claim(&key, &message);
+    let claim = claim(&key.to_bytes(), &message);
     let bytes = signature_bytes(&signature);
     let inputs =
         MergeInputs { signatures: vec![(&claim, &bytes)], children: Vec::new(), log_inv_rate: 2 };
@@ -292,7 +293,7 @@ fn the_prover_proves_and_merges() {
             let (secret_key, public_key) = lean_xmss::key_gen(&[k; lean_xmss::SECRET_KEY_LEN]);
             secret_key.prepare(7);
             let signature = lean_xmss::sign(&secret_key, &message, 7);
-            (encode_claim(&public_key, &message), signature_bytes(&signature))
+            (claim(&public_key.to_bytes(), &message), signature_bytes(&signature))
         })
         .collect();
     let signatures = |range: std::ops::Range<usize>| {

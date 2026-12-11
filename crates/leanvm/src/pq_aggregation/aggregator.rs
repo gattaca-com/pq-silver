@@ -2,8 +2,8 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
     AcquiredRead, IngestionTime, LeafKey, Nanos, PqAggregateSample, PqAggregationCounters, PqEvent,
-    PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, ProposalSlots, RefusalCode,
-    TCacheRead, TCacheReader, TargetKey, WoofAggregateInput,
+    PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, RefusalCode, TCacheRead,
+    TCacheReader, TargetKey, WoofAggregateInput,
     ssz_view::{
         AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SignedAggregateAndProofPqView,
         SignedAggregateHeaderPqView, WoofAggregatePqView,
@@ -17,7 +17,8 @@ use super::{
     merge_planner::{LostInput, MergeInputs, MergePolicy, Planner},
     pq_storage::PqStorage,
     proof_record::ProofOutput,
-    prover_client::{MergeProof, ProverClient, Ran},
+    prover_client::{ProverClient, Ran},
+    running_proof::MergeProof,
     slot_aggregates::{AggregateInput, AggregateRefused},
     stats::Stats,
     validator_tables::{CommitteeKey, ValidatorTables, set_positions},
@@ -158,8 +159,8 @@ impl PqAggregator {
                     committees_per_slot,
                 });
             }
-            PqInput::LocalProposals { slots, is_gloas } => {
-                self.set_local_proposals(slots, is_gloas, ticker, producers)
+            PqInput::LocalProposal { slot, is_gloas } => {
+                self.set_local_proposals(&[slot], is_gloas, ticker, producers)
             }
             PqInput::HeadCheckpoints(head) => self.planner.set_head_checkpoints(Some(head)),
             PqInput::BlockImported { slot } => {
@@ -311,16 +312,13 @@ impl PqAggregator {
         message: &B256,
         ticker: &SlotTicker,
     ) -> bool {
-        let Ok((signed, _)) = pin.buffer() else {
-            silver_log::warn!(seq = pin.seq(), "PQ aggregate lost to the PqInput ring");
-            return false;
+        let read = move || {
+            let (signed, _) = pin.buffer().ok()?;
+            let (attestation, proof) = aggregate_parts(signed, woof)?;
+            let offset = proof.as_ptr() as usize - signed.as_ptr() as usize;
+            Some((attestation, pin.with_range(offset, proof.len())?))
         };
-        let Some((attestation, proof_bytes)) = aggregate_parts(signed, woof) else {
-            silver_log::error!(seq = pin.seq(), ?woof, "verified aggregate misframed");
-            return false;
-        };
-        let offset = proof_bytes.as_ptr() as usize - signed.as_ptr() as usize;
-        let Some(proof) = pin.with_range(offset, proof_bytes.len()) else {
+        let Some((attestation, proof)) = read() else {
             silver_log::warn!(seq = pin.seq(), "PQ aggregate lost to the PqInput ring");
             return false;
         };
@@ -398,12 +396,11 @@ impl PqAggregator {
     /// proposes.
     fn set_local_proposals(
         &mut self,
-        slots: ProposalSlots,
+        slots: &[Slot],
         is_gloas: bool,
         ticker: &SlotTicker,
         producers: &mut Producers,
     ) {
-        let slots = slots.as_slice();
         for &block_slot in slots {
             if !self.storage.has_block_proof(block_slot) {
                 producers.produce(PqEvent::BlockDuty { block_slot });
@@ -503,8 +500,7 @@ impl PqAggregator {
         let key = started.sent.key;
         let (finished, proof_len) = match &proved {
             Ok(proof) => {
-                let settled =
-                    self.storage.settle(&key, proof.proved(), self.prover.merge(), output);
+                let settled = self.storage.settle(&key, proof, self.prover.merge(), output);
                 let claims = settled.map(|(claims, read)| {
                     producers.produce(PqProof { target: key, claims: claims as u32, read });
                     claims

@@ -4,11 +4,10 @@ use silver_common::{
 };
 
 use super::{
-    Claim,
     cost_model::MergeShape,
     merge_planner::{LostInput, Merge, MergeInputs, Sent},
     pq_storage::PqStorage,
-    running_proof::Proved,
+    running_proof::MergeProof,
 };
 use crate::Producers;
 
@@ -112,18 +111,6 @@ impl ProverClient {
         let Started { merge_id, sent, idle, shape, sent_at, .. } = started;
         let round_trip = now.saturating_sub(sent_at);
         Settled { merge_id, sent, idle, shape, round_trip, finished, proof_len }
-    }
-}
-
-/// A proof of every claim of a merge.
-pub struct MergeProof {
-    pub claims: Vec<Claim>,
-    pub proof: Vec<u8>,
-}
-
-impl MergeProof {
-    pub(super) fn proved(&self) -> Proved<'_> {
-        Proved { claims: &self.claims, proof: &self.proof }
     }
 }
 

@@ -1,11 +1,10 @@
 use std::collections::BTreeMap;
 
 use flux::spine::SpineProducers;
-use rustc_hash::FxHashMap;
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    IngestionTime, LeafKey, Nanos, PqEvent, PqInput, PqMeasurement, PqProof, TCacheRead,
-    TCacheReader, TRead, TargetKey,
+    IngestionTime, Nanos, PqEvent, PqInput, PqMeasurement, PqProof, TCacheRead, TCacheReader,
+    TRead, TargetKey,
 };
 
 use super::Producers;
@@ -33,10 +32,7 @@ impl ServedProof {
 
 /// The newest proof of each live target, pinned in `PqOutput`.
 #[derive(Default)]
-pub(super) struct ServedProofs {
-    aggregates: FxHashMap<LeafKey, ServedProof>,
-    blocks: BTreeMap<Slot, ServedProof>,
-}
+pub(super) struct ServedProofs(BTreeMap<TargetKey, ServedProof>);
 
 impl ServedProofs {
     /// Replaces the target's proof and releases the older pin. A lapped
@@ -47,11 +43,7 @@ impl ServedProofs {
             silver_log::warn!(target = target.name(), slot = target.slot(), "PQ proof lapped");
             return;
         };
-        let served = ServedProof { pin, claims: proof.claims };
-        match target {
-            TargetKey::AggregateProof(key) => self.aggregates.insert(key, served),
-            TargetKey::BlockProof(slot) => self.blocks.insert(slot, served),
-        };
+        self.0.insert(target, ServedProof { pin, claims: proof.claims });
     }
 
     /// Every read, at `at` since genesis, trains the aggregator's deadlines;
@@ -63,10 +55,7 @@ impl ServedProofs {
         producers: &mut Producers,
     ) -> Option<TCacheRead> {
         producers.produce(PqInput::ProofRead { target, at });
-        let served = match target {
-            TargetKey::AggregateProof(key) => self.aggregates.get(&key),
-            TargetKey::BlockProof(slot) => self.blocks.get(&slot),
-        }?;
+        let served = self.0.get(&target)?;
         let (target, claims) = (target.pq_target(), served.claims);
         producers.produce(PqEvent::ProofRead { target, claims });
         producers.produce(PqMeasurement::ProofRead { target, at: IngestionTime::now() });
@@ -74,13 +63,15 @@ impl ServedProofs {
     }
 
     pub(super) fn block_proof(&self, slot: Slot) -> Option<&ServedProof> {
-        self.blocks.get(&slot)
+        self.0.get(&TargetKey::BlockProof(slot))
     }
 
     /// Aggregate proofs live from `floor`, block proofs after it.
     pub(super) fn prune_before(&mut self, floor: Slot) {
-        self.aggregates.retain(|key, _| key.slot >= floor);
-        self.blocks.retain(|&slot, _| slot > floor);
+        self.0.retain(|target, _| match target {
+            TargetKey::AggregateProof(key) => key.slot >= floor,
+            TargetKey::BlockProof(slot) => *slot > floor,
+        });
     }
 }
 

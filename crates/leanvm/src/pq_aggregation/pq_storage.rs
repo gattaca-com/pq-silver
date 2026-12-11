@@ -14,7 +14,7 @@ use super::{
     proof_sources::ProofSources,
     proof_store::{ProofId, ProofStore},
     proof_targets::{AggregateTarget, ProofTargets},
-    running_proof::{Proved, ProvedGroup},
+    running_proof::{MergeProof, ProvedGroup},
     slot_aggregates::{AggregateInput, AggregateRefused},
     slot_votes::VoteRefused,
     stats::Stats,
@@ -229,7 +229,7 @@ impl PqStorage {
     pub(super) fn settle(
         &mut self,
         key: &TargetKey,
-        proved: Proved<'_>,
+        proved: &MergeProof,
         merge: &Merge,
         output: &mut ProofOutput<'_>,
     ) -> Result<(usize, TCacheRead), PqMergeFailure> {
@@ -248,8 +248,8 @@ impl PqStorage {
             return Err(PqMergeFailure::MalformedAnswer);
         };
         let (read, proof) =
-            output.publish(&record, proved.proof).ok_or(PqMergeFailure::OutputFull)?;
-        let claims = self.targets.apply(key, groups, proved.claims, proof, &mut self.proofs);
+            output.publish(&record, &proved.proof).ok_or(PqMergeFailure::OutputFull)?;
+        let claims = self.targets.apply(key, groups, &proved.claims, proof, &mut self.proofs);
         let id = self.targets.proof_id(key).expect("applied proof");
         self.proofs.record_made(id, merge.shape().output(claims));
         Ok((claims, read))

@@ -21,11 +21,11 @@ use silver_common::{
     BeaconApiRequest, BeaconApiResponse, BeaconStateEvent, BlockSource, BuilderBidsResponse,
     ChainCheckpoints, DataColumnsEvent, DataKind, EngineResp, ForkName, GossipTopic, HeadChange,
     HeadRoots, LOCAL_GOSSIP_STREAM_ID, LeafKey, NewGossipMsg, Origin, PayloadResolution,
-    PayloadValidationStatus, PqInput, PqProof, ProduceBlockFailure, ProposalSlots, PtcObservation,
-    ReplayBlock, RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse,
-    SilverSpine, SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheTable, TProducer, TReadMode, TargetKey, TileId,
-    compute_subnet_for_attestation, hex32, proposal_window,
+    PayloadValidationStatus, PqInput, PqProof, ProduceBlockFailure, PtcObservation, ReplayBlock,
+    RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine,
+    SyncNeed, SyncUpdate, TCacheError, TCacheId, TCacheProducer, TCacheRead, TCacheReader,
+    TCacheTable, TProducer, TReadMode, TargetKey, TileId, compute_subnet_for_attestation, hex32,
+    proposal_window,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
 };
@@ -1092,11 +1092,13 @@ impl BeaconStateTile {
             return;
         }
         let wall_slot = self.ticker.current_slot();
-        let window = proposal_window(wall_slot);
-        let slots: ProposalSlots = window.filter(|&slot| self.proposes_locally(slot)).collect();
-        self.local_proposal_slots.set(slots.as_slice());
         let is_gloas = self.spec.is_gloas_at_slot(wall_slot);
-        producers.produce(PqInput::LocalProposals { slots, is_gloas });
+        for slot in proposal_window(wall_slot) {
+            if self.proposes_locally(slot) {
+                self.local_proposal_slots.set(&[slot]);
+                producers.produce(PqInput::LocalProposal { slot, is_gloas });
+            }
+        }
     }
 
     fn raise_validator_custody(&mut self, from_slot: Slot, producers: &mut Producers) {

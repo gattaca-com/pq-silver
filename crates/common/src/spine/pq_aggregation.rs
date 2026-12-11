@@ -18,7 +18,7 @@ use crate::{
 /// committees apart. Votes 2 to 5 slots old still earn the timely-source flag.
 pub const POOL_SLOTS: Slot = (MAX_GROUPS / MAX_COMMITTEES_PER_SLOT_PQ) as Slot;
 
-const PROPOSAL_WINDOW: usize = (MIN_ATTESTATION_INCLUSION_DELAY_PQ - 1 + POOL_SLOTS) as usize;
+const PROPOSAL_WINDOW: Slot = MIN_ATTESTATION_INCLUSION_DELAY_PQ - 1 + POOL_SLOTS;
 
 /// The attestation slots a block at `block_slot` may include.
 pub fn pool(block_slot: Slot) -> RangeInclusive<Slot> {
@@ -29,7 +29,7 @@ pub fn pool(block_slot: Slot) -> RangeInclusive<Slot> {
 /// The block slots at `wall_slot` whose proofs may take aggregates now.
 /// The last is the last block whose pool holds `wall_slot`.
 pub fn proposal_window(wall_slot: Slot) -> RangeInclusive<Slot> {
-    wall_slot + 1..=wall_slot + PROPOSAL_WINDOW as Slot
+    wall_slot + 1..=wall_slot + PROPOSAL_WINDOW
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, TypeHash)]
@@ -80,32 +80,6 @@ impl TargetKey {
             Self::AggregateProof(_) => "aggregate_proof",
             Self::BlockProof(_) => "block_proof",
         }
-    }
-}
-
-/// The block slots of one `proposal_window` a local validator proposes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, TypeHash)]
-#[repr(C)]
-pub struct ProposalSlots {
-    slots: [Slot; PROPOSAL_WINDOW],
-    len: u8,
-}
-
-impl ProposalSlots {
-    pub fn as_slice(&self) -> &[Slot] {
-        &self.slots[..usize::from(self.len)]
-    }
-}
-
-impl FromIterator<Slot> for ProposalSlots {
-    /// Takes the first `PROPOSAL_WINDOW` slots, all one window holds.
-    fn from_iter<I: IntoIterator<Item = Slot>>(slots: I) -> Self {
-        let mut taken = Self::default();
-        for (out, slot) in taken.slots.iter_mut().zip(slots) {
-            *out = slot;
-            taken.len += 1;
-        }
-        taken
     }
 }
 
@@ -161,8 +135,8 @@ pub enum PqInput {
         committee_len: u16,
         committees_per_slot: u8,
     },
-    LocalProposals {
-        slots: ProposalSlots,
+    LocalProposal {
+        slot: Slot,
         is_gloas: bool,
     },
     HeadCheckpoints(ChainCheckpoints),

@@ -53,10 +53,9 @@ impl ProvedGroup {
 pub(super) type ProvedGroups = Segments<ProvedGroup, { MAX_GROUPS.div_ceil(4) }, 4>;
 
 /// What the prover returned for a merge: the claims, ascending, and the proof.
-#[derive(Clone, Copy)]
-pub(super) struct Proved<'a> {
-    pub claims: &'a [Claim],
-    pub proof: &'a [u8],
+pub struct MergeProof {
+    pub claims: Vec<Claim>,
+    pub proof: Vec<u8>,
 }
 
 /// A failed merge leaves the proof of the target as it was.
@@ -101,14 +100,14 @@ impl RunningProof {
     /// stopping the target.
     pub(super) fn check(
         &mut self,
-        proved: Result<Proved<'_>, PqMergeFailure>,
+        proved: Result<&MergeProof, PqMergeFailure>,
         running: Option<ProofId>,
         proofs: &ProofStore,
         allow_new: bool,
         check: &mut ClaimCheck,
         visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
     ) -> Result<ProvedGroups, PqMergeFailure> {
-        let checked = proved.and_then(|Proved { claims, proof }| {
+        let checked = proved.and_then(|MergeProof { claims, proof }| {
             if !claims.is_sorted_by(|left, right| left < right) ||
                 claims.len() > MAX_PROOF_CLAIMS ||
                 proof.len() > MAX_STARK_PROOF_SIZE

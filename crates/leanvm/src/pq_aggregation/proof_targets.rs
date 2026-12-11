@@ -14,7 +14,7 @@ use super::{
     claims::{Claim, ClaimCheck, Committee},
     proof_sources::SourceSlot,
     proof_store::{MAX_AGGREGATE_PROOFS, ProofId, ProofStore},
-    running_proof::{Proved, ProvedGroup, ProvedGroups, RunningProof, VisitMember},
+    running_proof::{MergeProof, ProvedGroup, ProvedGroups, RunningProof, VisitMember},
 };
 
 /// The proof of one local aggregator duty: the votes of one committee for
@@ -221,7 +221,7 @@ impl ProofTargets {
     pub(super) fn check(
         &mut self,
         key: &TargetKey,
-        proved: Result<Proved<'_>, PqMergeFailure>,
+        proved: Result<&MergeProof, PqMergeFailure>,
         running: Option<ProofId>,
         proofs: &ProofStore,
         check: &mut ClaimCheck,

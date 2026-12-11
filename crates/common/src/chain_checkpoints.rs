@@ -11,11 +11,9 @@ use crate::ssz_view::AttestationDataView;
 #[repr(C)]
 pub struct ChainCheckpoints {
     current_epoch: Epoch,
-    /// Indexed by whether the target is the current epoch, as are the
-    /// justified checkpoints.
+    /// Indexed by whether the target is the current epoch.
     target_roots: [B256; 2],
-    justified_epochs: [Epoch; 2],
-    justified_roots: [B256; 2],
+    justified: [Checkpoint; 2],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,23 +41,13 @@ impl ChainCheckpoints {
             if slot < state_slot { view.block_roots.at_slot(slot) } else { chain_root }
         };
         let epoch = view.epoch.state();
-        Self::from_justified(
-            current_epoch,
-            [target_root(current_epoch.saturating_sub(1)), target_root(current_epoch)],
-            [epoch.previous_justified_checkpoint, epoch.current_justified_checkpoint],
-        )
-    }
-
-    fn from_justified(
-        current_epoch: Epoch,
-        target_roots: [B256; 2],
-        justified: [Checkpoint; 2],
-    ) -> Self {
         Self {
             current_epoch,
-            target_roots,
-            justified_epochs: justified.map(|checkpoint| checkpoint.epoch),
-            justified_roots: justified.map(|checkpoint| checkpoint.root),
+            target_roots: [
+                target_root(current_epoch.saturating_sub(1)),
+                target_root(current_epoch),
+            ],
+            justified: [epoch.previous_justified_checkpoint, epoch.current_justified_checkpoint],
         }
     }
 
@@ -79,12 +67,11 @@ impl ChainCheckpoints {
                 curr: self.current_epoch,
             });
         }
-        let (justified_epoch, justified_root) =
-            (self.justified_epochs[is_current as usize], self.justified_roots[is_current as usize]);
-        if data.source_epoch() != justified_epoch || *data.source_root() != justified_root {
+        let justified = self.justified[is_current as usize];
+        if data.source_epoch() != justified.epoch || *data.source_root() != justified.root {
             return Err(CheckpointMismatch::SourceMismatch {
-                expected_epoch: justified_epoch,
-                expected_root: justified_root,
+                expected_epoch: justified.epoch,
+                expected_root: justified.root,
                 got_epoch: data.source_epoch(),
                 got_root: *data.source_root(),
             });
@@ -92,10 +79,10 @@ impl ChainCheckpoints {
         if *data.target_root() == self.target_roots[is_current as usize] {
             return Ok(TargetMatch::Matching);
         }
-        if justified_epoch + 1 != target_epoch {
+        if justified.epoch + 1 != target_epoch {
             return Err(CheckpointMismatch::OtherTargetUnderOldSource {
                 target_epoch,
-                source_epoch: justified_epoch,
+                source_epoch: justified.epoch,
             });
         }
         Ok(TargetMatch::Other)
@@ -110,10 +97,11 @@ impl ChainCheckpoints {
     #[cfg(any(test, feature = "test-util"))]
     pub fn matching(data: AttestationDataView) -> Self {
         let source = Checkpoint { epoch: data.source_epoch(), root: *data.source_root() };
-        Self::from_justified(data.target_epoch(), [B256::default(), *data.target_root()], [
-            Checkpoint::default(),
-            source,
-        ])
+        Self {
+            current_epoch: data.target_epoch(),
+            target_roots: [B256::default(), *data.target_root()],
+            justified: [Checkpoint::default(), source],
+        }
     }
 }
 
@@ -123,16 +111,14 @@ mod tests {
     use crate::ssz_view::ATTESTATION_DATA_SIZE;
 
     const EPOCH: Epoch = 10;
-    const JUSTIFIED: [Checkpoint; 2] =
-        [Checkpoint { epoch: EPOCH - 2, root: [8; 32] }, Checkpoint {
+    const CHECKPOINTS: ChainCheckpoints = ChainCheckpoints {
+        current_epoch: EPOCH,
+        target_roots: [[1; 32], [2; 32]],
+        justified: [Checkpoint { epoch: EPOCH - 2, root: [8; 32] }, Checkpoint {
             epoch: EPOCH - 1,
             root: [9; 32],
-        }];
-    const TARGET_ROOTS: [B256; 2] = [[1; 32], [2; 32]];
-
-    fn checkpoints(justified: [Checkpoint; 2]) -> ChainCheckpoints {
-        ChainCheckpoints::from_justified(EPOCH, TARGET_ROOTS, justified)
-    }
+        }],
+    };
 
     fn data(
         target_epoch: Epoch,
@@ -149,13 +135,13 @@ mod tests {
     }
 
     fn check(data: &[u8; ATTESTATION_DATA_SIZE]) -> Result<TargetMatch, CheckpointMismatch> {
-        checkpoints(JUSTIFIED).check(AttestationDataView::new(data))
+        CHECKPOINTS.check(AttestationDataView::new(data))
     }
 
     #[test]
     fn each_target_epoch_has_its_own_target_and_source() {
-        let [previous_source, current_source] = JUSTIFIED;
-        let [previous_root, current_root] = TARGET_ROOTS;
+        let [previous_source, current_source] = CHECKPOINTS.justified;
+        let [previous_root, current_root] = CHECKPOINTS.target_roots;
 
         assert_eq!(
             check(&data(EPOCH, current_source, current_root)).ok(),
@@ -177,9 +163,9 @@ mod tests {
 
     #[test]
     fn other_target_needs_the_source_of_the_epoch_before() {
-        let [previous_source, current_source] = JUSTIFIED;
+        let [previous_source, current_source] = CHECKPOINTS.justified;
         let old_source = Checkpoint { epoch: EPOCH - 2, root: [8; 32] };
-        let lagging = checkpoints([previous_source, old_source]);
+        let lagging = ChainCheckpoints { justified: [previous_source, old_source], ..CHECKPOINTS };
 
         assert_eq!(check(&data(EPOCH, current_source, [7; 32])).ok(), Some(TargetMatch::Other));
         assert_eq!(

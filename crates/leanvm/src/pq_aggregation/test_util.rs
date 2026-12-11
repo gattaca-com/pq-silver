@@ -22,8 +22,7 @@ use super::{
     proof_store::{ProofId, ProofStore},
     proof_targets::ProofTargets,
     proved::on_chain_attestations,
-    prover_client::MergeProof,
-    running_proof::{Proved, RunningProof, VisitMember},
+    running_proof::{MergeProof, RunningProof, VisitMember},
     slot_aggregates::{AggregateInput, AggregateRefused},
     stats::Stats,
 };
@@ -142,11 +141,10 @@ pub(super) fn settle_running(
     allow_new: bool,
     visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
 ) -> Result<usize, PqMergeFailure> {
-    let proved = proved.map(MergeProof::proved);
     let check = &mut ClaimCheck::default();
     let groups = running.check(proved, merged, proofs, allow_new, check, visit)?;
     let proved = proved.unwrap();
-    running.apply(groups, proved.claims, pinned_proof(proved.proof).1, proofs);
+    running.apply(groups, &proved.claims, pinned_proof(&proved.proof).1, proofs);
     Ok(proved.claims.len())
 }
 
@@ -159,10 +157,9 @@ pub(super) fn settle_target(
     proofs: &mut ProofStore,
     visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
 ) -> Result<usize, PqMergeFailure> {
-    let proved = proved.map(MergeProof::proved);
     let check = &mut ClaimCheck::default();
     let groups = targets.check(key, proved, merged, proofs, check, visit)?;
-    let Proved { claims, proof } = proved.unwrap();
+    let MergeProof { claims, proof } = proved.unwrap();
     Ok(targets.apply(key, groups, claims, pinned_proof(proof).1, proofs))
 }
 

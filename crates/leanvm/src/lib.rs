@@ -37,7 +37,7 @@ use silver_common::{
     TCacheTable, TProducer, TReadMode, TileId,
     leanvm::{
         Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_SIGNATURES, MAX_STARK_PROOF_SIZE,
-        SIGNED_CLAIM_SIZE, XMSS_SIGNATURE_SIZE,
+        SIGNED_CLAIM_SIZE, XMSS_SIGNATURE_SIZE, claim,
     },
     ticker::SlotTicker,
 };
@@ -215,7 +215,8 @@ fn merge_proof(
         );
         return Err(RefusalCode::ProvingFailed);
     }
-    let claims = claims.lean_xmss.iter().map(|(key, message)| encode_claim(key, message)).collect();
+    let claims =
+        claims.lean_xmss.iter().map(|(key, message)| claim(&key.to_bytes(), message)).collect();
     Ok(MergeProof { claims, proof })
 }
 
@@ -326,14 +327,6 @@ impl Aggregation {
             }
         }
     }
-}
-
-fn encode_claim(key: &LeanXmssPublicKey, message: &lean_xmss::Message) -> Claim {
-    let mut claim = [0; size_of::<Claim>()];
-    let (pubkey, target_message) = claim.split_at_mut(lean_xmss::PUB_KEY_SIZE);
-    pubkey.copy_from_slice(&key.to_bytes());
-    target_message.copy_from_slice(message);
-    claim
 }
 
 fn decode_claim(claim: &Claim) -> (LeanXmssPublicKey, lean_xmss::Message) {

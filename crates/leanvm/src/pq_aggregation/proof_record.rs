@@ -14,7 +14,7 @@ use super::{
 /// `ProvedAttestation` a validator reads. A block proof's head is the
 /// block body's attestation list.
 pub(super) struct ProofRecord {
-    head: Vec<u8>,
+    pub head: Vec<u8>,
 }
 
 impl ProofRecord {
@@ -45,18 +45,6 @@ impl ProofRecord {
             head: ProvedAttestationView::encode_attestation_list(&on_chain_attestations(groups)),
         }
     }
-
-    pub(super) fn len(&self, proof: &[u8]) -> usize {
-        ProvedAttestationView::len(&self.head, proof)
-    }
-
-    pub(super) fn proof_offset(&self) -> usize {
-        ProvedAttestationView::FIXED + self.head.len()
-    }
-
-    pub(super) fn write(&self, out: &mut [u8], proof: &[u8]) {
-        ProvedAttestationView::write(out, &self.head, proof);
-    }
 }
 
 /// `PqOutput`, written by this tile and pinned through its own reader.
@@ -79,14 +67,17 @@ impl<'a> ProofOutput<'a> {
         record: &ProofRecord,
         proof: &[u8],
     ) -> Option<(TCacheRead, AcquiredRange)> {
-        let len = record.len(proof);
-        let Some(read) = self.producer.write_with(len, |out| record.write(out, proof)) else {
+        let head = &record.head;
+        let len = ProvedAttestationView::len(head, proof);
+        let Some(read) =
+            self.producer.write_with(len, |out| ProvedAttestationView::write(out, head, proof))
+        else {
             silver_log::error!(len, "PqOutput full; proof not served");
             self.refused = Some(len);
             return None;
         };
         let pinned = self.reader.acquire_strict(read).and_then(|pin| {
-            pin.with_range(record.proof_offset(), proof.len()).map(|range| (read, range))
+            pin.with_range(len - proof.len(), proof.len()).map(|range| (read, range))
         });
         if pinned.is_none() {
             silver_log::error!(seq = read.seq(), "PqOutput lapped a proof before it was pinned");

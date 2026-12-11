@@ -1,6 +1,7 @@
 use flux::{spine::SpineAdapter, tile::Tile};
 use silver_common::{
-    SilverSpine, TCache, TCacheId, TCacheProducer, TProducer, TReadMode, test_util::ShmemDir,
+    LeafKey, SilverSpine, TCache, TCacheId, TCacheProducer, TProducer, TReadMode,
+    test_util::ShmemDir,
 };
 
 use super::*;
@@ -79,7 +80,7 @@ fn a_lapped_proof_leaves_the_older_proof_served() {
     assert!(ring.room_over(3) >= RECORD / 1024, "the ring wrote over the lapped proof");
 
     served.take(lapped, &mut ring.reader);
-    let record = served.aggregates[&KEY].record().unwrap();
+    let record = served.0[&TARGET].record().unwrap();
     assert!(record.iter().all(|&byte| byte == 2), "the newer read stays served");
 }
 

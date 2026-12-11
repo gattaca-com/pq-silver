@@ -348,7 +348,7 @@ impl TCache {
     #[inline]
     fn record_consumer_name(&self, idx: usize, name: &'static str) {
         if let Some(m) = &self.metrics {
-            m.set_consumer_name(idx, name);
+            m.set_tail_name(idx, name);
         }
     }
 
@@ -631,7 +631,12 @@ impl TCache {
         let name = id.name();
         let label = format!("tcache-write-{}", name);
         let timer = Some(flux::Timer::new("silver", &label));
-        let metrics = TCacheMetrics::new(name, MAX_CONSUMERS, size as u64)
+        #[cfg(feature = "seacast")]
+        let allocator_tail =
+            matches!(id, TCacheId::ControlSeacast | TCacheId::ControlSeacastAggregates);
+        #[cfg(not(feature = "seacast"))]
+        let allocator_tail = false;
+        let metrics = TCacheMetrics::new(name, MAX_CONSUMERS, size as u64, allocator_tail)
             .map_err(|e| silver_log::warn!(?name, ?e, "TCacheMetrics::new failed"))
             .ok();
         // Map the fault counters here, not on their first hit: that keeps the

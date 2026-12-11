@@ -94,6 +94,24 @@ fn consumer_tail_still_limits_reuse_after_all_writes_finish() {
 }
 
 #[test]
+fn reclaims_released_reservations_without_another_allocation() {
+    let mut producer = TCache::producer(TCacheId::ControlSlot, 256);
+    let first = producer.reserve(32, false).unwrap();
+    let second = producer.reserve(32, false).unwrap();
+    let available = producer.state.space;
+
+    drop(second);
+    producer.reclaim_space();
+    assert_eq!(producer.state.space, available);
+    assert_eq!(producer.state.min_allocation, first.seq());
+
+    drop(first);
+    producer.reclaim_space();
+    assert_eq!(producer.state.min_allocation, producer.next_seq());
+    assert_eq!(producer.state.space, 256);
+}
+
+#[test]
 fn committed_reservation_cannot_modify_a_reused_slot() {
     let mut producer = TCache::producer(TCacheId::ControlSlot, 256);
     let mut old = producer.reserve(224, false).unwrap();

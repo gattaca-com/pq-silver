@@ -1105,6 +1105,7 @@ impl Store {
     /// groups are kept (`Host::first_kept`).
     pub(super) fn expire(&mut self, wall_slot: u64) {
         let (freed, freed_at) = (&mut self.freed, &mut self.freed_at);
+        let mut released = false;
         for slot in &mut self.slots {
             if let Some(a) = slot.assembly.as_ref().filter(|a| a.slot < wall_slot) {
                 freed[*freed_at] = a.key;
@@ -1120,7 +1121,11 @@ impl Store {
                 slot.assembly = None;
                 slot.deferred.clear();
                 slot.wire.iter_mut().for_each(|read| *read = None);
+                released = true;
             }
+        }
+        if released {
+            self.producer.reclaim_space();
         }
     }
 

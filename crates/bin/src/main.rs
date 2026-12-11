@@ -240,11 +240,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut gossip_topics = config.gossip_topics()?;
     let woof_aggregates =
         cfg!(feature = "seacast") && config.seacast_aggregates() && config.seacast.woof;
-    // EIP-8529 announces every aggregate a node holds; a covered one ignored
-    // or held back would not be. So under the WOOF preset the check is off
-    // unless set.
-    let woof_preset = woof_aggregates && config.seacast.policy.is_woof();
-    let aggregate_coverage_check = config.aggregate_coverage_check().unwrap_or(!woof_preset);
+    let aggregate_coverage_check = config.aggregate_coverage_check().unwrap_or(true);
     // Bodies of a segmented kind come as segments, where the boot fork has the
     // segment topics.
     #[cfg(feature = "seacast")]

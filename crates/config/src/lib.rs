@@ -427,8 +427,7 @@ pub struct Config {
     /// one aggregate seen, which the gossip rules ask, and SEACAST holds no
     /// aggregate back for the votes of another. A source still does not
     /// publish its own aggregate whose votes one it holds has. The first-seen
-    /// rule by aggregator and epoch stays. Unset: off where the aggregates
-    /// travel by WOOF under a WOOF policy (the WOOF preset), on otherwise.
+    /// rule by aggregator and epoch stays. Defaults to on for all policies.
     #[serde(default)]
     aggregate_coverage_check: Option<bool>,
     /// Surround detection requires ~ 0.5GB of memory per epoch for 2.3M

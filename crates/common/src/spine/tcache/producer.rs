@@ -87,6 +87,13 @@ impl Producer {
         self.state.seq
     }
 
+    /// Refreshes available space from released reservations and consumer tails.
+    pub fn reclaim_space(&mut self) {
+        let cache = self.cache_ref();
+        self.state.reclaim(&cache);
+        self.state.record_allocation(&cache);
+    }
+
     /// Deallocates the backing `TCache` when no consumer, reader, or
     /// reservation still references it.
     ///
@@ -293,6 +300,14 @@ impl AllocationState {
         {
             self.retention_moved = false;
             self.publish(cache);
+        }
+        self.record_allocation(cache);
+    }
+
+    #[inline]
+    fn record_allocation(&self, cache: &TCache) {
+        if let Some(metrics) = &cache.metrics {
+            metrics.set_allocation(self.seq, self.min_allocation);
         }
     }
 

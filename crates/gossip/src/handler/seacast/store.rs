@@ -1057,10 +1057,11 @@ impl Store {
         Some(a.bytes(a.header_at(), len))
     }
 
-    /// Length of the internal WOOF body: signed header and proof.
-    pub(super) fn woof_body_len(&self, buf: &Buf) -> Option<usize> {
+    /// Identity and length of the internal WOOF body.
+    pub(super) fn woof_body(&self, buf: &Buf) -> Option<(AggregateId, usize)> {
         let a = self.assembly(buf.assembly as usize)?;
-        Some(4 + a.woof.as_ref()?.header_len + a.proof()?.map(<[u8]>::len).sum::<usize>())
+        let woof = a.woof.as_ref()?;
+        Some((woof.id, 4 + woof.header_len + a.proof()?.map(<[u8]>::len).sum::<usize>()))
     }
 
     pub(super) fn write_woof_body(&self, buf: &Buf, out: &mut [u8]) -> Option<()> {

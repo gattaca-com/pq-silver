@@ -11,6 +11,42 @@ use crate::{
 /// Data bits of the longest aggregation bitlist a sample carries.
 pub const PQ_SAMPLE_BITS: usize = 2048;
 
+/// The native WOOF AggregateID shared by publishers and receivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, TypeHash)]
+#[repr(C)]
+pub struct WoofAggregateId {
+    pub slot: u64,
+    pub aggregator_index: u64,
+    pub header_root: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(u8)]
+pub enum AggregatePublicationOutcome {
+    Accepted,
+    DuplicateSuppressed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub enum WoofMeasurement {
+    Received {
+        id: WoofAggregateId,
+        fork_digest: [u8; 4],
+        at: IngestionTime,
+    },
+    Published {
+        id: WoofAggregateId,
+        /// Correlates with Beacon State's decoded metadata for the submission.
+        message: MessageId,
+        fork_digest: [u8; 4],
+        invoked: IngestionTime,
+        returned: IngestionTime,
+        outcome: AggregatePublicationOutcome,
+    },
+}
+
 /// What the measurement exporter reports. A time is read where its event
 /// happens, on the wall clock and on the TSC, so tiles share one monotonic
 /// origin.
@@ -21,6 +57,7 @@ pub const PQ_SAMPLE_BITS: usize = 2048;
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C)]
 pub enum PqMeasurement {
+    Woof(WoofMeasurement),
     /// A measured object left the gossip handler for validation.
     Received {
         topic: GossipTopic,

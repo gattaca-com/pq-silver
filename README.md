@@ -245,7 +245,7 @@ Silver exports three families of the [PQ measurement spec](https://github.com/et
 
 | Selector | Exported |
 | --- | --- |
-| `pq` | `pq.context`, `pq.aggregate_processed` and the `pq.operation_*` events, as logs. |
+| `pq` | `pq.context`, aggregate receipt, processing and publication, and the `pq.operation_*` events, as logs. |
 | `cl` | `eth.cl.context`, and `eth.cl.object_publication`, `eth.cl.object_processed` and `eth.cl.object_stage` for signed blocks, as logs. |
 | `bandwidth` | `eth.cl.traffic_context` as a log. No `eth.cl.gossip.*` counter is exported. |
 
@@ -267,13 +267,13 @@ The `pq` family:
 
 | Event | Exported |
 | --- | --- |
-| `pq.aggregate_received` | The first delivery of a gossiped aggregate to validation, once per gossip ID in a 64-slot window. |
-| `pq.aggregate_processed` | The first validation of a gossiped aggregate: its verdict, validation finish, proof verification time, decoded vote and closure. `submitted`, `started` and `usable` are `not_exposed`; `admission` is `unknown`. |
-| `pq.aggregate_publication` | The fan-out of an aggregate the beacon API submitted, `accepted` at stage `network`. Invocation only: no handoff, and no local failure. `origin_dispatch` is `not_exposed`. |
+| `pq.aggregate_received` | The first complete delivery to validation, once per GossipSub message ID or native WOOF aggregate ID in a 64-slot window. |
+| `pq.aggregate_processed` | The first validation of a GossipSub aggregate: its verdict, validation finish, proof verification time, decoded vote and closure. `submitted`, `started` and `usable` are `not_exposed`; `admission` is `unknown`. |
+| `pq.aggregate_publication` | Invocation of GossipSub fan-out or WOOF origin admission. The WOOF result records admission, suppression or failure. Handoff, local failures before invocation and `origin_dispatch` are outside this coverage. |
 | `pq.operation_admitted`, `pq.operation_completed` | Each prover call, with its backend start and finish. A refused call has neither. |
 | `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: no hook reads the proposal schedule, the collection close or the selection. |
 
-`pq.context` gives the reasons in `hooks`, and in `aggregate_transports.gossipsub` for `receipt`, `incomplete_receive` and `publish`:
+`pq.context` gives the reasons in `hooks` and `aggregate_transports`. For WOOF, the receipt is stamped after reassembly. Reconstruction readiness, incomplete receipt and piece progress are `not_exposed`. The table below describes the GossipSub hooks:
 
 | Hook | Declared | Reason |
 | --- | --- | --- |

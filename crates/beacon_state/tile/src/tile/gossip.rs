@@ -3097,7 +3097,9 @@ impl BeaconStateTile {
                 let (read, woof) = (pin.to_read().into_untyped(), m.woof_aggregate);
                 producers.produce(PqInput::Aggregate { read, shuffling, message, woof, sample });
             }
-
+            // A reassembled WOOF delivery has a synthetic local stream, but
+            // its decoded sample cannot belong to an origin publication.
+            None if m.woof_aggregate == WoofAggregateInput::Reassembled => {}
             None => producers.produce(PqMeasurement::Aggregate(sample)),
         }
         feedback

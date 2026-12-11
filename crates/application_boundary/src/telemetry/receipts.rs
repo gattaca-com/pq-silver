@@ -2,7 +2,10 @@
 //! (`tools/reference/cl_lifecycle.py`): one receipt per gossip ID and
 //! window, within a bounded key budget.
 
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    hash::Hash,
+};
 
 use silver_common::{IngestionTime, MessageId, Nanos};
 
@@ -39,18 +42,18 @@ pub(super) enum Observed {
     Withheld,
 }
 
-pub(super) struct Receipts {
+pub(super) struct Receipts<K = MessageId> {
     genesis: Nanos,
     slot_duration: Nanos,
-    entries: HashMap<MessageId, Entry>,
+    entries: HashMap<K, Entry>,
     /// Slots are nondecreasing, so expiries are too. A re-inserted key leaves
     /// a stale pair behind.
-    expiries: VecDeque<(u64, MessageId)>,
+    expiries: VecDeque<(u64, K)>,
     slot: u64,
     loss_until: Option<u64>,
 }
 
-impl Receipts {
+impl<K: Copy + Eq + Hash> Receipts<K> {
     pub(super) fn new(genesis: Nanos, slot_duration: Nanos) -> Self {
         Self {
             genesis,
@@ -63,12 +66,7 @@ impl Receipts {
     }
 
     /// `receipt` names the receipt if this delivery is the first.
-    pub(super) fn observe(
-        &mut self,
-        message: MessageId,
-        at: IngestionTime,
-        receipt: u64,
-    ) -> Observed {
+    pub(super) fn observe(&mut self, message: K, at: IngestionTime, receipt: u64) -> Observed {
         // The wall clock may step back; the receiver timeline may not.
         let since_genesis = at.real().0.saturating_sub(self.genesis.0);
         self.slot = self.slot.max(since_genesis / self.slot_duration.0);
@@ -96,7 +94,7 @@ impl Receipts {
     }
 
     /// The receipt of `message`, and whether this is its first attempt.
-    pub(super) fn bind(&mut self, message: MessageId) -> Option<(u64, bool)> {
+    pub(super) fn bind(&mut self, message: K) -> Option<(u64, bool)> {
         let Some(Entry::Observed { receipt, bound, .. }) = self.entries.get_mut(&message) else {
             return None;
         };

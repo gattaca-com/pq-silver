@@ -358,7 +358,8 @@ impl Telemetry {
         });
         let pq = selected(TelemetryEvents::Pq).then(|| {
             let pq = PqEvents::new(process, state, genesis, slot_duration);
-            pq.context(&network, client_commit, prover_threads, &mut outbox);
+            let woof = config.seacast.woof && config.seacast_aggregates();
+            pq.context(&network, client_commit, prover_threads, woof, &mut outbox);
             pq
         });
         Ok(Self { client, resource, scope, outbox, sent: None, pq, cl, bandwidth })

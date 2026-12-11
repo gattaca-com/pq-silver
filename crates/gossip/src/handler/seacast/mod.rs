@@ -42,9 +42,9 @@ use seacast_waggle::{
 };
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, IngestionTime,
-    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, PeerEvent, SeacastPolicy, SszCache,
-    TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC, WoofAggregateId, WoofMeasurement,
-    msg_id_valid_snappy,
+    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, NewGossipMsg, PeerEvent,
+    SeacastPolicy, SszCache, TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC, WoofAggregateId,
+    WoofMeasurement, msg_id_valid_snappy,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, COMMITTEE_BITS_SIZE_PQ,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
@@ -677,7 +677,14 @@ impl Core {
     /// A part of a received frame, to the node.
     fn part(&mut self, peer: PeerId) -> impl FnMut(Rpc<Buf>, bool) -> bool + '_ {
         let Self { node, env, catalog, rng, deferred, .. } = self;
-        move |rpc, offered| node.on_frame_part(peer, rpc, offered, env, catalog, rng, deferred)
+        move |rpc, offered| {
+            let (offered, result) =
+                node.on_frame_part(peer, rpc, offered, env, catalog, rng, deferred);
+            if let Err(error) = result {
+                silver_log::debug!(?error, "seacast: incoming chunk refused");
+            }
+            offered
+        }
     }
 
     /// A chunk of type `t`, its frame compressed, and what its sender attached
@@ -1220,13 +1227,15 @@ impl Core {
             return;
         }
         host.set_level1(group, if rejected { Level1::Ignored } else { word }, seat);
-        self.node.on_groups_authenticated(
+        if let Err(error) = self.node.on_groups_authenticated(
             &[group],
             &mut self.env,
             &mut self.catalog,
             &mut self.rng,
             &mut self.deferred,
-        );
+        ) {
+            silver_log::debug!(?error, "seacast: deferred chunk refused");
+        }
         if rejected {
             if let Some(peer) = supplier {
                 self.env.penalties.push((peer as PeerId, PenaltyReason::InvalidChunkLevel1));
@@ -1259,14 +1268,16 @@ impl Core {
         let codec = &self.catalog.types[group.type_id.0 as usize].codec;
         self.rebuilt.clear();
         let object = verified.filter(|_| codec.chunks(&group.key, &mut self.rebuilt).is_some());
-        self.node.on_decoded(
+        if let Err(error) = self.node.on_decoded(
             group,
             object,
             self.rebuilt.as_slice(),
             &mut self.env,
             &mut self.catalog,
             &mut self.rng,
-        );
+        ) {
+            silver_log::debug!(?error, "seacast: rebuilt chunk refused");
+        }
         // `on_decoded` delivers the body a second time.
         if let Some(body) = object &&
             self.env.delivered.last() == Some(&(group, body))
@@ -1364,6 +1375,10 @@ impl Core {
         if codec.store.find(&key).is_some() {
             return true;
         }
+        if let Err(error) = self.node.check_chunk_capacity(group, 0..d.n()) {
+            silver_log::warn!(?error, slot, topic = %kind.whole, "seacast: publication refused");
+            return false;
+        }
         let opened = codec.store.open(&key, slot, layout, &context, meta.as_ref(), &d);
         let Some(at) = opened else {
             silver_log::warn!(slot, topic = %kind.whole, "seacast: no room to publish");
@@ -1380,13 +1395,12 @@ impl Core {
             }
             self.rebuilt.push(codec.chunk_msg(at, index, leaf).expect("stored"));
         }
-        self.source(t, at, group, Shape { n: d.n(), k: d.k() });
-        true
+        self.source(t, at, group, Shape { n: d.n(), k: d.k() }).is_ok()
     }
 
     /// Publishes a local aggregate in EIP-8529's messages: its header, which
     /// goes with the first chunk to a peer, and the 64 chunks of its proof.
-    /// `Some(false)`: not sent, as a group that passed level 2 has its votes.
+    /// `Ok(false)`: not sent, as a group that passed level 2 has its votes.
     fn publish_woof_chunks<'a>(
         &mut self,
         t: usize,
@@ -1395,9 +1409,10 @@ impl Core {
         chunking: Chunking,
         size: usize,
         chunk: impl Fn(usize) -> &'a [u8],
-    ) -> Option<bool> {
-        let read = Header::read(header)?;
-        let claim = claim_of_aggregate(read.aggregate)?;
+    ) -> Result<bool, LocalGossipFailure> {
+        use LocalGossipFailure::{ChunkTableFull, Internal};
+        let read = Header::read(header).ok_or(Internal)?;
+        let claim = claim_of_aggregate(read.aggregate).ok_or(Internal)?;
         let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
         let key = read.id().header_root;
         let group = topic_group(TypeId(t as u8), key);
@@ -1405,22 +1420,28 @@ impl Core {
             self.node.expired(&group) ||
             self.node.dropped(&group)
         {
-            return None;
+            return Err(Internal);
         }
         let slot = host.wall_slot;
-        let at = match codec.store.find(&key) {
+        let held = codec.store.find(&key);
+        if held.is_none() &&
+            codec.store.covered(&claim, Some(AttestationPqView::data(read.aggregate)))
+        {
+            return Ok(false);
+        }
+        self.node
+            .check_chunk_capacity(group, 0..woof::CHUNKS as u32)
+            .map_err(|_| ChunkTableFull)?;
+        let at = match held {
             Some(at) => {
-                codec.store.replace_woof_header(at, header)?;
+                codec.store.replace_woof_header(at, header).ok_or(Internal)?;
                 at
             }
             None => {
-                if codec.store.covered(&claim, Some(AttestationPqView::data(read.aggregate))) {
-                    return Some(false);
-                }
                 let Some(at) = codec.store.open_woof(slot, chunking, header, &read, claim, size)
                 else {
                     silver_log::warn!(slot, topic = %self.topics[t].kind.whole, "seacast: no room to publish");
-                    return None;
+                    return Err(Internal);
                 };
                 at
             }
@@ -1429,28 +1450,37 @@ impl Core {
         for index in 0..woof::CHUNKS {
             let (head, data, leaf) = (tree.head(index), chunk(index), tree.leaf(index));
             let id = codec.inner.chunk_id(&group, index as u32, &head, data);
-            codec.store.put(at, index, &head, data, &leaf, &id)?;
+            codec.store.put(at, index, &head, data, &leaf, &id).ok_or(Internal)?;
             self.rebuilt.push(codec.chunk_msg(at, index, leaf).expect("stored"));
         }
         self.checking.retain(|(_, checking)| *checking != group);
         self.unverified.retain(|checking| *checking != group);
         self.awaiting.retain(|awaiting| awaiting.group != group);
         host.to_check.retain(|checking| *checking != group);
-        self.source(t, at, group, Shape { n: woof::CHUNKS as u32, k: chunking.k() as u32 });
-        self.node.on_groups_authenticated(
+        self.source(t, at, group, Shape { n: woof::CHUNKS as u32, k: chunking.k() as u32 })
+            .map_err(|_| ChunkTableFull)?;
+        if let Err(error) = self.node.on_groups_authenticated(
             &[group],
             &mut self.env,
             &mut self.catalog,
             &mut self.rng,
             &mut self.deferred,
-        );
-        Some(true)
+        ) {
+            silver_log::debug!(?error, "seacast: deferred chunk refused");
+        }
+        Ok(true)
     }
 
     /// The group of the assembly `at` is a body of ours, its chunks in
     /// `rebuilt`: authentic without the domain's word, and level 2 holds by
     /// construction.
-    fn source(&mut self, t: usize, at: usize, group: GroupId, shape: Shape) {
+    fn source(
+        &mut self,
+        t: usize,
+        at: usize,
+        group: GroupId,
+        shape: Shape,
+    ) -> Result<(), seacast_core::ChunkTableFull> {
         let kind = self.topics[t].kind;
         let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
         let (slot, key) = (host.wall_slot, group.key);
@@ -1468,7 +1498,7 @@ impl Core {
             &mut self.env,
             &self.catalog,
             &mut self.rng,
-        );
+        )?;
         // What the publish chose: the links it had, those marked slow, the
         // peers pushed to and the copies, in all and to slow links.
         let (mut links, mut targets, mut copies, mut to_slow) = (0, 0, 0, 0);
@@ -1495,6 +1525,7 @@ impl Core {
             to_slow,
             "seacast published"
         );
+        Ok(())
     }
 }
 

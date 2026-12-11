@@ -487,6 +487,7 @@ pub enum LocalGossipFailure {
     Invalid,
     Unverifiable,
     Internal,
+    ChunkTableFull,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]

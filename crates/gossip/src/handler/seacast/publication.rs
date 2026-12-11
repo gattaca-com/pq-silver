@@ -83,7 +83,7 @@ fn publish_prepared(
         // The native call can return without admitting the group when its
         // tables are full. Confirm the origin is complete and holds every chunk.
         let outcome = match sent {
-            Some(true) => {
+            Ok(true) => {
                 let group = topic_group(TypeId(AGGREGATES as u8), id.header_root);
                 let complete = core
                     .node
@@ -97,8 +97,8 @@ fn publish_prepared(
                     AggregatePublicationOutcome::Failed
                 }
             }
-            Some(false) => AggregatePublicationOutcome::DuplicateSuppressed,
-            None => AggregatePublicationOutcome::Failed,
+            Ok(false) => AggregatePublicationOutcome::DuplicateSuppressed,
+            Err(_) => AggregatePublicationOutcome::Failed,
         };
         events.push_back(GossipHandlerEvent::WoofMeasurement(WoofMeasurement::Published {
             id,
@@ -110,9 +110,9 @@ fn publish_prepared(
         }));
     }
     match sent {
-        Some(true) => Ok(SubmissionState::Published),
-        Some(false) => Ok(SubmissionState::Redundant),
-        None => Err(LocalGossipFailure::Internal),
+        Ok(true) => Ok(SubmissionState::Published),
+        Ok(false) => Ok(SubmissionState::Redundant),
+        Err(failure) => Err(failure),
     }
 }
 

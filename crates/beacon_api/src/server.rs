@@ -1747,7 +1747,7 @@ fn interrupted(err: &io::Error) -> bool {
 
 fn local_gossip_failure_code(failure: LocalGossipFailure) -> u16 {
     match failure {
-        LocalGossipFailure::NotSynced => 503,
+        LocalGossipFailure::NotSynced | LocalGossipFailure::ChunkTableFull => 503,
         LocalGossipFailure::TimedOut |
         LocalGossipFailure::LockPending |
         LocalGossipFailure::Internal => 500,

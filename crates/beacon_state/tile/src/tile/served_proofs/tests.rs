@@ -113,18 +113,3 @@ fn every_read_trains_the_aggregator_and_a_served_one_returns_its_record() {
     });
     assert_eq!(reads, 2);
 }
-
-#[test]
-fn local_proposal_slots_want_the_votes_of_their_pools_until_pruned() {
-    let mut slots = LocalProposalSlots::default();
-    let block = 50;
-    assert!(!slots.block_wants_votes(block - 2));
-    slots.set(&[block]);
-    for slot in 0..block + 2 {
-        assert_eq!(slots.block_wants_votes(slot), pool(block).contains(&slot), "slot {slot}");
-    }
-    slots.prune_before(block - 1);
-    assert!(slots.block_wants_votes(block - 2), "the block is still ahead");
-    slots.prune_before(block);
-    assert!(!slots.block_wants_votes(block - 2));
-}

@@ -1,7 +1,8 @@
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    ChainCheckpoints, LeafKey, Nanos, POOL_SLOTS, TCacheRead, TargetKey, ticker::SlotTicker,
+    ChainCheckpoints, LeafKey, Nanos, POOL_SLOTS, PqMergeFailure, TCacheRead, TargetKey,
+    ticker::SlotTicker,
 };
 
 use super::{
@@ -19,6 +20,13 @@ use super::{
     stats::Stats,
 };
 use crate::Producers;
+
+/// Why a bare block proof did not take its best aggregate.
+pub(super) enum Unseeded {
+    /// The aggregate's bytes left `PqInput`; its source slots are cleared.
+    Lost,
+    Unserved,
+}
 
 #[derive(Default)]
 pub(super) struct PqStorage {
@@ -95,11 +103,15 @@ impl PqStorage {
         self.sources.add_aggregate(input, &mut self.proofs)
     }
 
+    pub(super) fn bound_pins_to(&mut self, input_capacity: usize) {
+        self.sources.bound_pins_to(input_capacity);
+    }
+
     /// Clears the oldest source slots, and the votes waiting for roots in
-    /// them, while their pins trail `newest` by more than `span`. Returns how
-    /// many slots it cleared.
-    pub(super) fn bound_pin_span(&mut self, newest: u64, span: u64) -> usize {
-        let cleared = self.sources.bound_pin_span(newest, span, &mut self.proofs);
+    /// them, while their pins trail `newest` by more than the pin span.
+    /// Returns how many slots it cleared.
+    pub(super) fn bound_pin_span(&mut self, newest: u64) -> usize {
+        let cleared = self.sources.bound_pin_span(newest, &mut self.proofs);
         if let Some(&last) = cleared.iter().max() {
             self.roots.retain(|(slot, _), _| *slot > last);
         }
@@ -158,26 +170,31 @@ impl PqStorage {
         self.targets.next_bare_block_proof(after)
     }
 
-    /// The block proof takes the stored aggregate as its proof, and
-    /// `output` serves it.
+    /// The block proof takes the stored aggregate as its proof once
+    /// `output` serves it. An aggregate lost to the ring clears its source
+    /// slots.
     pub(super) fn take_best_aggregate(
         &mut self,
         slot: Slot,
         id: ProofId,
         group: ProvedGroup,
         output: &mut ProofOutput<'_>,
-    ) -> Option<(usize, TCacheRead)> {
-        self.targets.take_best_aggregate(slot, id, group, &mut self.proofs);
+    ) -> Result<(usize, TCacheRead), Unseeded> {
         let Some(proof) = self.proofs.proof(id) else {
             silver_log::warn!(slot, "seeded aggregate lost to the PqInput ring");
-            return None;
+            self.drop_lost(group.committee.slot());
+            return Err(Unseeded::Lost);
         };
-        let Some((read, _)) = output.publish(&ProofRecord::block([&group].into_iter()), proof)
-        else {
-            silver_log::error!(slot, "PqOutput full; seeded block proof not served");
-            return None;
-        };
-        Some((self.proofs.claims(id).len(), read))
+        let record = ProofRecord::block([&group].into_iter());
+        let (read, _) = output.publish(&record, proof).ok_or(Unseeded::Unserved)?;
+        self.targets.take_best_aggregate(slot, id, group, &mut self.proofs);
+        Ok((self.proofs.claims(id).len(), read))
+    }
+
+    /// The target's proof is gone from its ring: the target is bare again,
+    /// with no failure counted.
+    pub(super) fn reset_lost(&mut self, key: &TargetKey) {
+        self.targets.reset_lost(key, &mut self.proofs);
     }
 
     pub(super) fn inputs<'a>(&'a self, merge: &Merge) -> Result<MergeInputs<'a>, LostInput> {
@@ -189,10 +206,10 @@ impl PqStorage {
     }
 
     /// Counts a merge that made no proof against its target.
-    pub(super) fn fail(&mut self, key: &TargetKey, reason: &'static str) {
+    pub(super) fn fail(&mut self, key: &TargetKey, failure: PqMergeFailure) {
         let checked = self.targets.check(
             key,
-            Err(reason),
+            Err(failure),
             None,
             &self.proofs,
             &mut self.claim_check,
@@ -203,15 +220,15 @@ impl PqStorage {
 
     /// The merge's proof replaces the target's if it proves exactly the
     /// merge, and `output` serves it. The claims and the read of the served
-    /// proof, or why the merge failed. A full `output` leaves the target as
-    /// it was and counts no failure.
+    /// proof, or why the merge failed. An `output` that cannot serve it
+    /// leaves the target as it was and counts no failure.
     pub(super) fn settle(
         &mut self,
         key: &TargetKey,
         proved: Proved<'_>,
         merge: &Merge,
         output: &mut ProofOutput<'_>,
-    ) -> Result<(usize, TCacheRead), &'static str> {
+    ) -> Result<(usize, TCacheRead), PqMergeFailure> {
         let sources = &self.sources;
         let running = merge.running_id();
         let groups = self.targets.check(
@@ -224,12 +241,10 @@ impl PqStorage {
         )?;
         let Some(record) = ProofRecord::of(key, &groups) else {
             silver_log::error!(target = key.name(), "aggregate proof of several committees");
-            return Err("malformed response");
+            return Err(PqMergeFailure::MalformedAnswer);
         };
-        let Some((read, proof)) = output.publish(&record, proved.proof) else {
-            silver_log::error!(target = key.name(), "PqOutput full; proof dropped");
-            return Err("no answer");
-        };
+        let (read, proof) =
+            output.publish(&record, proved.proof).ok_or(PqMergeFailure::OutputFull)?;
         let claims = self.targets.apply(key, groups, proved.claims, proof, &mut self.proofs);
         let id = self.targets.proof_id(key).expect("applied proof");
         self.proofs.record_made(id, merge.shape().output(claims));

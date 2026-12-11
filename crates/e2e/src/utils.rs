@@ -187,6 +187,7 @@ impl PmBsHarness {
         let gossip_handler = GossipHandler::new(
             TCacheTable::from_iter([dummy_gossip_in.cache_ref(), dummy_protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 32),
+            TCache::producer(TCacheId::PqInput, 32),
             dummy_protobuf,
             None,
             Duration::from_secs(12),

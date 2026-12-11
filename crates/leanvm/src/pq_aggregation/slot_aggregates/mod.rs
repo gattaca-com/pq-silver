@@ -76,6 +76,10 @@ impl SlotAggregates {
         self.len == 0
     }
 
+    pub(super) fn lowest_arrival(&self) -> Option<u64> {
+        self.entries.iter().flatten().flatten().map(|held| held.arrival).min()
+    }
+
     pub(super) fn exclude(&mut self, on_chain: &OnChain, proofs: &ProofStore) {
         for held in self.entries.iter_mut().flatten().flatten() {
             held.useful = held

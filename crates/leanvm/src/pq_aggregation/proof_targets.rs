@@ -6,7 +6,7 @@ use std::{
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{AGGREGATORS_PER_COMMITTEE, Slot};
 use silver_common::{
-    AcquiredRange, LeafKey, Nanos, PqAggregationCounters, TargetKey, pool,
+    AcquiredRange, LeafKey, Nanos, PqAggregationCounters, PqMergeFailure, TargetKey, pool,
     ticker::{BASIS_POINTS, SlotTicker, attestation_due_bps},
 };
 
@@ -197,6 +197,14 @@ impl ProofTargets {
         }
     }
 
+    pub(super) fn reset_lost(&mut self, key: &TargetKey, proofs: &mut ProofStore) {
+        let Some(proof) = self.running_proof(key) else { return };
+        let had_proof = proof.reset(proofs);
+        if had_proof && matches!(key, TargetKey::AggregateProof(_)) {
+            self.proved_aggregates -= 1;
+        }
+    }
+
     fn running_proof(&mut self, key: &TargetKey) -> Option<&mut RunningProof> {
         match key {
             TargetKey::AggregateProof(target) => {
@@ -213,20 +221,20 @@ impl ProofTargets {
     pub(super) fn check(
         &mut self,
         key: &TargetKey,
-        proved: Result<Proved<'_>, &'static str>,
+        proved: Result<Proved<'_>, PqMergeFailure>,
         running: Option<ProofId>,
         proofs: &ProofStore,
         check: &mut ClaimCheck,
         visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
-    ) -> Result<ProvedGroups, &'static str> {
+    ) -> Result<ProvedGroups, PqMergeFailure> {
         let allow_new = match key {
             TargetKey::AggregateProof(_) => self.proved_aggregates < MAX_AGGREGATE_PROOFS,
             TargetKey::BlockProof(_) => true,
         };
-        let proof = self.running_proof(key).ok_or("the target was pruned")?;
+        let proof = self.running_proof(key).ok_or(PqMergeFailure::TargetPruned)?;
         let checked = proof.check(proved, running, proofs, allow_new, check, visit);
-        if let Err(reason) = checked {
-            let (slot, target) = (key.slot(), key.name());
+        if let Err(failure) = checked {
+            let (slot, target, reason) = (key.slot(), key.name(), failure.reason());
             silver_log::warn!(slot, target, reason, "merge failed");
             if proof.is_stopped() {
                 silver_log::warn!(slot, target, "target stopped after repeated failures");

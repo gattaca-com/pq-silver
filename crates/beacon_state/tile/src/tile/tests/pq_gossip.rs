@@ -21,8 +21,8 @@ use silver_common::{
 use silver_crypto_simd::xmss::SecretKey;
 use silver_slashing::Selection;
 use silver_ssz::ssz_view::{
-    AttestationPqView, INDEXED_ATTESTATION_PQ_FIXED, SignedAggregateAndProofPqView,
-    SingleAttestationPqView,
+    AttestationPqView, INDEXED_ATTESTATION_PQ_FIXED, ProvedAttestationView,
+    SignedAggregateAndProofPqView, SingleAttestationPqView,
 };
 
 use super::*;
@@ -67,6 +67,26 @@ fn pq_tile_rotating(
 ) -> (BeaconStateTile, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
     let (mut tile, gossip, _rpc, spine, adapter) =
         tile_with_producers_on(wall_slot, BeaconState::empty_test(0), pq_spec());
+    arm_pq_state(&mut tile, pubkey, slot, committee_counts);
+    (tile, gossip, spine, adapter)
+}
+
+/// A PQ tile with the producer of the `PqOutput` ring it serves proofs from.
+fn pq_tile_serving(
+    slot: Slot,
+) -> (BeaconStateTile, TProducer, TestSpine, SpineAdapter<SilverSpine>) {
+    let (mut tile, producers) = make_tile_with_rings(slot, BeaconState::empty_test(0), pq_spec());
+    let (spine, adapter) = spine_adapter(&tile);
+    arm_pq_state(&mut tile, &SecretKey::new(&[7; 32]).public_key(), slot, &[]);
+    (tile, producers.pq_output, spine, adapter)
+}
+
+fn arm_pq_state(
+    tile: &mut BeaconStateTile,
+    pubkey: &XMSSPubkey,
+    slot: Slot,
+    committee_counts: &[u64],
+) {
     let checkpoint = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
     let epoch_base = EpochStateFinalized::from_state(EpochState {
         fork: Fork {
@@ -88,8 +108,7 @@ fn pq_tile_rotating(
         state.immutable.pq_fork_epoch = 0;
         state.immutable.x_committee_counts = committee_counts.into();
     }
-    arm_tile_state(&mut tile, state, &seeds, slot);
-    (tile, gossip, spine, adapter)
+    arm_tile_state(tile, state, &seeds, slot);
 }
 
 fn pq_gossip_msg(
@@ -1209,4 +1228,65 @@ fn the_buffer_keeps_no_vote_with_no_duty_without_a_block_that_can_include_it() {
     for proposal in [None, Some(GapVote::SLOT + 1)] {
         GapVote::new(proposal, true).assert_buffered_attester_only();
     }
+}
+
+/// What the Beacon API serves is the record the aggregator wrote, read
+/// through the `PqProof` the tile pinned.
+#[test]
+fn serve_aggregate_returns_the_pinned_record() {
+    let slot = 3;
+    let (mut tile, mut pq_output, mut spine, mut adapter) = pq_tile_serving(slot);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: BeaconApiResponse, _| {});
+    tile.consume_shared(&mut adapter);
+    let key = LeafKey { slot, committee_index: 0, data_root: [4; 32] };
+    let attestation =
+        AttestationPqView::encode_one_committee(&[5; ATTESTATION_DATA_SIZE], 0, 4, [1, 3]).unwrap();
+    let proof = b"aggregate proof";
+    let read = pq_output
+        .write_with(ProvedAttestationView::len(&attestation, proof), |out| {
+            ProvedAttestationView::write(out, &attestation, proof)
+        })
+        .unwrap();
+    let target = TargetKey::AggregateProof(key);
+    sink.produce(PqProof { target, claims: 2, read });
+    tile.consume_shared(&mut adapter);
+
+    tile.serve_aggregate(9, slot, 0, key.data_root, None, &mut adapter.producers);
+
+    let mut served = None;
+    sink.consume(|response: BeaconApiResponse, _| {
+        if let BeaconApiResponse::AggregateAttestation { request_id: 9, ssz } = response {
+            served = ssz;
+        }
+    });
+    let pin = tile.reader.acquire_strict(served.expect("a served record")).unwrap();
+    let (record, _) = pin.buffer().unwrap();
+    assert_eq!(ProvedAttestationView::attestation(record), attestation);
+    assert_eq!(ProvedAttestationView::proof(record), proof);
+}
+
+/// The aggregator admits every vote until it learns the chain's checkpoints.
+#[test]
+fn the_first_loop_sends_the_head_checkpoints() {
+    let (mut tile, _producers) = make_tile_with_rings(1, BeaconState::empty_test(0), pq_spec());
+    let (mut spine, mut adapter) = spine_adapter(&tile);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    let sent = |sink: &mut SpineAdapter<SilverSpine>| {
+        let mut heads = Vec::new();
+        sink.consume(|input: PqInput, _| {
+            if let PqInput::HeadCheckpoints(head) = input {
+                heads.push(head);
+            }
+        });
+        heads
+    };
+    sent(&mut sink);
+    let anchor = ChainCheckpoints::new(&tile.state.read_view(tile.last_applied));
+
+    tile.loop_body(&mut adapter);
+    assert_eq!(sent(&mut sink), [anchor]);
+
+    tile.loop_body(&mut adapter);
+    assert_eq!(sent(&mut sink), []);
 }

@@ -12,7 +12,9 @@ use silver_common::{
 };
 
 use super::{
-    Claim, MergeInputs, MergePolicy, MergeProof, PqAggregator, ProofOutput, claim,
+    Claim, MergeInputs, MergePolicy, MergeProof, PqAggregator, ProofOutput,
+    aggregator::OUTPUT_RETRY,
+    claim,
     test_util::{aggregate_inputs, attestation_in, signature_batch},
 };
 
@@ -166,7 +168,7 @@ impl Rig {
         self.reader.free();
         self.served.free();
         let Self { aggregator, reader, ticker, adapter, output, reply, merges, .. } = self;
-        let mut output = ProofOutput { producer: output, reader };
+        let mut output = ProofOutput::new(output, reader);
         aggregator.merge_next(ticker, &mut output, &mut adapter.producers, |_, inputs| {
             merges.push(Merge::of(&inputs));
             let claims = match reply {
@@ -180,6 +182,19 @@ impl Rig {
         self.sink.consume(|proof: PqProof, _| {
             proofs.insert(proof.target, proof);
         });
+    }
+
+    /// Writes into `PqOutput` until it has no room.
+    fn fill_output(&mut self) {
+        for chunk in [4096, 16] {
+            while self.output.write_with(chunk, |_| {}).is_some() {}
+        }
+    }
+
+    /// A pass once the wait for room in `PqOutput` ran out.
+    fn retry_output(&mut self) {
+        self.at(self.ticker.since_genesis() + OUTPUT_RETRY);
+        self.pass();
     }
 
     /// The one-vote merge just proved took `millis`, which the frozen clock
@@ -362,6 +377,19 @@ impl Rig {
             drop(self.reader.acquire(read));
             self.inputs.loop_start();
             self.reader.free();
+        }
+    }
+
+    /// Writes twice the ring into `PqOutput`, read as the tile reads it.
+    fn lap_output(&mut self) {
+        const CHUNK: usize = RING / 64;
+        for _ in 0..2 * RING / CHUNK {
+            let read = self.output.write_with(CHUNK, |out| out.fill(0)).unwrap();
+            drop(self.reader.acquire(read));
+            drop(self.served.acquire(read));
+            self.output.loop_start();
+            self.reader.free();
+            self.served.free();
         }
     }
 }
@@ -956,31 +984,70 @@ fn a_merge_due_during_a_proof_takes_the_inputs_that_arrived_meanwhile() {
     assert_eq!(rig.tags(), [1, 2]);
 }
 
+/// A proof `PqOutput` cannot hold is dropped without a failure. No merge
+/// is proved again until a probe finds room.
 #[test]
-fn a_full_pq_output_drops_the_proof_without_a_failure() {
+fn a_full_pq_output_holds_the_next_proof_until_room_returns() {
     let mut rig = Rig::new();
     rig.ready();
     let held = rig.output.reserve(1, false).unwrap();
-    for chunk in [4096, 16] {
-        while rig.output.write_with(chunk, |_| {}).is_some() {}
-    }
+    rig.fill_output();
     rig.vote(1);
+    assert_eq!(rig.tags(), [1]);
     for _ in 0..5 {
-        assert_eq!(rig.tags(), [1], "the target keeps no proof");
-        rig.pass();
+        rig.retry_output();
+        assert!(rig.merges().is_empty(), "no proof while PqOutput is full");
     }
     assert!(rig.proofs.is_empty());
 
     drop(held);
     // The freed space reaches the producer a few passes later.
     for _ in 0..6 {
-        assert_eq!(rig.tags(), [1], "the dropped proofs did not stop the target");
+        rig.retry_output();
         if !rig.proofs.is_empty() {
             break;
         }
-        rig.pass();
     }
+    assert_eq!(rig.tags(), [1], "the dropped proof did not stop the target");
     assert!(rig.served().is_some());
+}
+
+/// A seed `PqOutput` cannot serve leaves its block proof bare, to be seeded
+/// once room returns.
+#[test]
+fn a_seed_pq_output_cannot_serve_is_taken_once_room_returns() {
+    let block = SLOT + 2;
+    let mut rig = Rig::new();
+    rig.propose(&[block]);
+    rig.fill_output();
+    rig.aggregate(SLOT, &[1]);
+    assert!(rig.block_proof(block).is_none(), "no room to serve the seed");
+
+    for _ in 0..6 {
+        rig.retry_output();
+        if rig.block_proof(block).is_some() {
+            break;
+        }
+    }
+    let (attestations, proof) = rig.block_proof(block).expect("the seed is served");
+    assert_eq!((attestations, &proof[..]), (vec![attestation_in(SLOT, 0, 0..1)], &b"child"[..]));
+}
+
+/// A target whose running proof left its ring is bare again, with no
+/// failure, and is rebuilt from its sources.
+#[test]
+fn a_lost_running_proof_leaves_its_target_bare() {
+    let mut rig = Rig::new();
+    rig.ready();
+    rig.vote(1);
+    assert_eq!(rig.tags(), [1]);
+    rig.took(100);
+
+    rig.lap_output();
+    rig.vote(2);
+    assert!(rig.merges().is_empty(), "the merge into the lost proof is abandoned");
+    rig.pass();
+    assert_eq!(rig.tags(), [1, 2], "the merge starts again from the stored votes");
 }
 
 #[test]
@@ -997,6 +1064,30 @@ fn pins_over_half_the_ring_clear_the_oldest_source_slot() {
     rig.open_vote_gate();
     rig.ready();
     assert_eq!(rig.tags(), [2], "the vote of the cleared slot is gone");
+}
+
+/// Aggregates replaced by larger ones release their pins, so their slot
+/// is measured by the pins it still holds.
+#[test]
+fn released_pins_do_not_clear_their_slot() {
+    let block = SLOT + 2;
+    let mut rig = Rig::new();
+    rig.propose(&[block]);
+    let aggregate = |rig: &mut Rig, voters: usize| {
+        let attesters: Vec<u32> = (0..voters as u32).collect();
+        let tags: Vec<u8> = (1..=voters as u8).collect();
+        rig.add_aggregate(&attestation_in(SLOT, 0, 0..voters), &attesters, &tags, b"child");
+        rig.pass();
+    };
+    (1..=4).for_each(|voters| aggregate(&mut rig, voters));
+    rig.gossip(RING / 4);
+    (5..=8).for_each(|voters| aggregate(&mut rig, voters));
+    rig.gossip(RING / 3);
+    rig.store_vote(SLOT - 1, DATA_ROOT, 9, None);
+
+    rig.open_vote_gate();
+    rig.ready();
+    assert!(rig.tags().contains(&8), "the slot keeps its aggregates");
 }
 
 #[test]

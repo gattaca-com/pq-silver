@@ -1,5 +1,5 @@
 use silver_common::{
-    AcquiredRange,
+    AcquiredRange, PqMergeFailure,
     leanvm::{MAX_GROUPS, MAX_PROOF_CLAIMS},
     ssz_view::MAX_STARK_PROOF_SIZE,
 };
@@ -101,19 +101,19 @@ impl RunningProof {
     /// stopping the target.
     pub(super) fn check(
         &mut self,
-        proved: Result<Proved<'_>, &'static str>,
+        proved: Result<Proved<'_>, PqMergeFailure>,
         running: Option<ProofId>,
         proofs: &ProofStore,
         allow_new: bool,
         check: &mut ClaimCheck,
         visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
-    ) -> Result<ProvedGroups, &'static str> {
+    ) -> Result<ProvedGroups, PqMergeFailure> {
         let checked = proved.and_then(|Proved { claims, proof }| {
             if !claims.is_sorted_by(|left, right| left < right) ||
                 claims.len() > MAX_PROOF_CLAIMS ||
                 proof.len() > MAX_STARK_PROOF_SIZE
             {
-                return Err("malformed response");
+                return Err(PqMergeFailure::MalformedAnswer);
             }
             check.reset(claims.len());
             let mut replies = claims.iter().enumerate();
@@ -134,10 +134,10 @@ impl RunningProof {
                 true
             };
             if !held_matches || !visit(proofs, &mut mark) || !check.complete() {
-                return Err("the proof covers other claims");
+                return Err(PqMergeFailure::OtherClaims);
             }
             if !allow_new && self.id.is_none() {
-                return Err("too many aggregate proofs");
+                return Err(PqMergeFailure::TooManyAggregateProofs);
             }
             Ok(self.merged_groups(running, proofs, &visit))
         });
@@ -159,6 +159,12 @@ impl RunningProof {
         self.id = Some(proofs.replace_response(self.id, claims, proof));
         self.failures = 0;
         self.merges += 1;
+    }
+
+    /// Drops the proof, keeping the failure count. Whether it held one.
+    pub(super) fn reset(&mut self, proofs: &mut ProofStore) -> bool {
+        self.groups = ProvedGroups::default();
+        self.id.take().inspect(|&id| proofs.release(id)).is_some()
     }
 
     pub(super) fn take_aggregate(

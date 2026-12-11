@@ -1,6 +1,6 @@
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    LeafKey, TargetKey,
+    LeafKey, PqMergeFailure, RefusalCode, TargetKey,
     ssz_view::{AttestationPqView, MAX_STARK_PROOF_SIZE, ProvedAttestationView, bitvector_word},
 };
 
@@ -35,9 +35,9 @@ fn aggregate_record(running: &RunningProof, proofs: &ProofStore) -> Option<Vec<u
 fn settle(
     running: &mut RunningProof,
     proofs: &mut ProofStore,
-    proved: Result<&MergeProof, &'static str>,
+    proved: Result<&MergeProof, PqMergeFailure>,
     groups: &[Group],
-) -> Result<(), &'static str> {
+) -> Result<(), PqMergeFailure> {
     let merged = running.id;
     settle_running(running, proved, merged, proofs, true, |_, visit| visit_groups(groups, visit))
         .map(drop)
@@ -72,7 +72,7 @@ fn an_answer_with_other_claims_is_refused_and_the_proof_stays() {
         let body = answer(&[group(SLOT, 0, wrong)], b"wrong");
         assert_eq!(
             settle(&mut running, &mut proofs, Ok(&body), &inputs),
-            Err("the proof covers other claims"),
+            Err(PqMergeFailure::OtherClaims),
             "{wrong:?}",
         );
         assert_eq!(coverage(&running), before);
@@ -87,7 +87,11 @@ fn a_refusal_or_unsorted_claims_or_no_answer_keeps_the_proof() {
     let inputs = [group(SLOT, 0, &[3])];
     let mut unsorted = answer(&[group(SLOT, 0, &[1, 2, 3])], b"third");
     unsorted.claims.reverse();
-    let answers = [Err("rejected by the leanvm prover"), Ok(&unsorted), Err("no answer")];
+    let answers = [
+        Err(PqMergeFailure::ProverRefused { code: RefusalCode::ProvingFailed }),
+        Ok(&unsorted),
+        Err(PqMergeFailure::NoAnswer),
+    ];
     for answer in answers {
         assert!(settle(&mut running, &mut proofs, answer, &inputs).is_err());
         assert_eq!(coverage(&running), before);
@@ -100,7 +104,7 @@ fn a_stopped_target_stays_stopped_however_often_it_fails() {
     let mut running = RunningProof::default();
     let mut proofs = ProofStore::default();
     for _ in 0..=u8::MAX as usize {
-        settle(&mut running, &mut proofs, Err("no answer"), &[]).unwrap_err();
+        settle(&mut running, &mut proofs, Err(PqMergeFailure::NoAnswer), &[]).unwrap_err();
     }
     assert!(running.is_stopped());
 }
@@ -111,7 +115,10 @@ fn an_answer_above_max_stark_proof_size_is_refused() {
     let mut proofs = ProofStore::default();
     let inputs = [group(SLOT, 0, &[1])];
     let above = answer(&inputs, &vec![0; MAX_STARK_PROOF_SIZE + 1]);
-    assert_eq!(settle(&mut running, &mut proofs, Ok(&above), &inputs), Err("malformed response"));
+    assert_eq!(
+        settle(&mut running, &mut proofs, Ok(&above), &inputs),
+        Err(PqMergeFailure::MalformedAnswer)
+    );
     let at_cap = answer(&inputs, &vec![0; MAX_STARK_PROOF_SIZE]);
     settle(&mut running, &mut proofs, Ok(&at_cap), &inputs).unwrap();
 }

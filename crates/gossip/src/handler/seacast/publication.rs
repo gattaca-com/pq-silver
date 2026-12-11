@@ -265,7 +265,7 @@ impl GossipHandler {
             topic,
             core.domain.format(),
             &mut self.incoming_gossip_publish,
-            self.pq_input_publish.as_mut(),
+            &mut self.pq_input_publish,
         );
         let ssz = ring
             .write_with(len, |out| {

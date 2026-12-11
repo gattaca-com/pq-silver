@@ -4326,15 +4326,14 @@ mod tests {
     /// A PQ `Attestation` over one committee beside its proof, as the
     /// aggregator serves it.
     fn aggregate_bytes(slot: u64) -> Vec<u8> {
-        let attestation_len = ATTESTATION_PQ_FIXED + 1;
-        let mut aggregate = vec![0u8; ProvedAttestationView::FIXED + attestation_len];
-        ProvedAttestationView::write_offsets(&mut aggregate, attestation_len);
-        let attestation = &mut aggregate[ProvedAttestationView::FIXED..];
+        let mut attestation = vec![0u8; ATTESTATION_PQ_FIXED + 1];
         attestation[0..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
         attestation[4..12].copy_from_slice(&slot.to_le_bytes());
         attestation[132] = 0b0000_0100;
         attestation[ATTESTATION_PQ_FIXED] = 0b0001_1010;
-        aggregate.extend_from_slice(&[0x55; 3]);
+        let proof = [0x55; 3];
+        let mut aggregate = vec![0; ProvedAttestationView::len(&attestation, &proof)];
+        ProvedAttestationView::write(&mut aggregate, &attestation, &proof);
         aggregate
     }
 

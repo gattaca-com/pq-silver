@@ -94,7 +94,7 @@ impl Tile<SilverSpine> for LeanVmTile {
         adapter.consume(|input: PqInput, producers| {
             aggregator.on_input(input, reader, ticker, producers)
         });
-        let mut output = ProofOutput { producer, reader };
+        let mut output = ProofOutput::new(producer, reader);
         let merged = aggregator.merge_next(
             ticker,
             &mut output,

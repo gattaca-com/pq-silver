@@ -33,7 +33,7 @@ impl<T: Copy> Chunked<T> {
 /// An input whose list follows it on `pq_inputs`. Its producer sends the
 /// chunks straight after it, so any other input in between means a chunk
 /// was lost.
-#[allow(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "one is held at a time")]
 pub(super) enum PendingInput {
     Aggregate {
         pin: AcquiredRead,

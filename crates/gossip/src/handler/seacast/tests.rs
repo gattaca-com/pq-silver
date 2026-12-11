@@ -9,7 +9,7 @@ use seacast_gossipsub::{build_chunk, group_key};
 use seacast_woof::Metadata;
 use silver_common::{
     AggregatePublicationOutcome, ForkName, GossipDomain, GossipTopic, TCache, TCacheId,
-    TCacheProducer, TCacheReader, TCacheTable, TProducer,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer,
     ssz_view::{
         ATTESTATION_PQ_FIXED, EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PQ_FIXED,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView,
@@ -41,9 +41,20 @@ impl Drop for Node {
         self.handler.reader = TCacheReader::new(TCacheTable::default());
         unsafe {
             self.handler.incoming_gossip_publish.reclaim();
+            self.handler.pq_input_publish.reclaim();
             self.handler.mcache_publish.reclaim();
             self._incoming.reclaim();
         }
+    }
+}
+
+impl GossipHandler {
+    fn written(&self, read: TCacheRead) -> &[u8] {
+        let ring = match read.id() {
+            TCacheId::PqInput => &self.pq_input_publish,
+            _ => &self.incoming_gossip_publish,
+        };
+        ring.read_buffer(read).unwrap()
     }
 }
 
@@ -59,6 +70,7 @@ impl Node {
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
             TCache::producer(TCacheId::ControlProcessing, 1 << 26),
+            TCache::producer(TCacheId::PqInput, 1 << 26),
             protobuf,
             Some(DOMAIN),
             Duration::from_secs(12),
@@ -159,7 +171,10 @@ impl Node {
                 return true;
             }
             assert_eq!(msg.topic, topic);
-            let bytes = self.handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap();
+            if topic == GossipTopic::BeaconAggregateAndProof {
+                assert_eq!(msg.ssz.id(), TCacheId::PqInput, "the aggregator reads only PqInput");
+            }
+            let bytes = self.handler.written(msg.ssz);
             let ssz = if msg.woof_aggregate != silver_common::WoofAggregateInput::None {
                 assert!(msg.protobuf.is_none());
                 let len = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
@@ -191,7 +206,7 @@ impl Node {
                 if msg.topic == GossipTopic::BeaconAggregateAndProofSegment =>
             {
                 assert!(msg.protobuf.is_none());
-                let ssz = self.handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap();
+                let ssz = self.handler.written(msg.ssz);
                 headers.push((ssz.to_vec(), msg.msg_hash));
                 false
             }
@@ -770,7 +785,7 @@ fn two_kinds_cross_in_one_node() {
         let GossipHandlerEvent::NewGossip(msg) = event else {
             return true;
         };
-        let ssz = b.handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap().to_vec();
+        let ssz = b.handler.written(msg.ssz).to_vec();
         bodies.push((msg.topic, ssz));
         false
     });
@@ -2113,10 +2128,8 @@ fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
     let mut reader = TCacheReader::new(TCacheTable::from_iter([producer.cache_ref()]));
     reader.open(TCacheId::BeaconStateHandoff, "woof_test", TReadMode::Sliding).unwrap();
     let ssz = producer
-        .write_with(8 + attestation.len() + proof.len(), |out| {
-            ProvedAttestationView::write_offsets(out, attestation.len());
-            out[8..8 + attestation.len()].copy_from_slice(attestation);
-            out[8 + attestation.len()..].copy_from_slice(proof);
+        .write_with(ProvedAttestationView::len(attestation, proof), |out| {
+            ProvedAttestationView::write(out, attestation, proof)
         })
         .unwrap();
     let read = reader.acquire(ssz);
@@ -2126,7 +2139,7 @@ fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
     let handler = &mut node.handler;
     let (id, unsigned) =
         handler.prepare_woof_aggregate(SLOT, committee, aggregator, data_root, &read).unwrap();
-    let bytes = handler.incoming_gossip_publish.read_buffer(unsigned).unwrap();
+    let bytes = handler.written(unsigned);
     let mut header = vec![0; SIGNED_PQ_FIXED];
     header[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     header.extend_from_slice(bytes);
@@ -2145,7 +2158,8 @@ fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
 
     let msg = handler.submit_woof_aggregate(2, id, &header).unwrap().unwrap();
     assert_eq!(msg.woof_aggregate, silver_common::WoofAggregateInput::Local);
-    let full = handler.incoming_gossip_publish.read_buffer(msg.ssz).unwrap();
+    assert_eq!(msg.ssz.id(), TCacheId::PqInput);
+    let full = handler.written(msg.ssz);
     assert_eq!(&full[4..4 + header.len()], header.as_slice());
     assert_eq!(&full[4 + header.len()..], proof);
     assert!(handler.submit_woof_aggregate(3, id, &header).unwrap().is_none());
@@ -2409,10 +2423,8 @@ fn woof_preparation(node: &mut Node, body: &[u8]) -> ([u8; 32], Vec<u8>) {
     let mut reader = TCacheReader::new(TCacheTable::from_iter([producer.cache_ref()]));
     reader.open(TCacheId::BeaconStateHandoff, "woof_test", TReadMode::Sliding).unwrap();
     let ssz = producer
-        .write_with(8 + attestation.len() + proof.len(), |out| {
-            ProvedAttestationView::write_offsets(out, attestation.len());
-            out[8..8 + attestation.len()].copy_from_slice(attestation);
-            out[8 + attestation.len()..].copy_from_slice(proof);
+        .write_with(ProvedAttestationView::len(attestation, proof), |out| {
+            ProvedAttestationView::write(out, attestation, proof)
         })
         .unwrap();
     let data_root = silver_common::ssz_hash::hash_attestation_data(
@@ -2424,7 +2436,7 @@ fn woof_preparation(node: &mut Node, body: &[u8]) -> ([u8; 32], Vec<u8>) {
         .unwrap();
     let mut header = vec![0; SIGNED_PQ_FIXED];
     header[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
-    header.extend_from_slice(handler.incoming_gossip_publish.read_buffer(unsigned).unwrap());
+    header.extend_from_slice(handler.written(unsigned));
     (id, header)
 }
 

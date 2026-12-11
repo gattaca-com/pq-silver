@@ -102,6 +102,7 @@ impl GossipPublications {
             GossipHandler::new(
                 tcaches,
                 TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+                TCache::producer(TCacheId::PqInput, 1 << 16),
                 protobuf,
                 domain,
                 Duration::from_secs(12),
@@ -634,6 +635,7 @@ fn assert_column_publication(origin: ColumnOrigin) {
     let mut receiver = GossipHandler::new(
         TCacheTable::from_iter([capture.incoming.cache_ref(), protobuf.cache_ref()]),
         decoded,
+        TCache::producer(TCacheId::PqInput, 1 << 16),
         protobuf,
         Some(test_domain()),
         Duration::from_secs(12),
@@ -793,6 +795,7 @@ fn publish_spam_is_dropped_and_reported_once() {
     let mut receiver = GossipHandler::new(
         TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),
         decoded,
+        TCache::producer(TCacheId::PqInput, 1 << 16),
         protobuf,
         Some(test_domain()),
         Duration::from_secs(12),

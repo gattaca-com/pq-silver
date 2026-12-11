@@ -49,6 +49,7 @@ use crate::{
         gossip::BatchedVote,
         held_blocks::{HeldBlocks, StagedVerdict},
         leanvm_verifier::LeanVmVerifier,
+        local_proposal_slots::LocalProposalSlots,
         muted_peers::MutedPeers,
         parked_slashings::ParkedSlashings,
         payload_attestation_pool::PayloadAttestationPool,
@@ -60,7 +61,7 @@ use crate::{
         seen_aggregates::SeenAggregates,
         seen_proposer_preferences::SeenProposerPreferences,
         seen_validators::{SeenIndices, SeenValidators},
-        served_proofs::{LocalProposalSlots, ServedProofs},
+        served_proofs::ServedProofs,
         shuffling_cache::{ShufflingCache, ShufflingRequest},
         sync_contribution_pool::SyncContributionPool,
     },
@@ -85,6 +86,7 @@ mod fork_data_roots;
 mod gossip;
 mod held_blocks;
 pub mod leanvm_verifier;
+mod local_proposal_slots;
 mod muted_peers;
 mod orphan_pool;
 mod parked_slashings;

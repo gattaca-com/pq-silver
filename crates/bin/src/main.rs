@@ -385,11 +385,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut gossip_handler = GossipHandler::new(
         tcaches,
         control_processing_producer,
+        pq_input_producer,
         control_gossip_producer,
         Some(silver_common::GossipDomain::new(fork_digest, spec.fork_at_slot(boot_wall_slot))),
         Duration::from_millis(spec.slot_duration_ms()),
-    )?
-    .with_pq_input(pq_input_producer);
+    )?;
     #[cfg(feature = "seacast")]
     gossip_handler.set_seacast_payload_only(config.seacast_payload_only());
     #[cfg(feature = "seacast")]

@@ -3,8 +3,8 @@ use std::{cell::RefCell, ops::Range, time::Duration};
 use silver_beacon_state_data::{B256, Slot, SpecConfig};
 use silver_common::{
     AcquiredRange, ChainCheckpoints, IngestionTime, LeafKey, MessageId, Nanos, PqAggregateSample,
-    PqAggregateVerdict, PqInput, PqMember, PqPooled, TCache, TCacheId, TCacheProducer,
-    TCacheReader, TProducer, TRead, TReadMode, TargetKey, WoofAggregateInput,
+    PqAggregateVerdict, PqInput, PqMember, PqMergeFailure, PqPooled, RefusalCode, TCache, TCacheId,
+    TCacheProducer, TCacheReader, TProducer, TRead, TReadMode, TargetKey, WoofAggregateInput,
     leanvm::MAX_SIGNATURES,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SIGNED_PQ_FIXED,
@@ -135,12 +135,12 @@ pub(super) fn answer(groups: &[Group], proof: &[u8]) -> MergeProof {
 /// the running proof. Its claims, or why it was refused.
 pub(super) fn settle_running(
     running: &mut RunningProof,
-    proved: Result<&MergeProof, &'static str>,
+    proved: Result<&MergeProof, PqMergeFailure>,
     merged: Option<ProofId>,
     proofs: &mut ProofStore,
     allow_new: bool,
     visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
-) -> Result<usize, &'static str> {
+) -> Result<usize, PqMergeFailure> {
     let proved = proved.map(MergeProof::proved);
     let check = &mut ClaimCheck::default();
     let groups = running.check(proved, merged, proofs, allow_new, check, visit)?;
@@ -153,11 +153,11 @@ pub(super) fn settle_running(
 pub(super) fn settle_target(
     targets: &mut ProofTargets,
     key: &TargetKey,
-    proved: Result<&MergeProof, &'static str>,
+    proved: Result<&MergeProof, PqMergeFailure>,
     merged: Option<ProofId>,
     proofs: &mut ProofStore,
     visit: impl Fn(&ProofStore, &mut VisitMember<'_>) -> bool,
-) -> Result<usize, &'static str> {
+) -> Result<usize, PqMergeFailure> {
     let proved = proved.map(MergeProof::proved);
     let check = &mut ClaimCheck::default();
     let groups = targets.check(key, proved, merged, proofs, check, visit)?;
@@ -498,7 +498,7 @@ impl Lane {
         }
     }
 
-    pub(super) fn answer(&mut self, sent: Sent, answer: Answer) -> Result<usize, &'static str> {
+    pub(super) fn answer(&mut self, sent: Sent, answer: Answer) -> Result<usize, PqMergeFailure> {
         let shape = sent.shape;
         let round_trip = CostModel::default().predict(&shape) * self.slowdown / self.speed;
         self.at(self.now() + round_trip);
@@ -507,9 +507,11 @@ impl Lane {
             |claims: &[Claim]| MergeProof { claims: claims.to_vec(), proof: b"proof".into() };
         let body = match answer {
             Answer::Proof => Ok(proof(claims)),
-            Answer::Refusal => Err("rejected by the leanvm prover"),
+            Answer::Refusal => {
+                Err(PqMergeFailure::ProverRefused { code: RefusalCode::ProvingFailed })
+            }
             Answer::OtherClaims => Ok(proof(&claims[1..])),
-            Answer::Lost => Err("no answer"),
+            Answer::Lost => Err(PqMergeFailure::NoAnswer),
         };
         let settled = settle_target(
             &mut self.targets,

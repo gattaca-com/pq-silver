@@ -2,8 +2,8 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
     AcquiredRead, IngestionTime, LeafKey, Nanos, PqAggregateSample, PqAggregationCounters, PqEvent,
-    PqInput, PqMeasurement, PqMember, PqPooled, PqProof, ProposalSlots, RefusalCode, TCacheRead,
-    TCacheReader, TargetKey, WoofAggregateInput,
+    PqInput, PqMeasurement, PqMember, PqMergeFailure, PqPooled, PqProof, ProposalSlots,
+    RefusalCode, TCacheRead, TCacheReader, TargetKey, WoofAggregateInput,
     ssz_view::{
         ATTESTATION_PQ_FIXED, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE,
         SignedAggregateAndProofPqView, SignedAggregateHeaderPqView, WoofAggregatePqView,
@@ -27,7 +27,12 @@ use super::{
 use super::{cost_model::MergeShape, merge_planner::NextMerge};
 use crate::Producers;
 
+/// How long a pass waits for room in `PqOutput` before it probes again. The
+/// beacon state tile frees `PqOutput` every loop, unless it stalls.
+pub(super) const OUTPUT_RETRY: Nanos = Nanos::from_millis(10);
+
 /// Inputs change state. Only `merge_next` proves.
+#[derive(Default)]
 pub struct PqAggregator {
     /// The local aggregator duties not yet pruned, by slot and committee.
     aggregator_duties: Vec<(Slot, u16)>,
@@ -35,23 +40,9 @@ pub struct PqAggregator {
     planner: Planner,
     prover: ProverClient,
     stats: Stats,
-    /// The widest span of `PqInput` sequence numbers the stored inputs pin.
-    pin_span: u64,
     pending: Option<PendingInput>,
-}
-
-impl Default for PqAggregator {
-    fn default() -> Self {
-        Self {
-            aggregator_duties: Vec::new(),
-            storage: PqStorage::default(),
-            planner: Planner::default(),
-            prover: ProverClient::default(),
-            stats: Stats::default(),
-            pin_span: u64::MAX,
-            pending: None,
-        }
-    }
+    /// The length of a record `PqOutput` refused, until it has room.
+    unserved: Option<usize>,
 }
 
 impl PqAggregator {
@@ -61,10 +52,8 @@ impl PqAggregator {
         self
     }
 
-    /// Pins over half the ring would leave too little room for the gossip
-    /// that arrives during a proof.
     pub fn bound_pins_to(&mut self, input_capacity: usize) {
-        self.pin_span = input_capacity as u64 / 2;
+        self.storage.bound_pins_to(input_capacity);
     }
 
     #[cfg(test)]
@@ -405,13 +394,8 @@ impl PqAggregator {
         false
     }
 
-    /// Clears the oldest source slots while the stored inputs pin more than
-    /// `pin_span` of `PqInput` behind `newest`.
     fn bound_pin_span(&mut self, newest: u64) {
-        let cleared = self.storage.bound_pin_span(newest, self.pin_span);
-        if cleared > 0 {
-            PqAggregationCounters::PqInputSlotsCleared.add(cleared as u64);
-            silver_log::warn!(cleared, span = self.pin_span, "PQ sources cleared to free PqInput");
+        if self.storage.bound_pin_span(newest) > 0 {
             self.planner.mark();
         }
     }
@@ -484,7 +468,13 @@ impl PqAggregator {
         if !self.planner.take_due(now) {
             return false;
         }
+        if self.waits_for_room(output, now) {
+            return true;
+        }
         self.planner.seed(&mut self.storage, &self.stats, now, output, producers);
+        if self.waits_for_room(output, now) {
+            return true;
+        }
         let Some(draft) = self.prover.draft() else { return true };
         let Some(sent) = self.planner.plan(&self.storage, &self.stats, now, draft) else {
             self.prover.rest();
@@ -502,11 +492,28 @@ impl PqAggregator {
                 self.storage.drop_lost(slot);
             }
             Err(LostInput(None)) => {
-                silver_log::warn!(target = key.name(), "running proof lost to the PqOutput ring");
-                self.storage.fail(&key, "the running proof was lost");
+                silver_log::warn!(target = key.name(), "running proof lost to its ring");
+                self.storage.reset_lost(&key);
             }
         }
-        self.planner.mark();
+        if !self.waits_for_room(output, now) {
+            self.planner.mark();
+        }
+        true
+    }
+
+    /// While `PqOutput` lacks room for the last record it refused, a proof
+    /// would only be dropped. The planner retries after `OUTPUT_RETRY`.
+    fn waits_for_room(&mut self, output: &mut ProofOutput<'_>, now: Nanos) -> bool {
+        if let Some(len) = output.take_refused() {
+            self.unserved = Some(len);
+        }
+        let Some(len) = self.unserved else { return false };
+        if output.has_room(len) {
+            self.unserved = None;
+            return false;
+        }
+        self.planner.wake_by(now + OUTPUT_RETRY);
         true
     }
 
@@ -519,7 +526,7 @@ impl PqAggregator {
     ) {
         let Ran { started, proved } = ran;
         let key = started.sent.key;
-        let (finished, refusal, proof_len) = match &proved {
+        let (finished, proof_len) = match &proved {
             Ok(proof) => {
                 let settled =
                     self.storage.settle(&key, proof.proved(), self.prover.merge(), output);
@@ -527,17 +534,17 @@ impl PqAggregator {
                     producers.produce(PqProof { target: key, claims: claims as u32, read });
                     claims
                 });
-                (claims, None, proof.proof.len())
+                (claims, proof.proof.len())
             }
             Err(code) => {
                 silver_log::warn!(target = key.name(), ?code, "leanvm prover rejected the merge");
-                let reason = "rejected by the leanvm prover";
-                self.storage.fail(&key, reason);
-                (Err(reason), Some(*code), 0)
+                let failure = PqMergeFailure::ProverRefused { code: *code };
+                self.storage.fail(&key, failure);
+                (Err(failure), 0)
             }
         };
         let now = ticker.since_genesis();
-        let settled = self.prover.finish(started, now, finished, refusal, proof_len);
+        let settled = self.prover.finish(started, now, finished, proof_len);
         producers.produce(settled.event());
         producers.produce(settled.measurement());
         let q = self.stats.cost().margin();

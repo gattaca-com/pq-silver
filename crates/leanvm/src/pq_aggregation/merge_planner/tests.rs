@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
 use silver_common::{
-    LeafKey,
+    LeafKey, PqMergeFailure,
     leanvm::{MAX_GROUPS, MAX_SIGNATURES},
     proposal_window,
     ssz_view::{
@@ -58,7 +58,7 @@ fn the_257th_aggregate_proof_is_refused_while_the_held_proofs_are_served() {
             assert_eq!(settled, Ok(1));
             keys.push(key);
         } else {
-            assert_eq!(settled, Err("too many aggregate proofs"));
+            assert_eq!(settled, Err(PqMergeFailure::TooManyAggregateProofs));
             assert!(lane.targets.aggregate_proofs()[&key].proof.id.is_none());
         }
     }
@@ -617,7 +617,7 @@ fn a_block_proof_and_its_aggregates_live_until_its_own_slot_is_pruned() {
 
     lane.targets.prune_before(BLOCK, &mut lane.proofs);
     assert!(lane.targets.block_proof(BLOCK, &lane.proofs).is_none());
-    assert_eq!(lane.answer(sent, Answer::Proof), Err("the target was pruned"));
+    assert_eq!(lane.answer(sent, Answer::Proof), Err(PqMergeFailure::TargetPruned));
 }
 
 #[test]

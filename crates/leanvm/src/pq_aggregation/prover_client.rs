@@ -102,17 +102,16 @@ impl ProverClient {
         &mut self,
         started: Started,
         now: Nanos,
-        finished: Result<usize, &'static str>,
-        refusal: Option<RefusalCode>,
+        finished: Result<usize, PqMergeFailure>,
         proof_len: usize,
     ) -> Settled {
         self.warm = true;
-        if refusal.is_none() {
+        if !matches!(finished, Err(PqMergeFailure::ProverRefused { .. })) {
             self.round_trip.emit_latency_from_nanos(started.timer_start, Nanos::now());
         }
         let Started { merge_id, sent, idle, shape, sent_at, .. } = started;
         let round_trip = now.saturating_sub(sent_at);
-        Settled { merge_id, sent, idle, shape, round_trip, finished, refusal, proof_len }
+        Settled { merge_id, sent, idle, shape, round_trip, finished, proof_len }
     }
 }
 
@@ -151,15 +150,14 @@ pub(super) struct Settled {
     pub shape: MergeShape,
     pub round_trip: Nanos,
     /// The claims of the target's proof, or why the merge failed.
-    pub finished: Result<usize, &'static str>,
-    refusal: Option<RefusalCode>,
+    pub finished: Result<usize, PqMergeFailure>,
     proof_len: usize,
 }
 
 impl Settled {
     pub(super) fn event(&self) -> PqEvent {
         let claims = *self.finished.as_ref().unwrap_or(&0) as u32;
-        PqEvent::MergeSettled { request_id: self.merge_id, claims, failure: self.failure() }
+        PqEvent::MergeSettled { request_id: self.merge_id, claims, failure: self.finished.err() }
     }
 
     pub(super) fn measurement(&self) -> PqMeasurement {
@@ -168,23 +166,8 @@ impl Settled {
             settled: IngestionTime::now(),
             claims: *self.finished.as_ref().unwrap_or(&0) as u32,
             proof_len: self.proof_len as u32,
-            failure: self.failure(),
+            failure: self.finished.err(),
         }
-    }
-
-    /// Why the merge failed: leanVM's refusal, else the settle reason.
-    fn failure(&self) -> Option<PqMergeFailure> {
-        let reason = self.finished.err()?;
-        if let Some(code) = self.refusal {
-            return Some(PqMergeFailure::ProverRefused { code });
-        }
-        Some(match reason {
-            "no answer" => PqMergeFailure::NoAnswer,
-            "the proof covers other claims" => PqMergeFailure::OtherClaims,
-            "too many aggregate proofs" => PqMergeFailure::TooManyAggregateProofs,
-            "the target was pruned" => PqMergeFailure::TargetPruned,
-            _ => PqMergeFailure::MalformedAnswer,
-        })
     }
 
     /// The line allows reconstructing each merge's cost.
@@ -197,7 +180,8 @@ impl Settled {
         let (round_trip_ms, predicted_ms) = (round_trip.as_millis(), sent.predicted.as_millis());
         let predicted_secs = sent.predicted.as_secs();
         let ratio = if predicted_secs > 0.0 { round_trip.as_secs() / predicted_secs } else { 0.0 };
-        let outcome = if late { "late" } else { finished.err().unwrap_or("ok") };
+        let outcome =
+            if late { "late" } else { finished.err().map_or("ok", PqMergeFailure::reason) };
         let target = sent.key.name();
         let slot = Some(sent.key.slot());
         let covered = sent.stretch.map(|s| s.covered);

@@ -1905,7 +1905,7 @@ impl GossipHandler {
                 topic,
                 domain.format(),
                 &mut self.incoming_gossip_publish,
-                self.pq_input_publish.as_mut(),
+                &mut self.pq_input_publish,
             );
             let mut reservation = ring.reserve(len, false).ok_or(Error::BufferTooSmall)?;
             let ssz = &mut ring.reservation_buffer(&mut reservation)?[..len];
@@ -1956,7 +1956,7 @@ impl GossipHandler {
             topic,
             domain.format(),
             &mut self.incoming_gossip_publish,
-            self.pq_input_publish.as_mut(),
+            &mut self.pq_input_publish,
         );
         let mut reservation = ring.reserve(len, false).ok_or(Error::BufferTooSmall)?;
         let ssz = &mut ring.reservation_buffer(&mut reservation)?[..len];

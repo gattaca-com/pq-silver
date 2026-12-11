@@ -41,19 +41,13 @@ impl ProofRecord {
     }
 
     pub(super) fn block<'a>(groups: impl Iterator<Item = &'a ProvedGroup> + Clone) -> Self {
-        let attestations = on_chain_attestations(groups);
-        let mut head = Vec::new();
-        let mut at = 4 * attestations.len();
-        for attestation in &attestations {
-            head.extend_from_slice(&(at as u32).to_le_bytes());
-            at += attestation.len();
+        Self {
+            head: ProvedAttestationView::encode_attestation_list(&on_chain_attestations(groups)),
         }
-        attestations.iter().for_each(|attestation| head.extend_from_slice(attestation));
-        Self { head }
     }
 
     pub(super) fn len(&self, proof: &[u8]) -> usize {
-        self.proof_offset() + proof.len()
+        ProvedAttestationView::len(&self.head, proof)
     }
 
     pub(super) fn proof_offset(&self) -> usize {
@@ -61,30 +55,54 @@ impl ProofRecord {
     }
 
     pub(super) fn write(&self, out: &mut [u8], proof: &[u8]) {
-        ProvedAttestationView::write_offsets(out, self.head.len());
-        let (head, rest) = out[ProvedAttestationView::FIXED..].split_at_mut(self.head.len());
-        head.copy_from_slice(&self.head);
-        rest.copy_from_slice(proof);
+        ProvedAttestationView::write(out, &self.head, proof);
     }
 }
 
 /// `PqOutput`, written by this tile and pinned through its own reader.
 pub(crate) struct ProofOutput<'a> {
-    pub producer: &'a mut TProducer,
-    pub reader: &'a mut TCacheReader,
+    producer: &'a mut TProducer,
+    reader: &'a mut TCacheReader,
+    /// The length of the last record `PqOutput` had no room for.
+    refused: Option<usize>,
 }
 
-impl ProofOutput<'_> {
+impl<'a> ProofOutput<'a> {
+    pub(crate) fn new(producer: &'a mut TProducer, reader: &'a mut TCacheReader) -> Self {
+        Self { producer, reader, refused: None }
+    }
+
     /// The record's read, and a pin of its proof bytes. `None` when
-    /// `PqOutput` has no room.
+    /// `PqOutput` has no room, or laps the record before it is pinned.
     pub(super) fn publish(
         &mut self,
         record: &ProofRecord,
         proof: &[u8],
     ) -> Option<(TCacheRead, AcquiredRange)> {
-        let read = self.producer.write_with(record.len(proof), |out| record.write(out, proof))?;
-        let pin = self.reader.acquire_strict(read)?;
-        let range = pin.with_range(record.proof_offset(), proof.len())?;
-        Some((read, range))
+        let len = record.len(proof);
+        let Some(read) = self.producer.write_with(len, |out| record.write(out, proof)) else {
+            silver_log::error!(len, "PqOutput full; proof not served");
+            self.refused = Some(len);
+            return None;
+        };
+        let pinned = self.reader.acquire_strict(read).and_then(|pin| {
+            pin.with_range(record.proof_offset(), proof.len()).map(|range| (read, range))
+        });
+        if pinned.is_none() {
+            silver_log::error!(seq = read.seq(), "PqOutput lapped a proof before it was pinned");
+        }
+        pinned
+    }
+
+    pub(super) fn take_refused(&mut self) -> Option<usize> {
+        self.refused.take()
+    }
+
+    /// Whether a record of `len` bytes fits now. Probes with a reservation
+    /// it aborts.
+    pub(super) fn has_room(&mut self, len: usize) -> bool {
+        let Some(reservation) = self.producer.reserve(len, false) else { return false };
+        self.producer.abort(reservation);
+        true
     }
 }

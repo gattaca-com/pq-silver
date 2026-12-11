@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use flux::spine::SpineProducers;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::Slot;
 use silver_common::{
     IngestionTime, LeafKey, Nanos, PqEvent, PqInput, PqMeasurement, PqProof, TCacheRead,
-    TCacheReader, TRead, TargetKey, pool,
+    TCacheReader, TRead, TargetKey,
 };
 
 use super::Producers;
@@ -18,7 +18,7 @@ pub(super) struct ServedProof {
 impl ServedProof {
     /// `None` once the ring has reused the record.
     pub(super) fn read(&self) -> Option<TCacheRead> {
-        self.pin.revalidate().is_ok().then(|| self.pin.to_read())
+        self.is_live().then(|| self.pin.to_read())
     }
 
     pub(super) fn record(&self) -> Option<&[u8]> {
@@ -81,25 +81,6 @@ impl ServedProofs {
     pub(super) fn prune_before(&mut self, floor: Slot) {
         self.aggregates.retain(|key, _| key.slot >= floor);
         self.blocks.retain(|&slot, _| slot > floor);
-    }
-}
-
-/// The block slots a local validator proposes, until they pass the floor.
-#[derive(Default)]
-pub(super) struct LocalProposalSlots(BTreeSet<Slot>);
-
-impl LocalProposalSlots {
-    pub(super) fn set(&mut self, slots: &[Slot]) {
-        self.0.extend(slots);
-    }
-
-    pub(super) fn prune_before(&mut self, floor: Slot) {
-        self.0.retain(|&slot| slot > floor);
-    }
-
-    /// Whether a local block may include the votes of attestation slot `slot`.
-    pub(super) fn block_wants_votes(&self, slot: Slot) -> bool {
-        self.0.iter().any(|&block| pool(block).contains(&slot))
     }
 }
 

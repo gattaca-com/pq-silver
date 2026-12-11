@@ -1,5 +1,5 @@
 use silver_beacon_state_data::Slot;
-use silver_common::POOL_SLOTS;
+use silver_common::{POOL_SLOTS, PqAggregationCounters};
 
 use super::{
     claims::VerifiedVote,
@@ -43,7 +43,8 @@ impl OnChain {
 #[derive(Default)]
 pub(super) struct SourceSlot {
     slot: Option<Slot>,
-    /// The lowest `PqInput` seq the slot's votes and aggregates pin.
+    /// At most the lowest `PqInput` seq the slot's votes and aggregates pin.
+    /// A replaced aggregate leaves it low until `recount_lowest_pin`.
     lowest_pin: Option<u64>,
     pub votes: SlotVotes,
     pub aggregates: SlotAggregates,
@@ -53,6 +54,11 @@ pub(super) struct SourceSlot {
 impl SourceSlot {
     fn pin(&mut self, seq: u64) {
         self.lowest_pin = Some(self.lowest_pin.map_or(seq, |lowest| lowest.min(seq)));
+    }
+
+    fn recount_lowest_pin(&mut self) {
+        self.lowest_pin =
+            self.votes.lowest_arrival().into_iter().chain(self.aggregates.lowest_arrival()).min();
     }
 
     fn clear(&mut self, proofs: &mut ProofStore) {
@@ -67,6 +73,8 @@ impl SourceSlot {
 pub(super) struct ProofSources {
     slots: Box<[SourceSlot]>,
     floor: Slot,
+    /// The widest span of `PqInput` sequence numbers the slots may pin.
+    pin_span: u64,
 }
 
 impl Default for ProofSources {
@@ -74,6 +82,7 @@ impl Default for ProofSources {
         Self {
             slots: std::iter::repeat_with(SourceSlot::default).take(SOURCE_SLOTS).collect(),
             floor: 0,
+            pin_span: u64::MAX,
         }
     }
 }
@@ -147,25 +156,35 @@ impl ProofSources {
         }
     }
 
+    /// Pins over half the ring would leave too little room for the gossip
+    /// that arrives during a proof.
+    pub(super) fn bound_pins_to(&mut self, input_capacity: usize) {
+        self.pin_span = input_capacity as u64 / 2;
+    }
+
     /// Clears the slot holding the oldest pin while that pin trails `newest`
-    /// by more than `span`. Returns the cleared slots, oldest first.
-    pub(super) fn bound_pin_span(
-        &mut self,
-        newest: u64,
-        span: u64,
-        proofs: &mut ProofStore,
-    ) -> Vec<Slot> {
+    /// by more than the pin span. Returns the cleared slots, oldest first.
+    pub(super) fn bound_pin_span(&mut self, newest: u64, proofs: &mut ProofStore) -> Vec<Slot> {
+        let span = self.pin_span;
+        let trails =
+            |lowest: Option<u64>| lowest.is_some_and(|lowest| newest - lowest.min(newest) > span);
         let mut cleared = Vec::new();
         while let Some(entry) = self
             .slots
             .iter_mut()
-            .filter(|entry| {
-                entry.lowest_pin.is_some_and(|lowest| newest - lowest.min(newest) > span)
-            })
+            .filter(|entry| trails(entry.lowest_pin))
             .min_by_key(|entry| entry.lowest_pin)
         {
-            cleared.extend(entry.slot);
-            entry.clear(proofs);
+            let stale = entry.lowest_pin;
+            entry.recount_lowest_pin();
+            if entry.lowest_pin == stale {
+                cleared.extend(entry.slot);
+                entry.clear(proofs);
+            }
+        }
+        if !cleared.is_empty() {
+            PqAggregationCounters::PqInputSlotsCleared.add(cleared.len() as u64);
+            silver_log::warn!(cleared = cleared.len(), span, "PQ sources cleared to free PqInput");
         }
         cleared
     }

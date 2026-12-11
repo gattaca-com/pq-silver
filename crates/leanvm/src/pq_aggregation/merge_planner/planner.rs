@@ -4,7 +4,11 @@ use flux::spine::SpineProducers;
 use silver_common::{ChainCheckpoints, Nanos, PqEvent, PqProof, TargetKey};
 
 use super::{
-    super::{pq_storage::PqStorage, proof_record::ProofOutput, stats::Stats},
+    super::{
+        pq_storage::{PqStorage, Unseeded},
+        proof_record::ProofOutput,
+        stats::Stats,
+    },
     Merge, MergePolicy, Scratch, Sent,
 };
 use crate::Producers;
@@ -49,6 +53,11 @@ impl Planner {
         }
     }
 
+    /// A pass runs by `at` at the latest.
+    pub(in super::super) fn wake_by(&mut self, at: Nanos) {
+        self.wake = Some(self.wake.map_or(at, |held| held.min(at)));
+    }
+
     /// Whether a pass runs now. Clears the mark, and the wake if it is due.
     pub(in super::super) fn take_due(&mut self, now: Nanos) -> bool {
         if self.wake.is_some_and(|at| now >= at) {
@@ -59,7 +68,8 @@ impl Planner {
     }
 
     /// Each bare live block proof takes its best aggregate, which `output`
-    /// serves. Brings the wake forward to the next gate.
+    /// serves. Brings the wake forward to the next gate. A seed lost to the
+    /// ring marks a pass, as the next best may still serve.
     pub(in super::super) fn seed(
         &mut self,
         storage: &mut PqStorage,
@@ -74,12 +84,17 @@ impl Planner {
             let view = storage.view(stats, now, self.head);
             let Some(best) = view.best_aggregate(slot) else { continue };
             let (id, group, arrival) = (best.proof, best.group, best.arrival);
-            let served = storage.take_best_aggregate(slot, id, group, output);
+            let (claims, read) = match storage.take_best_aggregate(slot, id, group, output) {
+                Ok(served) => served,
+                Err(Unseeded::Lost) => {
+                    self.mark();
+                    continue;
+                }
+                Err(Unseeded::Unserved) => continue,
+            };
             producers.produce(PqEvent::AggregateTaken { block_slot: slot, arrival });
-            if let Some((claims, read)) = served {
-                let target = TargetKey::BlockProof(slot);
-                producers.produce(PqProof { target, claims: claims as u32, read });
-            }
+            let target = TargetKey::BlockProof(slot);
+            producers.produce(PqProof { target, claims: claims as u32, read });
         }
         if let Some(gate) = storage.view(stats, now, self.head).best_aggregate_gate() {
             self.wake = Some(self.wake.map_or(gate, |held| held.min(gate)));

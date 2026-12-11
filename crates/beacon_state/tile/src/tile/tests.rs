@@ -178,6 +178,23 @@ fn make_tile_with_producers(
     state: BeaconState,
     spec: SpecConfig,
 ) -> (BeaconStateTile, TProducer, TProducer, TProducer) {
+    let (tile, producers) = make_tile_with_rings(wall_slot, state, spec);
+    (tile, producers.gossip, producers.rpc, producers.replay)
+}
+
+/// The producers of rings the tile reads, for tests that write into them.
+struct RingProducers {
+    gossip: TProducer,
+    rpc: TProducer,
+    replay: TProducer,
+    pq_output: TProducer,
+}
+
+fn make_tile_with_rings(
+    wall_slot: u64,
+    state: BeaconState,
+    spec: SpecConfig,
+) -> (BeaconStateTile, RingProducers) {
     let secs_per_slot = 12u64;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
     let genesis = now.saturating_sub(wall_slot * secs_per_slot + 1);
@@ -206,7 +223,13 @@ fn make_tile_with_producers(
         0,
     );
     tile.open_tcaches().unwrap();
-    (tile, gossip_p, event_p, delivery_p)
+    let producers = RingProducers {
+        gossip: gossip_p,
+        rpc: event_p,
+        replay: delivery_p,
+        pq_output: pq_output_p,
+    };
+    (tile, producers)
 }
 
 /// Publish a minimal block (slot at offset 100) into `producer` and wrap it

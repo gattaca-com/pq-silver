@@ -220,6 +220,10 @@ impl SlotVotes {
         self.log.len() == 0
     }
 
+    pub(super) fn lowest_arrival(&self) -> Option<u64> {
+        (0..self.log.len()).map(|index| self.log.get(index).arrival()).min()
+    }
+
     pub(super) fn at(&self, index: usize) -> VoteGroup<'_> {
         let head = self.heads.get(index / MAX_COMMITTEES_PER_SLOT_PQ);
         let group = VoteGroup { index, head, votes: self };

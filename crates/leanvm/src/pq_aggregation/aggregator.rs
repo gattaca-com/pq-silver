@@ -87,37 +87,14 @@ impl PqAggregator {
         producers: &mut Producers,
     ) {
         match input {
-            PqInput::Vote {
-                read,
-                at,
-                validator,
-                committee_position,
-                committee_len,
-                committees_per_slot,
-                last_position,
-                data_root,
-                message,
-                pubkey,
-            } => {
-                let Some(pin) = acquire(reader, read) else { return };
-                let Some(single) = pin.buffer().ok().and_then(|(single, _)| single.try_into().ok())
-                else {
-                    silver_log::warn!(seq = read.seq(), "PQ vote lost to the PqInput ring");
+            PqInput::Vote(input) => {
+                let Some(pin) = acquire(reader, input.read) else { return };
+                let Some(vote) = VerifiedVote::new(&pin, &input) else {
+                    silver_log::warn!(seq = input.read.seq(), "PQ vote lost to the PqInput ring");
                     return;
                 };
-                let vote = VerifiedVote {
-                    pin: &pin,
-                    single,
-                    data_root,
-                    message,
-                    pubkey,
-                    validator,
-                    committee_position: committee_position as usize,
-                    committee_len: committee_len as usize,
-                    committees_per_slot: committees_per_slot as usize,
-                };
-                self.add_vote(&vote, last_position, at, ticker, producers);
-                self.bound_pin_span(read.seq());
+                self.add_vote(&vote, input.last_position, input.at, ticker, producers);
+                self.bound_pin_span(input.read.seq());
             }
             PqInput::Aggregate { read, shuffling, message, woof, sample } => {
                 // A reassembled WOOF delivery's sample belongs to no origin

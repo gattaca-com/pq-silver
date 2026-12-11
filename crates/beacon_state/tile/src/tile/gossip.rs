@@ -18,7 +18,7 @@ use silver_common::{
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, GossipTopic, IngestionTime,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId, Nanos,
     NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, PqAggregateSample,
-    PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqMeasurement, PqPooled,
+    PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqMeasurement, PqPooled, PqVote,
     SignedBlockLayout, SyncNeed, TCacheRead, TRead, VerdictStanding, WoofAggregateInput,
     compute_subnet_for_attestation, hex32,
     leanvm::claim,
@@ -195,7 +195,7 @@ impl PreparedPqAttestation {
 
     fn input(&self, last_position: Option<u64>, at: Nanos) -> PqInput {
         let checked = &self.checked;
-        PqInput::Vote {
+        PqInput::Vote(PqVote {
             read: self.pin.to_read(),
             at,
             validator: checked.attester,
@@ -206,7 +206,7 @@ impl PreparedPqAttestation {
             data_root: self.data_root,
             message: self.signing_root,
             pubkey: self.pubkey,
-        }
+        })
     }
 }
 

@@ -4,8 +4,8 @@ use flux::{spine::SpineAdapter, tile::Tile};
 use silver_beacon_state_data::{AGGREGATORS_PER_COMMITTEE, B256, Slot, SpecConfig};
 use silver_common::{
     IngestionTime, LeafKey, Nanos, PqAggregationCounters, PqEvent, PqInput, PqMeasurement,
-    PqPooled, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer, TCacheReader,
-    TCacheTable, TProducer, TReadMode, TargetKey,
+    PqPooled, PqProof, PqVote, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
+    TCacheReader, TCacheTable, TProducer, TReadMode, TargetKey,
     ssz_view::{
         AttestationPqView, MAX_COMMITTEES_PER_SLOT_PQ, ProvedAttestationView, SINGLE_ATT_PQ_SIZE,
         bitvector_word,
@@ -302,7 +302,7 @@ impl Rig {
             single[32..64].copy_from_slice(&data_root);
         }
         let read = self.inputs.write_with(single.len(), |out| out.copy_from_slice(&single));
-        self.input(PqInput::Vote {
+        self.input(PqInput::Vote(PqVote {
             read: read.unwrap(),
             at: self.ticker.since_genesis(),
             validator,
@@ -313,7 +313,7 @@ impl Rig {
             data_root,
             message: MESSAGE,
             pubkey: [tag; 32],
-        });
+        }));
     }
 
     /// An aggregate of attestation slot `slot`, member `i` at position `i`.

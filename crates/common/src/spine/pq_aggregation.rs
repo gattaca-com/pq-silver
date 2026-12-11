@@ -96,21 +96,7 @@ const _: () = assert!(size_of::<PqInput>() <= 504);
 #[derive(Clone, Copy, Debug, TypeHash)]
 #[repr(C, u8)]
 pub enum PqInput {
-    /// A verified vote a local aggregator or a local block wants. `read` is
-    /// its single attestation in `PqInput`.
-    Vote {
-        read: TCacheRead,
-        at: Nanos,
-        validator: u32,
-        committee_position: u32,
-        committee_len: u32,
-        committees_per_slot: u32,
-        /// The last place a local aggregator holds in the vote's committee.
-        last_position: Option<u64>,
-        data_root: B256,
-        message: B256,
-        pubkey: B256,
-    },
+    Vote(PqVote),
     /// A verified aggregate a local block wants. `read` is its signed
     /// aggregate in `PqInput`, naming its slot, one committee and the bits of
     /// its members. `shuffling` is the tag of the shuffling that verified it.
@@ -174,6 +160,24 @@ pub enum PqInput {
         target: TargetKey,
         at: Nanos,
     },
+}
+
+/// A verified vote a local aggregator or a local block wants. `read` is its
+/// single attestation in `PqInput`.
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub struct PqVote {
+    pub read: TCacheRead,
+    pub at: Nanos,
+    pub validator: u32,
+    pub committee_position: u32,
+    pub committee_len: u32,
+    pub committees_per_slot: u32,
+    /// The last place a local aggregator holds in the vote's committee.
+    pub last_position: Option<u64>,
+    pub data_root: B256,
+    pub message: B256,
+    pub pubkey: B256,
 }
 
 impl PqInput {

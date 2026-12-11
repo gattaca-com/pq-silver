@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{B256, Slot};
 pub use silver_common::leanvm::{Claim, claim};
 use silver_common::{
-    LeafKey, TRead,
+    LeafKey, PqVote, TRead,
     leanvm::MAX_PROOF_CLAIMS,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationDataView, SINGLE_ATT_PQ_SIZE, SingleAttestationPqView,
@@ -55,7 +55,23 @@ pub struct VerifiedVote<'a> {
     pub committees_per_slot: usize,
 }
 
-impl VerifiedVote<'_> {
+impl<'a> VerifiedVote<'a> {
+    /// `None` once the ring has reused the single attestation.
+    pub(super) fn new(pin: &'a TRead, vote: &PqVote) -> Option<Self> {
+        let single = pin.buffer().ok()?.0.try_into().ok()?;
+        Some(Self {
+            pin,
+            single,
+            data_root: vote.data_root,
+            message: vote.message,
+            pubkey: vote.pubkey,
+            validator: vote.validator,
+            committee_position: vote.committee_position as usize,
+            committee_len: vote.committee_len as usize,
+            committees_per_slot: vote.committees_per_slot as usize,
+        })
+    }
+
     pub(super) fn leaf_key(&self) -> LeafKey {
         LeafKey {
             slot: self.slot(),

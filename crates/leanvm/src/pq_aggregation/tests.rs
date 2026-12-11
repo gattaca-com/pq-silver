@@ -97,12 +97,13 @@ impl Merge {
 struct Rig {
     aggregator: PqAggregator,
     ticker: SlotTicker,
+    prover_ready: bool,
     reply: Reply,
     merges: Vec<Merge>,
     /// The latest `PqProof` of each target the beacon state tile holds.
     proofs: BTreeMap<TargetKey, PqProof>,
     inputs: TProducer,
-    output: TProducer,
+    output: ProofOutput,
     adapter: SpineAdapter<SilverSpine>,
     sink: SpineAdapter<SilverSpine>,
     served: TCacheReader,
@@ -143,11 +144,12 @@ impl Rig {
         let mut rig = Self {
             aggregator,
             ticker,
+            prover_ready: false,
             reply: Reply::Merged,
             merges: Vec::new(),
             proofs: BTreeMap::new(),
             inputs,
-            output,
+            output: ProofOutput::new(output),
             adapter,
             sink,
             served,
@@ -167,14 +169,15 @@ impl Rig {
 
     /// The end of a tile loop.
     fn pass(&mut self) {
-        for producer in [&mut self.inputs, &mut self.output] {
+        for producer in [&mut self.inputs, &mut self.output.producer] {
             producer.loop_start();
         }
         self.reader.free();
         self.served.free();
-        let Self { aggregator, reader, ticker, adapter, output, reply, merges, .. } = self;
-        let mut output = ProofOutput::new(output, reader);
-        aggregator.merge_next(ticker, &mut output, &mut adapter.producers, |_, inputs| {
+        let Self {
+            aggregator, reader, ticker, adapter, output, prover_ready, reply, merges, ..
+        } = self;
+        let prove = |_, inputs: MergeInputs<'_>| {
             merges.push(Merge::of(&inputs));
             let claims = match reply {
                 Reply::Merged => Merge::claims(&inputs),
@@ -182,7 +185,9 @@ impl Rig {
                 Reply::Refused => return Err(RefusalCode::ProvingFailed),
             };
             Ok(MergeProof { claims, proof: b"proof".to_vec() })
-        });
+        };
+        let prove = prover_ready.then_some(prove);
+        aggregator.merge_next(ticker, output, reader, &mut adapter.producers, prove);
         let proofs = &mut self.proofs;
         self.sink.consume(|proof: PqProof, _| {
             proofs.insert(proof.target, proof);
@@ -192,7 +197,7 @@ impl Rig {
     /// Writes into `PqOutput` until it has no room.
     fn fill_output(&mut self) {
         for chunk in [4096, 16] {
-            while self.output.write_with(chunk, |_| {}).is_some() {}
+            while self.output.producer.write_with(chunk, |_| {}).is_some() {}
         }
     }
 
@@ -243,8 +248,13 @@ impl Rig {
     }
 
     fn ready(&mut self) {
-        self.aggregator.on_prover_ready(true);
+        self.warm(true);
         self.pass();
+    }
+
+    fn warm(&mut self, allows_rate_1: bool) {
+        self.aggregator.on_prover_ready(allows_rate_1);
+        self.prover_ready = true;
     }
 
     fn vote(&mut self, tag: u8) {
@@ -394,10 +404,10 @@ impl Rig {
     fn lap_output(&mut self) {
         const CHUNK: usize = RING / 64;
         for _ in 0..2 * RING / CHUNK {
-            let read = self.output.write_with(CHUNK, |out| out.fill(0)).unwrap();
+            let read = self.output.producer.write_with(CHUNK, |out| out.fill(0)).unwrap();
             drop(self.reader.acquire(read));
             drop(self.served.acquire(read));
-            self.output.loop_start();
+            self.output.producer.loop_start();
             self.reader.free();
             self.served.free();
         }
@@ -429,7 +439,7 @@ fn the_prover_rate_range_controls_intermediate_merges() {
     for (allows_rate_1, expected_rate) in [(false, 2), (true, 1)] {
         let policy = MergePolicy { rate_1_from_mu: Some(0), ..MergePolicy::default() };
         let mut rig = Rig::with_policy(policy);
-        rig.aggregator.on_prover_ready(allows_rate_1);
+        rig.warm(allows_rate_1);
         rig.vote(1);
         assert_eq!(rig.merge().log_inv_rate, expected_rate);
     }
@@ -1000,7 +1010,7 @@ fn a_merge_due_during_a_proof_takes_the_inputs_that_arrived_meanwhile() {
 fn a_full_pq_output_holds_the_next_proof_until_room_returns() {
     let mut rig = Rig::new();
     rig.ready();
-    let held = rig.output.reserve(1, false).unwrap();
+    let held = rig.output.producer.reserve(1, false).unwrap();
     rig.fill_output();
     rig.vote(1);
     assert_eq!(rig.tags(), [1]);

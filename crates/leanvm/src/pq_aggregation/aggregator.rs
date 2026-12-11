@@ -41,8 +41,6 @@ pub struct PqAggregator {
     prover: ProverClient,
     stats: Stats,
     tables: ValidatorTables,
-    /// The length of a record `PqOutput` refused, until it has room.
-    unserved: Option<usize>,
 }
 
 impl PqAggregator {
@@ -77,7 +75,6 @@ impl PqAggregator {
         if !allows_rate_1 {
             self.planner.use_rate_2_only();
         }
-        self.prover.ready();
         self.planner.mark();
     }
 
@@ -427,14 +424,16 @@ impl PqAggregator {
     }
 
     /// One pass when one is due: seeds bare block proofs, then proves the
-    /// planned merge with `prove` and publishes its proof to `output`.
-    /// Returns whether a pass ran.
+    /// planned merge with `prove`, if any, and publishes its proof to
+    /// `output`. `reader` pins what `output` serves. Returns whether a pass
+    /// ran.
     pub fn merge_next(
         &mut self,
         ticker: &SlotTicker,
-        output: &mut ProofOutput<'_>,
+        output: &mut ProofOutput,
+        reader: &mut TCacheReader,
         producers: &mut Producers,
-        prove: impl FnOnce(u64, MergeInputs<'_>) -> Result<MergeProof, RefusalCode>,
+        prove: Option<impl FnOnce(u64, MergeInputs<'_>) -> Result<MergeProof, RefusalCode>>,
     ) -> bool {
         let now = ticker.since_genesis();
         if !self.planner.take_due(now) {
@@ -443,18 +442,19 @@ impl PqAggregator {
         if self.waits_for_room(output, now) {
             return true;
         }
-        self.planner.seed(&mut self.storage, &self.stats, now, output, producers);
+        self.planner.seed(&mut self.storage, &self.stats, now, output, reader, producers);
         if self.waits_for_room(output, now) {
             return true;
         }
-        let Some(draft) = self.prover.draft() else { return true };
+        let Some(prove) = prove else { return true };
+        let draft = self.prover.draft();
         let Some(sent) = self.planner.plan(&self.storage, &self.stats, now, draft) else {
             self.prover.rest();
             return true;
         };
         let key = sent.key;
         match self.prover.run(sent, &self.storage, ticker, producers, prove) {
-            Ok(ran) => self.settle(ran, ticker, output, producers),
+            Ok(ran) => self.settle(ran, ticker, output, reader, producers),
             Err(LostInput(Some(slot))) => {
                 silver_log::warn!(
                     slot,
@@ -476,13 +476,8 @@ impl PqAggregator {
 
     /// While `PqOutput` lacks room for the last record it refused, a proof
     /// would only be dropped. The planner retries after `OUTPUT_RETRY`.
-    fn waits_for_room(&mut self, output: &mut ProofOutput<'_>, now: Nanos) -> bool {
-        if let Some(len) = output.take_refused() {
-            self.unserved = Some(len);
-        }
-        let Some(len) = self.unserved else { return false };
-        if output.has_room(len) {
-            self.unserved = None;
+    fn waits_for_room(&mut self, output: &mut ProofOutput, now: Nanos) -> bool {
+        if !output.lacks_room() {
             return false;
         }
         self.planner.wake_by(now + OUTPUT_RETRY);
@@ -493,14 +488,16 @@ impl PqAggregator {
         &mut self,
         ran: Ran,
         ticker: &SlotTicker,
-        output: &mut ProofOutput<'_>,
+        output: &mut ProofOutput,
+        reader: &mut TCacheReader,
         producers: &mut Producers,
     ) {
         let Ran { started, proved } = ran;
         let key = started.sent.key;
         let (finished, proof_len) = match &proved {
             Ok(proof) => {
-                let settled = self.storage.settle(&key, proof, self.prover.merge(), output);
+                let merge = self.prover.merge();
+                let settled = self.storage.settle(&key, proof, merge, output, reader);
                 let claims = settled.map(|(claims, read)| {
                     producers.produce(PqProof { target: key, claims: claims as u32, read });
                     claims

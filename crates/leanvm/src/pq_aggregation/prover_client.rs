@@ -11,9 +11,8 @@ use super::{
 };
 use crate::Producers;
 
-/// The merge a pass drafts, and whether the prover may take it.
+/// The merge a pass drafts.
 pub(super) struct ProverClient {
-    ready: bool,
     /// The last pass proved a merge. The next one does not start idle.
     warm: bool,
     merge: Merge,
@@ -24,7 +23,6 @@ pub(super) struct ProverClient {
 impl Default for ProverClient {
     fn default() -> Self {
         Self {
-            ready: false,
             warm: false,
             merge: Merge::default(),
             next_merge_id: 0,
@@ -34,13 +32,9 @@ impl Default for ProverClient {
 }
 
 impl ProverClient {
-    pub(super) fn ready(&mut self) {
-        self.ready = true;
-    }
-
-    /// The buffer a pass fills. `None` before the prover is ready.
-    pub(super) fn draft(&mut self) -> Option<&mut Merge> {
-        self.ready.then_some(&mut self.merge)
+    /// The buffer a pass fills.
+    pub(super) fn draft(&mut self) -> &mut Merge {
+        &mut self.merge
     }
 
     pub(super) fn merge(&self) -> &Merge {

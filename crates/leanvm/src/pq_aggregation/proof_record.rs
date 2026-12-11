@@ -48,22 +48,23 @@ impl ProofRecord {
 }
 
 /// `PqOutput`, written by this tile and pinned through its own reader.
-pub(crate) struct ProofOutput<'a> {
-    producer: &'a mut TProducer,
-    reader: &'a mut TCacheReader,
-    /// The length of the last record `PqOutput` had no room for.
+pub(crate) struct ProofOutput {
+    pub(crate) producer: TProducer,
+    /// The length of the last record `PqOutput` had no room for, until it
+    /// has room.
     refused: Option<usize>,
 }
 
-impl<'a> ProofOutput<'a> {
-    pub(crate) fn new(producer: &'a mut TProducer, reader: &'a mut TCacheReader) -> Self {
-        Self { producer, reader, refused: None }
+impl ProofOutput {
+    pub(crate) fn new(producer: TProducer) -> Self {
+        Self { producer, refused: None }
     }
 
     /// The record's read, and a pin of its proof bytes. `None` when
     /// `PqOutput` has no room, or laps the record before it is pinned.
     pub(super) fn publish(
         &mut self,
+        reader: &mut TCacheReader,
         record: &ProofRecord,
         proof: &[u8],
     ) -> Option<(TCacheRead, AcquiredRange)> {
@@ -76,7 +77,7 @@ impl<'a> ProofOutput<'a> {
             self.refused = Some(len);
             return None;
         };
-        let pinned = self.reader.acquire_strict(read).and_then(|pin| {
+        let pinned = reader.acquire_strict(read).and_then(|pin| {
             pin.with_range(len - proof.len(), proof.len()).map(|range| (read, range))
         });
         if pinned.is_none() {
@@ -85,15 +86,13 @@ impl<'a> ProofOutput<'a> {
         pinned
     }
 
-    pub(super) fn take_refused(&mut self) -> Option<usize> {
-        self.refused.take()
-    }
-
-    /// Whether a record of `len` bytes fits now. Probes with a reservation
-    /// it aborts.
-    pub(super) fn has_room(&mut self, len: usize) -> bool {
-        let Some(reservation) = self.producer.reserve(len, false) else { return false };
+    /// Whether the last record `PqOutput` refused still does not fit.
+    /// Probes with a reservation it aborts.
+    pub(super) fn lacks_room(&mut self) -> bool {
+        let Some(len) = self.refused else { return false };
+        let Some(reservation) = self.producer.reserve(len, false) else { return true };
         self.producer.abort(reservation);
-        true
+        self.refused = None;
+        false
     }
 }

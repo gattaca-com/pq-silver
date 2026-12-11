@@ -1,8 +1,8 @@
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    ChainCheckpoints, LeafKey, Nanos, POOL_SLOTS, PqMergeFailure, TCacheRead, TargetKey,
-    ticker::SlotTicker,
+    ChainCheckpoints, LeafKey, Nanos, POOL_SLOTS, PqMergeFailure, TCacheRead, TCacheReader,
+    TargetKey, ticker::SlotTicker,
 };
 
 use super::{
@@ -182,7 +182,8 @@ impl PqStorage {
         slot: Slot,
         id: ProofId,
         group: ProvedGroup,
-        output: &mut ProofOutput<'_>,
+        output: &mut ProofOutput,
+        reader: &mut TCacheReader,
     ) -> Result<(usize, TCacheRead), Unseeded> {
         let Some(proof) = self.proofs.proof(id) else {
             silver_log::warn!(slot, "seeded aggregate lost to the PqInput ring");
@@ -190,7 +191,7 @@ impl PqStorage {
             return Err(Unseeded::Lost);
         };
         let record = ProofRecord::block([&group].into_iter());
-        let (read, _) = output.publish(&record, proof).ok_or(Unseeded::Unserved)?;
+        let (read, _) = output.publish(reader, &record, proof).ok_or(Unseeded::Unserved)?;
         self.targets.take_best_aggregate(slot, id, group, &mut self.proofs);
         Ok((self.proofs.claims(id).len(), read))
     }
@@ -231,7 +232,8 @@ impl PqStorage {
         key: &TargetKey,
         proved: &MergeProof,
         merge: &Merge,
-        output: &mut ProofOutput<'_>,
+        output: &mut ProofOutput,
+        reader: &mut TCacheReader,
     ) -> Result<(usize, TCacheRead), PqMergeFailure> {
         let sources = &self.sources;
         let running = merge.running_id();
@@ -248,7 +250,7 @@ impl PqStorage {
             return Err(PqMergeFailure::MalformedAnswer);
         };
         let (read, proof) =
-            output.publish(&record, &proved.proof).ok_or(PqMergeFailure::OutputFull)?;
+            output.publish(reader, &record, &proved.proof).ok_or(PqMergeFailure::OutputFull)?;
         let claims = self.targets.apply(key, groups, &proved.claims, proof, &mut self.proofs);
         let id = self.targets.proof_id(key).expect("applied proof");
         self.proofs.record_made(id, merge.shape().output(claims));

@@ -58,8 +58,7 @@ const _: () = {
 pub struct LeanVmTile {
     prover: Prover,
     ticker: SlotTicker,
-    /// `PqOutput`.
-    producer: TProducer,
+    output: ProofOutput,
     aggregator: PqAggregator,
     /// Last: the aggregator's pins point into it.
     reader: TCacheReader,
@@ -87,26 +86,20 @@ impl Tile<SilverSpine> for LeanVmTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        self.producer.loop_start();
+        self.output.producer.loop_start();
         // The previous pass drained `pq_inputs`.
         self.reader.free();
-        let Self { prover, ticker, producer, aggregator, reader } = self;
+        let Self { prover, ticker, output, aggregator, reader } = self;
         adapter.consume(|input: PqInput, producers| {
             aggregator.on_input(input, reader, ticker, producers)
         });
-        let mut output = ProofOutput::new(producer, reader);
-        let merged = aggregator.merge_next(
-            ticker,
-            &mut output,
-            &mut adapter.producers,
-            |merge_id, inputs| match prover {
-                Prover::Warm(prover) => prove(prover, merge_id, inputs),
-                Prover::Off | Prover::Cold(..) => {
-                    silver_log::error!(merge_id, "merge drafted without a prover");
-                    Err(RefusalCode::ProvingFailed)
+        let merged =
+            aggregator.merge_next(ticker, output, reader, &mut adapter.producers, match prover {
+                Prover::Warm(prover) => {
+                    Some(|merge_id, inputs: MergeInputs<'_>| prove(prover, merge_id, inputs))
                 }
-            },
-        );
+                Prover::Off | Prover::Cold(..) => None,
+            });
         if merged {
             adapter.mark_work();
         }
@@ -132,7 +125,7 @@ impl LeanVmTile {
         Self {
             prover: if cores.is_empty() { Prover::Off } else { Prover::Cold(cores, prover_config) },
             ticker,
-            producer,
+            output: ProofOutput::new(producer),
             aggregator: PqAggregator::default().with_merge_policy(policy),
             reader: TCacheReader::new(tcaches),
         }

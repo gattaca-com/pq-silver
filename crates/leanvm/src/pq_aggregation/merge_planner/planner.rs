@@ -1,7 +1,7 @@
 use std::mem;
 
 use flux::spine::SpineProducers;
-use silver_common::{ChainCheckpoints, Nanos, PqEvent, PqProof, TargetKey};
+use silver_common::{ChainCheckpoints, Nanos, PqEvent, PqProof, TCacheReader, TargetKey};
 
 use super::{
     super::{
@@ -75,7 +75,8 @@ impl Planner {
         storage: &mut PqStorage,
         stats: &Stats,
         now: Nanos,
-        output: &mut ProofOutput<'_>,
+        output: &mut ProofOutput,
+        reader: &mut TCacheReader,
         producers: &mut Producers,
     ) {
         let mut after = None;
@@ -84,7 +85,8 @@ impl Planner {
             let view = storage.view(stats, now, self.head);
             let Some(best) = view.best_aggregate(slot) else { continue };
             let (id, group, arrival) = (best.proof, best.group, best.arrival);
-            let (claims, read) = match storage.take_best_aggregate(slot, id, group, output) {
+            let (claims, read) = match storage.take_best_aggregate(slot, id, group, output, reader)
+            {
                 Ok(served) => served,
                 Err(Unseeded::Lost) => {
                     self.mark();

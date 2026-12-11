@@ -12,14 +12,14 @@ use shimvm::{
     lean_sphincs::LeanSphincsPublicKey,
     lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
 };
-use silver_beacon_state_data::{B256, Slot, SpecConfig};
+use silver_beacon_state_data::{Slot, SpecConfig};
 use silver_common::{
     Nanos, PqInput, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
     TCacheReader, TCacheTable, TProducer, TReadMode, TargetKey,
     leanvm::{
         Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE, claim,
     },
-    ssz_view::{ProvedAttestationView, SINGLE_ATT_PQ_SIZE},
+    ssz_view::ProvedAttestationView,
     test_util::ShmemDir,
     ticker::SlotTicker,
 };
@@ -31,7 +31,6 @@ use super::{
 use crate::pq_aggregation::test_util::{aggregate_inputs, attestation_in};
 
 const SLOT: Slot = 40;
-const DATA_ROOT: B256 = [0xDD; 32];
 const RING: usize = 1 << 22;
 
 struct Injector;
@@ -84,26 +83,6 @@ impl Rig {
         self.tile.set_ticker(self.ticker.clone());
     }
 
-    /// A vote of committee 0 whose local aggregator holds position 0.
-    fn vote(&mut self, tag: u8) {
-        let mut single = [0u8; SINGLE_ATT_PQ_SIZE];
-        single[16..24].copy_from_slice(&SLOT.to_le_bytes());
-        let read = self.inputs.write_with(single.len(), |out| out.copy_from_slice(&single));
-        self.injector.produce(PqInput::DataServed { slot: SLOT, data_root: DATA_ROOT });
-        self.injector.produce(PqInput::Vote {
-            read: read.unwrap(),
-            at: self.ticker.since_genesis(),
-            validator: tag.into(),
-            committee_position: tag.into(),
-            committee_len: 8,
-            committees_per_slot: 1,
-            last_position: Some(0),
-            data_root: DATA_ROOT,
-            message: [tag; 32],
-            pubkey: [tag; 32],
-        });
-    }
-
     fn proofs(&mut self) -> Vec<(TargetKey, Vec<u8>)> {
         let mut proofs = Vec::new();
         self.injector.consume(|proof: PqProof, _| proofs.push(proof));
@@ -126,9 +105,16 @@ fn wait_sources_wakes_the_tile_for_the_next_pass() {
     rig.crank();
     assert!(rig.tile.wait_sources(fds).is_none());
 
-    rig.vote(1);
+    let output = &mut rig.tile.output.producer;
+    for chunk in [4096, 16] {
+        while output.write_with(chunk, |_| {}).is_some() {}
+    }
+    rig.injector.produce(PqInput::LocalProposal { slot: SLOT + 2, is_gloas: false });
+    let attestation = attestation_in(SLOT, 0, 0..1);
+    let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &[0], &[1], [2; 32], b"child");
+    inputs.into_iter().for_each(|input| rig.injector.produce(input));
     rig.crank();
-    let hold = rig.tile.aggregator.next_pass().expect("the first merge is held");
+    let hold = rig.tile.aggregator.next_pass().expect("the seed waits for room in PqOutput");
     let until_hold = Duration::from(hold - rig.ticker.since_genesis());
     let before = Instant::now();
     let wake = rig.tile.wait_sources(fds).unwrap();

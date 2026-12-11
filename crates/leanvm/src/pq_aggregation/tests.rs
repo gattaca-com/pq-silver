@@ -17,8 +17,8 @@ use silver_common::{
 use super::{
     Claim, MergeInputs, MergePolicy, MergeProof, PqAggregator, ProofOutput,
     aggregator::OUTPUT_RETRY,
-    claim,
-    test_util::{aggregate_inputs, attestation_in, signature_batch},
+    claims::claim,
+    test_util::{TEST_SHUFFLING, aggregate_inputs, attestation_in, signature_batch},
 };
 
 const SLOT: Slot = 40;
@@ -325,9 +325,11 @@ impl Rig {
 
     /// Marks `validators` on chain through a committee of their own.
     fn on_chain(&mut self, slot: Slot, validators: &[u32]) {
-        let ranges = PqInput::committee_ranges(slot, ON_CHAIN_COMMITTEE, validators);
+        let ranges =
+            PqInput::committee_ranges(slot, TEST_SHUFFLING, ON_CHAIN_COMMITTEE, validators);
         ranges.for_each(|range| self.input(range));
-        self.input(PqInput::on_chain(slot, ON_CHAIN_COMMITTEE, validators.iter().map(|_| true)));
+        let attested = validators.iter().map(|_| true);
+        self.input(PqInput::on_chain(slot, TEST_SHUFFLING, ON_CHAIN_COMMITTEE, attested));
     }
 
     /// Also drops the proofs the beacon state tile prunes.
@@ -1196,18 +1198,106 @@ fn an_on_chain_mark_resolves_through_the_tables() {
         rig.input(PqInput::BlockImported { slot: SLOT + 1 });
         let validators: Vec<u32> = (100..300).chain([2]).collect();
         let mut ranges: Vec<_> =
-            PqInput::committee_ranges(SLOT, ON_CHAIN_COMMITTEE, &validators).collect();
+            PqInput::committee_ranges(SLOT, TEST_SHUFFLING, ON_CHAIN_COMMITTEE, &validators)
+                .collect();
         assert_eq!(ranges.len(), 2);
         if hole {
             ranges.pop();
         }
         ranges.into_iter().for_each(|range| rig.input(range));
         let attested = validators.iter().map(|_| true);
-        rig.input(PqInput::on_chain(SLOT, ON_CHAIN_COMMITTEE, attested));
+        rig.input(PqInput::on_chain(SLOT, TEST_SHUFFLING, ON_CHAIN_COMMITTEE, attested));
         rig.ready();
         rig.open_vote_gate();
         let merged = rig.merges().into_iter().map(|merge| merge.tags).collect::<Vec<_>>();
         let expected: &[Vec<u8>] = if hole { &[vec![2]] } else { &[] };
         assert_eq!(merged, expected, "a hole: {hole}");
+    }
+}
+
+/// The slot hook of block `B` prunes before `B - 1`, yet block `B` still
+/// includes votes of the `POOL_SLOTS` slots below that.
+#[test]
+fn an_on_chain_mark_after_the_block_slot_prune_still_resolves() {
+    let block = SLOT + 2;
+    let mut rig = Rig::new();
+    rig.propose(&[block]);
+    rig.store_vote(SLOT, DATA_ROOT, 2, None);
+    let validators = [2];
+    let ranges = PqInput::committee_ranges(SLOT, TEST_SHUFFLING, ON_CHAIN_COMMITTEE, &validators);
+    ranges.for_each(|range| rig.input(range));
+    rig.input(PqInput::PruneBefore { floor: block - 1 });
+    rig.input(PqInput::BlockImported { slot: SLOT + 1 });
+    let attested = validators.iter().map(|_| true);
+    rig.input(PqInput::on_chain(SLOT, TEST_SHUFFLING, ON_CHAIN_COMMITTEE, attested));
+    rig.ready();
+    rig.open_vote_gate();
+
+    let merged = rig.merges().into_iter().map(|merge| merge.tags).collect::<Vec<_>>();
+    assert_eq!(merged, Vec::<Vec<u8>>::new(), "the included vote is not merged again");
+}
+
+/// An aggregate arriving after a later slot's prune still reaches a block
+/// that may include it.
+#[test]
+fn a_late_aggregate_after_a_prune_still_resolves() {
+    let mut rig = Rig::new();
+    let block = SLOT + 2;
+    rig.propose(&[block]);
+    let tags: Vec<u8> = (1..=9).collect();
+    let attestation = attestation_in(SLOT, 0, 0..9);
+    let attesters: Vec<u32> = (0..9).collect();
+    let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"a");
+    let (aggregate, tables) = inputs.split_last().unwrap();
+    tables.iter().for_each(|&input| rig.input(input));
+    rig.input(PqInput::PruneBefore { floor: SLOT + 1 });
+    let holes = PqAggregationCounters::PqTableHoles.get();
+    rig.input(*aggregate);
+    rig.pass();
+
+    assert_eq!(PqAggregationCounters::PqTableHoles.get(), holes, "no hole");
+    assert!(rig.block_proof(block).is_some(), "block SLOT + 2 may include slot SLOT");
+}
+
+/// A reorg changes the epoch's shuffling, and the feed sends the committee
+/// again under the new tag. An aggregate resolves through the shuffling that
+/// verified it, and through no other.
+#[test]
+fn an_aggregate_resolves_through_the_shuffling_that_verified_it() {
+    let reorged = TEST_SHUFFLING + 1;
+    for verified_under in [reorged, reorged + 1] {
+        let mut rig = Rig::new();
+        let block = SLOT + 2;
+        rig.propose(&[block]);
+        let tags: Vec<u8> = (1..=9).collect();
+        let attestation = attestation_in(SLOT, 0, 0..9);
+        let attesters: Vec<u32> = (0..9).collect();
+        let mut inputs =
+            aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"a");
+        let Some(PqInput::Aggregate { shuffling, .. }) = inputs.last_mut() else {
+            unreachable!("the aggregate comes last")
+        };
+        *shuffling = verified_under;
+        let (aggregate, tables) = inputs.split_last().unwrap();
+        tables.iter().for_each(|&input| rig.input(input));
+        let members: Vec<u32> = (20..29).collect();
+        PqInput::committee_ranges(SLOT, reorged, 0, &members).for_each(|range| rig.input(range));
+        rig.input(PqInput::validator_keys(20, (21..=29).map(|tag| [tag; 32])));
+        let holes = PqAggregationCounters::PqTableHoles.get();
+        rig.input(*aggregate);
+        rig.pass();
+
+        if verified_under == reorged {
+            let more = attestation_in(SLOT, 0, 9..14);
+            rig.add_aggregate(&more, &[9, 10, 11, 12, 13], &[10, 11, 12, 13, 14], b"more");
+            rig.ready();
+            let mut merged = rig.tags();
+            merged.sort_unstable();
+            let expected: Vec<u8> = (10..=14).chain(21..=29).collect();
+            assert_eq!(merged, expected, "the reorged members, then the old shuffling's");
+        } else {
+            assert!(rig.block_proof(block).is_none(), "no shuffling it names was sent");
+            assert!(PqAggregationCounters::PqTableHoles.get() > holes, "the hole is counted");
+        }
     }
 }

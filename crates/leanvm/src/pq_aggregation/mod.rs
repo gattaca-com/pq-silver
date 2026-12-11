@@ -32,7 +32,7 @@ mod tests;
 mod validator_tables;
 
 pub use aggregator::PqAggregator;
-use claims::{Claim, VerifiedVote, claim};
+use claims::{Claim, VerifiedVote};
 pub use merge_planner::{MergeInputs, MergePolicy};
 pub(crate) use proof_record::ProofOutput;
 pub use prover_client::MergeProof;

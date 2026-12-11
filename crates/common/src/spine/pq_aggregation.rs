@@ -109,11 +109,12 @@ impl FromIterator<Slot> for ProposalSlots {
     }
 }
 
-pub const PQ_COMMITTEE_RANGE: usize = 120;
+pub const PQ_COMMITTEE_RANGE: usize = 118;
 pub const PQ_KEYS_PER_MESSAGE: usize = 13;
 const ON_CHAIN_BYTES: usize = MAX_VALIDATORS_PER_COMMITTEE / 8;
 
-/// The size `Aggregate` set before v3. No variant may grow it.
+/// Every `pq_inputs` slot is as large as the largest variant, so a larger
+/// one would widen all 2^16 of them.
 const _: () = assert!(size_of::<PqInput>() <= 504);
 
 /// What the beacon state tile tells the PQ aggregator. Times since genesis
@@ -136,17 +137,14 @@ pub enum PqInput {
         message: B256,
         pubkey: B256,
     },
-    /// A verified aggregate a local block wants, of one committee. `read` is
-    /// its signed aggregate in `PqInput`, holding the bits of its members.
-    /// `position` is the aggregator's place among the committee's
-    /// aggregators. The aggregate is framed as `woof` says.
+    /// A verified aggregate a local block wants. `read` is its signed
+    /// aggregate in `PqInput`, naming its slot, one committee and the bits of
+    /// its members. `shuffling` is the tag of the shuffling that verified it.
+    /// The aggregate is framed as `woof` says.
     Aggregate {
         read: TCacheRead,
-        slot: Slot,
+        shuffling: u64,
         message: B256,
-        aggregator: u32,
-        committee: u16,
-        position: u8,
         woof: WoofAggregateInput,
         sample: PqAggregateSample,
     },
@@ -175,12 +173,15 @@ pub enum PqInput {
     /// members whose votes a block included.
     OnChain {
         slot: Slot,
+        shuffling: u64,
         committee: u16,
         bits: [u8; ON_CHAIN_BYTES],
     },
-    /// Members `offset..offset + len` of a committee of `slot`.
+    /// Members `offset..offset + len` of a committee of `slot`, as the
+    /// shuffling tagged `shuffling` has it.
     Committee {
         slot: Slot,
+        shuffling: u64,
         committee: u16,
         offset: u16,
         len: u8,
@@ -203,17 +204,23 @@ pub enum PqInput {
 
 impl PqInput {
     /// `attested` holds one flag per committee member, in committee order.
-    pub fn on_chain(slot: Slot, committee: u16, attested: impl Iterator<Item = bool>) -> Self {
+    pub fn on_chain(
+        slot: Slot,
+        shuffling: u64,
+        committee: u16,
+        attested: impl Iterator<Item = bool>,
+    ) -> Self {
         let mut bits = [0; ON_CHAIN_BYTES];
         for (position, _) in attested.enumerate().filter(|(_, attested)| *attested) {
             bits[position / 8] |= 1 << (position % 8);
         }
-        Self::OnChain { slot, committee, bits }
+        Self::OnChain { slot, shuffling, committee, bits }
     }
 
     /// One message per `PQ_COMMITTEE_RANGE` members of a committee.
     pub fn committee_ranges(
         slot: Slot,
+        shuffling: u64,
         committee: u16,
         members: &[u32],
     ) -> impl Iterator<Item = Self> + '_ {
@@ -221,13 +228,15 @@ impl PqInput {
             let mut validators = [0; PQ_COMMITTEE_RANGE];
             validators[..range.len()].copy_from_slice(range);
             let (offset, len) = ((index * PQ_COMMITTEE_RANGE) as u16, range.len() as u8);
-            Self::Committee { slot, committee, offset, len, validators }
+            Self::Committee { slot, shuffling, committee, offset, len, validators }
         })
     }
 
-    pub fn validator_keys(first: u32, keys: impl Iterator<Item = B256>) -> Self {
+    pub fn validator_keys(first: u32, keys: impl IntoIterator<Item = B256>) -> Self {
+        let mut keys = keys.into_iter();
         let mut taken = [[0; 32]; PQ_KEYS_PER_MESSAGE];
-        let len = taken.iter_mut().zip(keys).map(|(out, key)| *out = key).count();
+        let len = taken.iter_mut().zip(keys.by_ref()).map(|(out, key)| *out = key).count();
+        debug_assert!(keys.next().is_none(), "more than {PQ_KEYS_PER_MESSAGE} keys");
         Self::ValidatorKeys { first, len: len as u8, keys: taken }
     }
 }
@@ -254,7 +263,7 @@ declare_counters! {
         // than half the ring.
         PqInputSlotsCleared,
         // Aggregates and on-chain marks dropped for a committee member or a
-        // key the validator tables lack.
+        // key the validator tables lack, or hold only under another shuffling.
         PqTableHoles,
     }
 }

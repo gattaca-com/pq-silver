@@ -7,10 +7,9 @@ use silver_common::{
     TCacheId, TCacheProducer, TCacheReader, TProducer, TRead, TReadMode, TargetKey,
     WoofAggregateInput,
     leanvm::MAX_SIGNATURES,
-    merkle::bitlist_len,
     ssz_view::{
-        ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, AttestationPqView,
-        MAX_VALIDATORS_PER_COMMITTEE, SIGNED_PQ_FIXED, SINGLE_ATT_PQ_SIZE, bitvector_word,
+        ATTESTATION_DATA_SIZE, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SIGNED_PQ_FIXED,
+        SINGLE_ATT_PQ_SIZE,
     },
     ticker::SlotTicker,
 };
@@ -27,7 +26,6 @@ use super::{
     running_proof::{Proved, RunningProof, VisitMember},
     slot_aggregates::{AggregateInput, AggregateRefused},
     stats::Stats,
-    validator_tables::set_positions,
 };
 
 /// The ring test votes and proofs are pinned in, one per test thread. It is
@@ -575,6 +573,9 @@ impl ProofTargets {
     }
 }
 
+/// The shuffling tag every table message and aggregate of the tests names.
+pub(crate) const TEST_SHUFFLING: u64 = 1;
+
 /// A verified aggregate as the beacon state tile forwards it, after the
 /// table messages its members need: each member's committee place and key.
 /// Member `i` is validator `attesters[i]` with key `[tags[i]; 32]`, at the
@@ -610,32 +611,26 @@ pub(crate) fn aggregate_inputs(
         proof_verify: None,
         vote: None,
     };
-    let (slot, committee) = if attestation.len() >= ATTESTATION_PQ_FIXED {
-        let committee_bits = bitvector_word(AttestationPqView::committee_bits(attestation));
-        (AttestationPqView::data(attestation).slot(), committee_bits.trailing_zeros() as u16)
-    } else {
-        (0, 0)
-    };
-    let bits = AttestationPqView::aggregation_bits(attestation);
-    let positions = set_positions(bits, bitlist_len(bits));
     let mut table = Vec::new();
-    for ((position, &validator), &tag) in positions.zip(attesters).zip(tags) {
-        let mut validators = [0; PQ_COMMITTEE_RANGE];
-        validators[0] = validator;
-        let offset = position as u16;
-        table.push(PqInput::Committee { slot, committee, offset, len: 1, validators });
-        table.push(PqInput::validator_keys(validator, std::iter::once([tag; 32])));
+    if let Some((committee, positions)) = AttestationPqView::one_committee_positions(attestation) {
+        let (slot, committee) = (AttestationPqView::data(attestation).slot(), committee as u16);
+        for ((position, &validator), &tag) in positions.zip(attesters).zip(tags) {
+            let mut validators = [0; PQ_COMMITTEE_RANGE];
+            validators[0] = validator;
+            let offset = position as u16;
+            let shuffling = TEST_SHUFFLING;
+            table.push(PqInput::Committee {
+                slot,
+                shuffling,
+                committee,
+                offset,
+                len: 1,
+                validators,
+            });
+            table.push(PqInput::validator_keys(validator, [[tag; 32]]));
+        }
     }
     let woof = WoofAggregateInput::None;
-    let aggregate = PqInput::Aggregate {
-        read,
-        slot,
-        message,
-        aggregator: 0,
-        committee,
-        position: 0,
-        woof,
-        sample,
-    };
+    let aggregate = PqInput::Aggregate { read, shuffling: TEST_SHUFFLING, message, woof, sample };
     table.into_iter().chain([aggregate]).collect()
 }

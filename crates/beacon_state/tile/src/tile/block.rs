@@ -712,8 +712,7 @@ impl BeaconStateTile {
     }
 
     /// A local block proof may take older votes after an import, but not
-    /// those the block already included: one `OnChain` per committee of each
-    /// included attestation.
+    /// those the block already included.
     fn forward_pq_block(
         &mut self,
         parsed: &ParsedBlock,
@@ -728,27 +727,41 @@ impl BeaconStateTile {
         }
         let body = BodyOffsets::validated(parsed.layout.body(data), parsed.fork.body_fork());
         let Some(attestations) = body.ok().and_then(|body| body.attestations()) else { return };
+        self.forward_on_chain(slot, state_id, attestations, producers);
+    }
+
+    /// One `OnChain` per committee of each attestation of block `slot`,
+    /// split by the shuffling `state_id` holds for it.
+    pub(super) fn forward_on_chain(
+        &mut self,
+        slot: Slot,
+        state_id: StateId,
+        attestations: &[u8],
+        producers: &mut Producers,
+    ) {
         let view = self.state.read_view(state_id);
         let listed = for_each_ssz_list_item(
             attestations,
             |_, _| (),
             |attestation| {
                 let data = AttestationPqView::data(attestation);
+                let vote_slot = data.slot();
                 let Some(request) = ShufflingRequest::new(&view, data.target_epoch()) else {
-                    silver_log::debug!(
-                        slot,
-                        vote_slot = data.slot(),
-                        "no shuffling for an included PQ vote"
-                    );
+                    silver_log::debug!(slot, vote_slot, "no shuffling for an included PQ vote");
                     return Ok(());
                 };
+                let tag = request.id().tag();
                 let shuffling = self.shuffling_cache.get(request);
-                let Ok(committees) = stf::AttestedCommittees::new(attestation, true, &shuffling)
-                else {
-                    return Ok(());
+                let committees = match stf::AttestedCommittees::new(attestation, true, &shuffling) {
+                    Ok(committees) => committees,
+                    Err(error) => {
+                        silver_log::debug!(slot, vote_slot, ?error, "included PQ vote not split");
+                        return Ok(());
+                    }
                 };
                 for (committee, attested) in committees.attested_by_committee() {
-                    producers.produce(PqInput::on_chain(data.slot(), committee as u16, attested));
+                    let committee = committee as u16;
+                    producers.produce(PqInput::on_chain(vote_slot, tag, committee, attested));
                 }
                 Ok(())
             },

@@ -15,18 +15,30 @@ fn the_first_round_sends_the_whole_registry() {
 }
 
 #[test]
-fn later_rounds_cycle_a_slots_share_and_take_in_new_validators() {
+fn later_rounds_cover_the_registry_once_an_epoch_and_take_in_new_validators() {
     let mut cycle = KeyCycle::default();
     cycle.ranges(5_000).for_each(drop);
 
     let next: Vec<_> = cycle.ranges(5_000).collect();
-    assert_eq!(next.len(), KEY_MESSAGES_PER_SLOT as usize);
+    assert_eq!(next.len(), 5_000u32.div_ceil(KEYS).div_ceil(SLOTS_PER_EPOCH as u32) as usize);
     assert_eq!(next[0], 0..KEYS, "the cycle restarts after the registry end");
 
-    let rounds = 5_000u32.div_ceil(KEYS * KEY_MESSAGES_PER_SLOT) - 1;
-    let wrapped: Vec<_> =
-        (0..rounds).flat_map(|_| cycle.ranges(5_100).collect::<Vec<_>>()).collect();
-    assert!(wrapped.iter().any(|range| range.contains(&5_050)), "a new validator is sent");
+    let epoch: Vec<_> =
+        (1..SLOTS_PER_EPOCH).flat_map(|_| cycle.ranges(5_100).collect::<Vec<_>>()).collect();
+    assert!(epoch.iter().any(|range| range.contains(&5_050)), "a new validator is sent");
+}
+
+#[test]
+fn a_registry_past_the_first_round_continues_in_the_cycle() {
+    let mut cycle = KeyCycle::default();
+    let registry_len = (FIRST_ROUND_MESSAGES + 10) * KEYS;
+
+    let first: Vec<_> = cycle.ranges(registry_len).collect();
+    let next = cycle.ranges(registry_len).next();
+
+    assert_eq!(first.len(), FIRST_ROUND_MESSAGES as usize);
+    let sent = FIRST_ROUND_MESSAGES * KEYS;
+    assert_eq!(next, Some(sent..sent + KEYS), "the cycle goes on from the cap");
 }
 
 #[test]

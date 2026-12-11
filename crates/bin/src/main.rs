@@ -602,8 +602,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         api: application_boundary_tile,
     };
     SilverSpine::new(None).start(None, None, |spine| {
-        tiles.attach(tile_cores, spine);
+        // First, so it subscribes to `pq_inputs` before the beacon state tile
+        // sends its first round of validator keys.
         attach_tile(leanvm_tile, spine, leanvm_tile_config);
+        tiles.attach(tile_cores, spine);
         // `start` pinned this thread to the CPU set's last core. Moved only
         // now: tile threads inherit its scheduling policy.
         silver_log::boot_in_background();

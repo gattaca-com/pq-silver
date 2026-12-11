@@ -4,10 +4,9 @@ use silver_common::{
     AcquiredRead, IngestionTime, LeafKey, Nanos, PqAggregateSample, PqAggregationCounters, PqEvent,
     PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, ProposalSlots, RefusalCode,
     TCacheRead, TCacheReader, TargetKey, WoofAggregateInput,
-    merkle::bitlist_len,
     ssz_view::{
-        ATTESTATION_PQ_FIXED, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE,
-        SignedAggregateAndProofPqView, SignedAggregateHeaderPqView, WoofAggregatePqView,
+        AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SignedAggregateAndProofPqView,
+        SignedAggregateHeaderPqView, WoofAggregatePqView,
     },
     ticker::SlotTicker,
 };
@@ -15,14 +14,13 @@ use silver_common::{
 use super::{
     VerifiedVote,
     attestation_root::Candidate,
-    claim,
     merge_planner::{LostInput, MergeInputs, MergePolicy, Planner},
     pq_storage::PqStorage,
     proof_record::ProofOutput,
     prover_client::{MergeProof, ProverClient, Ran},
     slot_aggregates::{AggregateInput, AggregateRefused},
     stats::Stats,
-    validator_tables::{ValidatorTables, set_positions},
+    validator_tables::{CommitteeKey, ValidatorTables, set_positions},
 };
 #[cfg(test)]
 use super::{cost_model::MergeShape, merge_planner::NextMerge};
@@ -123,30 +121,14 @@ impl PqAggregator {
                 self.add_vote(&vote, last_position, at, ticker, producers);
                 self.bound_pin_span(read.seq());
             }
-            PqInput::Aggregate {
-                read,
-                slot,
-                message,
-                aggregator,
-                committee,
-                position,
-                woof,
-                sample,
-            } => {
+            PqInput::Aggregate { read, shuffling, message, woof, sample } => {
                 // A reassembled WOOF delivery's sample belongs to no origin
                 // publication.
                 let sample = (woof != WoofAggregateInput::Reassembled).then_some(sample);
                 let stored = acquire(reader, read).is_some_and(|pin| {
-                    let stored =
-                        self.store_aggregate(&pin, woof, slot, committee, &message, ticker);
+                    let stored = self.store_aggregate(&pin, woof, shuffling, &message, ticker);
                     if !stored {
-                        silver_log::debug!(
-                            slot,
-                            committee,
-                            aggregator,
-                            position,
-                            "PQ aggregate not stored"
-                        );
+                        silver_log::debug!(seq = pin.seq(), "PQ aggregate not stored");
                     }
                     self.bound_pin_span(pin.seq());
                     stored
@@ -184,20 +166,21 @@ impl PqAggregator {
                 self.storage.on_block_imported(slot);
                 self.planner.mark();
             }
-            PqInput::OnChain { slot, committee, bits } => {
+            PqInput::OnChain { slot, shuffling, committee, bits } => {
                 if self.tables.is_below_floor(slot) {
                     return;
                 }
-                let positions = set_positions(&bits, 8 * bits.len());
-                if let Some(validators) = self.tables.validators(slot, committee, positions) &&
+                let key = CommitteeKey { slot, shuffling, committee };
+                if let Some(validators) = self.tables.validators(key, set_positions(&bits)) &&
                     self.storage.include_on_chain(slot, &validators)
                 {
                     self.planner.mark();
                 }
             }
-            PqInput::Committee { slot, committee, offset, len, validators } => {
+            PqInput::Committee { slot, shuffling, committee, offset, len, validators } => {
+                let key = CommitteeKey { slot, shuffling, committee };
                 let validators = &validators[..usize::from(len).min(validators.len())];
-                self.tables.add_committee(slot, committee, usize::from(offset), validators);
+                self.tables.add_committee(key, usize::from(offset), validators);
             }
             PqInput::ValidatorKeys { first, len, keys } => {
                 self.tables.add_keys(first, &keys[..usize::from(len).min(keys.len())]);
@@ -324,8 +307,7 @@ impl PqAggregator {
         &mut self,
         pin: &AcquiredRead,
         woof: WoofAggregateInput,
-        slot: Slot,
-        committee: u16,
+        shuffling: u64,
         message: &B256,
         ticker: &SlotTicker,
     ) -> bool {
@@ -342,26 +324,28 @@ impl PqAggregator {
             silver_log::warn!(seq = pin.seq(), "PQ aggregate lost to the PqInput ring");
             return false;
         };
-        if attestation.len() < ATTESTATION_PQ_FIXED {
-            silver_log::error!(slot, "verified aggregate does not fit a merge");
+        let Some((committee, positions)) = AttestationPqView::one_committee_positions(attestation)
+        else {
+            silver_log::error!(seq = pin.seq(), "verified aggregate does not fit a merge");
             return false;
-        }
-        let bits = AttestationPqView::aggregation_bits(attestation);
-        let positions = || set_positions(bits, bitlist_len(bits));
+        };
+        let slot = AttestationPqView::data(attestation).slot();
         if slot > ticker.current_slot().saturating_add(1) {
-            PqAggregationCounters::PqMergeClaimsOffered.add(positions().count() as u64);
+            PqAggregationCounters::PqMergeClaimsOffered.add(positions.count() as u64);
             silver_log::debug!(slot, "aggregate ahead of the PQ source window");
             return false;
         }
-        let Some(members) = self
-            .tables
-            .validators(slot, committee, positions())
-            .and_then(|validators| self.tables.with_keys(validators))
-        else {
+        if self.tables.is_below_floor(slot) {
+            silver_log::debug!(slot, "aggregate below the PQ source floor");
+            return false;
+        }
+        let key = CommitteeKey { slot, shuffling, committee: committee as u16 };
+        let Some(attesters) = self.tables.validators(key, positions) else {
             return false;
         };
-        let attesters: Vec<_> = members.iter().map(|&(validator, _)| validator).collect();
-        let claims: Vec<_> = members.iter().map(|(_, pubkey)| claim(pubkey, message)).collect();
+        let Some(claims) = self.tables.claims(&attesters, message) else {
+            return false;
+        };
         let input = AggregateInput {
             attestation,
             attesters: &attesters,
@@ -405,8 +389,8 @@ impl PqAggregator {
         for block_slot in self.storage.expiring_blocks(floor) {
             producers.produce(PqMeasurement::BlockDutyExpired { block_slot, at, cutoff });
         }
-        self.storage.prune_before(floor);
-        self.tables.prune_before(floor);
+        let source_floor = self.storage.prune_before(floor);
+        self.tables.prune_before(source_floor);
         self.planner.mark();
     }
 

@@ -2,37 +2,42 @@ use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{PqAggregationCounters, ssz_view::MAX_VALIDATORS_PER_COMMITTEE};
 
-use super::proof_sources::VALIDATOR_INDEX_CAP;
+use super::{
+    claims::{Claim, claim},
+    proof_sources::VALIDATOR_INDEX_CAP,
+};
 
 const HOLE: u32 = u32::MAX;
 
-/// Committees by slot and index, and a public key per validator index, as
-/// the beacon state tile sends them. A member or key not yet sent is a
-/// hole; a resend fills it.
+/// A committee of `slot` as the shuffling tagged `shuffling` has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct CommitteeKey {
+    pub slot: Slot,
+    pub shuffling: u64,
+    pub committee: u16,
+}
+
+/// Committees and a public key per validator index, as the beacon state tile
+/// sends them. A member or key not yet sent is a hole; a resend fills it.
+/// Each shuffling of a committee is its own entry, so a reorg never mixes two.
 #[derive(Default)]
 pub(super) struct ValidatorTables {
-    committees: FxHashMap<(Slot, u16), Vec<u32>>,
+    committees: FxHashMap<CommitteeKey, Vec<u32>>,
     keys: Vec<Option<B256>>,
     floor: Slot,
 }
 
 impl ValidatorTables {
-    pub(super) fn add_committee(
-        &mut self,
-        slot: Slot,
-        committee: u16,
-        offset: usize,
-        validators: &[u32],
-    ) {
-        if slot < self.floor {
+    pub(super) fn add_committee(&mut self, key: CommitteeKey, offset: usize, validators: &[u32]) {
+        if self.is_below_floor(key.slot) {
             return;
         }
         let end = offset + validators.len();
         if end > MAX_VALIDATORS_PER_COMMITTEE {
-            silver_log::error!(slot, committee, end, "PQ committee range past the committee cap");
+            silver_log::error!(?key, end, "PQ committee range past the committee cap");
             return;
         }
-        let members = self.committees.entry((slot, committee)).or_default();
+        let members = self.committees.entry(key).or_default();
         if members.len() < end {
             members.resize(end, HOLE);
         }
@@ -54,47 +59,49 @@ impl ValidatorTables {
     pub(super) fn prune_before(&mut self, floor: Slot) {
         self.floor = self.floor.max(floor);
         let floor = self.floor;
-        self.committees.retain(|&(slot, _), _| slot >= floor);
+        self.committees.retain(|key, _| key.slot >= floor);
     }
 
     pub(super) fn is_below_floor(&self, slot: Slot) -> bool {
         slot < self.floor
     }
 
-    /// The validators at `positions` of a committee of `slot`. `None`, and
-    /// counted, at a hole.
+    /// The validators at `positions` of a committee. `None`, and counted, at
+    /// a hole.
     pub(super) fn validators(
         &self,
-        slot: Slot,
-        committee: u16,
+        key: CommitteeKey,
         positions: impl Iterator<Item = usize>,
     ) -> Option<Vec<u32>> {
-        let members = self.committees.get(&(slot, committee));
+        let members = self.committees.get(&key);
         let member = |position: usize| members?.get(position).copied().filter(|&v| v != HOLE);
         let validators: Option<Vec<_>> = positions.map(member).collect();
         if validators.is_none() {
-            silver_log::debug!(slot, committee, "PQ committee hole");
+            silver_log::debug!(?key, "PQ committee hole");
             PqAggregationCounters::PqTableHoles.inc();
         }
         validators
     }
 
-    /// `validators` with their keys. `None`, and counted, at a hole.
-    pub(super) fn with_keys(&self, validators: Vec<u32>) -> Option<Vec<(u32, B256)>> {
-        let keyed =
-            |validator: u32| Some((validator, self.keys.get(validator as usize).copied()??));
-        let members: Option<Vec<_>> = validators.into_iter().map(keyed).collect();
-        if members.is_none() {
+    /// The claims of `validators` on `message`. `None`, and counted, at a
+    /// key hole.
+    pub(super) fn claims(&self, validators: &[u32], message: &B256) -> Option<Vec<Claim>> {
+        let keyed = |&validator: &u32| {
+            let key = self.keys.get(validator as usize).copied()??;
+            Some(claim(&key, message))
+        };
+        let claims: Option<Vec<_>> = validators.iter().map(keyed).collect();
+        if claims.is_none() {
             silver_log::debug!("PQ validator key hole");
             PqAggregationCounters::PqTableHoles.inc();
         }
-        members
+        claims
     }
 }
 
-/// The set positions among the first `len` bits of `bits`.
-pub(super) fn set_positions(bits: &[u8], len: usize) -> impl Iterator<Item = usize> + '_ {
-    (0..len.min(8 * bits.len())).filter(|position| bits[position / 8] >> (position % 8) & 1 == 1)
+/// The set positions of `bits`, least significant bit first.
+pub(super) fn set_positions(bits: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    (0..8 * bits.len()).filter(|position| bits[position / 8] >> (position % 8) & 1 == 1)
 }
 
 #[cfg(test)]

@@ -6,9 +6,9 @@ use silver_common::{PQ_KEYS_PER_MESSAGE, PqInput};
 
 use super::{BeaconStateTile, Producers, shuffling_cache::ShufflingRequest};
 
-/// After the first round, enough to cover pq-devnet-3's 65,536 validators
-/// within an epoch.
-const KEY_MESSAGES_PER_SLOT: u32 = 160;
+/// A quarter of the 2^16 `pq_inputs` slots, so the first round cannot lap
+/// itself. The cycle sends the rest of a larger registry.
+const FIRST_ROUND_MESSAGES: u32 = 1 << 14;
 
 /// Where the next `ValidatorKeys` message starts in the registry.
 #[derive(Default)]
@@ -18,11 +18,16 @@ pub(super) struct KeyCycle {
 }
 
 impl KeyCycle {
-    /// The whole registry the first time, then `KEY_MESSAGES_PER_SLOT`
-    /// ranges, wrapping at its end, so new validators join the cycle.
+    /// The whole registry the first time, up to `FIRST_ROUND_MESSAGES`.
+    /// Then a share that covers it once an epoch, wrapping at its end, so new
+    /// validators join the cycle.
     pub(super) fn ranges(&mut self, registry_len: u32) -> impl Iterator<Item = Range<u32>> + '_ {
         let messages = registry_len.div_ceil(PQ_KEYS_PER_MESSAGE as u32);
-        let count = if self.started { messages.min(KEY_MESSAGES_PER_SLOT) } else { messages };
+        let count = if self.started {
+            messages.div_ceil(SLOTS_PER_EPOCH as u32)
+        } else {
+            messages.min(FIRST_ROUND_MESSAGES)
+        };
         self.started |= registry_len > 0;
         (0..count).map(move |_| {
             if self.next >= registry_len {
@@ -54,10 +59,11 @@ impl BeaconStateTile {
             silver_log::debug!(slot, "no shuffling for the PQ committees");
             return;
         };
+        let tag = request.id().tag();
         let shuffling = self.shuffling_cache.get(request);
         for index in 0..shuffling.committees_per_slot {
             let members = shuffling.committee(slot, index);
-            let ranges = PqInput::committee_ranges(slot, index as u16, members);
+            let ranges = PqInput::committee_ranges(slot, tag, index as u16, members);
             ranges.for_each(|range| producers.produce(range));
         }
     }

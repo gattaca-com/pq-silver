@@ -128,10 +128,14 @@ impl PqStorage {
         self.targets.block_proofs().range(..=floor).map(|(&slot, _)| slot)
     }
 
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    /// Returns the source floor: a block of `floor + 1` may still include
+    /// the `POOL_SLOTS` slots below `floor`.
+    pub(super) fn prune_before(&mut self, floor: Slot) -> Slot {
+        let source_floor = floor.saturating_sub(POOL_SLOTS);
         self.roots.retain(|(slot, _), _| *slot >= floor);
         self.targets.prune_before(floor, &mut self.proofs);
-        self.sources.prune_before(floor.saturating_sub(POOL_SLOTS), &mut self.proofs);
+        self.sources.prune_before(source_floor, &mut self.proofs);
+        source_floor
     }
 
     pub(super) fn on_block_imported(&mut self, slot: Slot) {

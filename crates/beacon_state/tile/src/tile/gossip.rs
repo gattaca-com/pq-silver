@@ -351,11 +351,8 @@ pub(super) struct BatchedVote {
 
 /// What the PQ aggregator needs beside the aggregate's gossip bytes.
 struct PqAggregateForward {
-    slot: Slot,
+    shuffling: u64,
     message: B256,
-    aggregator: u32,
-    committee: u16,
-    position: u8,
 }
 
 struct PqAggregateVotes {
@@ -363,6 +360,7 @@ struct PqAggregateVotes {
     committee_index: u64,
     data_root: B256,
     aggregator_index: usize,
+    shuffling: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -2750,18 +2748,9 @@ impl BeaconStateTile {
             sample.finished = sample.closed;
         }
         match forward {
-            Some(PqAggregateForward { slot, message, aggregator, committee, position }) => {
+            Some(PqAggregateForward { shuffling, message }) => {
                 let (read, woof) = (pin.to_read(), m.woof_aggregate);
-                producers.produce(PqInput::Aggregate {
-                    read,
-                    slot,
-                    message,
-                    aggregator,
-                    committee,
-                    position,
-                    woof,
-                    sample,
-                });
+                producers.produce(PqInput::Aggregate { read, shuffling, message, woof, sample });
             }
             // A reassembled WOOF delivery has a synthetic local stream, but
             // its decoded sample cannot belong to an origin publication.
@@ -2839,11 +2828,8 @@ impl BeaconStateTile {
             return Feedback::reject("STARK proof invalid");
         }
         *forward = merges.then_some(PqAggregateForward {
-            slot: votes.target.attestation_slot,
+            shuffling: votes.shuffling,
             message: attestation_root,
-            aggregator: votes.aggregator_index as u32,
-            committee: votes.committee_index as u16,
-            position,
         });
         sample.pooled = if merges { PqPooled::NotReached } else { PqPooled::Unwanted };
         let arrival = forward.is_some().then(|| pin.seq());
@@ -2906,6 +2892,7 @@ impl BeaconStateTile {
             return Err(Feedback::Ignore);
         };
 
+        let shuffling_tag = request.id().tag();
         let shuffling = self.shuffling_cache.get(request);
         if committee_index >= shuffling.committees_per_slot {
             return Err(Feedback::reject("aggregate committee index out of range"));
@@ -2932,6 +2919,7 @@ impl BeaconStateTile {
             committee_index: committee_index as u64,
             data_root,
             aggregator_index,
+            shuffling: shuffling_tag,
         };
         Ok((state_id, votes, coverage))
     }

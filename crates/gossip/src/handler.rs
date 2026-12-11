@@ -1001,6 +1001,7 @@ mod tests {
         let message = match handler.pop_event().expect("new gossip event") {
             GossipHandlerEvent::NewGossip(message) => message,
             GossipHandlerEvent::PartialMetadata(_) |
+            GossipHandlerEvent::WoofMeasurement(_) |
             GossipHandlerEvent::PeerEvent(_) |
             GossipHandlerEvent::SendGossip(_) |
             GossipHandlerEvent::SendWaggle { .. } |
@@ -1027,6 +1028,7 @@ mod tests {
         let duplicate = match handler.pop_event().expect("duplicate local gossip event") {
             GossipHandlerEvent::NewGossip(message) => message,
             GossipHandlerEvent::PartialMetadata(_) |
+            GossipHandlerEvent::WoofMeasurement(_) |
             GossipHandlerEvent::PeerEvent(_) |
             GossipHandlerEvent::SendGossip(_) |
             GossipHandlerEvent::SendWaggle { .. } |

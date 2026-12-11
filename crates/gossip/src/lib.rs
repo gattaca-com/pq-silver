@@ -25,7 +25,9 @@ pub use partial::{
     ColumnGroupKey, ColumnIngress, PartialFrame, PartialInbound, PartialMetadataReceived,
     PartsMetadata,
 };
-use silver_common::{GossipMsgOut, GossipTraffic, NewGossipMsg, PeerEvent, TCacheRead};
+use silver_common::{
+    GossipMsgOut, GossipTraffic, NewGossipMsg, PeerEvent, TCacheRead, WoofMeasurement,
+};
 
 /// Events emitted by the GossipHandler.
 /// Beacon State's word on what the SEACAST handler handed it: a body decoded,
@@ -46,6 +48,7 @@ pub enum GossipHandlerEvent {
     PartialMetadata(PartialMetadataReceived),
     PeerEvent(PeerEvent),
     NewGossip(NewGossipMsg),
+    WoofMeasurement(WoofMeasurement),
     SendGossip(GossipMsgOut),
     /// A framed Waggle message to a peer, on the stream it opened for
     /// `topic` (`WAGGLE_TOPICS`).

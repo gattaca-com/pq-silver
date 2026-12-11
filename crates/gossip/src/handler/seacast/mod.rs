@@ -41,9 +41,10 @@ use seacast_waggle::{
     decode_object_pieces,
 };
 use silver_common::{
-    BroadcastValidation, ForkName, GossipDomain, GossipTopic, LOCAL_GOSSIP_STREAM_ID, MessageId,
-    Nanos, NewGossipMsg, PeerEvent, SeacastPolicy, SszCache, TCacheId, TCacheProducer,
-    WAGGLE_AGGREGATE_TOPIC, msg_id_valid_snappy,
+    BroadcastValidation, ForkName, GossipDomain, GossipTopic, IngestionTime,
+    LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, PeerEvent, SeacastPolicy, SszCache,
+    TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC, WoofAggregateId, WoofMeasurement,
+    msg_id_valid_snappy,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, COMMITTEE_BITS_SIZE_PQ,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
@@ -272,6 +273,7 @@ pub(super) struct Seacast {
 /// config. Read when the node is made.
 #[derive(Clone, Copy, Debug)]
 pub struct SeacastTuning {
+    pub measure_woof: bool,
     pub policy: SeacastPolicy,
     pub r: usize,
     pub r_fast: usize,
@@ -313,6 +315,7 @@ pub struct SeacastTuning {
 impl Default for SeacastTuning {
     fn default() -> Self {
         Self {
+            measure_woof: false,
             policy: SeacastPolicy::Woof,
             r: 2,
             r_fast: 6,
@@ -1891,7 +1894,7 @@ impl GossipHandler {
         let segmented = body.as_bytes();
         if let Some(store) =
             self.seacast.core.as_ref().map(|core| &core.catalog.types[kind].codec.store) &&
-            let Some(len) = store.woof_body_len(body)
+            let Some((id, len)) = store.woof_body(body)
         {
             let mut reservation =
                 self.incoming_gossip_publish.reserve(len, false).ok_or(Error::BufferTooSmall)?;
@@ -1902,6 +1905,21 @@ impl GossipHandler {
             reservation.increment_offset(len);
             std::io::Write::flush(&mut reservation)?;
             let ssz = reservation.read();
+            let recv_ts = if self.seacast.tuning.measure_woof {
+                let at = IngestionTime::now();
+                emit(GossipHandlerEvent::WoofMeasurement(WoofMeasurement::Received {
+                    id: WoofAggregateId {
+                        slot: id.slot,
+                        aggregator_index: id.aggregator_index,
+                        header_root: id.header_root,
+                    },
+                    fork_digest: domain.digest(),
+                    at,
+                }));
+                at.real()
+            } else {
+                Nanos::now()
+            };
             emit(GossipHandlerEvent::NewGossip(NewGossipMsg {
                 stream_id: LOCAL_GOSSIP_STREAM_ID,
                 topic,
@@ -1909,7 +1927,7 @@ impl GossipHandler {
                 ssz_cache: SszCache::Gossip,
                 woof_aggregate: silver_common::WoofAggregateInput::Reassembled,
                 msg_hash,
-                recv_ts: Nanos::now(),
+                recv_ts,
                 ssz,
                 protobuf: None,
                 validation: BroadcastValidation::Gossip,

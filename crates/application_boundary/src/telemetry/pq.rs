@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use silver_beacon_state_data::BeaconStateReader;
 use silver_common::{
-    GossipTopic, IngestionTime, MessageId, Nanos, PqAggregateSample, PqAggregateVerdict,
-    PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots,
+    AggregatePublicationOutcome, GossipTopic, IngestionTime, MessageId, Nanos, PqAggregateSample,
+    PqAggregateVerdict, PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget,
+    PqVoteSlots, WoofAggregateId, WoofMeasurement,
 };
 
 use super::{
@@ -182,8 +183,23 @@ pub(super) struct PqEvents {
     /// Ordered before their `LocalSent` by the shared measurement queue.
     unsent: VecDeque<PqAggregateSample>,
     receipts: Receipts,
+    woof_receipts: Receipts<([u8; 4], WoofAggregateId)>,
     attempts: u64,
     published: u64,
+}
+
+#[derive(Clone, Copy)]
+enum AggregateMessage {
+    GossipSub(MessageId),
+    Waggle(WoofAggregateId),
+}
+
+struct Publication {
+    message: AggregateMessage,
+    fork_digest: [u8; 4],
+    invoked: IngestionTime,
+    returned: IngestionTime,
+    outcome: AggregatePublicationOutcome,
 }
 
 impl PqEvents {
@@ -203,6 +219,7 @@ impl PqEvents {
             proved: Vec::new(),
             unsent: VecDeque::new(),
             receipts: Receipts::new(genesis, slot_duration),
+            woof_receipts: Receipts::new(genesis, slot_duration),
             attempts: 0,
             published: 0,
         }
@@ -215,7 +232,10 @@ impl PqEvents {
                 message,
                 fork_digest,
                 at,
-            } => self.on_received(message, fork_digest, at, out),
+            } => self.on_received(AggregateMessage::GossipSub(message), fork_digest, at, out),
+            PqMeasurement::Woof(WoofMeasurement::Received { id, fork_digest, at }) => {
+                self.on_received(AggregateMessage::Waggle(id), fork_digest, at, out);
+            }
             PqMeasurement::Aggregate(sample) if !sample.local => self.on_processed(&sample, out),
             PqMeasurement::Aggregate(sample) if sample.verdict == PqAggregateVerdict::Accepted => {
                 if self.unsent.len() == SENDS_MAX {
@@ -236,7 +256,43 @@ impl PqEvents {
                     return;
                 };
                 let sample = self.unsent.remove(at).expect("position is in bounds");
-                self.on_published(&sample, requested, returned, out);
+                self.on_published(
+                    Publication {
+                        message: AggregateMessage::GossipSub(message),
+                        fork_digest: sample.fork_digest,
+                        invoked: requested,
+                        returned,
+                        outcome: AggregatePublicationOutcome::Accepted,
+                    },
+                    Some(&sample),
+                    out,
+                );
+            }
+            PqMeasurement::Woof(WoofMeasurement::Published {
+                id,
+                message,
+                fork_digest,
+                invoked,
+                returned,
+                outcome,
+            }) => {
+                let at = self.unsent.iter().position(|sample| sample.message == message);
+                let sample = match outcome {
+                    // A failed native call can be retried without revalidation.
+                    AggregatePublicationOutcome::Failed => at.map(|at| self.unsent[at]),
+                    _ => at.and_then(|at| self.unsent.remove(at)),
+                };
+                self.on_published(
+                    Publication {
+                        message: AggregateMessage::Waggle(id),
+                        fork_digest,
+                        invoked,
+                        returned,
+                        outcome,
+                    },
+                    sample.as_ref(),
+                    out,
+                );
             }
             PqMeasurement::AggregateTarget {
                 slot,
@@ -321,6 +377,7 @@ impl PqEvents {
         network: &str,
         client_commit: &str,
         prover_threads: usize,
+        woof: bool,
         out: &mut Outbox,
     ) {
         let genesis_root = self.state.read(|view| view.imm.genesis_validators_root);
@@ -337,8 +394,11 @@ impl PqEvents {
             data.str("pq.schedule_ref", "unknown");
             data.map("pq.aggregate_transports", |transports| {
                 transports.map("gossipsub", gossipsub_transport);
+                if woof {
+                    transports.map("waggle", waggle_transport);
+                }
             });
-            data.str("pq.instrumentation_revision", "silver-pq-4");
+            data.str("pq.instrumentation_revision", "silver-pq-5");
             data.map("pq.hooks", hooks);
             if prover_threads > 0 {
                 data.int("pq.effective_prover_threads", prover_threads as u64);
@@ -363,24 +423,35 @@ impl PqEvents {
     /// The receipt names the first processing attempt.
     fn on_received(
         &mut self,
-        id: MessageId,
+        message_id: AggregateMessage,
         fork_digest: [u8; 4],
         at: IngestionTime,
         out: &mut Outbox,
     ) {
-        match self.receipts.observe(id, at, self.attempts) {
+        let observed = match message_id {
+            AggregateMessage::GossipSub(id) => self.receipts.observe(id, at, self.attempts),
+            AggregateMessage::Waggle(id) => {
+                self.woof_receipts.observe((fork_digest, id), at, self.attempts)
+            }
+        };
+        match observed {
             Observed::New => {}
             Observed::Known => return,
             Observed::Lost => return PqMeasurementCounters::DroppedAggregateReceived.inc(),
             Observed::Withheld => return PqMeasurementCounters::ReceiptsWithheld.inc(),
         }
-        let attempt = format!("attempt-{}", self.attempts);
+        let receipt = self.attempts;
+        let attempt = format!("attempt-{receipt}");
         self.attempts += 1;
         let process = &self.process;
         out.record(Event::AggregateReceived, at.real(), None, |data| {
-            message(data, fork_digest, id);
+            aggregate_message(data, fork_digest, message_id);
             process.reference(data, "pq.attempt", &attempt);
             process.time(data, "pq.received", at);
+            if matches!(message_id, AggregateMessage::Waggle(_)) {
+                process.reference(data, "pq.tracking", &format!("tracking-{receipt}"));
+                missing(data, "pq.reconstruction_ready", NOT_EXPOSED);
+            }
         });
     }
 
@@ -407,7 +478,7 @@ impl PqEvents {
                 Some(first) => process.reference(data, "pq.receipt_attempt", first),
                 None => missing(data, "pq.receipt_attempt", NOT_EXPOSED),
             }
-            metadata(data, sample);
+            metadata(data, sample, true);
             missing(data, "pq.submitted", NOT_EXPOSED);
             data.map("pq.admission", |admission| admission.str("outcome", "unknown"));
             missing(data, "pq.started", if validated { NOT_EXPOSED } else { NOT_REACHED });
@@ -433,26 +504,45 @@ impl PqEvents {
     /// Invocation only: no handoff is read for an aggregate.
     fn on_published(
         &mut self,
-        sample: &PqAggregateSample,
-        invoked: IngestionTime,
-        returned: IngestionTime,
+        publication: Publication,
+        sample: Option<&PqAggregateSample>,
         out: &mut Outbox,
     ) {
+        let Publication { message, fork_digest, invoked, returned, outcome } = publication;
+        let (outcome, reason) = match outcome {
+            AggregatePublicationOutcome::Accepted => {
+                if matches!(message, AggregateMessage::Waggle(_)) &&
+                    !sample.is_some_and(|sample| sample.vote.is_some())
+                {
+                    PqMeasurementCounters::DroppedAggregatePublished.inc();
+                    return;
+                }
+                ("accepted", "none")
+            }
+            AggregatePublicationOutcome::DuplicateSuppressed => {
+                ("duplicate_suppressed", "duplicate")
+            }
+            AggregatePublicationOutcome::Failed => ("failed", "other"),
+        };
         let id = format!("publication-{}", self.published);
         self.published += 1;
         let process = &self.process;
         out.record(Event::AggregatePublication, returned.real(), None, |data| {
-            message(data, sample.fork_digest, sample.message);
+            aggregate_message(data, fork_digest, message);
             process.reference(data, "pq.publication", &id);
-            metadata(data, sample);
+            if let Some(sample) = sample {
+                metadata(data, sample, matches!(message, AggregateMessage::GossipSub(_)));
+            } else {
+                data.str("pq.metadata_status", NOT_EXPOSED);
+            }
             process.time(data, "pq.invoked", invoked);
             missing(data, "pq.origin_dispatch", NOT_EXPOSED);
             // The fan-out reports no recipient count.
             data.map("pq.result", |result| {
                 result.str("stage", "network");
-                result.str("outcome", "accepted");
+                result.str("outcome", outcome);
                 process.time(result, "at", returned);
-                result.str("reason", "none");
+                result.str("reason", reason);
             });
             process.closed(data, "pq.closed", returned, "resolved");
         });
@@ -611,6 +701,51 @@ fn gossipsub_transport(transport: &mut KeyValues) {
     });
 }
 
+fn waggle_transport(transport: &mut KeyValues) {
+    transport.str("identity_rule", "woof-aggregate-id-v1");
+    transport.map("receipt", |receipt| {
+        receipt.str(
+            "code_location",
+            "GossipHandler::seacast_deliver after WOOF reassembly and before delivery to Beacon State.",
+        );
+        receipt.str("decompression", "before");
+        receipt.str("deduplication", "before");
+    });
+    transport.map("incomplete_receive", |incomplete| {
+        incomplete.str("coverage", NOT_EXPOSED);
+        incomplete.str("code_location", "No measurement closes incomplete WOOF tracking.");
+    });
+    transport.map("reconstruction", |reconstruction| {
+        reconstruction.str("coverage", NOT_EXPOSED);
+        reconstruction.str("code_location", "No timestamp at final validated piece retention.");
+        reconstruction.str(
+            "condition",
+            "Validated signed header and sufficient validated proof chunks retained.",
+        );
+    });
+    transport.map("piece_progress", |progress| {
+        progress.str("coverage", NOT_EXPOSED);
+        progress.str("code_location", "No per-piece timing is recorded.");
+        progress.str("sampling_policy", "No piece-progress vectors are collected.");
+    });
+    transport.map("publish", |publish| {
+        publish.str(
+            "code_location",
+            "Invocation-only coverage at publish_prepared around Core::publish_woof_chunks. \
+             Acceptance requires a complete group in the native dissemination engine.",
+        );
+        publish.str("acceptance", "origin_admission");
+        publish.str(
+            "origin_dispatch",
+            "No aggregate identity follows the frame to peer-queue admission.",
+        );
+    });
+    transport.map("dissemination_policy", |policy| {
+        missing(policy, "push_phase_ms", NOT_EXPOSED);
+        missing(policy, "request_delay_ms", NOT_EXPOSED);
+    });
+}
+
 /// Every hook of the contract: its code location, or why it is unavailable.
 fn hooks(hooks: &mut KeyValues) {
     hooks.str(
@@ -625,7 +760,8 @@ fn hooks(hooks: &mut KeyValues) {
     );
     hooks.str(
         "validation_finish",
-        "BeaconStateTile::handle_pq_aggregate (crates/beacon_state/tile/src/tile/gossip.rs): \
+        "GossipSub processing only. BeaconStateTile::handle_pq_aggregate \
+         (crates/beacon_state/tile/src/tile/gossip.rs): \
          LeanVmVerifier::verify returned, for an accepted aggregate. For any other verdict the \
          clock is read after the handler returns, in handle_pq_aggregate_gossip. The handler runs \
          on the tile thread and reads state from in-memory views: it waits on no lock or fetch. \
@@ -683,16 +819,30 @@ fn slot_of(target: PqTarget) -> u64 {
 }
 
 fn message(data: &mut KeyValues, fork_digest: [u8; 4], id: MessageId) {
+    aggregate_message(data, fork_digest, AggregateMessage::GossipSub(id));
+}
+
+fn aggregate_message(data: &mut KeyValues, fork_digest: [u8; 4], id: AggregateMessage) {
     data.map("pq.message", |message| {
         let digest = format!("{:08x}", u32::from_be_bytes(fork_digest));
         message.str("topic", &GossipTopic::BeaconAggregateAndProof.to_wire(&digest));
-        message.str("transport", "gossipsub");
-        message.hex("gossip_message_id", &id.id);
+        match id {
+            AggregateMessage::GossipSub(id) => {
+                message.str("transport", "gossipsub");
+                message.hex("gossip_message_id", &id.id);
+            }
+            AggregateMessage::Waggle(id) => {
+                message.str("transport", "waggle");
+                message.int("slot", id.slot);
+                message.int("aggregator_index", id.aggregator_index);
+                message.hex("woof_header_root", &id.header_root);
+            }
+        }
     });
 }
 
 /// `metadata_status`, and `vote` and `sizes` when the aggregate decoded.
-fn metadata(data: &mut KeyValues, sample: &PqAggregateSample) {
+fn metadata(data: &mut KeyValues, sample: &PqAggregateSample, gossipsub: bool) {
     let Some(vote) = &sample.vote else {
         return data.str("pq.metadata_status", "malformed");
     };
@@ -725,7 +875,11 @@ fn metadata(data: &mut KeyValues, sample: &PqAggregateSample) {
         });
     });
     data.map("pq.sizes", |sizes| {
-        sizes.int("ssz_bytes", sample.ssz_len.into());
+        if gossipsub {
+            sizes.int("ssz_bytes", sample.ssz_len.into());
+        } else {
+            missing(sizes, "ssz_bytes", NOT_EXPOSED);
+        }
         missing(sizes, "compressed_payload_bytes", NOT_EXPOSED);
         sizes.int("proof_bytes", vote.proof_len.into());
     });

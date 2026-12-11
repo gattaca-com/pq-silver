@@ -5239,7 +5239,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "seacast-codec"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=eaa1fac522313deb4d53fc09ee919a8050bed674#eaa1fac522313deb4d53fc09ee919a8050bed674"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0#1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0"
 dependencies = [
  "seacast-core",
 ]
@@ -5247,7 +5247,7 @@ dependencies = [
 [[package]]
 name = "seacast-core"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=eaa1fac522313deb4d53fc09ee919a8050bed674#eaa1fac522313deb4d53fc09ee919a8050bed674"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0#1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0"
 dependencies = [
  "fxhash",
 ]
@@ -5255,7 +5255,7 @@ dependencies = [
 [[package]]
 name = "seacast-gossipsub"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=eaa1fac522313deb4d53fc09ee919a8050bed674#eaa1fac522313deb4d53fc09ee919a8050bed674"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0#1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0"
 dependencies = [
  "seacast-codec",
  "seacast-core",
@@ -5264,7 +5264,7 @@ dependencies = [
 [[package]]
 name = "seacast-waggle"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=eaa1fac522313deb4d53fc09ee919a8050bed674#eaa1fac522313deb4d53fc09ee919a8050bed674"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0#1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0"
 dependencies = [
  "seacast-codec",
  "seacast-core",
@@ -5274,7 +5274,7 @@ dependencies = [
 [[package]]
 name = "seacast-woof"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/seacast-rs?rev=eaa1fac522313deb4d53fc09ee919a8050bed674#eaa1fac522313deb4d53fc09ee919a8050bed674"
+source = "git+https://github.com/gattaca-com/seacast-rs?rev=1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0#1b8be0b3ddcdccf88b07b5ae5ef58c4bc35b97c0"
 dependencies = [
  "seacast-core",
  "seacast-waggle",

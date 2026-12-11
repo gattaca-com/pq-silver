@@ -221,10 +221,14 @@ impl PayloadHost for Host {
         ValidationResult::Accept
     }
 
-    /// Pull only, an offer is all a node gets of a group before it asks:
-    /// any group may then be asked for (departs from `seacast.md` §4.2).
+    /// Whether the node can ask from an offer alone or needs the group admitted
+    /// first.
     fn authenticable(&self, group: &GroupId) -> bool {
         self.any_group || self.slot_of(group).is_some()
+    }
+
+    fn authentication_pending(&self, group: &GroupId) -> bool {
+        self.by_header && matches!(self.level1(group), None | Some(Level1::Pending))
     }
 
     /// The end of the group's slot and of what it is kept after, when its

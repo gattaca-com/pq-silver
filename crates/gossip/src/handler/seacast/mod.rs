@@ -502,9 +502,7 @@ impl Core {
             // The header of an aggregate in EIP-8529's messages is Beacon
             // State's to check before a chunk of it is forwarded.
             host.by_header = is_woof_wire;
-            // Pull-only policies and types without a header gate can request
-            // groups on offers alone.
-            host.any_group = tuning.policy.is_pull_only() || !host.by_header;
+            host.any_group = tuning.policy == SeacastPolicy::PullOnly || !host.by_header;
             let mut catalog = PayloadCatalog::of(object_type, host, codec, domain.digest());
             let params = &mut catalog.params;
             let (m, symmetric) = (params.relations.m, params.relations.symmetric);

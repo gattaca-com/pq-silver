@@ -1489,6 +1489,41 @@ fn woof_sink_by(start: Instant, tuning: SeacastTuning) -> Node {
     node
 }
 
+#[test]
+fn woof_requests_its_first_chunk_from_an_offer_and_parks_on_timeout() {
+    let start = Instant::now();
+    let mut node = woof_sink_by(start, SeacastTuning {
+        policy: SeacastPolicy::Woof,
+        ..SeacastTuning::default()
+    });
+    let id = AggregateId { slot: SLOT, aggregator_index: 1, header_root: [2; 32] };
+    let offered = 1 << 7;
+    let metadata = Metadata { have: offered, request: 0 }.to_bytes();
+    let mut framed = Vec::new();
+    seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+    let mut frame = vec![AGGREGATES as u8];
+    frame.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+
+    node.receive(&frame, start);
+    assert!(node.frames().iter().all(|frame| woof_message(frame).is_none()));
+    let sent = start + Duration::from_millis(60);
+    node.tick(sent);
+
+    let requests: Vec<_> = node.frames().iter().filter_map(|frame| woof_message(frame)).collect();
+    assert_eq!(requests, vec![(id, Some(Metadata { have: 0, request: offered }), Vec::new())]);
+    assert!(node.headers().is_empty());
+
+    let core = node.handler.seacast.core.as_ref().unwrap();
+    let group = topic_group(TypeId(AGGREGATES as u8), id.header_root);
+    let timeout = Duration::from_secs_f64(core.catalog.types[AGGREGATES].params.pull.promise);
+    assert!(!core.node.parked(PEER as PeerId, &group, core.env.now));
+
+    node.tick(sent + timeout + Duration::from_millis(1));
+    let core = node.handler.seacast.core.as_ref().unwrap();
+    assert!(core.node.parked(PEER as PeerId, &group, core.env.now + 0.099));
+    assert!(!core.node.parked(PEER as PeerId, &group, core.env.now + 0.101));
+}
+
 /// The header of an aggregate goes to Beacon State once, at the group's
 /// first chunk, and the group waits for the word on it: nothing of it is
 /// told to a peer, and its body is not handed on though every chunk is

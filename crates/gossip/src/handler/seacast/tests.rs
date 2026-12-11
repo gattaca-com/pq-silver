@@ -1513,7 +1513,11 @@ fn woof_requests_its_first_chunk_from_an_offer_and_parks_on_timeout() {
 
     let core = node.handler.seacast.core.as_ref().unwrap();
     let group = topic_group(TypeId(AGGREGATES as u8), id.header_root);
-    let timeout = Duration::from_secs_f64(core.catalog.types[AGGREGATES].params.pull.promise);
+    let pull = &core.catalog.types[AGGREGATES].params.pull;
+    let timeout = Duration::from_secs_f64(pull.promise + pull.ask_per_byte * pull.ask_bytes as f64);
+
+    node.tick(sent + timeout - Duration::from_millis(1));
+    let core = node.handler.seacast.core.as_ref().unwrap();
     assert!(!core.node.parked(PEER as PeerId, &group, core.env.now));
 
     node.tick(sent + timeout + Duration::from_millis(1));

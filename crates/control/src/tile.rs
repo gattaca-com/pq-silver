@@ -1274,6 +1274,9 @@ impl Tile<SilverSpine> for Controller {
                     }
                     adapter.produce(new_gossip_msg)
                 }
+                GossipHandlerEvent::WoofMeasurement(measurement) => {
+                    adapter.produce(PqMeasurement::Woof(measurement))
+                }
                 GossipHandlerEvent::SendGossip(gossip_msg_out) => {
                     adapter.produce(P2pSend::Gossip(gossip_msg_out))
                 }

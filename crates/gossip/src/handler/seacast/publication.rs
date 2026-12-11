@@ -1,6 +1,11 @@
+use std::collections::VecDeque;
+
+use seacast_core::{GroupBits, GroupState, TypeId};
+use seacast_gossipsub::topic_group;
 use silver_common::{
-    BroadcastValidation, ForkName, GossipTopic, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure,
-    LocalGossipResult, MessageId, Nanos, NewGossipMsg, SszCache, TCacheProducer, TCacheRead, TRead,
+    AggregatePublicationOutcome, BroadcastValidation, ForkName, GossipTopic, IngestionTime,
+    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, Nanos, NewGossipMsg,
+    SszCache, TCacheProducer, TCacheRead, TRead, WoofAggregateId, WoofMeasurement,
     msg_id_valid_snappy,
     ssz_hash::hash_attestation_data,
     ssz_hash_pq::hash_tree_root_aggregate_header,
@@ -10,7 +15,9 @@ use silver_common::{
     },
 };
 
-use super::{AGGREGATES, ChunkTree, Chunking, Core, GossipHandler, Header, woof};
+use super::{
+    AGGREGATES, ChunkTree, Chunking, Core, GossipHandler, GossipHandlerEvent, Header, woof,
+};
 
 // Four aggregator duties per committee. Each preparation owns at most one
 // proof.
@@ -27,6 +34,12 @@ pub(super) struct PreparedWoof {
     proof: Vec<u8>,
     tree: ChunkTree,
     submission: Option<Submission>,
+}
+
+impl PreparedWoof {
+    fn aggregate_id(&self) -> WoofAggregateId {
+        WoofAggregateId { slot: self.slot, aggregator_index: self.aggregator, header_root: self.id }
+    }
 }
 
 struct Submission {
@@ -52,7 +65,11 @@ fn publish_prepared(
     header: &[u8],
     tree: &ChunkTree,
     proof: &[u8],
+    id: WoofAggregateId,
+    message: MessageId,
+    events: Option<&mut VecDeque<GossipHandlerEvent>>,
 ) -> Result<SubmissionState, LocalGossipFailure> {
+    let invoked = events.is_some().then(IngestionTime::now);
     let sent = core.publish_woof_chunks(
         AGGREGATES,
         header,
@@ -61,6 +78,37 @@ fn publish_prepared(
         Chunking::Plain.max_chunk(),
         |i| woof::plain_chunk(proof, i),
     );
+    if let (Some(events), Some(invoked)) = (events, invoked) {
+        let returned = IngestionTime::now();
+        // The native call can return without admitting the group when its
+        // tables are full. Confirm the origin is complete and holds every chunk.
+        let outcome = match sent {
+            Some(true) => {
+                let group = topic_group(TypeId(AGGREGATES as u8), id.header_root);
+                let complete = core
+                    .node
+                    .groups
+                    .get(&group)
+                    .is_some_and(|rec| rec.state == Some(GroupState::Complete));
+                let held = core.node.groups.bits(&group, GroupBits::Mine);
+                if complete && held.is_some_and(|bits| bits.popcount() as usize == woof::CHUNKS) {
+                    AggregatePublicationOutcome::Accepted
+                } else {
+                    AggregatePublicationOutcome::Failed
+                }
+            }
+            Some(false) => AggregatePublicationOutcome::DuplicateSuppressed,
+            None => AggregatePublicationOutcome::Failed,
+        };
+        events.push_back(GossipHandlerEvent::WoofMeasurement(WoofMeasurement::Published {
+            id,
+            message,
+            fork_digest: core.domain.digest(),
+            invoked,
+            returned,
+            outcome,
+        }));
+    }
     match sent {
         Some(true) => Ok(SubmissionState::Published),
         Some(false) => Ok(SubmissionState::Redundant),
@@ -182,6 +230,7 @@ impl GossipHandler {
         {
             return Err(Invalid);
         }
+        let aggregate_id = entry.aggregate_id();
         if let Some(pending) = &mut entry.submission {
             if pending.header != header {
                 return Err(Invalid);
@@ -189,7 +238,15 @@ impl GossipHandler {
             return match pending.state {
                 SubmissionState::Published | SubmissionState::Redundant => Ok(None),
                 SubmissionState::Validated => {
-                    pending.state = publish_prepared(core, header, &entry.tree, &entry.proof)?;
+                    pending.state = publish_prepared(
+                        core,
+                        header,
+                        &entry.tree,
+                        &entry.proof,
+                        aggregate_id,
+                        pending.hash,
+                        self.seacast.tuning.measure_woof.then_some(&mut self.events),
+                    )?;
                     entry.proof = Vec::new();
                     Ok(None)
                 }
@@ -273,13 +330,23 @@ impl GossipHandler {
             return false
         };
         let mut s = p.submission.take().expect("matched submission");
+        let id = p.aggregate_id();
         let validated = !seen && result.is_ok();
         let state = match (seen, result) {
             (true, _) => Ok(SubmissionState::Redundant),
             (false, Ok(())) => {
                 let core = self.seacast.core.as_deref_mut();
-                core.ok_or(LocalGossipFailure::Internal)
-                    .and_then(|core| publish_prepared(core, &s.header, &p.tree, &p.proof))
+                core.ok_or(LocalGossipFailure::Internal).and_then(|core| {
+                    publish_prepared(
+                        core,
+                        &s.header,
+                        &p.tree,
+                        &p.proof,
+                        id,
+                        hash,
+                        self.seacast.tuning.measure_woof.then_some(&mut self.events),
+                    )
+                })
             }
             (false, Err(failure)) => Err(failure),
         };

@@ -8,8 +8,8 @@ use seacast_core::GroupState;
 use seacast_gossipsub::{build_chunk, group_key};
 use seacast_woof::Metadata;
 use silver_common::{
-    ForkName, GossipDomain, GossipTopic, TCache, TCacheId, TCacheProducer, TCacheReader,
-    TCacheTable, TProducer,
+    AggregatePublicationOutcome, ForkName, GossipDomain, GossipTopic, TCache, TCacheId,
+    TCacheProducer, TCacheReader, TCacheTable, TProducer,
     ssz_view::{
         ATTESTATION_PQ_FIXED, EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PQ_FIXED,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView,
@@ -1157,7 +1157,9 @@ fn woof_node(now: Instant, coded: bool) -> Node {
 
 /// [`woof_node`] with `tuning`.
 fn woof_tuned(now: Instant, tuning: SeacastTuning) -> Node {
-    Node::with(now, |handler| handler.set_seacast_tuning(SeacastTuning { woof: true, ..tuning }))
+    Node::with(now, |handler| {
+        handler.set_seacast_tuning(SeacastTuning { woof: true, measure_woof: true, ..tuning })
+    })
 }
 
 /// The transport tests use a header fixture and stand in for Beacon State's
@@ -1547,7 +1549,7 @@ fn a_group_waits_for_the_word_on_its_header() {
     node.tick(now);
     let headers = node.headers();
     assert_eq!(headers.len(), 1);
-    let (_, _, piece) = woof_message(&frames[0]).unwrap();
+    let (aggregate_id, _, piece) = woof_message(&frames[0]).unwrap();
     let (header, _) = woof::read_piece(&piece, Chunking::Plain.max_chunk()).unwrap();
     assert!(headers[0].0 == header);
     // It is what Beacon State reads on the chunk topic.
@@ -1555,6 +1557,9 @@ fn a_group_waits_for_the_word_on_its_header() {
     assert_eq!(handed.check_pq_signed_message(&headers[0].0), Ok(()));
     assert!(node.frames().iter().all(|frame| woof_message(frame).is_none()));
     assert!(node.delivered(topic).is_empty());
+    assert!(
+        !node.events.iter().any(|event| matches!(event, GossipHandlerEvent::WoofMeasurement(_)))
+    );
 
     node.handler.seacast_verdict(headers[0].1, SeacastVerdict::Passed);
     now += Duration::from_millis(50);
@@ -1563,6 +1568,19 @@ fn a_group_waits_for_the_word_on_its_header() {
     let delivered = node.delivered(topic);
     assert_eq!(delivered.len(), 1);
     assert!(delivered[0].0 == ssz);
+    let arrivals: Vec<_> = node
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            GossipHandlerEvent::WoofMeasurement(WoofMeasurement::Received { id, .. }) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(arrivals, [WoofAggregateId {
+        slot: aggregate_id.slot,
+        aggregator_index: aggregate_id.aggregator_index,
+        header_root: aggregate_id.header_root,
+    }]);
     assert!(node.frames().iter().any(|frame| woof_message(frame).is_some()));
     assert_eq!(node.penalties(), 0);
 }
@@ -2151,6 +2169,23 @@ fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
     assert!(handler.woof_already_published(id));
     assert!(handler.submit_woof_aggregate(5, id, &header).unwrap().is_none());
     assert!(!handler.settle_woof_publication(msg.msg_hash, Ok(()), false, |_, _| panic!()));
+    let mut publications =
+        std::iter::from_fn(|| handler.pop_event()).filter_map(|event| match event {
+            GossipHandlerEvent::WoofMeasurement(WoofMeasurement::Published {
+                id,
+                message,
+                outcome,
+                ..
+            }) => Some((id, message, outcome)),
+            _ => None,
+        });
+    let Some((published, message, AggregatePublicationOutcome::Accepted)) = publications.next()
+    else {
+        panic!("the retried origin was admitted");
+    };
+    assert_eq!(published.header_root, id);
+    assert_eq!(message, msg.msg_hash);
+    assert!(publications.next().is_none());
     handler.expire_woof_preparations(SLOT + 1, |_, _| panic!());
     assert!(matches!(
         handler.submit_woof_aggregate(6, id, &header),

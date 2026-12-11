@@ -6,9 +6,10 @@ use std::{
 
 use silver_beacon_state_data::{BeaconStateOwner, SpecConfig};
 use silver_common::{
-    ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipCategory, GossipTopic, IngestionTime,
-    MessageId, Nanos, PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqMeasurement,
-    PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget, PqVoteSlots, RefusalCode,
+    AggregatePublicationOutcome, ClAttempt, ClObject, ClObjectKind, ClOutcome, GossipCategory,
+    GossipTopic, IngestionTime, MessageId, Nanos, PqAggregateSample, PqAggregateVerdict,
+    PqAggregateVote, PqMeasurement, PqMeasurementCounters, PqMergeFailure, PqPooled, PqTarget,
+    PqVoteSlots, RefusalCode, WoofAggregateId, WoofMeasurement,
 };
 use silver_config::{Config, Overrides};
 use silver_httpcore::{Readiness, TokenRange};
@@ -286,6 +287,58 @@ fn a_sent_local_aggregate_is_published_and_duties_are_not_exported() {
     assert_eq!(published.data("origin_dispatch").get("missing").str(), "not_exposed");
     assert_eq!(published.data("closed").get("cause").str(), "resolved");
     assert!(!published.attributes.contains_key("error.type"));
+}
+
+#[test]
+fn woof_events_share_the_native_aggregate_identity() {
+    let mut telemetry = exporting(
+        "[seacast]\nwoof = true\n[telemetry]\nevents = [\"pq\"]\nendpoint = \"http://127.0.0.1:9\"",
+    );
+    let now = IngestionTime::now();
+    let sample = sample(true, now);
+    let id = WoofAggregateId { slot: SLOT, aggregator_index: 7, header_root: DATA_ROOT };
+    let received = PqMeasurement::Woof(WoofMeasurement::Received {
+        id,
+        fork_digest: sample.fork_digest,
+        at: now,
+    });
+    telemetry.on_measurement(received);
+    telemetry.on_measurement(received);
+    telemetry.on_measurement(PqMeasurement::Aggregate(sample));
+    for outcome in [AggregatePublicationOutcome::Failed, AggregatePublicationOutcome::Accepted] {
+        telemetry.on_measurement(PqMeasurement::Woof(WoofMeasurement::Published {
+            id,
+            message: sample.message,
+            fork_digest: sample.fork_digest,
+            invoked: now,
+            returned: now,
+            outcome,
+        }));
+    }
+
+    let [context, received, failed, accepted] = &records(&telemetry)[..] else {
+        panic!("one receipt and two publication attempts");
+    };
+    let transport = context.data("aggregate_transports").get("waggle");
+    assert_eq!(transport.get("identity_rule").str(), "woof-aggregate-id-v1");
+    assert_eq!(transport.get("publish").get("acceptance").str(), "origin_admission");
+    assert_eq!(received.name, "pq.aggregate_received");
+    assert_eq!(received.data("tracking").get("id").str(), "tracking-0");
+    assert_eq!(received.data("reconstruction_ready").get("missing").str(), "not_exposed");
+    assert_eq!(received.data("received").get("unix_ns").str(), now.real().0.to_string());
+    let message = received.data("message");
+    assert_eq!(message.get("transport").str(), "waggle");
+    assert_eq!(message.get("slot"), &Any::Int(SLOT));
+    assert_eq!(message.get("aggregator_index"), &Any::Int(7));
+    assert_eq!(message.get("woof_header_root").str(), format!("0x{}", hex::encode(DATA_ROOT)));
+    for (publication, outcome) in [(failed, "failed"), (accepted, "accepted")] {
+        assert_eq!(publication.name, "pq.aggregate_publication");
+        assert_eq!(publication.data("message"), message);
+        assert_eq!(publication.data("result").get("outcome").str(), outcome);
+        assert_eq!(publication.data("metadata_status").str(), "decoded");
+        assert_eq!(publication.data("sizes").get("ssz_bytes").get("missing").str(), "not_exposed");
+        assert_eq!(publication.data("origin_dispatch").get("missing").str(), "not_exposed");
+    }
 }
 
 #[test]

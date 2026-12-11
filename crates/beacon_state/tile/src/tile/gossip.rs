@@ -2712,7 +2712,11 @@ impl BeaconStateTile {
         if feedback != Feedback::Accept {
             sample.finished = sample.closed;
         }
-        producers.produce(PqMeasurement::Aggregate(sample));
+        // A reassembled WOOF delivery has a synthetic local stream, but
+        // its decoded sample cannot belong to an origin publication.
+        if m.woof_aggregate != WoofAggregateInput::Reassembled {
+            producers.produce(PqMeasurement::Aggregate(sample));
+        }
         feedback
     }
 

@@ -416,6 +416,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             stripe_uplink_bps: f64::from(s.stripe_uplink_mbps) * 1e6,
             waggle_control_stream: s.waggle_control_stream,
             woof: s.woof,
+            measure_woof: config.telemetry.events.contains(&silver_config::TelemetryEvents::Pq),
             woof_coded: s.woof_coded,
             retention_slots: s.retention_slots,
             aggregate_coverage_check,

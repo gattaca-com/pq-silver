@@ -20,6 +20,8 @@ impl TileId {
             (Self::BeaconState, TCacheId::ControlProcessing) => "bs_control_processing",
             (Self::BeaconState, TCacheId::NetworkProcessing) => "bs_network_processing",
             (Self::BeaconState, TCacheId::BoundaryProcessing) => "bs_boundary_processing",
+            (Self::BeaconState, TCacheId::PqInput) => "bs_pq_input",
+            (Self::BeaconState, TCacheId::PqOutput) => "bs_pq_output",
             (Self::Columns, TCacheId::ControlProcessing) => "dc_control_processing",
             (Self::Columns, TCacheId::NetworkProcessing) => "dc_network_processing",
             (Self::Columns, TCacheId::ControlGossip) => "dc_control_gossip",

@@ -167,10 +167,10 @@ impl StfScratch {
 /// Walk an SSZ variable-size list's offset table, calling `f(item)` per
 /// element. Empty or unparseable tables yield zero items; an inverted or
 /// out-of-bounds offset pair yields `bad_offsets(start, end)`.
-pub(crate) fn for_each_ssz_list_item<E>(
-    data: &[u8],
+pub(crate) fn for_each_ssz_list_item<'a, E>(
+    data: &'a [u8],
     bad_offsets: impl Fn(usize, usize) -> E,
-    mut f: impl FnMut(&[u8]) -> std::result::Result<(), E>,
+    mut f: impl FnMut(&'a [u8]) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     if data.is_empty() {
         return Ok(());

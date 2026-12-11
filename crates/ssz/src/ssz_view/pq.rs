@@ -690,6 +690,24 @@ impl SignedAggregateHeaderPqView {
     }
 }
 
+// -- A WOOF aggregate, as SEACAST hands it on ------------------------
+//
+//   [0..4)      header length `n`
+//   [4..4+n)    SignedAggregateHeader
+//   [4+n..)     proof
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[repr(C)]
+pub struct WoofAggregatePqView;
+
+impl WoofAggregatePqView {
+    /// The header and the proof. `None` if the header length overruns `buf`.
+    pub fn split(buf: &[u8]) -> Option<(&[u8], &[u8])> {
+        let (len, body) = buf.split_first_chunk::<4>()?;
+        body.split_at_checked(u32::from_le_bytes(*len) as usize)
+    }
+}
+
 // -- SignedExecutionPayloadBid (execution_payload_bid) ----------------
 //
 //   [0..4)    offset: message (== 2408)

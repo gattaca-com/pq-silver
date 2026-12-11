@@ -382,6 +382,10 @@ pub struct Config {
     /// Decompressed gossip SSZ. Parks handles too — see below, at tip volumes.
     #[serde(default = "default_usize::<67108864>")] // 2 << 25
     incoming_gossip_ssz_tcache_size: usize,
+    /// Decompressed PQ votes and aggregates. The PQ aggregator pins up to
+    /// half of it; the rest takes the gossip that arrives during a proof.
+    #[serde(default = "default_usize::<268435456>")] // 1 << 28
+    pq_input_tcache_size: usize,
     /// Inbound RPC ring: block, column-sidecar and envelope chunks; the
     /// producer wraps when full. Beacon state parks its handles, so a block
     /// lapped while parked or staged is fetched again by root — symptom is
@@ -751,6 +755,10 @@ impl Config {
 
     pub fn incoming_gossip_ssz_tcache_size(&self) -> usize {
         self.incoming_gossip_ssz_tcache_size
+    }
+
+    pub fn pq_input_tcache_size(&self) -> usize {
+        self.pq_input_tcache_size
     }
 
     pub fn incoming_rpc_tcache_size(&self) -> usize {

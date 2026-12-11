@@ -10,8 +10,8 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, EngineFcuReq,
-    EngineNewPayloadReq, EngineReq, PqMeasurement, SignedBlockLayout, StfGate, StfStamp, SyncNeed,
-    SyncUpdate, TCacheRead, TRead, hex32,
+    EngineNewPayloadReq, EngineReq, PqInput, PqMeasurement, SignedBlockLayout, StfGate, StfStamp,
+    SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, SignedBeaconBlockPqView, SignedBeaconBlockView},
 };
@@ -703,9 +703,24 @@ impl BeaconStateTile {
             index: parsed.header.proposer_index,
             execution_block_hash: None,
         };
+        self.forward_pq_block(parsed.header.slot, &applied.votes, producers);
         let imported = self.import_block(parsed, applied, data, |event| producers.produce(event));
         if let Some(at) = imported {
             producers.produce(PqMeasurement::BlockImported { object, at });
+        }
+    }
+
+    /// A local block proof may take older votes after an import, but not
+    /// those the block already included.
+    fn forward_pq_block(&mut self, slot: Slot, votes: &stf::BlockVotes, producers: &mut Producers) {
+        producers.produce(PqInput::BlockImported { slot });
+        if !self.spec.is_pq_at_slot(slot) || !self.has_local_proposers() {
+            return;
+        }
+        for (vote, validators) in votes.votes.iter() {
+            let (slot, count) = (vote.target.attestation_slot, validators.len() as u32);
+            producers.produce(PqInput::OnChain { slot, count });
+            PqInput::validator_chunks(validators).for_each(|chunk| producers.produce(chunk));
         }
     }
 
@@ -726,7 +741,6 @@ impl BeaconStateTile {
             votes,
         } = applied;
 
-        self.pq_aggregator.on_block_imported(parsed.header.slot);
         let is_gloas = parsed.fork.post_gloas_fork();
         let (parent_payload_status, bid_block_hash, payload_verified) = if is_gloas {
             (parsed.parent_payload_status, bid_block_hash, false)
@@ -744,7 +758,6 @@ impl BeaconStateTile {
             if self.fork_choice.is_consistent_vote(vote) {
                 self.fork_choice.record_votes(&vote.target, validators, n);
             }
-            self.pq_aggregator.on_chain(vote.target.attestation_slot, validators);
         }
 
         // Spec `on_block` takes the head before the new block joins the store.

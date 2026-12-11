@@ -63,7 +63,7 @@ use self::{
 use super::GossipHandler;
 use crate::{
     GossipHandlerEvent, SeacastCounters, SeacastVerdict,
-    message::copy_compressed_to_protobuf_output,
+    message::{copy_compressed_to_protobuf_output, ssz_ring},
 };
 
 /// A kind of body that travels as chunks.
@@ -1901,10 +1901,14 @@ impl GossipHandler {
             self.seacast.core.as_ref().map(|core| &core.catalog.types[kind].codec.store) &&
             let Some((id, len)) = store.woof_body(body)
         {
-            let mut reservation =
-                self.incoming_gossip_publish.reserve(len, false).ok_or(Error::BufferTooSmall)?;
-            let ssz =
-                &mut self.incoming_gossip_publish.reservation_buffer(&mut reservation)?[..len];
+            let ring = ssz_ring(
+                topic,
+                domain.format(),
+                &mut self.incoming_gossip_publish,
+                self.pq_input_publish.as_mut(),
+            );
+            let mut reservation = ring.reserve(len, false).ok_or(Error::BufferTooSmall)?;
+            let ssz = &mut ring.reservation_buffer(&mut reservation)?[..len];
             store.write_woof_body(body, ssz).ok_or(Error::BufferTooSmall)?;
             let msg_hash = msg_id_valid_snappy("woof peer aggregate", ssz);
             reservation.increment_offset(len);
@@ -1948,9 +1952,14 @@ impl GossipHandler {
         if len > topic.max_uncompressed_size(domain.format()) {
             return Err(Error::GossipPayloadTooLarge);
         }
-        let mut reservation =
-            self.incoming_gossip_publish.reserve(len, false).ok_or(Error::BufferTooSmall)?;
-        let ssz = &mut self.incoming_gossip_publish.reservation_buffer(&mut reservation)?[..len];
+        let ring = ssz_ring(
+            topic,
+            domain.format(),
+            &mut self.incoming_gossip_publish,
+            self.pq_input_publish.as_mut(),
+        );
+        let mut reservation = ring.reserve(len, false).ok_or(Error::BufferTooSmall)?;
+        let ssz = &mut ring.reservation_buffer(&mut reservation)?[..len];
         let compressed = if coded {
             snap::raw::Decoder::new().decompress(segmented, ssz)?;
             segmented

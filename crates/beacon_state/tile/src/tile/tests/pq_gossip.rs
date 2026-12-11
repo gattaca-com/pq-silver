@@ -1,13 +1,13 @@
 use silver_beacon_state_data::{
-    AGGREGATORS_PER_COMMITTEE, BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork,
-    HashFormat, ValidatorsGroup, X_COMMITTEE_COUNT_STAGE_EPOCHS,
+    BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork, HashFormat, ValidatorsGroup,
+    X_COMMITTEE_COUNT_STAGE_EPOCHS,
     pq::PQ_FORK_VERSION,
     xmss::{
         LeafOffset, SignatureCheck, compute_xmss_attestation_leaf_index, compute_xmss_leaf_index,
     },
 };
 use silver_common::{
-    ClObjectKind, ForkName, GossipDomain, LeanVmReq, PqPooled, ProposerPreparation, SlotSubnets,
+    ClObjectKind, ForkName, GossipDomain, PqInput, PqPooled, ProposerPreparation, SlotSubnets,
     WoofAggregateInput, compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_hash_pq::hash_tree_root_aggregate_header,
@@ -115,6 +115,12 @@ fn gossip_verdicts(adapter: &mut SpineAdapter<SilverSpine>) -> (usize, usize) {
         _ => {}
     });
     verdicts
+}
+
+fn forwarded_votes(adapter: &mut SpineAdapter<SilverSpine>) -> usize {
+    let mut votes = 0;
+    adapter.consume(|input: PqInput, _| votes += matches!(input, PqInput::Vote { .. }) as usize);
+    votes
 }
 
 /// One state serves three epochs, each split by its own rotation stage: in
@@ -614,7 +620,7 @@ fn a_local_slashing_is_verified_at_once() {
 }
 
 /// A vote for a block not yet seen waits for it unrelayed, then counts in
-/// fork choice and reaches the aggregator of its subnet.
+/// fork choice and goes to the aggregator of its subnet.
 #[test]
 fn unknown_root_vote_is_merged_once_its_block_imports() {
     let key = SecretKey::new(&[7; 32]);
@@ -626,7 +632,7 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     tile.unknown_root_pq_votes.on_slot(wall_slot);
     adapter.consume(|_: PeerEvent, _| {});
     adapter.consume(|_: SyncNeed, _| {});
-    adapter.consume(|_: LeanVmReq, _| {});
+    adapter.consume(|_: PqInput, _| {});
     let validator = (0..VALIDATORS as u32)
         .find(|&validator| find_committee_for(&tile, validator).0 == wall_slot)
         .expect("a validator attests at the wall slot");
@@ -642,7 +648,6 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     }
     .encode(&mut subscription);
     tile.aggregator_subnets.record(&subscription);
-    tile.pq_aggregator.on_prover_ready(true);
 
     let msg = pq_gossip_msg(&tile, &mut gossip, &bytes, GossipTopic::BeaconAttestation(subnet));
     tile.on_gossip(msg, &mut adapter.producers);
@@ -654,28 +659,22 @@ fn unknown_root_vote_is_merged_once_its_block_imports() {
     let mut needs = Vec::new();
     adapter.consume(|need: SyncNeed, _| needs.push(need));
     assert_eq!(needs, [SyncNeed::missing_block(late, wall_slot)]);
-    let mut requests = 0;
-    adapter.consume(|_: LeanVmReq, _| requests += 1);
-    assert_eq!(requests, 0);
+    assert_eq!(forwarded_votes(&mut adapter), 0);
 
     tile.fork_choice
         .on_block(BlockImport { slot: wall_slot, ..anchor_child(late, tile.last_applied) });
-    let data_root = hash_attestation_data(SingleAttestationPqView::data(&bytes).as_bytes());
-    tile.pq_aggregator.data_served(wall_slot, data_root, &tile.ticker, &mut adapter.producers);
     tile.promote_unknown_root_votes(&mut adapter.producers);
-    tile.pq_aggregator.send_next(&tile.ticker, &mut tile.events_producer, &mut adapter.producers);
     let validator_count = tile.head_validator_count();
     tile.fork_choice.drain_pending_votes(validator_count, wall_slot + 1);
     assert_eq!(voted_weight(&mut tile, late), MAX_EFFECTIVE_BALANCE);
     assert!(buffered(&tile).is_none(), "promoted once");
-    adapter.consume(|_: LeanVmReq, _| requests += 1);
-    assert_eq!(requests, 1, "the vote goes to the prover");
+    assert_eq!(forwarded_votes(&mut adapter), 1, "the vote goes to the aggregator");
 }
 
 /// A subscribed aggregator duty is scheduled once, with its committee as the
-/// shuffling has it. It expires as the aggregator prunes its slot.
+/// shuffling has it.
 #[test]
-fn a_subscribed_aggregator_duty_is_scheduled_then_expires() {
+fn a_subscribed_aggregator_duty_is_scheduled_once() {
     let key = SecretKey::new(&[7; 32]);
     let wall_slot = 30;
     let (mut tile, _gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, wall_slot);
@@ -691,42 +690,29 @@ fn a_subscribed_aggregator_duty_is_scheduled_then_expires() {
         .encode(&mut encoded);
         encoded
     };
-    adapter.subscribe_broadcast::<PqMeasurement>();
+    adapter.consume(|_: PqInput, _| {});
     tile.aggregator_subnets.record(&subscription(wall_slot));
     tile.aggregator_subnets.record(&subscription(wall_slot + 1));
 
-    let mut measurements = Vec::new();
+    let mut duties = Vec::new();
     tile.schedule_aggregator_duties(wall_slot, &mut adapter.producers);
     tile.schedule_aggregator_duties(wall_slot, &mut adapter.producers);
-    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
+    adapter.consume(|input: PqInput, _| {
+        if let PqInput::AggregatorDuty { .. } = input {
+            duties.push(input);
+        }
+    });
     let [
-        PqMeasurement::AggregateDuty {
-            slot,
-            committee,
-            due,
-            committee_len,
-            committees_per_slot,
-            ..
+        PqInput::AggregatorDuty {
+            slot, committee, due, committee_len, committees_per_slot, ..
         },
-    ] = measurements[..]
+    ] = duties[..]
     else {
-        panic!("one duty is due: {measurements:?}")
+        panic!("one duty is due: {duties:?}")
     };
     assert_eq!((slot, committee), (wall_slot, 0));
     assert_eq!((committee_len as usize, committees_per_slot), (VALIDATORS / 32, 1));
     assert_eq!(due, tile.ticker.pq_aggregate_due(wall_slot, 1));
-
-    measurements.clear();
-    for floor in [wall_slot, wall_slot + 1] {
-        tile.pq_aggregator.prune_before(floor, &tile.ticker, &mut adapter.producers);
-    }
-    adapter.consume(|measurement: PqMeasurement, _| measurements.push(measurement));
-    let [PqMeasurement::AggregateDutyExpired { slot, committee, cutoff, .. }] = measurements[..]
-    else {
-        panic!("the scheduled duty expires once: {measurements:?}")
-    };
-    assert_eq!((slot, committee), (wall_slot, 0));
-    assert_eq!(cutoff, tile.ticker.slot_start(wall_slot + 2));
 }
 
 const AGGREGATE_SLOT: Slot = 2 * SLOTS_PER_EPOCH;
@@ -820,90 +806,51 @@ impl PqAggregate {
     }
 }
 
-/// A local proposal can take a proven aggregate as its block proof.
-/// This includes aggregates published by this node, and a head whose last
-/// block came late in the epoch before. An aggregate the head cannot pack is
-/// still stored, for a block on another chain.
+/// A verified aggregate goes to the aggregator with its members while a
+/// validator here proposes. Otherwise it is measured as unwanted.
 #[test]
-fn a_proven_aggregate_serves_a_local_proposal() {
+fn a_verified_aggregate_is_forwarded_only_while_a_validator_here_proposes() {
     let key = SecretKey::new(&[7; 32]);
-    let block = AGGREGATE_SLOT + 2;
-    let cases = [
-        (true, false, true, AGGREGATE_SLOT),
-        (false, false, true, AGGREGATE_SLOT),
-        (true, true, true, AGGREGATE_SLOT),
-        (true, false, false, AGGREGATE_SLOT),
-        (true, false, true, AGGREGATE_SLOT - 1),
-    ];
-    for (local, published_here, justified_source, head_slot) in cases {
+    for local in [true, false] {
         let (mut tile, mut gossip, _spine, mut adapter) =
             pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
-        adapter.consume(|_: LeanVmReq, _| {});
+        adapter.consume(|_: PqInput, _| {});
         adapter.subscribe_broadcast::<PqMeasurement>();
         let mut aggregate = PqAggregate::of_committee_zero_votes(&mut tile, 1);
-        if !justified_source {
-            aggregate.signed[SOURCE_ROOT_AT] ^= 1;
-        }
         aggregate.sign(&key, LeafOffset::AggregateAndProof);
-        tile.last_applied = tile.state_at(tile.canonical_state_id(), head_slot);
-        tile.publish_head_state(|_| {});
-        let proposer = tile.proposer_on_head(block).expect("within the lookahead");
         if local {
             let mut preparation = [0; ProposerPreparation::SIZE];
-            ProposerPreparation { validator_index: proposer, fee_recipient: [1; 20] }
+            ProposerPreparation { validator_index: 0, fee_recipient: [1; 20] }
                 .encode(&mut preparation);
             tile.proposer_preparations.record(&preparation, 2);
-            tile.set_pq_local_proposals(&mut adapter.producers);
-        } else {
-            // The target exists, so only the claims not kept leave it empty.
-            tile.pq_aggregator.set_local_proposals(
-                &[block],
-                false,
-                &tile.ticker,
-                &mut adapter.producers,
-            );
         }
-
-        assert_eq!(tile.proposes_locally(block), local);
 
         let signed = &aggregate.signed;
-        let topic = GossipTopic::BeaconAggregateAndProof;
-        let mut msg = pq_gossip_msg(&tile, &mut gossip, signed, topic);
-        if published_here {
-            msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
-        }
+        let msg = pq_gossip_msg(&tile, &mut gossip, signed, GossipTopic::BeaconAggregateAndProof);
         tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
         tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
-        adapter.consume(|_: LeanVmReq, _| {});
-        let mut pooled = Vec::new();
+        let (mut forwarded, mut members) = (Vec::new(), Vec::new());
+        adapter.consume(|input: PqInput, _| match input {
+            PqInput::Aggregate { count, sample, .. } => forwarded.push((count, sample.pooled)),
+            PqInput::AggregateMembers { members: chunk, len } => {
+                members.extend_from_slice(&chunk[..len as usize])
+            }
+            _ => {}
+        });
+        let mut measured = Vec::new();
         adapter.consume(|measurement: PqMeasurement, _| {
             if let PqMeasurement::Aggregate(sample) = measurement {
-                pooled.push(sample.pooled);
+                measured.push(sample.pooled);
             }
         });
-        assert!(
-            matches!(
-                (local, &pooled[..]),
-                (true, [PqPooled::Stored]) | (false, [PqPooled::Unwanted])
-            ),
-            "local {local}, justified source {justified_source}: {pooled:?}"
-        );
 
-        tile.pq_aggregator.on_prover_ready(true);
-        let tcache = &mut tile.events_producer;
-        tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut adapter.producers);
-        let mut requests = 0;
-        adapter.consume(|_: LeanVmReq, _| requests += 1);
-        assert_eq!(requests, 0, "one aggregate needs no request");
-        let proof = tile.pq_aggregator.block_proof(block);
-        assert_eq!(
-            proof.is_some(),
-            local && justified_source,
-            "local {local}, published here {published_here}, justified source {justified_source}, \
-             head slot {head_slot}"
-        );
-        if let Some((attestations, proof)) = proof {
-            assert_eq!((attestations.len(), proof), (1, &b"proof"[..]));
+        if local {
+            assert!(matches!(forwarded[..], [(1, PqPooled::NotReached)]), "{forwarded:?}");
+            assert_eq!(members.len(), 1);
+            assert!(measured.is_empty(), "the aggregator measures it");
+        } else {
+            assert!(forwarded.is_empty() && members.is_empty());
+            assert!(matches!(measured[..], [PqPooled::Unwanted]), "{measured:?}");
         }
     }
 }
@@ -1203,21 +1150,15 @@ impl GapVote {
     fn new(block: Option<Slot>, unknown_root: bool) -> Self {
         let key = SecretKey::new(&[7; 32]);
         let (mut tile, mut gossip, spine, mut adapter) = pq_tile(&key.public_key(), 0, Self::SLOT);
-        tile.pq_aggregator.set_head_checkpoints(None);
         tile.unknown_root_pq_votes.on_slot(Self::SLOT);
         adapter.consume(|_: PeerEvent, _| {});
         adapter.consume(|_: SyncNeed, _| {});
-        adapter.consume(|_: LeanVmReq, _| {});
+        adapter.consume(|_: PqInput, _| {});
         let mut preparation = [0; ProposerPreparation::SIZE];
         ProposerPreparation { validator_index: 0, fee_recipient: [1; 20] }.encode(&mut preparation);
         tile.proposer_preparations.record(&preparation, 2);
         if let Some(block) = block {
-            tile.pq_aggregator.set_local_proposals(
-                &[block],
-                false,
-                &tile.ticker,
-                &mut adapter.producers,
-            );
+            tile.local_proposal_slots.set(&[block]);
         }
 
         let validator = (0..VALIDATORS as u32)
@@ -1246,33 +1187,21 @@ impl GapVote {
         assert_eq!(votes.attesters.len(), 1);
         assert!(votes.aggregated.is_empty());
     }
-
-    fn requests_at_the_vote_gate(&mut self) -> usize {
-        let tile = &mut self.tile;
-        let gate = tile.ticker.pq_aggregate_due(Self::SLOT, AGGREGATORS_PER_COMMITTEE as u64 - 1);
-        tile.ticker.set_since_genesis_ms(gate.as_millis_u64());
-        tile.pq_aggregator.on_prover_ready(true);
-        let tcache = &mut tile.events_producer;
-        tile.pq_aggregator.send_next(&tile.ticker, tcache, &mut self.adapter.producers);
-        let mut requests = 0;
-        self.adapter.consume(|_: LeanVmReq, _| requests += 1);
-        requests
-    }
 }
 
 #[test]
-fn a_vote_with_no_duty_is_stored_for_a_local_block_that_wants_its_slot() {
+fn a_vote_with_no_duty_is_forwarded_for_a_local_block_that_wants_its_slot() {
     let wants = Some(GapVote::WANTS_SLOT);
-    assert_eq!(GapVote::new(wants, false).requests_at_the_vote_gate(), 1);
-    let no_block = GapVote::new(None, false).requests_at_the_vote_gate();
+    assert_eq!(forwarded_votes(&mut GapVote::new(wants, false).adapter), 1);
+    let no_block = forwarded_votes(&mut GapVote::new(None, false).adapter);
     assert_eq!(no_block, 0, "no local block wants the slot");
 }
 
 #[test]
-fn a_buffered_vote_with_no_duty_is_stored_once_its_block_imports() {
+fn a_buffered_vote_with_no_duty_is_forwarded_once_its_block_imports() {
     let mut gap_vote = GapVote::new(Some(GapVote::WANTS_SLOT), true);
     gap_vote.import_the_unknown_block();
-    assert_eq!(gap_vote.requests_at_the_vote_gate(), 1);
+    assert_eq!(forwarded_votes(&mut gap_vote.adapter), 1);
 }
 
 #[test]

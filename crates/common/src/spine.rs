@@ -3,8 +3,9 @@
 pub use cl_measurement::*;
 pub use cluster_admin::*;
 use flux::{communication::ShmemData, spine::SpineQueue, spine_derive::from_spine, tile::TileInfo};
-pub use leanvm::{LeanVmReq, LeanVmResp, RefusalCode};
+pub use leanvm::RefusalCode;
 pub use messages::*;
+pub use pq_aggregation::*;
 pub use pq_events::*;
 pub use pq_measurement::*;
 pub use stream_id::{LOCAL_GOSSIP_STREAM_ID, P2pStreamId};
@@ -21,6 +22,7 @@ mod cl_measurement;
 mod cluster_admin;
 pub mod leanvm;
 mod messages;
+mod pq_aggregation;
 mod pq_events;
 mod pq_measurement;
 mod stream_id;
@@ -86,12 +88,10 @@ pub struct SilverSpine {
     #[queue(size(2usize.pow(8)))]
     pub engine_health: SpineQueue<EngineHealthEvent>,
 
+    #[queue(size(2usize.pow(16)))]
+    pub pq_inputs: SpineQueue<PqInput>,
     #[queue(size(2usize.pow(8)))]
-    pub leanvm_reqs: SpineQueue<LeanVmReq>,
-    #[queue(size(2usize.pow(8)))]
-    pub leanvm_resps: SpineQueue<LeanVmResp>,
-    #[queue(size(2usize.pow(8)))]
-    pub leanvm_ready: SpineQueue<LeanVmReady>,
+    pub pq_proofs: SpineQueue<PqProof>,
     /// Sized for a mainnet slot's votes, read every 100 ms by surfer.
     #[queue(size(2usize.pow(16)))]
     pub pq_events: SpineQueue<PqEvent>,

@@ -49,9 +49,10 @@ fn keep_freed_memory() {
 }
 
 const BEACON_STATE_TCACHE_SIZE: usize = 1 << 25;
-const LEANVM_TCACHE_SIZE: usize = 1 << 24;
-/// Two mainnet slots of votes, so the ring never laps a vote in a batch.
-const GOSSIP_TCACHE_SIZE: usize = 1 << 26;
+const PQ_INPUT_TCACHE_SIZE: usize = 1 << 28;
+const PQ_OUTPUT_TCACHE_SIZE: usize = 1 << 27;
+/// PQ votes go to `PqInput`; the beacon tile only opens this ring.
+const GOSSIP_TCACHE_SIZE: usize = 1 << 16;
 /// Lets the tiles start before the first replayed slot does.
 const START_MARGIN: Duration = Duration::from_millis(500);
 
@@ -151,12 +152,14 @@ fn run(args: Args) -> Result<String, String> {
     let gossip = TCache::producer(TCacheId::ControlProcessing, GOSSIP_TCACHE_SIZE);
     let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
     let handoff = TCache::producer(TCacheId::BeaconStateHandoff, BEACON_STATE_TCACHE_SIZE);
-    let leanvm = TCache::producer(TCacheId::LeanVmProcessing, LEANVM_TCACHE_SIZE);
+    let pq_input = TCache::producer(TCacheId::PqInput, PQ_INPUT_TCACHE_SIZE);
+    let pq_output = TCache::producer(TCacheId::PqOutput, PQ_OUTPUT_TCACHE_SIZE);
     let tcaches = TCacheTable::from_iter([
         gossip.cache_ref(),
         boundary.cache_ref(),
         handoff.cache_ref(),
-        leanvm.cache_ref(),
+        pq_input.cache_ref(),
+        pq_output.cache_ref(),
         TCache::producer(TCacheId::NetworkProcessing, 1 << 16).cache_ref(),
         TCache::producer(TCacheId::StorageDelivery, 1 << 16).cache_ref(),
         TCache::producer(TCacheId::ControlSlot, 1 << 16).cache_ref(),
@@ -170,7 +173,15 @@ fn run(args: Args) -> Result<String, String> {
         strategy.to_possible_value().expect("named replay strategy").get_name(),
     );
     let leanvm_config = TileConfig::new(cores[0], Some(ThreadNiceness::Highest));
-    let mut leanvm_tile = LeanVmTile::new(cores, ProverConfig::default(), tcaches, leanvm);
+    let unset_ticker = SlotTicker::new(0, &spec, Duration::from_secs(4));
+    let mut leanvm_tile = LeanVmTile::new(
+        cores,
+        ProverConfig::default(),
+        tcaches,
+        pq_output,
+        unset_ticker,
+        strategy.into(),
+    );
     let warm_up_start = Instant::now();
     leanvm_tile.start_prover();
     let warm_up_took = warm_up_start.elapsed();
@@ -183,6 +194,7 @@ fn run(args: Args) -> Result<String, String> {
     let replay_clock = Arc::new(ReplayClock::default());
     ticker.set_replay_clock(replay_clock.clone());
     ticker.set_replay_aggregate_deadline_ms(deadline);
+    leanvm_tile.set_ticker(ticker.clone());
     let mut votes = Vec::new();
     for (&slot, curve) in slots.iter().zip(curves.iter().cycle()) {
         let start = ticker.slot_start(slot);
@@ -216,8 +228,7 @@ fn run(args: Args) -> Result<String, String> {
         EngineConfig::default().get_payload_timeout(),
         ValidatorCustody::new(NodeId::new(&[0; 32]), 8),
         0,
-    )
-    .with_merge_policy(strategy.into());
+    );
 
     let (outcome, result) = mpsc::channel();
     let slot = Nanos::from_millis(spec.slot_duration_ms());
@@ -235,7 +246,7 @@ fn run(args: Args) -> Result<String, String> {
         ticker,
         votes,
         builder,
-        GossipWriter::new(gossip, fork_digest),
+        GossipWriter::new(pq_input, fork_digest),
         ApiStandIn::new(boundary, &slots, &[0], reads),
         Report::new(log, slot_starts, vote_count),
         replay_clock.clone(),

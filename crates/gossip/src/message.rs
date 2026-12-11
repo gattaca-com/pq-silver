@@ -16,6 +16,25 @@ use crate::{GossipHandlerEvent, control::copy_idontwants_to_protobuf_output, ded
 
 const IDONTWANT_MESSAGE_LEN_THRESHOLD: usize = 1000;
 
+/// PQ votes and aggregates have their own ring, as the aggregator pins them
+/// for several slots.
+pub(super) fn is_pq_input(topic: GossipTopic, format: ForkName) -> bool {
+    format == ForkName::Pq &&
+        matches!(topic, GossipTopic::BeaconAttestation(_) | GossipTopic::BeaconAggregateAndProof)
+}
+
+pub(super) fn ssz_ring<'a>(
+    topic: GossipTopic,
+    format: ForkName,
+    incoming: &'a mut TProducer,
+    pq_input: Option<&'a mut TProducer>,
+) -> &'a mut TProducer {
+    match pq_input {
+        Some(producer) if is_pq_input(topic, format) => producer,
+        _ => incoming,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_incoming(
     topic_string: &str,
@@ -26,6 +45,7 @@ pub(super) fn handle_incoming(
     dedup_cache: &mut DedupCache,
     incoming_gossip_publish: &mut TProducer,
     data_columns_publish: Option<&mut TProducer>,
+    pq_input_publish: Option<&mut TProducer>,
     mcache_publish: &mut TProducer,
     emit: &mut impl FnMut(GossipHandlerEvent),
 ) -> Result<(), Error> {
@@ -79,10 +99,10 @@ pub(super) fn handle_incoming(
     let (publish, ssz_cache, mut reservation) = match retained {
         Some((producer, reservation)) => (producer, SszCache::DataColumns, reservation),
         None => {
-            let reservation = incoming_gossip_publish
-                .reserve(len, false)
-                .ok_or(Error::BufferTooSmall)
-                .inspect_err(|e| {
+            let publish =
+                ssz_ring(topic, domain.format(), incoming_gossip_publish, pq_input_publish);
+            let reservation =
+                publish.reserve(len, false).ok_or(Error::BufferTooSmall).inspect_err(|e| {
                     silver_log::error!(
                         ?e,
                         len,
@@ -90,7 +110,7 @@ pub(super) fn handle_incoming(
                         "failed to reserve incoming gossip SSZ"
                     );
                 })?;
-            (incoming_gossip_publish, SszCache::Gossip, reservation)
+            (publish, SszCache::Gossip, reservation)
         }
     };
 
@@ -315,6 +335,7 @@ mod tests {
             &mut DedupCache::default(),
             &mut ssz,
             None,
+            None,
             &mut protobuf,
             &mut |_| panic!("a dropped topic emits no event"),
         );
@@ -386,6 +407,7 @@ mod tests {
                 &mut dedup,
                 &mut ssz,
                 None,
+                None,
                 &mut protobuf,
                 &mut |event| events.push(event),
             );
@@ -441,6 +463,7 @@ mod tests {
             &mut DedupCache::default(),
             &mut ssz,
             Some(&mut columns),
+            None,
             &mut protobuf,
             &mut |event| {
                 if let GossipHandlerEvent::NewGossip(msg) = event {
@@ -476,6 +499,7 @@ mod tests {
                 Nanos::now(),
                 &mut dedup,
                 ssz,
+                None,
                 None,
                 &mut protobuf,
                 &mut |event| events.push(event),
@@ -550,6 +574,7 @@ mod tests {
                 Nanos::now(),
                 &mut dedup,
                 &mut ssz,
+                None,
                 None,
                 &mut relay,
                 &mut |event| events.push(event),

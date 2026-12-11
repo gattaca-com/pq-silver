@@ -4,13 +4,16 @@ use silver_beacon_state_data::{
     B256, Epoch, PARTICIPATION_FLAGS, PARTICIPATION_WEIGHTS, SLOTS_PER_EPOCH, Slot, StateReadView,
     TIMELY_TARGET_FLAG,
 };
-use silver_common::ssz_view::{AttestationDataView, AttestationPqView};
+use silver_common::{
+    ChainCheckpoints, TargetMatch,
+    ssz_view::{AttestationDataView, AttestationPqView},
+};
 
 use crate::{
     error::AttestationError,
     stf::{
-        AttestedCommittees, ChainCheckpoints, EFFECTIVE_BALANCE_INCREMENT, ParsedAttestationData,
-        ShufflingRef, TargetMatch, voted_block_slot,
+        AttestedCommittees, EFFECTIVE_BALANCE_INCREMENT, ParsedAttestationData, ShufflingRef,
+        voted_block_slot,
     },
     validate::validate_attestation_data_view,
 };

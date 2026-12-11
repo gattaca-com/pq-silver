@@ -775,11 +775,13 @@ impl BeaconApi {
             "api_boundary_processing",
             TReadMode::SlidingManualFree,
         )?;
+        self.reader.open(TCacheId::PqOutput, "api_pq_output", TReadMode::SlidingManualFree)?;
         let forwarders = [TileId::BeaconState, TileId::Columns];
         self.reader.declare(TCacheId::ControlProcessing, &forwarders);
         self.reader.declare(TCacheId::NetworkProcessing, &forwarders);
         self.reader.declare(TCacheId::ControlSlot, &[TileId::Columns]);
         self.reader.declare(TCacheId::BoundaryProcessing, &[TileId::Control, TileId::BeaconState]);
+        self.reader.declare(TCacheId::PqOutput, &[TileId::BeaconState]);
         Ok(())
     }
 
@@ -1837,6 +1839,7 @@ mod tests {
                     TCacheId::NetworkProcessing,
                     TCacheId::ControlSlot,
                     TCacheId::BeaconStateHandoff,
+                    TCacheId::PqOutput,
                 ]
                 .map(|id| TCache::producer(id, 1 << 16).cache_ref())
                 .into_iter()
@@ -2777,10 +2780,12 @@ mod tests {
         ];
         let outgoing_rpc = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
         let beacon_state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
+        let pq_output = TCache::producer(TCacheId::PqOutput, 1 << 16);
         server.api.reader = TCacheReader::new(TCacheTable::from_iter(
             sources.iter().map(|(_, _, producer)| producer.cache_ref()).chain([
                 outgoing_rpc.cache_ref(),
                 beacon_state.cache_ref(),
+                pq_output.cache_ref(),
                 server.submissions.cache_ref(),
             ]),
         ));

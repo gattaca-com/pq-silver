@@ -5931,8 +5931,11 @@ version = "0.1.0-alpha.27"
 dependencies = [
  "flux",
  "flux-profiler",
+ "rustc-hash",
  "shimvm",
+ "silver_beacon_state_data",
  "silver_common",
+ "silver_config",
  "silver_log",
 ]
 

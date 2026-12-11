@@ -103,11 +103,11 @@ silver_stages = { path = "crates/stages" }
 silver_control = { path = "crates/control" }
 silver_discovery = {path = "crates/discovery" }
 silver_gossip = {path = "crates/gossip" }
-seacast-core = { git = "https://github.com/gattaca-com/seacast-rs", rev = "c236d71cd7c1b6c89864c28f714c7b982583334f" }
-seacast-codec = { git = "https://github.com/gattaca-com/seacast-rs", rev = "c236d71cd7c1b6c89864c28f714c7b982583334f" }
-seacast-gossipsub = { git = "https://github.com/gattaca-com/seacast-rs", rev = "c236d71cd7c1b6c89864c28f714c7b982583334f" }
-seacast-waggle = { git = "https://github.com/gattaca-com/seacast-rs", rev = "c236d71cd7c1b6c89864c28f714c7b982583334f" }
-seacast-woof = { git = "https://github.com/gattaca-com/seacast-rs", rev = "c236d71cd7c1b6c89864c28f714c7b982583334f" }
+seacast-core = { git = "https://github.com/gattaca-com/seacast-rs", rev = "b48d653ab7f0915c12add61c905aa2e6c36f2472" }
+seacast-codec = { git = "https://github.com/gattaca-com/seacast-rs", rev = "b48d653ab7f0915c12add61c905aa2e6c36f2472" }
+seacast-gossipsub = { git = "https://github.com/gattaca-com/seacast-rs", rev = "b48d653ab7f0915c12add61c905aa2e6c36f2472" }
+seacast-waggle = { git = "https://github.com/gattaca-com/seacast-rs", rev = "b48d653ab7f0915c12add61c905aa2e6c36f2472" }
+seacast-woof = { git = "https://github.com/gattaca-com/seacast-rs", rev = "b48d653ab7f0915c12add61c905aa2e6c36f2472" }
 silver_httpcore = { path = "crates/httpcore" }
 silver_network = {path = "crates/network" }
 silver_observe = { path = "crates/observe" }

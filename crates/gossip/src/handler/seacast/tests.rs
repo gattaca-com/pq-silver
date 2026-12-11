@@ -1198,7 +1198,7 @@ fn publish_woof_fixture(node: &mut Node, ssz: &[u8]) -> bool {
     let tree = ChunkTree::of(&std::array::from_fn(|index| seacast_codec::sha256(chunk(index))));
     let mut header = Vec::with_capacity(woof::MAX_HEADER);
     woof::write_header(ssz, &tree.root(), &mut header);
-    core.publish_woof_chunks(AGGREGATES, &header, &tree, chunking, size, chunk) == Some(true)
+    core.publish_woof_chunks(AGGREGATES, &header, &tree, chunking, size, chunk) == Ok(true)
 }
 
 /// What a frame of the aggregates' type carries in EIP-8529's messages: its
@@ -2192,6 +2192,14 @@ fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
         (3, Err(LocalGossipFailure::Internal))
     ]);
     handler.seacast.core = core;
+    let chunks = &mut handler.seacast.core.as_mut().unwrap().node.chunks;
+    let room = std::mem::replace(chunks, seacast_core::PreallocMap::with_capacity(0));
+    assert!(matches!(
+        handler.submit_woof_aggregate(4, id, &header),
+        Err(LocalGossipFailure::ChunkTableFull)
+    ));
+    assert!(store(handler).is_none());
+    handler.seacast.core.as_mut().unwrap().node.chunks = room;
     assert!(handler.submit_woof_aggregate(4, id, &header).unwrap().is_none());
     assert!(store(handler).is_some());
     assert!(handler.woof_already_published(id));
@@ -2207,6 +2215,7 @@ fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
             }) => Some((id, message, outcome)),
             _ => None,
         });
+    assert!(matches!(publications.next(), Some((_, _, AggregatePublicationOutcome::Failed))));
     let Some((published, message, AggregatePublicationOutcome::Accepted)) = publications.next()
     else {
         panic!("the retried origin was admitted");

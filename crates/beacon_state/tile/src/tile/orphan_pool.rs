@@ -152,7 +152,7 @@ impl BeaconStateTile {
             Unblocked::Ready(Pending { read, meta }) => {
                 let replayed = match meta.arrival {
                     BlockArrival::Gossip(g) => {
-                        self.handle_pinned_gossip(read, g, pre_verified, producers)
+                        self.handle_pinned_gossip(read.into(), g, pre_verified, producers)
                     }
                     BlockArrival::Rpc(stream_id) => {
                         self.handle_rpc_block(stream_id, read, pre_verified, producers)

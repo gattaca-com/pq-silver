@@ -105,6 +105,8 @@ pub enum PqMergeFailure {
     OtherClaims,
     TooManyAggregateProofs,
     TargetPruned,
+    /// The proof was dropped: `PqOutput` had no room to serve it.
+    OutputFull,
 }
 
 impl PqMergeFailure {
@@ -116,6 +118,7 @@ impl PqMergeFailure {
             Self::OtherClaims => "the proof covers other claims",
             Self::TooManyAggregateProofs => "too many aggregate proofs",
             Self::TargetPruned => "the target was pruned",
+            Self::OutputFull => "PqOutput full",
         }
     }
 }

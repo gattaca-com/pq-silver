@@ -12,7 +12,7 @@ use crate::utils::SYNTH_PEER_CONN_ID;
 type Producers = <SilverSpine as flux::spine::FluxSpine>::Producers;
 
 /// Hands votes to the beacon tile as the controller does: SSZ in the
-/// `ControlProcessing` tcache, then `NewGossipMsg` stamped on receipt.
+/// `PqInput` tcache, then `NewGossipMsg` stamped on receipt.
 pub struct GossipWriter {
     producer: TProducer,
     domain: GossipDomain,

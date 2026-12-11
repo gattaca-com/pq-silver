@@ -1,7 +1,6 @@
 mod aggregation_committees;
 mod attestation;
 mod block;
-mod chain_checkpoints;
 mod common;
 mod deposit_signatures;
 mod epoch;
@@ -29,7 +28,6 @@ pub use block::{
     BlockInput, apply_block, collect_sigs_randao, post_state_root_unchecked, process_block_body,
     process_block_header, process_randao_pq, process_slot, process_slots, randao_signing_root,
 };
-pub(crate) use chain_checkpoints::{ChainCheckpoints, TargetMatch};
 pub use common::{BlockVote, BlockVotes, StfScratch, VoteBatch, VoteTarget};
 pub(crate) use common::{MIN_ACTIVATION_BALANCE, for_each_ssz_list_item};
 pub use deposit_signatures::DepositSignatures;

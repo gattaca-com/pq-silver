@@ -849,7 +849,7 @@ impl BeaconApi {
             BeaconStateEvent::PoolChange(change) => {
                 let reader = &mut self.reader;
                 self.ctx.pools.apply(change, |ssz| {
-                    let handed_off = reader.acquire_in::<routes::BeaconStateHandoff>(ssz);
+                    let handed_off = reader.acquire_in::<routes::AggregateCaches>(ssz);
                     match handed_off.buffer() {
                         Ok((bytes, _)) => Some(bytes.into()),
                         Err(e) => {
@@ -874,7 +874,7 @@ impl BeaconApi {
     fn publish_payload_attributes(&mut self, attributes: &PreparedPayloadAttributes) {
         let acquired = attributes
             .withdrawals
-            .map(|ssz| self.reader.acquire_in::<routes::BeaconStateHandoff>(ssz));
+            .map(|ssz| self.reader.acquire_in::<routes::AggregateCaches>(ssz));
         let withdrawals = match acquired.as_ref().map(|acquired| acquired.buffer()) {
             None => &[][..],
             Some(Ok((withdrawals, _))) => withdrawals,
@@ -1769,6 +1769,7 @@ mod tests {
                     TCacheId::NetworkProcessing,
                     TCacheId::ControlSlot,
                     TCacheId::RpcColumns,
+                    TCacheId::PqOutput,
                 ]
                 .map(|id| TCache::producer(id, 1 << 16).cache_ref())
                 .into_iter()
@@ -2706,11 +2707,13 @@ mod tests {
         let outgoing_rpc = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
         let beacon_state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
         let network = TCache::producer(TCacheId::NetworkProcessing, 1 << 16);
+        let pq_output = TCache::producer(TCacheId::PqOutput, 1 << 16);
         server.api.reader = typed::Reader::new(TCacheTable::from_iter(
             sources.iter().map(|(_, _, producer)| producer.cache_ref()).chain([
                 outgoing_rpc.cache_ref(),
                 beacon_state.cache_ref(),
                 network.cache_ref(),
+                pq_output.cache_ref(),
                 server.submissions.cache_ref(),
             ]),
         ));
@@ -4277,15 +4280,14 @@ mod tests {
     /// A PQ `Attestation` over one committee beside its proof, as the
     /// aggregator serves it.
     fn aggregate_bytes(slot: u64) -> Vec<u8> {
-        let attestation_len = ATTESTATION_PQ_FIXED + 1;
-        let mut aggregate = vec![0u8; ProvedAttestationView::FIXED + attestation_len];
-        ProvedAttestationView::write_offsets(&mut aggregate, attestation_len);
-        let attestation = &mut aggregate[ProvedAttestationView::FIXED..];
+        let mut attestation = vec![0u8; ATTESTATION_PQ_FIXED + 1];
         attestation[0..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
         attestation[4..12].copy_from_slice(&slot.to_le_bytes());
         attestation[132] = 0b0000_0100;
         attestation[ATTESTATION_PQ_FIXED] = 0b0001_1010;
-        aggregate.extend_from_slice(&[0x55; 3]);
+        let proof = [0x55; 3];
+        let mut aggregate = vec![0; ProvedAttestationView::len(&attestation, &proof)];
+        ProvedAttestationView::write(&mut aggregate, &attestation, &proof);
         aggregate
     }
 

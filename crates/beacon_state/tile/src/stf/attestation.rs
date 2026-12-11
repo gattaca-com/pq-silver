@@ -219,6 +219,16 @@ impl<'a> AttestedCommittees<'a> {
         })
     }
 
+    /// Each named committee's index, with whether each member attested, in
+    /// committee order.
+    pub fn attested_by_committee(
+        &self,
+    ) -> impl Iterator<Item = (usize, impl Iterator<Item = bool> + use<'_, 'a>)> + use<'_, 'a> {
+        self.indices().zip(self.committees()).map(move |(index, (committee, base))| {
+            (index, (base..base + committee.len()).map(move |bit| self.attested(bit)))
+        })
+    }
+
     pub(crate) fn attesters(&self) -> impl Iterator<Item = u32> + use<'_, 'a> {
         self.members(true)
     }
@@ -799,6 +809,31 @@ mod tests {
             AttestedCommittees::new(&electra, false, &shuffling),
             Err(AttestationError::EmptyCommitteeBits)
         ));
+    }
+
+    /// Each named committee gets its own slice of the concatenated bits,
+    /// re-based to its first member.
+    #[test]
+    fn attested_by_committee_splits_the_bits_at_each_committee() {
+        let shuffled: Vec<u32> = (0..640).collect();
+        let shuffling = EpochShuffling::with_committees_per_slot(&shuffled, 2);
+        let agg_bits = [0b0000_0101, 0b0000_1100, 0b0001_0000];
+        let committees = AttestedCommittees {
+            shuffling: &shuffling,
+            slot: 0,
+            committee_bits: 0b11,
+            agg_bits: &agg_bits,
+        };
+
+        let positions = |attested: &mut dyn Iterator<Item = bool>| {
+            attested.enumerate().filter(|&(_, set)| set).map(|(at, _)| at).collect::<Vec<_>>()
+        };
+        let split: Vec<_> = committees
+            .attested_by_committee()
+            .map(|(index, mut attested)| (index, positions(&mut attested)))
+            .collect();
+
+        assert_eq!(split, [(0, vec![0, 2]), (1, vec![0, 1])], "bit 20 is past both committees");
     }
 
     /// `attested_count` short-circuits the committee walk, so it has to agree

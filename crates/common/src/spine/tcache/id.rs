@@ -16,11 +16,12 @@ pub enum TCacheId {
     BeaconStateHandoff,
     ProposedColumns,
     RpcColumns,
-    LeanVmProcessing,
+    PqInput,
+    PqOutput,
 }
 
 impl TCacheId {
-    pub const COUNT: usize = Self::LeanVmProcessing as usize + 1;
+    pub const COUNT: usize = Self::PqOutput as usize + 1;
     pub const ALL: [Self; Self::COUNT] = [
         Self::NetworkIngress,
         Self::NetworkProcessing,
@@ -35,7 +36,8 @@ impl TCacheId {
         Self::BeaconStateHandoff,
         Self::ProposedColumns,
         Self::RpcColumns,
-        Self::LeanVmProcessing,
+        Self::PqInput,
+        Self::PqOutput,
     ];
 
     pub fn from_index(index: u64) -> Option<Self> {
@@ -58,7 +60,8 @@ impl TCacheId {
             Self::BeaconStateHandoff => "beacon_state_handoff",
             Self::ProposedColumns => "proposed_columns",
             Self::RpcColumns => "rpc_columns",
-            Self::LeanVmProcessing => "leanvm_processing",
+            Self::PqInput => "pq_input",
+            Self::PqOutput => "pq_output",
         }
     }
 }

@@ -51,7 +51,7 @@ impl AggregateRequest {
         let Some(ssz) = ssz else {
             return resp.error(404, "no matching aggregate found");
         };
-        let posted = reader.acquire_in::<routes::BeaconStateHandoff>(ssz);
+        let posted = reader.acquire_in::<routes::AggregateCaches>(ssz);
         match posted.buffer() {
             Ok((bytes, _)) => {
                 let version = spec.fork_at_slot(self.committee.slot).name();

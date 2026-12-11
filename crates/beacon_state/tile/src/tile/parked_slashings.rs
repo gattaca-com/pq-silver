@@ -1,12 +1,12 @@
 use std::collections::VecDeque;
 
-use silver_common::{LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, routes::BlockPin};
+use silver_common::{LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, routes::GossipPin};
 
 /// The pin holds the reader's tail, so the bytes stay readable until the
 /// tcache's lag eviction drops it.
 pub(super) struct ParkedSlashing {
     pub(super) msg: NewGossipMsg,
-    pub(super) pin: BlockPin,
+    pub(super) pin: GossipPin,
 }
 
 impl ParkedSlashing {

@@ -14,7 +14,7 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
     EngineGetPayloadReq, EngineGetPayloadResp, EnginePreparePayloadReq, EnginePreparePayloadResp,
-    EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
+    EngineReq, TargetKey, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
     SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead,
     block_contents::BLOCK_CONTENTS_FIXED,
     routes,
@@ -23,7 +23,7 @@ use silver_common::{
     ssz_view::{
         AttestationPqView, BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT,
         BuilderBidFuluView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
-        MAX_ATTESTATIONS_PQ, SYNC_AGGREGATE_SIZE, SignedBuilderBidFuluView,
+        MAX_ATTESTATIONS_PQ, ProvedAttestationView, SYNC_AGGREGATE_SIZE, SignedBuilderBidFuluView,
         SignedExecutionPayloadBidView, VRFProof, XMSS_SIGNATURE_SIZE,
     },
     typed, wei_saturating,
@@ -40,9 +40,9 @@ use super::{
     gossip::BidSignature,
     payload_attributes::{PayloadBasis, PayloadContext},
     payload_execution_requests::requests_layout_at,
-    pq_aggregation::PqAggregator,
+    served_proofs::ServedProofs,
 };
-use crate::stf::{self, BlockInput, decode_bid, get_expected_withdrawals};
+use crate::stf::{self, BlockInput, for_each_ssz_list_item, decode_bid, get_expected_withdrawals};
 
 mod attestation_rewards;
 mod bid_weight;
@@ -236,14 +236,32 @@ impl PackedOperations {
     /// attestation in it is includable.
     fn pack_merge(
         &mut self,
-        aggregator: &PqAggregator,
+        served: &ServedProofs,
         rewards: &AttestationRewards<'_>,
         block_slot: Slot,
     ) {
-        let Some((attestations, proof)) = aggregator.block_proof(block_slot) else {
+        let Some(served) = served.block_proof(block_slot) else {
             silver_log::warn!(slot = block_slot, "no merged proof; packed no attestations");
             return;
         };
+        let Some(record) = served.record() else {
+            silver_log::warn!(slot = block_slot, "merged proof lost to PqOutput; packed nothing");
+            return;
+        };
+        let list = ProvedAttestationView::attestation(record);
+        let mut attestations = Vec::new();
+        let listed = for_each_ssz_list_item(
+            list,
+            |_, _| (),
+            |attestation| {
+                attestations.push(attestation);
+                Ok(())
+            },
+        );
+        if listed.is_err() {
+            silver_log::error!(slot = block_slot, "malformed merged proof; packed no attestations");
+            return;
+        }
         if attestations.len() > MAX_ATTESTATIONS_PQ {
             silver_log::warn!(
                 slot = block_slot,
@@ -275,15 +293,13 @@ impl PackedOperations {
         if value == 0 {
             return;
         }
-        let mut at = 4 * attestations.len();
-        for attestation in &attestations {
-            self.attestations.extend_from_slice(&(at as u32).to_le_bytes());
-            at += attestation.len();
+        self.attestations.extend_from_slice(list);
+        self.proof.extend_from_slice(ProvedAttestationView::proof(record));
+        if !served.is_live() {
+            silver_log::warn!(slot = block_slot, "merged proof lost to PqOutput; packed nothing");
+            self.attestations.clear();
+            self.proof.clear();
         }
-        attestations
-            .iter()
-            .for_each(|attestation| self.attestations.extend_from_slice(attestation));
-        self.proof.extend_from_slice(proof);
     }
 
     fn operations(&self) -> Operations<'_> {
@@ -1078,8 +1094,10 @@ impl BeaconStateTile {
             packed.clear();
             self.slashing_pool.select(&pre_state, &mut packed.slashings);
             if let Some(rewards) = &rewards {
-                self.pq_aggregator.on_block_proof_read(proposal.slot, &self.ticker, producers);
-                packed.pack_merge(&self.pq_aggregator, rewards, proposal.slot);
+                let (target, at) =
+                    (TargetKey::BlockProof(proposal.slot), self.ticker.since_genesis());
+                self.served_proofs.read(target, at, producers);
+                packed.pack_merge(&self.served_proofs, rewards, proposal.slot);
             }
             return;
         }

@@ -1,5 +1,6 @@
 use std::mem;
 
+use flux::type_hash_derive::TypeHash;
 use flux_profiler::timed;
 pub use silver_preset::{
     EPOCHS_PER_ETH1_VOTING_PERIOD, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR,
@@ -307,6 +308,8 @@ impl Immutable {
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+#[derive(TypeHash)]
 pub struct Checkpoint {
     pub epoch: Epoch,
     pub root: B256,

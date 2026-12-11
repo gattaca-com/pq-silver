@@ -20,11 +20,14 @@ caches!(
     BeaconStateHandoff,
     ProposedColumns,
     RpcColumns,
-    LeanVmProcessing,
+    PqInput, PqOutput,
 );
 
 cache_set!(PayloadCaches = ControlProcessing | NetworkProcessing);
 cache_set!(PersistCaches = PayloadCaches | BoundaryProcessing);
+cache_set!(GossipCaches = PersistCaches | PqInput);
+pub type GossipPin = Pin<GossipCaches, BeaconState>;
+cache_set!(AggregateCaches = BeaconStateHandoff | PqOutput);
 cache_set!(EnvelopeCaches = PayloadCaches | StorageDelivery);
 cache_set!(LocalGossipCaches = BoundaryProcessing | BeaconStateHandoff);
 
@@ -37,7 +40,8 @@ cache_set!(ValidatedCaches = ColumnCaches | ControlSlot);
 cache_set!(StoredColumns = ValidatedCaches | ProposedColumns);
 
 reader!(BeaconState as BeaconState {
-    LeanVmProcessing, Sliding, "bs_leanvm_processing", [];
+    PqInput, Sliding, forward, [];
+    PqOutput, Sliding, forward, [];
     ControlProcessing, Sliding, forward, [];
     NetworkProcessing, Sliding, forward, [];
     BoundaryProcessing, Sliding, forward, [Control];
@@ -46,7 +50,8 @@ reader!(BeaconState as BeaconState {
 });
 
 reader!(LeanVm {
-    BeaconStateHandoff, Sliding, "leanvm_beacon_state_handoff", [];
+    PqInput, Sliding, "leanvm_pq_input", [BeaconState];
+    PqOutput, Sliding, "leanvm_pq_output", [];
 });
 
 reader!(Columns as Columns {
@@ -108,7 +113,8 @@ reader!(Engine {
     NetworkProcessing, Sliding, "eng_network_processing", [BeaconState];
 });
 
-reader!(BeaconApi {
+reader!(BeaconApi as ApplicationBoundary {
+    PqOutput, SlidingManualFree, forward, [BeaconState];
     ControlProcessing, Sliding, "api_control_processing", [BeaconState, Columns];
     NetworkProcessing, Sliding, "api_network_processing", [BeaconState, Columns];
     ControlSlot, Sliding, "api_control_slot", [Cells];

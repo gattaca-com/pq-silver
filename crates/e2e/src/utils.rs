@@ -204,6 +204,7 @@ impl PmBsHarness {
                 TCache::producer(TCacheId::BoundaryProcessing, 32).cache_ref(),
                 TCache::producer(TCacheId::ProposedColumns, 32).cache_ref(),
                 handoff_cache,
+                pq_output_p.cache_ref(),
             ]),
             TCache::producer(TCacheId::ClusterOutbound, 1 << 12),
             None,

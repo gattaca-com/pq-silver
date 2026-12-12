@@ -775,7 +775,11 @@ impl BeaconApi {
             "api_boundary_processing",
             TReadMode::SlidingManualFree,
         )?;
-        self.reader.open(TCacheId::PqOutput, "api_pq_output", TReadMode::SlidingManualFree)?;
+        self.reader.open_forwarder(
+            TileId::ApplicationBoundary,
+            TCacheId::PqOutput,
+            TReadMode::SlidingManualFree,
+        )?;
         let forwarders = [TileId::BeaconState, TileId::Columns];
         self.reader.declare(TCacheId::ControlProcessing, &forwarders);
         self.reader.declare(TCacheId::NetworkProcessing, &forwarders);

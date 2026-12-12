@@ -31,6 +31,8 @@ struct GossipPublications {
     incoming: TProducer,
     rpc: TProducer,
     boundary: TProducer,
+    #[cfg(feature = "seacast")]
+    pq_output: TProducer,
     payload: TCacheRead,
     outbound: TCacheReader,
     _spine: Box<SilverSpine>,
@@ -40,6 +42,21 @@ struct GossipPublications {
 struct Observer;
 impl Tile<SilverSpine> for Observer {
     fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
+}
+
+#[cfg(feature = "seacast")]
+#[test]
+fn reads_pq_output_forwarded_by_beacon_api() {
+    let mut capture = GossipPublications::attach(GossipTopic::BeaconAggregateAndProof, &[]);
+    let mut api_reader = TCacheReader::new(TCacheTable::from_iter([capture.pq_output.cache_ref()]));
+    api_reader
+        .open_forwarder(TileId::ApplicationBoundary, TCacheId::PqOutput, TReadMode::Sliding)
+        .unwrap();
+
+    let proof = b"aggregate proof";
+    let posted = api_reader.acquire(write_bytes(&mut capture.pq_output, proof));
+    let forwarded = capture.controller.reader.acquire(posted.to_read());
+    assert_eq!(forwarded.buffer().unwrap().0, proof);
 }
 
 impl GossipPublications {
@@ -82,10 +99,11 @@ impl GossipPublications {
         let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
         let proposed = TCache::producer(TCacheId::ProposedColumns, 1 << 12);
         let state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
+        let pq_output = TCache::producer(TCacheId::PqOutput, 1 << 16);
         // Plays the network: the handler's mcache pins forward to it.
         outbound.declare(TCacheId::ControlGossip, &[TileId::Control]);
         let tcaches = TCacheTable::from_iter(
-            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state]
+            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state, &pq_output]
                 .map(|p| p.cache_ref()),
         );
         let mut controller = Controller::new(
@@ -131,6 +149,8 @@ impl GossipPublications {
             incoming,
             rpc,
             boundary,
+            #[cfg(feature = "seacast")]
+            pq_output,
             payload,
             outbound,
             _spine: spine,

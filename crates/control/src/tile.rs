@@ -478,6 +478,11 @@ impl Controller {
         )?;
         self.reader
             .declare(TCacheId::BeaconStateHandoff, &[TileId::Columns, TileId::ApplicationBoundary]);
+        #[cfg(feature = "seacast")]
+        {
+            self.reader.open(TCacheId::PqOutput, "ctl_pq_output", TReadMode::Sliding)?;
+            self.reader.declare(TCacheId::PqOutput, &[TileId::ApplicationBoundary]);
+        }
         self.gossip_handler.open_tcaches()
     }
 

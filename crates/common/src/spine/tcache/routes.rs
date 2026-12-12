@@ -205,3 +205,14 @@ mod tests {
         Read::<RpcColumns>::produced(pin.to_read().into_untyped());
     }
 }
+
+impl Accepts<PqOutput, Producer> for Control {}
+impl Accepts<PqOutput, BeaconApi> for Control {}
+
+impl Reader<Control> {
+    pub fn open_pq_output(&mut self) -> Result<(), Error> {
+        self.inner.open(PqOutput::ID, "ctl_pq_output", ReadMode::Sliding)?;
+        self.inner.declare(PqOutput::ID, &[emitter::<PqOutput, BeaconApi>()]);
+        Ok(())
+    }
+}

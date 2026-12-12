@@ -284,6 +284,7 @@ impl PublisherStack {
                     TCache::producer(TCacheId::BoundaryProcessing, 32).cache_ref(),
                     TCache::producer(TCacheId::ProposedColumns, 32).cache_ref(),
                     TCache::producer(TCacheId::BeaconStateHandoff, 32).cache_ref(),
+                    TCache::producer(TCacheId::PqOutput, 32).cache_ref(),
                 ]),
         );
 
@@ -445,6 +446,7 @@ impl EchoStack {
                 TCache::producer(TCacheId::ProposedColumns, 32).cache_ref(),
                 TCache::producer(TCacheId::BeaconStateHandoff, 32).cache_ref(),
                 TCache::producer(TCacheId::RpcColumns, 32).cache_ref(),
+                TCache::producer(TCacheId::PqOutput, 32).cache_ref(),
             ]),
         );
 

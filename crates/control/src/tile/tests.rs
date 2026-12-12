@@ -37,6 +37,8 @@ struct GossipPublications {
     rpc_columns: TProducer,
     forwarder: typed::Reader<routes::Columns>,
     boundary: TProducer,
+    #[cfg(feature = "seacast")]
+    pq_output: TProducer,
     payload: TCacheRead,
     outbound: TestReader,
     _spine: Box<SilverSpine>,
@@ -49,6 +51,21 @@ const PEER_2: PeerConnectionId = PeerConnectionId::new(2, 1);
 struct Observer;
 impl Tile<SilverSpine> for Observer {
     fn loop_body(&mut self, _: &mut SpineAdapter<SilverSpine>) {}
+}
+
+#[cfg(feature = "seacast")]
+#[test]
+fn reads_pq_output_forwarded_by_beacon_api() {
+    let mut capture = GossipPublications::attach(GossipTopic::BeaconAggregateAndProof, &[]);
+    let mut api_reader = silver_common::test_util::TestReader::new(TCacheTable::from_iter([capture.pq_output.cache_ref()]));
+    api_reader
+        .open_forwarder(TileId::ApplicationBoundary, TCacheId::PqOutput, TReadMode::Sliding)
+        .unwrap();
+
+    let proof = b"aggregate proof";
+    let posted = api_reader.acquire(write_bytes(&mut capture.pq_output, proof));
+    let forwarded = capture.controller.reader.acquire_in::<routes::PqOutput>(posted.to_read());
+    assert_eq!(forwarded.buffer().unwrap().0, proof);
 }
 
 impl GossipPublications {
@@ -91,11 +108,12 @@ impl GossipPublications {
         let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
         let proposed = TCache::producer(TCacheId::ProposedColumns, 1 << 12);
         let state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
+        let pq_output = TCache::producer(TCacheId::PqOutput, 1 << 16);
         // Plays the network: the handler's mcache pins forward to it.
         outbound.declare(TCacheId::ControlGossip, &[TileId::Control]);
         let rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let tcaches = TCacheTable::from_iter(
-            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state, &rpc_columns]
+            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state, &rpc_columns, &pq_output]
                 .map(|p| p.cache_ref()),
         );
         let mut controller = Controller::new(
@@ -144,6 +162,8 @@ impl GossipPublications {
             forwarder: silver_common::test_util::column_forwarder(&[&rpc_columns]),
             rpc_columns,
             boundary,
+            #[cfg(feature = "seacast")]
+            pq_output,
             payload,
             outbound,
             _spine: spine,

@@ -461,6 +461,8 @@ impl Controller {
 
     pub fn open_tcaches(&mut self) -> Result<(), TCacheError> {
         self.reader.open()?;
+        #[cfg(feature = "seacast")]
+        self.reader.open_pq_output()?;
         self.gossip_handler.open_tcaches()
     }
 
@@ -900,7 +902,7 @@ impl Tile<SilverSpine> for Controller {
                     committee_index,
                     aggregator_index,
                     data_root,
-                    &self.reader.acquire_in::<routes::BeaconStateHandoff>(ssz).into_inner(),
+                    &self.reader.acquire_in::<routes::AggregateCaches>(ssz).into_inner(),
                 );
                 #[cfg(not(feature = "seacast"))]
                 let prepared = {

@@ -24,7 +24,7 @@ pub(crate) enum GossipWriteState {
     /// stream recreation restarts from here.
     Announcing {
         written: usize,
-        partial_columns: bool,
+        partial_messages: bool,
     },
     /// Initial state on an outbound Waggle stream: its framed
     /// `TopicSubscription`, all that is written on it.
@@ -85,8 +85,8 @@ impl GossipWriteState {
         p2p_id: &P2pStreamId,
     ) -> Result<Spin, StreamError> {
         match self {
-            Self::Announcing { mut written, partial_columns } => {
-                let announcement: &[u8] = if partial_columns {
+            Self::Announcing { mut written, partial_messages } => {
+                let announcement: &[u8] = if partial_messages {
                     GOSSIP_PARTIAL_EXTENSIONS_ANNOUNCEMENT_FRAME
                 } else {
                     GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME
@@ -97,7 +97,7 @@ impl GossipWriteState {
                 if written == announcement.len() {
                     Ok(Spin::Next(Self::Idle))
                 } else {
-                    Ok(Spin::Ok(Self::Announcing { written, partial_columns }))
+                    Ok(Spin::Ok(Self::Announcing { written, partial_messages }))
                 }
             }
             Self::Subscribing { frame, len, mut written } => {
@@ -335,7 +335,7 @@ mod tests {
         };
         let p2p_id = P2pStreamId::new(0, 4, StreamProtocol::GossipSub, false);
 
-        let mut state = GossipWriteState::Announcing { written: 0, partial_columns: false };
+        let mut state = GossipWriteState::Announcing { written: 0, partial_messages: false };
         for _ in 0..64 {
             state = state.spin(&mut io, &p2p_id).unwrap();
         }

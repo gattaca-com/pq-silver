@@ -7,10 +7,8 @@ use std::{
 
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
-#[cfg(feature = "seacast")]
-use silver_common::ForkName;
 use silver_common::{
-    BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
+    BroadcastValidation, Error, ForkName, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
     GossipMsgIn, GossipMsgOut, GossipPayloadCopies, GossipTopic, GossipTraffic, GossipTrafficBytes,
     LOCAL_GOSSIP_STREAM_ID, MessageId, Nanos, NewGossipMsg, P2pStreamId, PeerControl, PeerEvent,
     RpcOffence, RpcSeverity, SelfBuiltGossip, SilverSpine, StreamProtocol, TCacheError, TCacheId,
@@ -30,6 +28,10 @@ use crate::{
     generated::RPCView,
     mcache::MessageCache,
     message::{copy_compressed_to_protobuf_output, handle_incoming, is_pq_input},
+    partial::aggregate::{
+        AGGREGATE_TOPIC, AggregateGroup, AggregateParts, MAX_PARTIAL_BYTES,
+        PartialAggregateReceived,
+    },
     publish_budget::{Admission, PublishBudget},
 };
 
@@ -67,6 +69,7 @@ pub struct GossipHandler {
     extensions: ExtensionTracker,
     publish_budget: PublishBudget,
     partial_columns: PartialColumnsMode,
+    partial_aggregates: PartialColumnsMode,
 
     /// Our `(topic, digest)` subscriptions, and the SUBSCRIBE frame announcing
     /// them, encoded once per change rather than per connection.
@@ -103,6 +106,7 @@ impl GossipHandler {
             extensions: ExtensionTracker::default(),
             publish_budget: PublishBudget::new(slot_duration),
             partial_columns: PartialColumnsMode::Off,
+            partial_aggregates: PartialColumnsMode::Off,
             subscriptions: Vec::new(),
             subscriptions_frame: Vec::new(),
             iwant_buffer: Vec::with_capacity(256),
@@ -357,16 +361,110 @@ impl GossipHandler {
         }
     }
 
+    pub fn partial_aggregates_mode(&self) -> PartialColumnsMode {
+        self.partial_aggregates
+    }
+
+    pub fn request_full_aggregate(
+        &mut self,
+        peer_id: usize,
+        message: MessageId,
+    ) -> Option<GossipMsgOut> {
+        if self.dedup_cache.has(&message) {
+            return None;
+        }
+        let tcache = control::copy_iwants_to_protobuf_output(
+            &mut self.mcache_publish,
+            std::iter::once(&message),
+        )
+        .ok()?;
+        Some(GossipMsgOut { peer_id, tcache, traffic: GossipTraffic::IWANT })
+    }
+
+    pub fn check_partial_aggregate_header(
+        &mut self,
+        domain: GossipDomain,
+        header: &[u8],
+    ) -> Option<MessageId> {
+        let ssz = self
+            .incoming_gossip_publish
+            .write_with(header.len(), |out| out.copy_from_slice(header))?;
+        let msg_hash = msg_id_valid_snappy(
+            &format!("partial aggregate header {}", hex::encode(domain.digest())),
+            header,
+        );
+        self.events.push_back(GossipHandlerEvent::NewGossip(NewGossipMsg {
+            stream_id: LOCAL_GOSSIP_STREAM_ID,
+            topic: GossipTopic::BeaconAggregateAndProofSegment,
+            domain,
+            ssz_cache: silver_common::SszCache::Gossip,
+            woof_aggregate: silver_common::WoofAggregateInput::None,
+            validation: BroadcastValidation::Gossip,
+            msg_hash,
+            recv_ts: Nanos::now(),
+            ssz,
+            protobuf: None,
+        }));
+        Some(msg_hash)
+    }
+
+    pub fn receive_reassembled_aggregate(
+        &mut self,
+        domain: GossipDomain,
+        stream_id: P2pStreamId,
+        received: Nanos,
+        full: &[u8],
+    ) -> Result<(), Error> {
+        let topic = AGGREGATE_TOPIC.to_wire(&hex::encode(domain.digest()));
+        if self.domains.parse(&topic).is_err() ||
+            self.dedup_cache.has(&msg_id_valid_snappy(&topic, full))
+        {
+            return Ok(());
+        }
+        let len = self.compress(full)?;
+        handle_incoming(
+            &topic,
+            Ok((AGGREGATE_TOPIC, domain)),
+            &self.snap_scratch[..len],
+            &stream_id,
+            received,
+            &mut self.dedup_cache,
+            &mut self.incoming_gossip_publish,
+            None,
+            &mut self.pq_input_publish,
+            &mut self.mcache_publish,
+            &mut |event| self.events.push_back(event),
+        )
+    }
+
+    pub fn set_partial_aggregates_mode(&mut self, mode: PartialColumnsMode) {
+        self.partial_aggregates = mode;
+    }
+
+    fn partial_mode(&self, topic: GossipTopic, wire: &str) -> PartialColumnsMode {
+        match topic {
+            GossipTopic::DataColumnSidecar(_) => self.partial_columns,
+            GossipTopic::BeaconAggregateAndProof
+                if self
+                    .domains
+                    .parse(wire)
+                    .is_ok_and(|(_, domain)| domain.format() == ForkName::Pq) =>
+            {
+                self.partial_aggregates
+            }
+            _ => PartialColumnsMode::Off,
+        }
+    }
+
     pub fn set_subscriptions(
         &mut self,
         subscriptions: impl IntoIterator<Item = (GossipTopic, [u8; 4])>,
     ) {
         self.subscriptions_frame.clear();
         for (topic, digest) in subscriptions {
-            let partial = (matches!(topic, GossipTopic::DataColumnSidecar(_)) &&
-                self.partial_columns.supports_sending())
-            .then_some(self.partial_columns);
             let wire = topic.to_wire(&hex::encode(digest));
+            let mode = self.partial_mode(topic, &wire);
+            let partial = mode.supports_sending().then_some(mode);
             control::append_subscription(&mut self.subscriptions_frame, &wire, partial);
         }
     }
@@ -379,11 +477,7 @@ impl GossipHandler {
         match peer_control {
             PeerControl::P2pGossipSubscribe { p2p: _, p2p_connection, topic, digest } => {
                 let wire = topic.to_wire(&hex::encode(digest));
-                let mode = if matches!(topic, GossipTopic::DataColumnSidecar(_)) {
-                    self.partial_columns
-                } else {
-                    PartialColumnsMode::Off
-                };
+                let mode = self.partial_mode(topic, &wire);
                 if let Ok(tcache) =
                     control::copy_subscriptions(&mut self.mcache_publish, &[&wire], mode)
                 {
@@ -570,6 +664,39 @@ impl GossipHandler {
                 {
                     GossipTrafficBytes::Recv.add(GossipTraffic::of(topic), message.len());
                     counted += message.len();
+                }
+
+                if self.partial_aggregates.supports_sending() &&
+                    stream_id.protocol() == StreamProtocol::GossipSubV13 &&
+                    let Some(partial) = gossip_proto.partial.as_option() &&
+                    let Some(wire) =
+                        partial.topic_id.and_then(|bytes| str::from_utf8(bytes).ok()) &&
+                    let Ok((AGGREGATE_TOPIC, domain)) = self.domains.parse(wire) &&
+                    domain.format() == ForkName::Pq &&
+                    let Some(group) = partial.group_id.and_then(AggregateGroup::read)
+                {
+                    let parts = partial.parts_metadata.and_then(AggregateParts::read);
+                    let piece = self
+                        .partial_aggregates
+                        .requests()
+                        .then_some(partial.partial_message)
+                        .flatten()
+                        .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_PARTIAL_BYTES)
+                        .and_then(|bytes| {
+                            self.incoming_gossip_publish.write_with(bytes.len(), |out| {
+                                out.copy_from_slice(bytes);
+                            })
+                        });
+                    if parts.is_some() || piece.is_some() {
+                        emit(GossipHandlerEvent::PartialAggregate(PartialAggregateReceived {
+                            stream_id: *stream_id,
+                            received: recv_ts,
+                            domain,
+                            group,
+                            parts,
+                            piece,
+                        }));
+                    }
                 }
 
                 if self.partial_columns.supports_sending() &&
@@ -914,6 +1041,11 @@ mod tests {
         .unwrap();
         handler.open_tcaches().unwrap();
         handler.set_partial_columns_mode(PartialColumnsMode::Enabled);
+        handler.set_partial_aggregates_mode(PartialColumnsMode::Enabled);
+        handler.set_domains(
+            GossipDomain::new([0; 4], ForkName::Gloas),
+            Some(GossipDomain::new([1; 4], ForkName::Pq)),
+        );
 
         let announce = PeerControl::P2pGossipAnnounceSubscriptions { p2p_connection: 7 };
         handler.handle_peer_control(announce);
@@ -924,6 +1056,8 @@ mod tests {
             (GossipTopic::BeaconBlock, [0; 4]),
             (column, [0; 4]),
             (column, [1; 4]),
+            (AGGREGATE_TOPIC, [0; 4]),
+            (AGGREGATE_TOPIC, [1; 4]),
         ]);
 
         handler.handle_peer_control(announce);
@@ -948,6 +1082,8 @@ mod tests {
             (GossipTopic::BeaconBlock.to_wire("00000000"), None),
             (column.to_wire("00000000"), Some(true)),
             (column.to_wire("01010101"), Some(true)),
+            (AGGREGATE_TOPIC.to_wire("00000000"), None),
+            (AGGREGATE_TOPIC.to_wire("01010101"), Some(true)),
         ]);
     }
 
@@ -1049,6 +1185,7 @@ mod tests {
             .expect("new message");
         let message = match handler.pop_event().expect("new gossip event") {
             GossipHandlerEvent::NewGossip(message) => message,
+            GossipHandlerEvent::PartialAggregate(_) |
             GossipHandlerEvent::PartialMetadata(_) |
             GossipHandlerEvent::WoofMeasurement(_) |
             GossipHandlerEvent::PeerEvent(_) |
@@ -1076,6 +1213,7 @@ mod tests {
         );
         let duplicate = match handler.pop_event().expect("duplicate local gossip event") {
             GossipHandlerEvent::NewGossip(message) => message,
+            GossipHandlerEvent::PartialAggregate(_) |
             GossipHandlerEvent::PartialMetadata(_) |
             GossipHandlerEvent::WoofMeasurement(_) |
             GossipHandlerEvent::PeerEvent(_) |

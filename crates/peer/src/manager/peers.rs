@@ -1571,7 +1571,7 @@ mod tests {
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer: 1,
                 digest: [0; 4],
-                subnet: 3,
+                topic: GossipTopic::DataColumnSidecar(3),
                 requests: true,
                 supports_sending: false,
             },
@@ -1589,7 +1589,7 @@ mod tests {
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer: 1,
                 digest: [0; 4],
-                subnet: 3,
+                topic: GossipTopic::DataColumnSidecar(3),
                 requests: false,
                 supports_sending: false,
             },
@@ -1605,7 +1605,7 @@ mod tests {
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer: 1,
                 digest: [1; 4],
-                subnet: 3,
+                topic: GossipTopic::DataColumnSidecar(3),
                 requests: true,
                 supports_sending: true,
             },
@@ -1636,7 +1636,7 @@ mod tests {
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer: 1,
                 digest: [0; 4],
-                subnet: 3,
+                topic: GossipTopic::DataColumnSidecar(3),
                 requests: true,
                 supports_sending: false,
             },

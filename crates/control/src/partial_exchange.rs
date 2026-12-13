@@ -310,7 +310,12 @@ impl PartialExchange {
                 topic: GossipTopic::DataColumnSidecar(column),
                 digest,
             } |
-            PeerEvent::P2pGossipPartialCaps { p2p_peer, subnet: column, digest, .. } => {
+            PeerEvent::P2pGossipPartialCaps {
+                p2p_peer,
+                topic: GossipTopic::DataColumnSidecar(column),
+                digest,
+                ..
+            } => {
                 // Subscription entries are cheap to send in bulk: scan only for
                 // a column this peer holds exchanges in.
                 if self.peer_exchanges.get(&p2p_peer).is_some_and(|peer| {

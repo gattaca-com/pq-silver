@@ -24,6 +24,10 @@ pub use handler::SeacastTuning;
 pub use partial::{
     ColumnGroupKey, ColumnIngress, PartialFrame, PartialInbound, PartialMetadataReceived,
     PartsMetadata,
+    aggregate::{
+        AGGREGATE_PIECE_BYTES, AGGREGATE_TOPIC, AggregateGroup, AggregateHeader, AggregateParts,
+        AggregatePartsSource, AggregatePiece, PartialAggregateReceived, write_aggregate_partial,
+    },
 };
 use silver_common::{
     GossipMsgOut, GossipTraffic, NewGossipMsg, PeerEvent, TCacheRead, WoofMeasurement,
@@ -46,6 +50,7 @@ pub enum SeacastVerdict {
 #[allow(clippy::large_enum_variant)]
 pub enum GossipHandlerEvent {
     PartialMetadata(PartialMetadataReceived),
+    PartialAggregate(PartialAggregateReceived),
     PeerEvent(PeerEvent),
     NewGossip(NewGossipMsg),
     WoofMeasurement(WoofMeasurement),

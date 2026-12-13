@@ -20,7 +20,7 @@ pub struct Args {
     #[arg(long)]
     beacon_node: String,
     /// Sign WOOF aggregate headers. Use false with a legacy beacon node.
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     woof: bool,
     /// One JSON file per validator: `pubkey`, `privkey` and `vrf_seed`, each
     /// 0x-prefixed hex of 32 bytes. Files must be readable by their owner only.
@@ -162,7 +162,8 @@ mod tests {
 
     #[test]
     fn legacy_aggregate_signing_requires_explicit_opt_out() {
-        assert!(config(&[]).woof);
+        assert!(!config(&[]).woof);
+        assert!(config(&["--woof=true"]).woof);
         assert!(!config(&["--woof=false"]).woof);
     }
 

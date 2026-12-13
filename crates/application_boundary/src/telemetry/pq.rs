@@ -657,7 +657,7 @@ fn gossipsub_transport(transport: &mut KeyValues) {
             "Controller::loop_body (crates/control/src/tile.rs), as the gossip handler's \
              NewGossip event is taken, before the message is queued for the beacon state tile. \
              Network deliveries only. handle_incoming (crates/gossip/src/message.rs) decompresses \
-             and deduplicates first. A message with an invalid snappy frame has no receipt. One \
+             and deduplicates first. Partial deliveries enter that path after reassembly. One \
              receipt per gossip ID in a 64-slot window of 4096 keys: a full window loses the \
              receipt and withholds later ones until that window ends. \
              sizes.compressed_payload_bytes is not_exposed: the validation handler is passed the \
@@ -667,11 +667,11 @@ fn gossipsub_transport(transport: &mut KeyValues) {
         receipt.str("deduplication", "before");
     });
     transport.map("incomplete_receive", |incomplete| {
-        incomplete.str("coverage", "not_applicable");
+        incomplete.str("coverage", "not_exposed");
         incomplete.str(
             "code_location",
-            "not applicable: handle_incoming (crates/gossip/src/message.rs) delivers an \
-             aggregate whole or not at all, and tracks no partial delivery",
+            "Control tracks aggregate pieces in crates/control/src/partial_aggregates.rs. \
+             The receipt is emitted only for the complete aggregate.",
         );
     });
     transport.map("publish", |publish| {

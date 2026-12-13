@@ -76,9 +76,9 @@ data lives in `~/.local/silver/<network>`.
 
 ### Devnet
 
-On `pq-devnet-2-waggle-announce-pull`, default builds include SEACAST and metrics. Dissemination policy defaults to `woof_pull_only` (`[seacast] policy = "woof_pull_only"`, with `woof`, `seacast`, and `pull_only` available). With `woof_pull_only`, the source pushes chunks at publication. Other nodes announce the chunks they hold and serve them on request. PQ aggregates use WOOF with 64 plain chunks on the EIP-8529 Waggle topic `/eth2/{fork_digest}/beacon_aggregate_and_proof/ssz_snappy`. Set `woof = false` under `[seacast]` to use legacy SEACAST aggregate frames on the segment topic. Aggregate coverage checking is on by default, including for `woof` and `woof_pull_only`. Beacon State skips an incoming aggregate when one it already validated for the same vote and committee covers all its attesters. The gossip handler also uses coverage to rank and hold back redundant aggregates. Set `aggregate_coverage_check = false` to turn off coverage checking for received aggregates.
+On `pq-devnet-2-wap`, PQ aggregates use the legacy `SignedAggregateAndProof` validator submission and GossipSub topic. Set `partial_aggregates = "off"` to use full gossip only, `"send_only"` to serve chunks, or `"enabled"` (the default) to serve and request chunks. Nodes negotiate partials on the PQ aggregate topic over GossipSub v1.3. Peers without the capability receive the standard full message. Both forms use the same validator signature.
 
-The validator gets the unsigned WOOF header with `aggregate_format=woof` and `aggregator_index` on `GET /eth/v2/validator/aggregate_attestation`. It returns the signed header and preparation ID to `POST /silver/v1/validator/aggregate_headers`. The proof stays on the beacon node. If the votes are already covered, the POST returns success after checking the header signature and sends no chunks. The validator retries transient failures with the same signed header and preparation ID during the duty slot. Use the matching Silver validator client with WOOF enabled. For a legacy node, run the validator client with `--woof=false`. Signed WOOF requires plain chunks, so leave `woof_coded` off.
+The partial exchange advertises up to 64 proof pieces of 16 KiB each with a legacy-signed header. Receivers check the participant bitlist against its committee and vote in the verified aggregate cache before requesting proof pieces. An equal or covering aggregate cancels the fetch. The header also commits to the proof length and SSZ Merkle root, which receivers use to verify each piece before validating the complete aggregate. These aggregates use the GossipSub stream. The Silver validator client defaults to signing legacy aggregates.
 
 Point `--network` at the devnet's published metadata directory:
 
@@ -267,18 +267,18 @@ The `pq` family:
 
 | Event | Exported |
 | --- | --- |
-| `pq.aggregate_received` | The first complete delivery to validation, once per GossipSub message ID or native WOOF aggregate ID in a 64-slot window. |
+| `pq.aggregate_received` | The first complete delivery to validation, once per GossipSub message ID in a 64-slot window, including aggregates reassembled from pieces. |
 | `pq.aggregate_processed` | The first validation of a GossipSub aggregate: its verdict, validation finish, proof verification time, decoded vote and closure. `submitted`, `started` and `usable` are `not_exposed`; `admission` is `unknown`. |
-| `pq.aggregate_publication` | Invocation of GossipSub fan-out or WOOF origin admission. The WOOF result records admission, suppression or failure. Handoff, local failures before invocation and `origin_dispatch` are outside this coverage. |
+| `pq.aggregate_publication` | Invocation of GossipSub fan-out. Handoff, local failures before invocation and `origin_dispatch` are outside this coverage. |
 | `pq.operation_admitted`, `pq.operation_completed` | Each prover call, with its backend start and finish. A refused call has neither. |
 | `pq.duty_scheduled`, `pq.duty_completed` | Not emitted: no hook reads the proposal schedule, the collection close or the selection. |
 
-`pq.context` gives the reasons in `hooks` and `aggregate_transports`. For WOOF, the receipt is stamped after reassembly. Reconstruction readiness, incomplete receipt and piece progress are `not_exposed`. The table below describes the GossipSub hooks:
+`pq.context` gives the reasons in `hooks` and `aggregate_transports`. Partial aggregate receipts are stamped after reassembly. Incomplete receipts and piece progress are `not_exposed`. The table below describes the GossipSub hooks:
 
 | Hook | Declared | Reason |
 | --- | --- | --- |
 | `receipt` | available | As the control tile passes the message to the beacon state tile. Decompression and deduplication come before. Network deliveries only. |
-| `incomplete_receive` | not applicable | A gossiped aggregate is delivered whole or not at all. |
+| `incomplete_receive` | unavailable | The receipt records the complete aggregate. |
 | `validation_start` | unavailable | The one clock read precedes the fork, slot-window and duplicate gates, and follows the acceptance rules of `precheck_pq_gossip`. |
 | `validation_finish` | available | After proof verification for an accepted aggregate, else after the handler returns. |
 | `usable` | unavailable | No clock is read where a proof enters the pool block production reads. `pool_outcome` reports the store of a merge input; a block packs the proof only after a later merge. |

@@ -464,14 +464,12 @@ impl PeerManager {
             PeerEvent::P2pGossipPartialCaps {
                 p2p_peer,
                 digest,
-                subnet,
+                topic,
                 requests,
                 supports_sending,
             } => {
                 if let Some(peer) = self.peers.get_mut(&p2p_peer) &&
-                    let Some(caps) = peer
-                        .subscriptions
-                        .get_mut(&(digest, GossipTopic::DataColumnSidecar(subnet)))
+                    let Some(caps) = peer.subscriptions.get_mut(&(digest, topic))
                 {
                     *caps = PartialCapabilities {
                         requests,

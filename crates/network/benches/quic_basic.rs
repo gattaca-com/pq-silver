@@ -81,6 +81,7 @@ pub fn broadcast(c: &mut Criterion) {
                                 cluster_inbound_producer: cluster_in,
                                 evict_ingress: None,
                                 partial_columns: false,
+                                partial_aggregates: false,
                                 reader: TCacheReader::new(tcaches),
                                 waggle: Default::default(),
                             };
@@ -158,6 +159,7 @@ pub fn broadcast(c: &mut Criterion) {
                                 cluster_inbound_producer: cluster_in,
                                 evict_ingress: None,
                                 partial_columns: false,
+                                partial_aggregates: false,
                                 reader: TCacheReader::new(tcaches),
                                 waggle: Default::default(),
                             };

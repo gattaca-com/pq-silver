@@ -268,7 +268,7 @@ fn a_sent_local_aggregate_is_published_and_duties_are_not_exported() {
     let [context, published] = &records(&telemetry)[..] else { panic!("one publication") };
     let transport = context.data("aggregate_transports").get("gossipsub");
     assert_eq!(transport.get("identity_rule").str(), "gossipsub");
-    assert_eq!(transport.get("incomplete_receive").get("coverage").str(), "not_applicable");
+    assert_eq!(transport.get("incomplete_receive").get("coverage").str(), "not_exposed");
     let publish = transport.get("publish");
     assert!(publish.get("code_location").str().starts_with("Invocation-only coverage"));
     assert_eq!(publish.get("acceptance").str(), "origin_admission");
@@ -319,9 +319,8 @@ fn woof_events_share_the_native_aggregate_identity() {
     let [context, received, failed, accepted] = &records(&telemetry)[..] else {
         panic!("one receipt and two publication attempts");
     };
-    let transport = context.data("aggregate_transports").get("waggle");
-    assert_eq!(transport.get("identity_rule").str(), "woof-aggregate-id-v1");
-    assert_eq!(transport.get("publish").get("acceptance").str(), "origin_admission");
+    assert!(matches!(context.data("aggregate_transports"), Any::Map(transports)
+        if transports.contains_key("gossipsub") && !transports.contains_key("waggle")));
     assert_eq!(received.name, "pq.aggregate_received");
     assert_eq!(received.data("tracking").get("id").str(), "tracking-0");
     assert_eq!(received.data("reconstruction_ready").get("missing").str(), "not_exposed");

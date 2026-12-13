@@ -373,6 +373,8 @@ impl PeerManager {
         }
         let meshed = self.mesh.get(&topic).and_then(|m| m.get(digest));
         let mesh_len = meshed.map_or(0, |mesh| mesh.peers.len());
+        let serves_segments =
+            self.our_topics.contains(&GossipTopic::BeaconAggregateAndProofSegment);
         for peer in meshed.into_iter().flat_map(|mesh| &mesh.peers) {
             let Some(peer_state) = self.peers.get_mut(peer) else {
                 continue;
@@ -388,7 +390,9 @@ impl PeerManager {
                 // dontwant
                 continue;
             }
-            if sender == LOCAL_GOSSIP_STREAM_ID.peer() && takes_segments(peer_state, topic, digest)
+            if serves_segments &&
+                sender == LOCAL_GOSSIP_STREAM_ID.peer() &&
+                takes_segments(peer_state, topic, digest)
             {
                 continue;
             }
@@ -409,11 +413,22 @@ impl PeerManager {
 
         let d = self.params.d as usize;
         if sender == LOCAL_GOSSIP_STREAM_ID.peer() && mesh_len < d {
-            self.fan_out_to_subscribers(msg_hash, topic, digest, tcache, d - mesh_len, emit);
+            let partial_aggregate =
+                partial_serving && topic == GossipTopic::BeaconAggregateAndProof;
+            self.fan_out_to_subscribers(
+                msg_hash,
+                topic,
+                digest,
+                tcache,
+                d - mesh_len,
+                partial_aggregate,
+                emit,
+            );
         }
     }
 
     /// Tops a short or absent mesh up to `d` for our own messages.
+    #[allow(clippy::too_many_arguments)]
     fn fan_out_to_subscribers(
         &mut self,
         msg_hash: MessageId,
@@ -421,17 +436,25 @@ impl PeerManager {
         digest: [u8; 4],
         tcache: TCacheRead,
         count: usize,
+        partial_aggregate: bool,
         emit: &mut impl FnMut(PeerControl),
     ) {
         let meshed =
             self.mesh.get(&topic).and_then(|m| m.get(digest)).map_or(&[][..], |m| &m.peers);
         let publish_threshold = self.params.publish_threshold;
+        let serves_segments =
+            self.our_topics.contains(&GossipTopic::BeaconAggregateAndProofSegment);
         let subscribers = self.subscribers.of(digest, topic).iter().filter(|&conn| {
             !meshed.contains(conn) &&
                 self.peers.get(conn).is_some_and(|peer| {
                     peer.cached_score >= publish_threshold &&
                         !peer.msg_cache_contains(&msg_hash) &&
-                        !takes_segments(peer, topic, digest)
+                        !(serves_segments && takes_segments(peer, topic, digest)) &&
+                        !(partial_aggregate &&
+                            peer.partial_extensions &&
+                            peer.subscriptions
+                                .get(&(digest, topic))
+                                .is_some_and(|caps| caps.requests))
                 })
         });
         for &peer_id in subscribers.take(count) {
@@ -1396,7 +1419,8 @@ mod tests {
         params.d = 0;
         params.d_high = 8;
         let topic = GossipTopic::BeaconAggregateAndProof;
-        let (mut mgr, mut cap) = fixture(vec![topic], params);
+        let (mut mgr, mut cap) =
+            fixture(vec![topic, GossipTopic::BeaconAggregateAndProofSegment], params);
         // The segment topic is on the PQ digest alone.
         let domain = silver_common::GossipDomain::new([0; 4], silver_common::ForkName::Pq);
         mgr.set_active_gossip_domains(domain, None, &mut |_| {});
@@ -1477,7 +1501,7 @@ mod tests {
                 PeerEvent::P2pGossipPartialCaps {
                     digest: [0; 4],
                     p2p_peer: peer,
-                    subnet,
+                    topic: GossipTopic::DataColumnSidecar(subnet),
                     requests: true,
                     supports_sending: false,
                 },
@@ -1536,7 +1560,7 @@ mod tests {
             manager.handle_event(
                 PeerEvent::P2pGossipPartialCaps {
                     p2p_peer: id as usize,
-                    subnet: 4,
+                    topic: GossipTopic::DataColumnSidecar(4),
                     digest: [0; 4],
                     requests: id == 1,
                     supports_sending: id != 3,

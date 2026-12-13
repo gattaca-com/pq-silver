@@ -262,7 +262,7 @@ impl StreamState {
     {
         match self {
             StreamState::Negotiate(negotiate_state) => {
-                match negotiate_state.spin(id.stream_id(), io)? {
+                match negotiate_state.spin(id.stream_id(), io, context.waggle.allows_stream())? {
                     NegotiateState::Done(stream_protocol) => {
                         // Pin the negotiated protocol onto the stream id
                         // so downstream dispatch — and the gossip handler's
@@ -281,9 +281,8 @@ impl StreamState {
                                     write: if announce {
                                         GossipWriteState::Announcing {
                                             written: 0,
-                                            partial_columns: context
-                                                .reader
-                                                .is_open(TCacheId::ControlSlot),
+                                            partial_messages: context.partial_aggregates ||
+                                                context.reader.is_open(TCacheId::ControlSlot),
                                         }
                                     } else {
                                         GossipWriteState::Idle

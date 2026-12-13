@@ -361,3 +361,301 @@ fn enabled_subscriptions_keep_request_flags_across_the_live_fork_cutover() {
         }
     }
 }
+
+#[test]
+fn pq_aggregate_crosses_the_spine_as_full_gossip_and_negotiated_pieces() {
+    use silver_common::ssz_view::{
+        AGGREGATE_AND_PROOF_PQ_FIXED, ATTESTATION_PQ_FIXED, SIGNED_PQ_FIXED,
+        SignedAggregateAndProofPqView,
+    };
+    use silver_gossip::{
+        AGGREGATE_PIECE_BYTES, AGGREGATE_TOPIC, AggregateHeader, AggregatePartsSource,
+    };
+
+    const SLOT: u64 = 42;
+    let spec = Arc::new(SpecConfig {
+        fulu_fork_epoch: 0,
+        gloas_fork_epoch: 0,
+        pq_fork_epoch: 0,
+        ..SpecConfig::mainnet()
+    });
+    let domain =
+        GossipDomain::new(spec.fork_digest_at(SLOT / SLOTS_PER_EPOCH, &[0; 32]), ForkName::Pq);
+    let topic = AGGREGATE_TOPIC.to_wire(&format!("{:08x}", u32::from_be_bytes(domain.digest())));
+    let node = || {
+        let mut node = GossipPublications::attach_on(AGGREGATE_TOPIC, &[], Some(domain));
+        node.controller.spec = spec.clone();
+        let mut ticker = SlotTicker::new(0, &spec, Duration::from_secs(3));
+        ticker.set_current_slot(SLOT);
+        node.controller.set_gossip_clock(ticker, &[0; 32]);
+        node.controller.gossip_handler.set_partial_aggregates_mode(PartialColumnsMode::Enabled);
+        #[cfg(feature = "seacast")]
+        {
+            node.controller.gossip_handler.set_seacast_aggregates(false);
+            node.controller.gossip_handler.set_seacast_payloads(false);
+        }
+        node.controller.reader.open(TCacheId::PqInput, "", TReadMode::Sliding).unwrap();
+        node.controller.reader.open(TCacheId::ControlProcessing, "", TReadMode::Sliding).unwrap();
+        node.observer.consume(|_: NewGossipMsg, _| {});
+        node.crank();
+        node
+    };
+    let inject = |node: &mut GossipPublications, peer, wire: &[u8]| {
+        let (_, offset) = silver_common::decode_varint(wire, 0).unwrap();
+        let stream = P2pStreamId::new(peer, 3, StreamProtocol::GossipSubV13, true);
+        let mut bytes = stream.as_ref().to_vec();
+        bytes.extend_from_slice(&wire[offset..]);
+        let tcache = write_bytes(&mut node.incoming, &bytes);
+        node.observer.produce(GossipMsgIn { p2p_id: stream, tcache });
+        node.crank();
+    };
+    let connect = |node: &mut GossipPublications, peer: usize, partial: bool| {
+        node.observer.produce(PeerEvent::P2pNewConnection {
+            p2p_peer_id: peer,
+            peer_id_full: Keypair::from_secret(&[peer as u8; 32]).unwrap().peer_id(),
+            ip: IpBytes::V4([10, 0, 0, peer as u8]),
+            port: 4000 + peer as u16,
+            local_dial: false,
+        });
+        let rpc = protobuf::RPC {
+            subscriptions: vec![protobuf::rpc::SubOpts {
+                subscribe: Some(true),
+                topic_id: Some(topic.clone()),
+                requests_partial: partial.then_some(true),
+                ..Default::default()
+            }],
+            control: buffa::MessageField::some(protobuf::ControlMessage {
+                extensions: buffa::MessageField::some(protobuf::ControlExtensions {
+                    partial_messages: partial.then_some(true),
+                    ..Default::default()
+                }),
+                graft: vec![protobuf::ControlGraft {
+                    topic_id: Some(topic.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let mut wire = Vec::new();
+        buffa::encoding::encode_varint(rpc.len() as u64, &mut wire);
+        wire.extend_from_slice(&rpc);
+        inject(node, peer, &wire);
+        node.sent();
+    };
+
+    let mut source = node();
+    let mut receiver = node();
+    let mut legacy = node();
+    let mut fallback = node();
+    let mut covered = node();
+    let mut superseded = node();
+    connect(&mut source, 1, true);
+    connect(&mut source, 2, false);
+    connect(&mut receiver, 1, true);
+    connect(&mut fallback, 1, true);
+    connect(&mut covered, 1, true);
+    connect(&mut superseded, 1, true);
+
+    let proof_start = SIGNED_PQ_FIXED + AGGREGATE_AND_PROOF_PQ_FIXED + ATTESTATION_PQ_FIXED + 1;
+    let mut full = vec![0; proof_start + AGGREGATE_PIECE_BYTES + 17];
+    full[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
+    full[4..SIGNED_PQ_FIXED].fill(0x53);
+    full[SIGNED_PQ_FIXED + 8..SIGNED_PQ_FIXED + 12]
+        .copy_from_slice(&(AGGREGATE_AND_PROOF_PQ_FIXED as u32).to_le_bytes());
+    full[SIGNED_PQ_FIXED + 12..SIGNED_PQ_FIXED + 16]
+        .copy_from_slice(&((proof_start - SIGNED_PQ_FIXED) as u32).to_le_bytes());
+    let attestation = SIGNED_PQ_FIXED + AGGREGATE_AND_PROOF_PQ_FIXED;
+    full[attestation..attestation + 4]
+        .copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+    full[attestation + 4..attestation + 12].copy_from_slice(&SLOT.to_le_bytes());
+    full[attestation + 132] = 1;
+    full[proof_start - 1] = 0b101;
+    full[proof_start..].fill(0x68);
+    let expected = AggregatePartsSource::new(&full).unwrap();
+
+    let ssz = write_bytes(&mut source.boundary, &full);
+    source.observer.produce(BeaconApiRequest::LocalGossip {
+        request_id: 21,
+        topic: AGGREGATE_TOPIC,
+        ssz,
+        validation: BroadcastValidation::Gossip,
+    });
+    source.crank();
+    let mut validated = None;
+    source.observer.consume(|msg: NewGossipMsg, _| assert!(validated.replace(msg).is_none()));
+    let msg = validated.expect("legacy submission reaches the state tile");
+    source.observer.produce(PeerEvent::SendGossip {
+        originator_stream_id: msg.stream_id,
+        topic: msg.topic,
+        domain: msg.domain,
+        ssz_cache: msg.ssz_cache,
+        msg_hash: msg.msg_hash,
+        recv_ts: msg.recv_ts,
+        ssz: msg.ssz,
+        protobuf: msg.protobuf.unwrap(),
+    });
+    source.crank();
+
+    let partial = |wire: &[u8]| {
+        let (_, n) = silver_common::decode_varint(wire, 0).unwrap();
+        protobuf::RPCView::decode_view(&wire[n..]).unwrap().partial.as_option().is_some()
+    };
+    let mut saw_offer = false;
+    let mut saw_full = false;
+    let mut full_frame = None;
+    for (peer, frame) in source.sent() {
+        if partial(&frame) {
+            assert_eq!(peer, 1);
+            saw_offer = true;
+            inject(&mut receiver, 1, &frame);
+            inject(&mut fallback, 1, &frame);
+            inject(&mut covered, 1, &frame);
+            inject(&mut superseded, 1, &frame);
+        } else {
+            let (_, offset) = silver_common::decode_varint(&frame, 0).unwrap();
+            if protobuf::RPCView::decode_view(&frame[offset..])
+                .unwrap()
+                .publish
+                .iter()
+                .next()
+                .is_some()
+            {
+                assert_eq!(peer, 2);
+                saw_full = true;
+                inject(&mut legacy, 1, &frame);
+                full_frame = Some(frame);
+            }
+        }
+    }
+    assert!(saw_offer && saw_full);
+
+    let header = AggregateHeader::read(expected.header(), expected.group).unwrap();
+    let check_header = |node: &mut GossipPublications| {
+        node.crank();
+        let mut check = None;
+        node.observer.consume(|message: NewGossipMsg, _| {
+            assert!(check.replace(message).is_none());
+        });
+        let check = check.expect("the offer carries the signed header");
+        assert_eq!(check.topic, GossipTopic::BeaconAggregateAndProofSegment);
+        assert_eq!(node.controller.reader.acquire(check.ssz).buffer().unwrap().0, header.signed);
+        assert!(!node.sent().iter().any(|(_, frame)| partial(frame)));
+        check.msg_hash
+    };
+    let verdict = |node: &mut GossipPublications, hash, standing| {
+        node.observer.produce(BeaconStateEvent::LocalGossipVerdict {
+            hash,
+            result: Ok(()),
+            standing,
+            block_root: None,
+        });
+        node.crank();
+    };
+    let later = |node: &mut GossipPublications| {
+        let mut frames = Vec::new();
+        node.controller.partial_aggregates.spin(
+            SLOT,
+            Instant::now() + Duration::from_secs(1),
+            &node.controller.peer_manager,
+            &mut node.controller.gossip_handler,
+            &mut |message| frames.push(message),
+        );
+        frames
+    };
+
+    let check = check_header(&mut covered);
+    assert!(later(&mut covered).is_empty(), "a pending header cannot trigger the full fallback");
+    verdict(&mut covered, check, VerdictStanding::Seen);
+    assert!(!covered.sent().iter().any(|(_, frame)| partial(frame)));
+    assert!(later(&mut covered).is_empty(), "a covered offer cannot trigger any proof requests");
+
+    let check = check_header(&mut superseded);
+    verdict(&mut superseded, check, VerdictStanding::Final);
+    assert!(superseded.sent().iter().any(|(_, frame)| partial(frame)));
+    let mut superset = full.clone();
+    superset[proof_start - 1] = 0b111;
+    let message = silver_common::msg_id_valid_snappy(&topic, &superset);
+    superseded.controller.partial_aggregates.seed(
+        AggregatePartsSource::new(&superset).unwrap(),
+        domain,
+        message,
+        1,
+        SLOT,
+    );
+    let cancelled = later(&mut superseded);
+    let [cancel] = cancelled.as_slice() else { panic!("expected one cancellation") };
+    let frame = superseded.outbound.acquire(cancel.tcache);
+    let bytes = frame.buffer().unwrap().0;
+    let (_, offset) = silver_common::decode_varint(bytes, 0).unwrap();
+    let rpc = protobuf::RPCView::decode_view(&bytes[offset..]).unwrap();
+    let metadata = rpc.partial.as_option().unwrap().parts_metadata.unwrap();
+    assert_eq!(&metadata[8..16], &[0; 8]);
+    assert!(later(&mut superseded).is_empty());
+
+    let check = check_header(&mut fallback);
+    verdict(&mut fallback, check, VerdictStanding::Final);
+    let check = check_header(&mut receiver);
+    verdict(&mut receiver, check, VerdictStanding::Final);
+
+    let mut legacy_delivery = None;
+    legacy.observer.consume(|msg: NewGossipMsg, _| assert!(legacy_delivery.replace(msg).is_none()));
+    let legacy_delivery = legacy_delivery.unwrap();
+    let wants = later(&mut fallback);
+    let want = wants.into_iter().find(|message| message.traffic == GossipTraffic::IWANT).unwrap();
+    let wire = fallback.outbound.acquire(want.tcache).buffer().unwrap().0.to_vec();
+    inject(&mut source, 1, &wire);
+    let (_, whole) = source
+        .sent()
+        .into_iter()
+        .find(|(peer, wire)| {
+            let (_, offset) = silver_common::decode_varint(wire, 0).unwrap();
+            *peer == 1 &&
+                protobuf::RPCView::decode_view(&wire[offset..])
+                    .unwrap()
+                    .publish
+                    .iter()
+                    .next()
+                    .is_some()
+        })
+        .expect("the full message is still in mcache");
+    inject(&mut fallback, 1, &whole);
+    let mut fallback_delivery = None;
+    fallback
+        .observer
+        .consume(|message: NewGossipMsg, _| assert!(fallback_delivery.replace(message).is_none()));
+    assert_eq!(fallback_delivery.unwrap().msg_hash, msg.msg_hash);
+
+    let mut rebuilt = None;
+    for _ in 0..12 {
+        for (_, frame) in receiver.sent() {
+            if partial(&frame) {
+                inject(&mut source, 1, &frame);
+            }
+        }
+        for (_, frame) in source.sent() {
+            if partial(&frame) {
+                inject(&mut receiver, 1, &frame);
+            }
+        }
+        receiver.observer.consume(|message: NewGossipMsg, _| {
+            assert_eq!(message.topic, AGGREGATE_TOPIC);
+            assert!(rebuilt.replace(message).is_none());
+        });
+        source.crank();
+        receiver.crank();
+        if rebuilt.is_some() {
+            break;
+        }
+    }
+    let rebuilt = rebuilt.expect("partial pieces reassemble into ordinary gossip");
+    assert_eq!(rebuilt.msg_hash, legacy_delivery.msg_hash);
+    assert_eq!(rebuilt.msg_hash, msg.msg_hash);
+    assert_eq!(expected.group.root, SignedAggregateAndProofPqView::message_root(&full));
+    let read = receiver.controller.reader.acquire(rebuilt.ssz);
+    assert_eq!(read.buffer().unwrap().0, full);
+    drop(read);
+    inject(&mut receiver, 2, &full_frame.unwrap());
+    receiver.observer.consume(|_: NewGossipMsg, _| panic!("full delivery must deduplicate"));
+}

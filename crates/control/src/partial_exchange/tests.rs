@@ -179,7 +179,7 @@ impl Rig {
                 PeerEvent::P2pGossipPartialCaps {
                     p2p_peer: peer,
                     digest: [0; 4],
-                    subnet: column,
+                    topic: GossipTopic::DataColumnSidecar(column),
                     requests,
                     supports_sending: true,
                 },
@@ -523,7 +523,7 @@ fn withdrawn_capabilities_discard_sent_headers_and_late_drops() {
     let frames = rig.spin();
     let event = PeerEvent::P2pGossipPartialCaps {
         p2p_peer: 1,
-        subnet: 0,
+        topic: GossipTopic::DataColumnSidecar(0),
         digest: rig.domain.digest(),
         requests: false,
         supports_sending: false,

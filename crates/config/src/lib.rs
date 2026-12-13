@@ -195,14 +195,9 @@ pub struct SeacastConfig {
     /// topic (the urgent lane in `seacast-bindings.md` §3). By default they
     /// use the chunk topic. WOOF uses one topic for all aggregate messages.
     pub waggle_control_stream: bool,
-    /// An aggregate travels in the messages of EIP-8529 (WOOF): its
-    /// `AggregateID`, its header with the first chunk to a peer, its proof in
-    /// 64 chunks, HAVE and WANT as a `ProofChunkMetadata`. A peer's stream of
-    /// the topic is its JOIN and its GRAFT. Off: in SEACAST's own frames.
-    /// Every node of a network runs the same.
+    /// Former WOOF aggregate setting, accepted in existing configurations.
     pub woof: bool,
-    /// The experimental coded mode is unavailable with signed WOOF.
-    /// Leave off to use the draft EIP's 64 plain slices.
+    /// Former WOOF coding setting, accepted in existing configurations.
     pub woof_coded: bool,
     /// Whole slots a group is kept after its own; where any, it is kept past
     /// the last by the gossip clock disparity. Unset, the default: none, and
@@ -228,7 +223,7 @@ impl Default for SeacastConfig {
             fast_uplink_mbps: 500,
             stripe_uplink_mbps: 1000,
             waggle_control_stream: false,
-            woof: true,
+            woof: false,
             woof_coded: false,
             retention_slots: None,
         }
@@ -287,6 +282,10 @@ impl FromStr for TelemetryEvents {
     }
 }
 
+fn default_partial_aggregates() -> PartialColumnsMode {
+    PartialColumnsMode::Enabled
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -313,6 +312,8 @@ pub struct Config {
     attestation_subnet_count: u8,
     #[serde(default)]
     partial_columns: PartialColumnsMode,
+    #[serde(default = "default_partial_aggregates")]
+    partial_aggregates: PartialColumnsMode,
     /// Read by a build with the `seacast` feature only. An envelope or an
     /// aggregate sent as chunks is not sent whole, and one decoded from
     /// chunks is not forwarded whole.
@@ -323,10 +324,6 @@ pub struct Config {
     /// lack a segment topic.
     #[serde(default = "default_bool::<true>")]
     seacast_segments_only: bool,
-    /// Read by a build with the `seacast` feature only. Off: aggregates
-    /// travel whole only.
-    #[serde(default = "default_bool::<true>")]
-    seacast_aggregates: bool,
     /// Read by a build with the `seacast` feature only. Off, the default:
     /// envelopes travel whole only, on their gossipsub topic.
     #[serde(default)]
@@ -681,6 +678,9 @@ impl Config {
             .map(String::as_str)
             .map(StreamProtocol::from_multiselect_str)
             .map(|opt| opt.ok_or(Error::InvalidStreamProtocol))
+            .filter(|protocol| {
+                self.seacast_payloads || !matches!(protocol, Ok(StreamProtocol::Waggle))
+            })
             .collect()
     }
 
@@ -841,6 +841,10 @@ impl Config {
         self.partial_columns
     }
 
+    pub fn partial_aggregates(&self) -> PartialColumnsMode {
+        self.partial_aggregates
+    }
+
     pub fn aggregate_coverage_check(&self) -> Option<bool> {
         self.aggregate_coverage_check
     }
@@ -851,10 +855,6 @@ impl Config {
 
     pub fn seacast_segments_only(&self) -> bool {
         self.seacast_segments_only
-    }
-
-    pub fn seacast_aggregates(&self) -> bool {
-        self.seacast_aggregates
     }
 
     pub fn seacast_payloads(&self) -> bool {
@@ -911,6 +911,7 @@ mod tests {
         // advertises zero protocols/topics).
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
         assert_eq!(cfg.supported_protocols().unwrap().len(), 12);
+        assert!(!cfg.supported_protocols().unwrap().contains(&StreamProtocol::Waggle));
         assert!(cfg.supported_protocols().unwrap().contains(&StreamProtocol::GossipSubV13));
         assert_eq!(cfg.gossip_topics().unwrap().len(), 7);
         assert!(!cfg.metrics.enabled);
@@ -1085,9 +1086,13 @@ mod tests {
     }
 
     #[test]
-    fn woof_is_on_unless_the_file_says() {
+    fn aggregate_transport_defaults_to_partial_gossipsub() {
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
-        assert!(cfg.seacast_aggregates() && cfg.seacast.woof && !cfg.seacast_payloads());
+        assert_eq!(cfg.partial_aggregates(), PartialColumnsMode::Enabled);
+        assert!(!cfg.seacast.woof && !cfg.seacast_payloads());
+        let config =
+            Config::from_toml("partial_aggregates = 'send_only'", Overrides::default()).unwrap();
+        assert_eq!(config.partial_aggregates(), PartialColumnsMode::SendOnly);
         assert_eq!(cfg.seacast.policy, SeacastPolicy::WoofPullOnly);
         assert!(!cfg.seacast.woof_coded);
 

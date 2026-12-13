@@ -185,6 +185,7 @@ fn multipart_response_past_the_requested_count_is_rejected() {
         cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 16),
         evict_ingress: None,
         partial_columns: false,
+        partial_aggregates: false,
         reader: TCacheReader::new(TCacheTable::from_iter([])),
         waggle: Default::default(),
     };

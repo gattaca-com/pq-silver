@@ -14,6 +14,7 @@ pub struct WaggleTopics {
     ids: [[u8; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()],
     lens: [u8; WAGGLE_TOPICS.len()],
     woof_aggregates: bool,
+    payloads_only: Option<bool>,
 }
 
 impl Default for WaggleTopics {
@@ -22,6 +23,7 @@ impl Default for WaggleTopics {
             ids: [[0; MAX_WAGGLE_TOPIC]; WAGGLE_TOPICS.len()],
             lens: [0; WAGGLE_TOPICS.len()],
             woof_aggregates: false,
+            payloads_only: None,
         }
     }
 }
@@ -31,8 +33,24 @@ impl WaggleTopics {
         Self { woof_aggregates, ..Self::default() }
     }
 
+    pub fn payloads_only(enabled: bool) -> Self {
+        Self { payloads_only: Some(enabled), ..Self::default() }
+    }
+
+    pub(crate) fn allows_stream(&self) -> bool {
+        self.payloads_only != Some(false)
+    }
+
     pub fn set_digest(&mut self, digest: [u8; 4]) {
+        self.lens.fill(0);
         for (t, name) in WAGGLE_TOPICS.iter().enumerate() {
+            if let Some(enabled) = self.payloads_only &&
+                (!enabled ||
+                    t == WAGGLE_AGGREGATE_TOPIC ||
+                    t == waggle_control_topic(WAGGLE_AGGREGATE_TOPIC) as usize)
+            {
+                continue;
+            }
             if self.woof_aggregates {
                 if t == WAGGLE_AGGREGATE_TOPIC {
                     let digest = format!("{:08x}", u32::from_be_bytes(digest));
@@ -74,6 +92,7 @@ pub struct Context {
     pub evict_ingress: Option<u64>,
     /// Opens the retained data-columns consumer for partial column sends.
     pub partial_columns: bool,
+    pub partial_aggregates: bool,
     pub reader: TCacheReader,
     pub waggle: WaggleTopics,
 }
@@ -323,6 +342,19 @@ mod waggle_tests {
         assert_eq!(topics.find(id), Some(1));
         assert_eq!(topics.find(b"other"), None);
         assert_eq!(topics.id(WAGGLE_TOPICS.len() as u8), None);
+    }
+
+    #[test]
+    fn aggregate_waggle_topics_are_disabled_in_the_node_configuration() {
+        for payloads in [false, true] {
+            let mut topics = WaggleTopics::payloads_only(payloads);
+            topics.set_digest([2; 4]);
+            assert_eq!(topics.id(0).is_some(), payloads);
+            assert_eq!(topics.id(waggle_control_topic(0)).is_some(), payloads);
+            assert!(topics.id(WAGGLE_AGGREGATE_TOPIC as u8).is_none());
+            assert!(topics.id(waggle_control_topic(WAGGLE_AGGREGATE_TOPIC)).is_none());
+            assert!(topics.find(b"/eth2/02020202/beacon_aggregate_and_proof/ssz_snappy").is_none());
+        }
     }
 
     #[test]

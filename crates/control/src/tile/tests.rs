@@ -96,15 +96,28 @@ impl GossipPublications {
         let mut outbound =
             TCacheReader::single(protobuf.cache_ref(), "publication_observer", TReadMode::Sliding)
                 .unwrap();
-        let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
+        let boundary = TCache::producer(TCacheId::BoundaryProcessing, 1 << 16);
         let proposed = TCache::producer(TCacheId::ProposedColumns, 1 << 12);
         let state = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
         let pq_output = TCache::producer(TCacheId::PqOutput, 1 << 16);
+        let incoming_ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
+        let pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
         // Plays the network: the handler's mcache pins forward to it.
         outbound.declare(TCacheId::ControlGossip, &[TileId::Control]);
         let tcaches = TCacheTable::from_iter(
-            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state, &pq_output]
-                .map(|p| p.cache_ref()),
+            [
+                &incoming,
+                &cluster_in,
+                &rpc,
+                &protobuf,
+                &boundary,
+                &proposed,
+                &state,
+                &pq_output,
+                &incoming_ssz,
+                &pq_input,
+            ]
+            .map(|p| p.cache_ref()),
         );
         let mut controller = Controller::new(
             PeerManager::new(
@@ -119,8 +132,8 @@ impl GossipPublications {
             ),
             GossipHandler::new(
                 tcaches,
-                TCache::producer(TCacheId::ControlProcessing, 1 << 16),
-                TCache::producer(TCacheId::PqInput, 1 << 16),
+                incoming_ssz,
+                pq_input,
                 protobuf,
                 domain,
                 Duration::from_secs(12),

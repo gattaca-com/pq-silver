@@ -17,6 +17,7 @@ use silver_common::{
 // offsets-plus-bitmap prefix; every piece is small and bounded.
 const MAX_PARTIAL_FRAMING: usize = 256;
 
+pub(crate) mod aggregate;
 mod inbound;
 mod metadata;
 pub use inbound::{ColumnIngress, PartialInbound};

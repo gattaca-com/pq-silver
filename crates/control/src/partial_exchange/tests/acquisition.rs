@@ -407,7 +407,7 @@ fn live_fulu_to_gloas_cutover_uses_new_context_group_and_requests_without_a_head
         },
         PeerEvent::P2pGossipPartialCaps {
             p2p_peer: 1,
-            subnet: 1,
+            topic: GossipTopic::DataColumnSidecar(1),
             digest: next_domain.digest(),
             requests: true,
             supports_sending: true,

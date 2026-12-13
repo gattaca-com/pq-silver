@@ -117,8 +117,8 @@ pub fn hash_tree_root_aggregate_and_proof(
     ])
 }
 
-/// Root of a WOOF `AggregateHeader`, a plain Container.
-pub fn hash_tree_root_aggregate_header(
+/// Root of an aggregate signing container with a precomputed proof commitment.
+pub fn hash_tree_root_aggregate_and_proof_with_proof_root(
     aggregator_index: u64,
     aggregate: &[u8],
     proof_chunks_root: &B256,

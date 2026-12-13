@@ -159,7 +159,7 @@ fn inactive_digest_cannot_create_a_subscription_or_capabilities() {
         PeerEvent::P2pGossipPartialCaps {
             p2p_peer: 1,
             digest: NEW,
-            subnet: 3,
+            topic: GossipTopic::DataColumnSidecar(3),
             requests: true,
             supports_sending: true,
         },

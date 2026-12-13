@@ -290,6 +290,7 @@ impl PublisherStack {
             cluster_inbound_producer: cluster_in_producer,
             evict_ingress: None,
             partial_columns: false,
+            partial_aggregates: false,
             reader: TCacheReader::new(network_tcaches),
             waggle: Default::default(),
         };
@@ -443,6 +444,7 @@ impl EchoStack {
             cluster_inbound_producer: cluster_in_producer,
             evict_ingress: None,
             partial_columns: false,
+            partial_aggregates: false,
             reader: TCacheReader::new(network_tcaches),
             waggle: Default::default(),
         };

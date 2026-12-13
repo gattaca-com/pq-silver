@@ -2678,7 +2678,8 @@ impl BeaconStateTile {
         }
     }
 
-    /// Authenticate the WOOF chunk root before Control admits the group.
+    /// Authenticate the proof commitment before Control accepts the remaining
+    /// pieces.
     fn handle_pq_aggregate_header(&mut self, header: &[u8]) -> Feedback {
         let aggregator_index = SignedAggregateHeaderPqView::aggregator_index(header);
         let aggregate = SignedAggregateHeaderPqView::aggregate(header);

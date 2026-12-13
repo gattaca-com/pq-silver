@@ -10,7 +10,8 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     ClObjectKind, ForkName, GossipDomain, PQ_KEYS_PER_MESSAGE, PqInput, PqPooled,
-    ProposerPreparation, SlotSubnets, WoofAggregateInput, compute_subnet_for_attestation,
+    ProposerPreparation, SlotSubnets, VerdictStanding, WoofAggregateInput,
+    compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
@@ -1119,6 +1120,54 @@ fn woof_header_authenticates_the_chunks_before_the_proof_counts() {
     );
     let (relays, _) = gossip_verdicts(&mut adapter);
     assert_eq!(relays, 0, "a WOOF aggregate must not relay as legacy gossip");
+}
+
+#[test]
+fn legacy_signed_partial_header_reports_a_verified_superset_before_the_proof() {
+    use silver_ssz::ssz_view::{AGGREGATE_HEADER_PQ_FIXED, MAX_STARK_PROOF_SIZE};
+
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, mut gossip, _spine, mut adapter) =
+        pq_tile(&key.public_key(), 0, AGGREGATE_SLOT + 1);
+    adapter.consume(|_: BeaconStateEvent, _| {});
+    let mut aggregate = PqAggregate::of_committee(&mut tile, 0, 1);
+    aggregate.sign(&key, LeafOffset::AggregateAndProof);
+    let attestation = SignedAggregateAndProofPqView::aggregate(&aggregate.signed);
+    let proof = SignedAggregateAndProofPqView::proof(&aggregate.signed);
+    let proof_root =
+        merkle::hash_bytelist(merkle::MerkleStack::new(MAX_STARK_PROOF_SIZE / 32), proof);
+    let data_root = hash_attestation_data(AttestationPqView::data(attestation).as_bytes());
+    let mut covering = AttestationPqView::aggregation_bits(attestation).to_vec();
+    assert!(merkle::bitlist_len(&covering) > 1);
+    covering[0] |= 0b10;
+    let mut header = aggregate.signed[..SIGNED_PQ_FIXED + 8].to_vec();
+    header.extend_from_slice(&(AGGREGATE_HEADER_PQ_FIXED as u32).to_le_bytes());
+    header.extend_from_slice(&proof_root);
+    header.extend_from_slice(attestation);
+
+    let mut check = |tile: &mut BeaconStateTile| {
+        let mut msg =
+            pq_gossip_msg(tile, &mut gossip, &header, GossipTopic::BeaconAggregateAndProofSegment);
+        msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
+        msg.protobuf = None;
+        tile.handle_gossip(msg.ssz, msg, true, false, &mut adapter.producers);
+        let mut actual = None;
+        adapter.consume(|event: BeaconStateEvent, _| {
+            if let BeaconStateEvent::LocalGossipVerdict { result, standing, .. } = event {
+                assert!(actual.replace((result, standing)).is_none());
+            }
+        });
+        actual.unwrap()
+    };
+
+    assert_eq!(check(&mut tile), (Ok(()), VerdictStanding::Final));
+    tile.seen_aggregates.record(AGGREGATE_SLOT, 0, [0x77; 32], &covering);
+    assert_eq!(check(&mut tile), (Ok(()), VerdictStanding::Final));
+    tile.seen_aggregates.record(AGGREGATE_SLOT, 0, data_root, &covering);
+    assert_eq!(check(&mut tile), (Ok(()), VerdictStanding::Seen));
+    tile.set_aggregate_coverage_check(false);
+    assert_eq!(check(&mut tile), (Ok(()), VerdictStanding::Final));
+    assert!(!tile.seen_aggregators.contains(2, aggregate.aggregator));
 }
 
 #[test]

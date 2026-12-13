@@ -774,13 +774,13 @@ pub enum PeerEvent {
         p2p_peer: usize,
         partial_messages: bool,
     },
-    /// Partial-column capability flags from a data-column subscription.
+    /// Partial-message capability flags for a gossip topic.
     /// `supports_sending` already applies the registry implication
     /// (requestsPartial implies sending support).
     P2pGossipPartialCaps {
         p2p_peer: usize,
         digest: [u8; 4],
-        subnet: u64,
+        topic: GossipTopic,
         requests: bool,
         supports_sending: bool,
     },

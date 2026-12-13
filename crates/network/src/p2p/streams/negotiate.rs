@@ -71,9 +71,10 @@ impl NegotiateState {
         mut self,
         id: StreamId,
         io: &mut S,
+        allow_waggle: bool,
     ) -> Result<Self, StreamError> {
         loop {
-            match self.spin_inner(id, io)? {
+            match self.spin_inner(id, io, allow_waggle)? {
                 Spin::Ok(negotiate_state) => return Ok(negotiate_state),
                 Spin::Next(negotiate_state) => {
                     self = negotiate_state;
@@ -82,7 +83,12 @@ impl NegotiateState {
         }
     }
 
-    fn spin_inner<S: StreamIo>(self, id: StreamId, io: &mut S) -> Result<Spin, StreamError> {
+    fn spin_inner<S: StreamIo>(
+        self,
+        id: StreamId,
+        io: &mut S,
+        allow_waggle: bool,
+    ) -> Result<Spin, StreamError> {
         match self {
             NegotiateState::OutWriting { protocol, mut written, header } => {
                 // try to write any remaining negotiate bytes: MULTISELECT_V1 ++
@@ -193,6 +199,12 @@ impl NegotiateState {
                 }
                 if read >= total {
                     match StreamProtocol::from_multiselect(&buf[..total]) {
+                        Some(StreamProtocol::Waggle) if !allow_waggle => {
+                            return Ok(Spin::Next(Self::InWritingReject {
+                                written: header_written(count),
+                                count,
+                            }));
+                        }
                         Some(protocol) => {
                             if count > 0 {
                                 silver_log::warn!(?id, ?protocol, "renegotiated protocol");
@@ -335,7 +347,7 @@ mod tests {
         for _ in 0..1024 {
             let before_in = io.in_buf.len();
             let before_out = io.out_buf.len();
-            state = state.spin(sid(), io)?;
+            state = state.spin(sid(), io, true)?;
             if matches!(state, NegotiateState::Done(_)) {
                 return Ok(state);
             }
@@ -527,6 +539,20 @@ mod tests {
         assert!(matches!(neg, NegotiateState::Done(p) if p == proto));
         let mut expected = REJECT_RESPONSE.to_vec();
         expected.extend_from_slice(proto.multiselect());
+        assert_eq!(io.out_buf, expected);
+    }
+
+    #[test]
+    fn inbound_waggle_is_rejected_when_disabled() {
+        let gossip = StreamProtocol::GossipSubV13;
+        let mut input = MULTISTREAM_V1.to_vec();
+        input.extend_from_slice(StreamProtocol::Waggle.multiselect());
+        input.extend_from_slice(gossip.multiselect());
+        let mut io = MockIo::with_input(&input);
+        let state = NegotiateState::new_inbound().spin(sid(), &mut io, false).unwrap();
+        assert!(matches!(state, NegotiateState::Done(protocol) if protocol == gossip));
+        let mut expected = REJECT_RESPONSE.to_vec();
+        expected.extend_from_slice(gossip.multiselect());
         assert_eq!(io.out_buf, expected);
     }
 

@@ -1939,6 +1939,7 @@ mod tests {
                     cluster_inbound_producer: cluster_in,
                     evict_ingress: None,
                     partial_columns: false,
+                    partial_aggregates: false,
                     reader,
                     waggle: Default::default(),
                 },
@@ -3255,6 +3256,25 @@ mod tests {
             0,
             "the sender's ACK must release its tracked tcache owner"
         );
+    }
+
+    #[test]
+    fn aggregate_only_gossip_announces_partial_messages_before_the_first_rpc() {
+        let mut client = PeerHarness::new();
+        let mut server = PeerHarness::new();
+        let mut pair = PeerPair::new();
+        client.context.partial_aggregates = true;
+        let protocol = StreamProtocol::GossipSubV13;
+        let sid = pair.client_peer.open_stream(protocol).unwrap();
+        let stream = P2pStreamId::new(pair.client_peer.id.connection, sid.into(), protocol, false);
+        let payload = b"aggregate subscription";
+        client.send_gossip(stream, payload, &mut pair.client_peer);
+        wait_for(&mut pair, &mut client, &mut server, 200, |_, server| !server.received.is_empty());
+        let wire: Vec<_> = server.received.values().flatten().copied().collect();
+        let mut expected =
+            silver_common::GOSSIP_PARTIAL_EXTENSIONS_ANNOUNCEMENT_FRAME[1..].to_vec();
+        expected.extend_from_slice(payload);
+        assert_eq!(wire, expected);
     }
 
     #[test]

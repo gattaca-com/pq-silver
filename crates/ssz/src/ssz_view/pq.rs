@@ -588,7 +588,7 @@ impl BeaconBlockBodyPqView {
 //   [2420..2424) offset: proof (relative to message)
 //   [2424..)     aggregate | proof
 
-const AGGREGATE_AND_PROOF_PQ_FIXED: usize = 8 + 4 + 4;
+pub const AGGREGATE_AND_PROOF_PQ_FIXED: usize = 8 + 4 + 4;
 const AGGREGATE_PQ_START: usize = SIGNED_PQ_FIXED + AGGREGATE_AND_PROOF_PQ_FIXED;
 
 const AGGREGATION_BITS_START: usize = AGGREGATE_PQ_START + ATTESTATION_PQ_FIXED;

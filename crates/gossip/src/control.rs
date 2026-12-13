@@ -4,8 +4,8 @@ use buffa::{
     types::{bytes_encoded_len, encode_bytes, encode_string, string_encoded_len},
 };
 use silver_common::{
-    Error, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerEvent, TCacheProducer,
-    TCacheRead, TProducer, cell_store::PartialColumnsMode,
+    Error, ForkName, GossipTopic, MESSAGE_ID_LEN, MessageId, P2pStreamId, PeerEvent,
+    TCacheProducer, TCacheRead, TProducer, cell_store::PartialColumnsMode,
 };
 
 use crate::{
@@ -60,23 +60,29 @@ pub(super) fn handle_subscriptions<'a>(
         if let Some(topic) = subscription.topic_id &&
             let Some(subscribe) = subscription.subscribe
         {
-            let Ok((topic, digest)) = gossip_topic(topic, domains) else {
+            let Ok((topic, domain)) = domains.parse(topic).inspect_err(|_| {
+                silver_log::warn!(topic, "invalid gossipsub topic");
+            }) else {
                 continue;
             };
+            let digest = domain.digest();
             if subscribe {
                 emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipTopicSubscribe {
                     p2p_peer: stream_id.peer(),
                     topic,
                     digest,
                 }));
-                if let GossipTopic::DataColumnSidecar(subnet) = topic {
+                if matches!(topic, GossipTopic::DataColumnSidecar(_)) ||
+                    (topic == GossipTopic::BeaconAggregateAndProof &&
+                        domain.format() == ForkName::Pq)
+                {
                     // Replacement semantics: absent flags clear earlier bits.
                     let requests = subscription.requests_partial.unwrap_or(false);
                     let advertised = subscription.supports_sending_partial.unwrap_or(false);
                     emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipPartialCaps {
                         digest,
                         p2p_peer: stream_id.peer(),
-                        subnet,
+                        topic,
                         requests,
                         supports_sending: requests || advertised,
                     }));
@@ -803,12 +809,12 @@ mod tests {
             GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipPartialCaps {
                 p2p_peer,
                 digest,
-                subnet,
+                topic,
                 requests,
                 supports_sending,
             }) => {
                 assert_eq!(digest, [0x8c, 0x9f, 0x62, 0xfe]);
-                caps.push((p2p_peer, subnet, requests, supports_sending));
+                caps.push((p2p_peer, topic, requests, supports_sending));
             }
             GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipTopicSubscribe { .. }) => {
                 subscribes += 1;
@@ -816,7 +822,7 @@ mod tests {
             _ => panic!("unexpected event"),
         });
         assert_eq!(subscribes, 2);
-        assert_eq!(caps, [(7, 3, true, true)]);
+        assert_eq!(caps, [(7, GossipTopic::DataColumnSidecar(3), true, true)]);
     }
 
     #[test]

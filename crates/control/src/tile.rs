@@ -43,6 +43,7 @@ use self::{
 use crate::{
     cell_ingress::{CellIngress, handle_data_column_event},
     cluster::{ClusterError, SlashingProtectionConfig},
+    partial_aggregates::PartialAggregates,
     partial_exchange::PartialExchange,
     sync_engine::{SyncAction, SyncEngine},
 };
@@ -96,6 +97,7 @@ pub struct Controller {
     subnet_duties: SubnetDuties,
     cell_ingress: Option<CellIngress>,
     partial_exchange: Option<PartialExchange>,
+    partial_aggregates: PartialAggregates,
     /// Chain schedule, used to resolve the active gossip fork domain from
     /// the wall slot.
     spec: Arc<SpecConfig>,
@@ -152,6 +154,7 @@ impl Controller {
             }),
             cell_ingress: None,
             partial_exchange: None,
+            partial_aggregates: PartialAggregates::default(),
             spec,
             gossip_schedule: None,
             scheduled_gossip_topics: Vec::new(),
@@ -483,6 +486,14 @@ impl Controller {
             self.reader.open(TCacheId::PqOutput, "ctl_pq_output", TReadMode::Sliding)?;
             self.reader.declare(TCacheId::PqOutput, &[TileId::ApplicationBoundary]);
         }
+        if self.gossip_handler.partial_aggregates_mode().supports_sending() {
+            self.reader.open(TCacheId::PqInput, "ctl_partial_aggregates", TReadMode::Sliding)?;
+            self.reader.open(
+                TCacheId::ControlProcessing,
+                "ctl_aggregate_pieces",
+                TReadMode::Sliding,
+            )?;
+        }
         self.gossip_handler.open_tcaches()
     }
 
@@ -525,6 +536,10 @@ impl Controller {
                 exchange.grow_custody(ingress.config(), columns);
             }
         }
+    }
+
+    pub fn set_aggregate_coverage_check(&mut self, enabled: bool) {
+        self.partial_aggregates.set_coverage_check(enabled);
     }
 
     pub fn set_gossip_clock(&mut self, ticker: SlotTicker, genesis_validators_root: &[u8; 32]) {
@@ -754,6 +769,7 @@ impl Tile<SilverSpine> for Controller {
         self.advance_gossip_domains(now, &mut adapter.producers);
         self.refresh_announced_subscriptions();
         self.reader.free();
+        let aggregate_slot = self.gossip_schedule.as_ref().map(|s| s.ticker.current_slot());
 
         if let Some(ingress) = &mut self.cell_ingress {
             ingress.spin(now, &adapter.producers);
@@ -808,6 +824,18 @@ impl Tile<SilverSpine> for Controller {
         let mut latest_status_event = None;
         adapter.consume(|beacon_event: BeaconStateEvent, producers| {
             self.sync_engine.on_beacon_state_event(&beacon_event);
+
+            if let BeaconStateEvent::LocalGossipVerdict { hash, result, standing, .. } =
+                beacon_event &&
+                standing != VerdictStanding::Parked &&
+                self.partial_aggregates.verdict(
+                    hash,
+                    standing == VerdictStanding::Final && result.is_ok(),
+                    standing == VerdictStanding::Seen,
+                )
+            {
+                return;
+            }
 
             #[cfg(feature = "seacast")]
             if let BeaconStateEvent::LocalGossipVerdict { hash, result, standing, .. } =
@@ -1055,7 +1083,31 @@ impl Tile<SilverSpine> for Controller {
             {
                 exchange.validated_sender(originator_stream_id.peer(), column);
             }
-            let partial_serving = serving_column.is_some();
+            self.partial_aggregates.peer_event(event);
+            if self.gossip_handler.partial_aggregates_mode().supports_sending() &&
+                let Some(slot) = aggregate_slot &&
+                let PeerEvent::SendGossip {
+                    originator_stream_id, topic: silver_gossip::AGGREGATE_TOPIC,
+                    domain, msg_hash, ssz, ..
+                } = event &&
+                domain.format() == silver_common::ForkName::Pq &&
+                !self.partial_aggregates.serving(domain, msg_hash)
+            {
+                let read = self.reader.acquire(ssz);
+                if let Ok((bytes, _)) = read.buffer() {
+                    let full = bytes.to_vec();
+                    if read.revalidate().is_ok() &&
+                        let Some(source) = silver_gossip::AggregatePartsSource::new(&full)
+                    {
+                        self.partial_aggregates.seed(source, domain, msg_hash, originator_stream_id.peer(), slot);
+                    }
+                }
+            }
+            let partial_serving = serving_column.is_some() || matches!(
+                event,
+                PeerEvent::SendGossip { topic: silver_gossip::AGGREGATE_TOPIC, domain, msg_hash, .. }
+                    if self.partial_aggregates.serving(domain, msg_hash)
+            );
             let local_publication = match event {
                 PeerEvent::SendGossip {
                     originator_stream_id,
@@ -1242,6 +1294,24 @@ impl Tile<SilverSpine> for Controller {
             adapter.set_ingestion_time(IngestionTime::now());
 
             match event {
+                GossipHandlerEvent::PartialAggregate(input) => {
+                    if let Some(slot) = aggregate_slot {
+                        let piece = input.piece.map(|read| self.reader.acquire(read));
+                        let bytes = piece.as_ref().and_then(|read| {
+                            let (bytes, _) = read.buffer().ok()?;
+                            let bytes = bytes.to_vec();
+                            read.revalidate().ok()?;
+                            Some(bytes)
+                        });
+                        self.partial_aggregates.receive(
+                            input,
+                            bytes.as_deref(),
+                            slot,
+                            &self.peer_manager,
+                            self.gossip_handler.partial_aggregates_mode().requests(),
+                        );
+                    }
+                }
                 GossipHandlerEvent::PartialMetadata(metadata) => {
                     if let (Some(exchange), Some(ingress)) =
                         (&mut self.partial_exchange, &self.cell_ingress)
@@ -1250,6 +1320,7 @@ impl Tile<SilverSpine> for Controller {
                     }
                 }
                 GossipHandlerEvent::PeerEvent(peer_event) => {
+                    self.partial_aggregates.peer_event(peer_event);
                     self.sync_engine.on_peer_event(peer_event, self.peer_manager.our_fork_digest());
                     if let Some(exchange) = &mut self.partial_exchange {
                         exchange.peer_event(&peer_event, now);
@@ -1292,6 +1363,20 @@ impl Tile<SilverSpine> for Controller {
                     adapter.produce(P2pSend::WaggleOpen { peer_id, topic })
                 }
             }
+        }
+        if let Some(slot) = aggregate_slot &&
+            self.gossip_handler.partial_aggregates_mode().supports_sending() &&
+            self.partial_aggregates.spin(
+                slot,
+                now,
+                &self.peer_manager,
+                &mut self.gossip_handler,
+                &mut |message| {
+                    adapter.produce(P2pSend::Gossip(message));
+                },
+            )
+        {
+            adapter.mark_work();
         }
         if let (Some(exchange), Some(ingress)) = (&mut self.partial_exchange, &self.cell_ingress) {
             if exchange.spin(

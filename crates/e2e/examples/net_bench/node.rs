@@ -75,6 +75,7 @@ impl Node {
             cluster_inbound_producer: TCache::producer(TCacheId::ClusterInbound, 1 << 12),
             evict_ingress: None,
             partial_columns: false,
+            partial_aggregates: false,
             reader,
             waggle: Default::default(),
         };

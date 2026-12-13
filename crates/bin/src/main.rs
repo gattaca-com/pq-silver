@@ -122,10 +122,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let mut config = args.config()?;
-    #[cfg(feature = "seacast")]
-    if config.seacast.woof && config.seacast.woof_coded && config.seacast_aggregates() {
-        return Err("signed WOOF requires plain chunks: set [seacast] woof_coded = false".into());
-    }
     let prover_config = prover_config(config.take_prover())?;
     let cpu_set = CpuSet::of_process()?;
     let tile_cores = cpu_set.tile_cores(config.tile_cores());
@@ -241,29 +237,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         local_enr.node_id().attestation_subnets(spec.fork_at(boot_epoch), boot_epoch, attnet_count);
     let boot_format = spec.fork_at(boot_epoch);
     let mut gossip_topics = config.gossip_topics()?;
-    let woof_aggregates =
-        cfg!(feature = "seacast") && config.seacast_aggregates() && config.seacast.woof;
+    let partial_aggregates = config.partial_aggregates();
+    let seacast_payloads = cfg!(feature = "seacast") && config.seacast_payloads();
     let aggregate_coverage_check = config.aggregate_coverage_check().unwrap_or(true);
-    // Bodies of a segmented kind come as segments, where the boot fork has the
-    // segment topics.
-    #[cfg(feature = "seacast")]
-    if config.seacast_segments_only() &&
-        GossipTopic::BeaconAggregateAndProofSegment.supports_format(boot_format)
-    {
-        let (aggregates, payloads) = (config.seacast_aggregates(), config.seacast_payloads());
-        gossip_topics.retain(|&topic| {
-            (topic != GossipTopic::ExecutionPayload || !payloads) &&
-                (topic != GossipTopic::BeaconAggregateAndProof || !aggregates)
-        });
-    }
-    if woof_aggregates {
-        gossip_topics.retain(|topic| {
-            !matches!(
-                topic,
-                GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconAggregateAndProofSegment
-            )
-        });
-    }
+    gossip_topics.retain(|&topic| {
+        topic != GossipTopic::BeaconAggregateAndProofSegment &&
+            !(topic == GossipTopic::ExecutionPayload &&
+                seacast_payloads &&
+                config.seacast_segments_only() &&
+                GossipTopic::ExecutionPayloadSegment.supports_format(boot_format))
+    });
     let mut configured_attnets = 0u64;
     let mut long_lived_syncnets = config.sync_committee_subnets().long_lived();
     // Configured subnet topics subscribe at boot, so duties never leave them.
@@ -326,7 +309,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             streams_per_second: config.max_inbound_streams_per_second(),
         },
     );
-    let identify = config.identify(&keypair)?;
+    let mut identify = config.identify(&keypair)?;
+    if !seacast_payloads {
+        identify.protocols &= !(1 << silver_common::StreamProtocol::Waggle.ordinal());
+    }
 
     let now = Instant::now();
 
@@ -376,7 +362,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         evict_ingress: None,
         partial_columns: partial_columns.supports_sending(),
         reader: TCacheReader::new(tcaches),
-        waggle: WaggleTopics::new(woof_aggregates),
+        partial_aggregates: partial_aggregates.supports_sending(),
+        waggle: WaggleTopics::payloads_only(seacast_payloads),
     };
     p2p_context.assert_ingress_capacity();
     let network_tile = NetworkTile::new(discv5_addr, discv5, p2p_addr, p2p_endpoint, p2p_context)?;
@@ -394,8 +381,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     gossip_handler.set_seacast_payload_only(config.seacast_payload_only());
     #[cfg(feature = "seacast")]
     gossip_handler.set_seacast_segments_only(config.seacast_segments_only());
+    gossip_handler.set_partial_aggregates_mode(partial_aggregates);
     #[cfg(feature = "seacast")]
-    gossip_handler.set_seacast_aggregates(config.seacast_aggregates());
+    gossip_handler.set_seacast_aggregates(false);
     #[cfg(feature = "seacast")]
     gossip_handler.set_seacast_payloads(config.seacast_payloads());
     #[cfg(feature = "seacast")]
@@ -420,9 +408,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             fast_uplink_bps: f64::from(s.fast_uplink_mbps) * 1e6,
             stripe_uplink_bps: f64::from(s.stripe_uplink_mbps) * 1e6,
             waggle_control_stream: s.waggle_control_stream,
-            woof: s.woof,
-            measure_woof: config.telemetry.events.contains(&silver_config::TelemetryEvents::Pq),
-            woof_coded: s.woof_coded,
+            woof: false,
+            measure_woof: false,
+            woof_coded: false,
             retention_slots: s.retention_slots,
             aggregate_coverage_check,
         });
@@ -489,6 +477,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.surround_epochs(),
     );
     beacon_state_tile.set_aggregate_coverage_check(aggregate_coverage_check);
+    control_tile.set_aggregate_coverage_check(aggregate_coverage_check);
     let state_reader = beacon_state_tile.reader();
 
     let storage_tile = StorageTile::new(

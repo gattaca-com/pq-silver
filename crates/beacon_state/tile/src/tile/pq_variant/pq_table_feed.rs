@@ -4,7 +4,7 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, Slot, pq::xmss_pubkey};
 use silver_common::{PQ_KEYS_PER_MESSAGE, PqInput};
 
-use super::{BeaconStateTile, Producers, shuffling_cache::ShufflingRequest};
+use crate::tile::{BeaconStateTile, Producers, shuffling_cache::ShufflingRequest};
 
 /// A quarter of the 2^16 `pq_inputs` slots, so the first round cannot lap
 /// itself. The cycle sends the rest of a larger registry.
@@ -12,7 +12,7 @@ const FIRST_ROUND_MESSAGES: u32 = 1 << 14;
 
 /// Where the next `ValidatorKeys` message starts in the registry.
 #[derive(Default)]
-pub(super) struct KeyCycle {
+pub(in crate::tile) struct KeyCycle {
     next: u32,
     started: bool,
 }
@@ -21,7 +21,10 @@ impl KeyCycle {
     /// The whole registry the first time, up to `FIRST_ROUND_MESSAGES`.
     /// Then a share that covers it once an epoch, wrapping at its end, so new
     /// validators join the cycle.
-    pub(super) fn ranges(&mut self, registry_len: u32) -> impl Iterator<Item = Range<u32>> + '_ {
+    pub(in crate::tile) fn ranges(
+        &mut self,
+        registry_len: u32,
+    ) -> impl Iterator<Item = Range<u32>> + '_ {
         let messages = registry_len.div_ceil(PQ_KEYS_PER_MESSAGE as u32);
         let count = if self.started {
             messages.div_ceil(SLOTS_PER_EPOCH as u32)
@@ -43,7 +46,7 @@ impl KeyCycle {
 impl BeaconStateTile {
     /// Each slot's committees go out the slot before and again at it, so
     /// one lost message heals.
-    pub(super) fn feed_pq_tables(&mut self, slot: Slot, producers: &mut Producers) {
+    pub(in crate::tile) fn feed_pq_tables(&mut self, slot: Slot, producers: &mut Producers) {
         if self.sync_target.is_syncing() || !self.spec.is_pq_at_slot(slot) {
             return;
         }

@@ -1,12 +1,13 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    AGGREGATORS_PER_COMMITTEE, AggregationCommittee, Epoch, EpochWriteView, MIN_SEED_LOOKAHEAD,
-    SLOTS_PER_EPOCH, StateWriterView, ValidatorsView, bls::DOMAIN_SELECTION_PROOF,
+    AGGREGATORS_PER_COMMITTEE, AggregationCommittee, BeaconState, Epoch, EpochWriteView, Immutable,
+    MIN_SEED_LOOKAHEAD, RandaoMixesView, SLOTS_PER_EPOCH, StateWriterView, ValidatorsView,
+    bls::DOMAIN_SELECTION_PROOF,
 };
 
 use crate::{
     shuffling::Seed,
-    stf::{EpochShuffling, gloas::balance_weighted_draws},
+    stf::{EpochShuffling, balance_weighted_draws},
 };
 
 /// Spec `process_aggregation_committee_window`. `lookahead` is
@@ -19,14 +20,79 @@ pub fn process_aggregation_committee_window(
     lookahead: &EpochShuffling<'_>,
 ) {
     let target_epoch = current_epoch + MIN_SEED_LOOKAHEAD + 1;
-    let validators = view.validators.reader();
-    let seed = Seed::from_randao(&view.randao_mixes.reader(), target_epoch, DOMAIN_SELECTION_PROOF);
+    append_epoch(
+        &view.validators.reader(),
+        &view.randao_mixes.reader(),
+        epoch,
+        target_epoch,
+        lookahead,
+    );
+}
+
+fn append_epoch(
+    validators: &ValidatorsView,
+    randao: &RandaoMixesView,
+    epoch: &mut EpochWriteView,
+    target_epoch: Epoch,
+    shuffling: &EpochShuffling,
+) {
+    let seed = Seed::from_randao(randao, target_epoch, DOMAIN_SELECTION_PROOF);
     let start = target_epoch * SLOTS_PER_EPOCH;
-    epoch.rotate_aggregation_committee_window(lookahead.committees_per_slot, |slot, index| {
+    epoch.rotate_aggregation_committee_window(shuffling.committees_per_slot, |slot, index| {
         let slot = start + slot as u64;
         let committee_seed = seed.mixed_with(&[slot, index as u64]);
-        aggregation_committee(&validators, lookahead.committee(slot, index), &committee_seed)
+        aggregation_committee(validators, shuffling.committee(slot, index), &committee_seed)
     });
+}
+
+/// Start with an empty previous epoch, then fill the current and lookahead
+/// epochs.
+fn initialize(
+    validators: &ValidatorsView,
+    randao: &RandaoMixesView,
+    imm: &Immutable,
+    current: Epoch,
+    epoch: &mut EpochWriteView,
+) {
+    let mut active = Vec::new();
+    for target in current..=current + MIN_SEED_LOOKAHEAD {
+        let shuffling = EpochShuffling::from_views(
+            validators,
+            randao,
+            target,
+            imm.committee_count(target),
+            Some(epoch.reader().pq_tail()),
+            &mut active,
+        );
+        append_epoch(validators, randao, epoch, target, &shuffling);
+    }
+}
+
+pub(super) fn initialize_tail(view: &mut StateWriterView, epoch: &mut EpochWriteView) {
+    initialize(
+        &view.validators.reader(),
+        &view.randao_mixes.reader(),
+        view.imm,
+        view.slot.state().slot / SLOTS_PER_EPOCH,
+        epoch,
+    );
+}
+
+pub(super) fn initialize_genesis(state: &mut BeaconState) {
+    // A checkpoint already carries its authenticated window.
+    if state.epoch.finalized_view().aggregation_committee_window() != &Default::default() {
+        return;
+    }
+    let mut epoch = state.epoch.roll_fresh();
+    initialize(
+        &state.validators.roll_fresh().reader(),
+        &state.randao_mixes.roll_fresh().reader(),
+        &state.immutable,
+        0,
+        &mut epoch,
+    );
+    let winner = epoch.commit();
+    state.epoch.finalize(winner, &[winner]);
 }
 
 /// Spec `compute_aggregation_committee`: members drawn by effective balance,
@@ -73,6 +139,32 @@ mod tests {
     use silver_beacon_state_data::{FinalizedValidators, HashFormat, ValidatorsGroup, Withdrawals};
 
     use super::*;
+
+    #[cfg(feature = "ef_tests")]
+    #[test]
+    fn genesis_window_matches_the_pyspec() {
+        use silver_beacon_state_data::SpecConfig;
+        let bytes = snap::Decoder::new()
+            .decompress_vec(include_bytes!("../../../tests/fixtures/pq/genesis.ssz_snappy"))
+            .unwrap();
+        let spec = SpecConfig {
+            gloas_fork_epoch: 0,
+            heze_fork_epoch: 0,
+            pq_fork_epoch: 0,
+            ..SpecConfig::reference()
+        };
+        let mut state = BeaconState::from_checkpoint(&bytes, &spec, &[]).unwrap();
+        let expected = state.epoch.finalized_view().aggregation_committee_window().hash_root();
+        let mut epoch = state.epoch.roll_fresh();
+        *epoch.pq_tail_mut() = Default::default();
+        let winner = epoch.commit();
+        state.epoch.finalize(winner, &[winner]);
+        initialize_genesis(&mut state);
+        assert_eq!(
+            state.epoch.finalized_view().aggregation_committee_window().hash_root(),
+            expected
+        );
+    }
 
     /// The spec's loop as written: draw from the candidates left, then drop
     /// the drawn one.

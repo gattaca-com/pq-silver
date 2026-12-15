@@ -51,7 +51,7 @@ impl<'a> EpochShuffling<'a> {
         )
     }
 
-    pub(super) fn from_views(
+    pub(crate) fn from_views(
         validators: &ValidatorsView,
         randao: &RandaoMixesView,
         epoch: Epoch,

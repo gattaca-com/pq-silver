@@ -1,7 +1,7 @@
 use silver_beacon_state_data::{B256, Epoch, PendingDeposit, Slot};
 use silver_ssz::ssz_view::{MAX_ATTESTATIONS_ELECTRA, MAX_ATTESTING_INDICES};
 
-use crate::stf::{DepositSignatures, MAX_PENDING_DEPOSITS_PER_EPOCH, StarkClaims};
+use crate::stf::{DepositSignatures, MAX_PENDING_DEPOSITS_PER_EPOCH, ProofClaims};
 
 pub(crate) const MIN_ACTIVATION_BALANCE: u64 = 32_000_000_000;
 
@@ -149,7 +149,7 @@ pub struct StfScratch {
     pub votes: VotePool,
     pub deposit_signatures: DepositSignatures,
     /// Filled while a PQ block applies, for leanVM to verify.
-    pub stark: StarkClaims,
+    pub stark: ProofClaims,
 }
 
 impl StfScratch {
@@ -161,7 +161,7 @@ impl StfScratch {
             eff: Vec::with_capacity(validator_cap),
             votes: VotePool::default(),
             deposit_signatures: DepositSignatures::default(),
-            stark: StarkClaims::default(),
+            stark: ProofClaims::default(),
         }
     }
 }

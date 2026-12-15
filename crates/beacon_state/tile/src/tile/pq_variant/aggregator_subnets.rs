@@ -11,22 +11,22 @@ struct Aggregating {
 }
 
 /// A local aggregator's duty on `subnet`, as its subscription stated it.
-pub(super) struct SubscribedDuty {
-    pub(super) slot: Slot,
-    pub(super) subnet: u64,
-    pub(super) known: IngestionTime,
+pub(in crate::tile) struct SubscribedDuty {
+    pub(in crate::tile) slot: Slot,
+    pub(in crate::tile) subnet: u64,
+    pub(in crate::tile) known: IngestionTime,
 }
 
 /// The attestation subnets a local validator aggregates on, per slot.
 #[derive(Default)]
-pub(super) struct AggregatorSubnets {
+pub(in crate::tile) struct AggregatorSubnets {
     by_slot: FxHashMap<Slot, Aggregating>,
     /// A committee is known only once its slot's shuffling is.
     unscheduled: Vec<SubscribedDuty>,
 }
 
 impl AggregatorSubnets {
-    pub(super) fn record(&mut self, encoded: &[u8]) {
+    pub(in crate::tile) fn record(&mut self, encoded: &[u8]) {
         let known = IngestionTime::now();
         for SlotSubnets { slot, aggregating, aggregator_positions, .. } in
             SlotSubnets::decode_all(encoded)
@@ -46,24 +46,24 @@ impl AggregatorSubnets {
     }
 
     /// The duties of slots up to `slot` not taken before.
-    pub(super) fn take_unscheduled(&mut self, slot: Slot) -> Vec<SubscribedDuty> {
+    pub(in crate::tile) fn take_unscheduled(&mut self, slot: Slot) -> Vec<SubscribedDuty> {
         self.unscheduled.extract_if(.., |duty| duty.slot <= slot).collect()
     }
 
-    pub(super) fn aggregates(&self, slot: Slot, subnet: u64) -> bool {
+    pub(in crate::tile) fn aggregates(&self, slot: Slot, subnet: u64) -> bool {
         subnet < u64::BITS as u64 &&
             self.by_slot.get(&slot).is_some_and(|held| held.subnets & (1 << subnet) != 0)
     }
 
     /// The last place a local aggregator of `subnet` holds in its aggregation
     /// committee; the last place of all when the subscription named none.
-    pub(super) fn last_position(&self, slot: Slot, subnet: u64) -> Option<u64> {
+    pub(in crate::tile) fn last_position(&self, slot: Slot, subnet: u64) -> Option<u64> {
         let held = self.by_slot.get(&slot).filter(|_| self.aggregates(slot, subnet))?;
         let last = SlotSubnets::last_aggregator_position(held.positions, subnet);
         Some(last.unwrap_or(SlotSubnets::POSITIONS_PER_SUBNET - 1))
     }
 
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    pub(in crate::tile) fn prune_before(&mut self, floor: Slot) {
         self.by_slot.retain(|&slot, _| slot >= floor);
         self.unscheduled.retain(|duty| duty.slot >= floor);
     }

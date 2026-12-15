@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// What a block on the parent state pays for each attester of a vote candidate.
-pub(super) struct AttestationRewards<'a> {
+pub(in crate::tile) struct AttestationRewards<'a> {
     /// The parent's state advanced into the block's epoch.
     pre_state: &'a StateReadView<'a>,
     shuffling: ShufflingRef<'a>,
@@ -170,7 +170,10 @@ impl<'a> AttestationRewards<'a> {
 
     /// What including `attestation`, an `AttestationPq`, pays for the
     /// attesters it credits, or why the block may not include it.
-    pub(super) fn attestation_value(&self, attestation: &[u8]) -> Result<u64, AttestationError> {
+    pub(in crate::tile) fn attestation_value(
+        &self,
+        attestation: &[u8],
+    ) -> Result<u64, AttestationError> {
         let data = AttestationPqView::data(attestation);
         let earned = self.earned_flags(data)?;
         let is_current = data.target_epoch() == self.current_epoch;
@@ -522,7 +525,7 @@ mod tests {
         served.take(PqProof { target, claims: 4, read }, &mut reader);
         let mut packed = PackedOperations::default();
 
-        packed.pack_merge(&served, &rewards, BLOCK_SLOT);
+        packed.pack_pq(&served, &rewards, BLOCK_SLOT);
 
         assert_eq!(packed.attestations, list);
         assert_eq!(packed.body_tail, proof);

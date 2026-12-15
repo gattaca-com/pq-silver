@@ -10,6 +10,7 @@ use flux::{
     tile::Tile,
 };
 use flux_profiler::timed;
+use pq_variant::aggregator_subnets;
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BeaconStateOwner, BeaconStateReader, Checkpoint, CheckpointState,
@@ -70,8 +71,6 @@ use crate::{
     },
     weak_subjectivity::{weak_subjectivity_period_fulu, weak_subjectivity_period_gloas},
 };
-
-mod aggregator_subnets;
 mod arrival_timers;
 mod attestation_pool;
 mod precomputed_epochs;
@@ -88,9 +87,8 @@ mod finalize;
 mod fork_choice;
 mod fork_data_roots;
 mod gossip;
-pub mod leanvm_verifier;
-mod local_proposal_slots;
-mod muted_peers;
+pub use pq_variant::leanvm_verifier;
+use pq_variant::{local_proposal_slots, muted_peers};
 mod orphan_pool;
 mod parked_slashings;
 mod payload_attestation_pool;
@@ -99,12 +97,12 @@ mod payload_execution_requests;
 mod payload_publication;
 mod pending_blocks;
 mod pending_envelopes;
-mod pq_table_feed;
+use pq_variant::pq_table_feed;
 mod proposer_preparations;
 mod seen_aggregates;
 mod seen_proposer_preferences;
 mod seen_validators;
-mod served_proofs;
+use pq_variant::served_proofs;
 mod shuffling_cache;
 mod slashing_detection;
 mod sync_contribution_pool;

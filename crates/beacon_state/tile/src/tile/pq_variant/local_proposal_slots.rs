@@ -5,19 +5,19 @@ use silver_common::pool;
 
 /// The block slots a local validator proposes, until they pass the floor.
 #[derive(Default)]
-pub(super) struct LocalProposalSlots(BTreeSet<Slot>);
+pub(in crate::tile) struct LocalProposalSlots(BTreeSet<Slot>);
 
 impl LocalProposalSlots {
-    pub(super) fn set(&mut self, slots: &[Slot]) {
+    pub(in crate::tile) fn set(&mut self, slots: &[Slot]) {
         self.0.extend(slots);
     }
 
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    pub(in crate::tile) fn prune_before(&mut self, floor: Slot) {
         self.0.retain(|&slot| slot > floor);
     }
 
     /// Whether a local block may include the votes of attestation slot `slot`.
-    pub(super) fn block_wants_votes(&self, slot: Slot) -> bool {
+    pub(in crate::tile) fn block_wants_votes(&self, slot: Slot) -> bool {
         self.0.iter().any(|&block| pool(block).contains(&slot))
     }
 }

@@ -703,7 +703,7 @@ impl BeaconStateTile {
                         "leanVM rejected the block's STARK proofs"
                     );
                     self.stf_scratch.votes.recycle(votes);
-                    return Err(Error::StarkProofInvalid);
+                    return Err(Error::InvalidBlockProof);
                 }
             }
         };

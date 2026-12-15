@@ -15,9 +15,9 @@ use crate::{
     error::{AttestationError, Result},
     merkle, ssz_hash,
     stf::{
-        BASE_REWARD_FACTOR, BlockVote, EFFECTIVE_BALANCE_INCREMENT, EpochShuffling,
-        PROPOSER_WEIGHT, ShufflingRef, StarkClaims, VoteBatch, VoteTarget, WEIGHT_DENOMINATOR,
-        for_each_ssz_list_item, integer_sqrt, stark::AttestationStatements,
+        AttestationStatements, BASE_REWARD_FACTOR, BlockVote, EFFECTIVE_BALANCE_INCREMENT,
+        EpochShuffling, PROPOSER_WEIGHT, ProofClaims, ShufflingRef, VoteBatch, VoteTarget,
+        WEIGHT_DENOMINATOR, for_each_ssz_list_item, integer_sqrt,
     },
     validate,
 };
@@ -389,7 +389,7 @@ impl<'a> BlockAttestations<'a> {
         proposer_index: u32,
         votes_sink: &mut VoteBatch<BlockVote>,
         active: &mut Vec<u32>,
-        mut stark: Option<&mut StarkClaims>,
+        mut stark: Option<&mut ProofClaims>,
     ) -> Result<u64, AttestationError> {
         if attestation_data.is_empty() {
             return Ok(0);
@@ -424,7 +424,7 @@ impl<'a> BlockAttestations<'a> {
         att: &[u8],
         votes_sink: &mut VoteBatch<BlockVote>,
         active: &mut Vec<u32>,
-        stark: Option<&mut StarkClaims>,
+        stark: Option<&mut ProofClaims>,
     ) -> Result<u64, AttestationError> {
         let current_slot = view.slot.state().slot;
         let Self { since_gloas, min_inclusion_delay, .. } = *self;

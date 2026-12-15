@@ -3,7 +3,7 @@ use std::ops::Range;
 use silver_beacon_state_data::{B256, EpochReadView, Immutable};
 use silver_common::ssz_view::AttestationDataView;
 
-use crate::stf::attestation::attester_signing_root;
+use crate::stf::attester_signing_root;
 
 /// Spec `XMSSAggregateStatement`, its public keys held as validator indices
 /// into [`StarkClaims::signers`]. A leanVM claim carries no leaf index, so

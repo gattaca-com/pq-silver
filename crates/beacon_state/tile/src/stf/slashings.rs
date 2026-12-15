@@ -20,7 +20,7 @@ use silver_ssz::ssz_view::{IndexedAttestationView, MAX_ATTESTING_INDICES};
 use crate::{
     error::{AttesterSlashingError, ProposerSlashingError, Result},
     stf::{
-        StarkClaims, attestation::attester_signing_root, for_each_ssz_list_item,
+        ProofClaims, attestation::attester_signing_root, for_each_ssz_list_item,
         get_beacon_proposer_index, initiate_validator_exit,
     },
     validate,
@@ -267,7 +267,7 @@ pub fn process_attester_slashings(
     cfg: &SpecConfig,
     data: &[u8],
     slashed_sink: &mut Vec<u32>,
-    mut stark: Option<&mut StarkClaims>,
+    mut stark: Option<&mut ProofClaims>,
 ) -> Result<u64, AttesterSlashingError> {
     if data.is_empty() {
         return Ok(0);
@@ -408,7 +408,7 @@ impl<'a> SlashedAttestation<'a> {
 
     /// Spec `is_valid_indexed_attestation`'s `stark.VerifyAggregates` call:
     /// `proof` over the one statement the attesters sign.
-    fn push_claims(&self, claims: &mut StarkClaims, imm: &Immutable, epoch: &EpochReadView) {
+    fn push_claims(&self, claims: &mut ProofClaims, imm: &Immutable, epoch: &EpochReadView) {
         let first_statement = claims.statement_count();
         let attesters =
             self.indices.as_chunks().0.iter().map(|index| u64::from_le_bytes(*index) as u32);
@@ -468,7 +468,7 @@ pub fn validate_pq_attester_slashing_for_gossip(
     slashing: &[u8],
     seen: impl Fn(usize) -> bool,
     sort_buf: &mut Vec<u64>,
-    claims: &mut StarkClaims,
+    claims: &mut ProofClaims,
 ) -> std::result::Result<bool, AttesterSlashingError> {
     let pair = SlashedAttestation::pair(slashing, true)?;
     let [first, second] = &pair;

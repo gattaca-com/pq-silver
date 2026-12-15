@@ -1,3 +1,18 @@
+pub use aggregation_committees::process_aggregation_committee_window as process_aggregation_window;
+pub(crate) use stark::AttestationStatements;
+pub use stark::StarkClaims as ProofClaims;
+
+mod aggregation_committees;
+pub(super) mod aggregator_subnets;
+mod gossip;
+pub mod leanvm_verifier;
+pub(super) mod local_proposal_slots;
+pub(super) mod muted_peers;
+mod packing;
+pub(super) mod pq_table_feed;
+pub(super) mod served_proofs;
+mod stark;
+
 use silver_beacon_state_data::{
     BeaconState, BodyOffsets, Epoch, EpochView, EpochWriteView, Slot, SpecConfig, StateReadView,
     StateWriterView, ValidatorsView, pq_variant::StateTail,
@@ -7,13 +22,13 @@ use silver_common::{
     ssz_view::{AttestationDataView, BeaconBlockBodyPqView},
 };
 
-use super::{BeaconStateTile, Feedback, Producers};
+use super::{BeaconStateTile, Producers};
 use crate::{
     Error, Result,
     error::BlockError,
     stf::{
-        BlockAttestations, BlockInput, BlockVote, BlockVotes, EpochShuffling, StarkClaims,
-        StfScratch, VoteTarget, process_aggregation_committee_window, process_attester_slashings,
+        BlockAttestations, BlockInput, BlockVote, BlockVotes, EpochShuffling, StfScratch,
+        VoteTarget, process_attester_slashings,
     },
 };
 
@@ -39,8 +54,8 @@ pub(crate) fn process_attestations(
     let mut proposer_reward = 0;
     let active = &mut scratch.active;
     let body = offsets.serialized().expect("a PQ body is parsed whole");
-    scratch.stark.begin(body);
-    let mut stark = Some(&mut scratch.stark);
+    let claims = &mut scratch.stark;
+    claims.begin(body);
     if let Some(section) = offsets.attester_slashings() {
         proposer_reward += process_attester_slashings(
             &mut *view,
@@ -48,10 +63,10 @@ pub(crate) fn process_attestations(
             cfg,
             section,
             &mut out.slashed,
-            stark.as_deref_mut(),
+            Some(claims),
         )?;
     }
-    let block_statements = stark.as_deref().map_or(0, StarkClaims::statement_count);
+    let block_statements = claims.statement_count();
     if let Some(section) = offsets.attestations() {
         let parent_slot = Some(parent_slot);
         let attestations =
@@ -62,16 +77,14 @@ pub(crate) fn process_attestations(
             proposer_index,
             &mut out.votes,
             active,
-            stark.as_deref_mut(),
+            Some(claims),
         )?;
     }
-    if let Some(claims) = stark {
-        let proof = BeaconBlockBodyPqView::proof(body);
-        if claims.statement_count() > block_statements {
-            claims.push_proof(block_statements, proof);
-        } else if !proof.is_empty() {
-            return Err(input.invalid(BlockError::ProofWithoutAttestations));
-        }
+    let proof = BeaconBlockBodyPqView::proof(body);
+    if claims.statement_count() > block_statements {
+        claims.push_proof(block_statements, proof);
+    } else if !proof.is_empty() {
+        return Err(input.invalid(BlockError::ProofWithoutAttestations));
     }
 
     Ok(proposer_reward)
@@ -108,15 +121,20 @@ pub(crate) fn after_ptc_window(
     current: Epoch,
     lookahead: &EpochShuffling,
 ) {
-    process_aggregation_committee_window(view, epoch, current, lookahead);
+    process_aggregation_window(view, epoch, current, lookahead);
 }
-pub(crate) fn initialize_tail(_view: &mut StateWriterView, _epoch: &mut EpochWriteView) {}
+
+pub(crate) fn initialize_tail(view: &mut StateWriterView, epoch: &mut EpochWriteView) {
+    aggregation_committees::initialize_tail(view, epoch);
+}
 
 pub(crate) fn genesis_body_tail() -> &'static [u8] {
     &[]
 }
 
-pub(crate) fn initialize_genesis(_state: &mut BeaconState, _spec: &SpecConfig) {}
+pub(crate) fn initialize_genesis(state: &mut BeaconState, _spec: &SpecConfig) {
+    aggregation_committees::initialize_genesis(state);
+}
 
 pub(super) fn check_vote(
     _head: &StateReadView,
@@ -170,14 +188,5 @@ impl BeaconStateTile {
         self.flush_aggregates(producers);
         self.flush_votes(producers);
         self.handle_gossip(aggregate.ssz, aggregate, false, producers);
-    }
-
-    pub(super) fn handle_pq_operation(
-        &mut self,
-        message: &NewGossipMsg,
-        data: &[u8],
-        _producers: &mut Producers,
-    ) -> Feedback {
-        self.handle_pq_attester_slashing(message.stream_id, data)
     }
 }

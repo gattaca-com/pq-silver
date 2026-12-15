@@ -7,7 +7,7 @@ use silver_common::leanvm::{Claim, claim};
 #[cfg(any(test, feature = "ef_tests"))]
 use silver_common::ssz_view::XMSS_SIGNATURE_SIZE;
 
-use crate::stf::StarkClaims;
+use crate::stf::ProofClaims;
 
 /// Verifies leanVM proofs on the tile's thread, so a verify blocks the loop
 /// for its duration.
@@ -34,7 +34,7 @@ impl LeanVmVerifier {
     /// invalid one.
     pub fn stark_proofs_valid(
         &mut self,
-        stark: &StarkClaims,
+        stark: &ProofClaims,
         data: &[u8],
         validators: &ValidatorsView,
     ) -> Option<usize> {

@@ -13,9 +13,20 @@ use crate::{
 };
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = 2;
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct StateTail {
     pub aggregation_committee_window: AggregationCommitteeWindow,
+}
+
+// Epoch rolls reuse the destination window's retained SSZ allocation.
+impl Clone for StateTail {
+    fn clone(&self) -> Self {
+        Self { aggregation_committee_window: self.aggregation_committee_window.clone() }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.aggregation_committee_window.clone_from(&source.aggregation_committee_window);
+    }
 }
 
 impl StateTail {

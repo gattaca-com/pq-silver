@@ -9,35 +9,39 @@ use silver_common::{
 
 use super::Producers;
 
-pub(super) struct ServedProof {
+pub(in crate::tile) struct ServedProof {
     pin: typed::Pin<routes::PqOutput, routes::BeaconState>,
     claims: u32,
 }
 
 impl ServedProof {
     /// `None` once the ring has reused the record.
-    pub(super) fn read(&self) -> Option<TCacheRead> {
+    pub(in crate::tile) fn read(&self) -> Option<TCacheRead> {
         self.is_live().then(|| self.pin.to_read().into_untyped())
     }
 
-    pub(super) fn record(&self) -> Option<&[u8]> {
+    pub(in crate::tile) fn record(&self) -> Option<&[u8]> {
         self.pin.buffer().ok().map(|(record, _)| record)
     }
 
     /// Whether a `record` read so far was read before the ring reused it.
-    pub(super) fn is_live(&self) -> bool {
+    pub(in crate::tile) fn is_live(&self) -> bool {
         self.pin.revalidate().is_ok()
     }
 }
 
 /// The newest proof of each live target, pinned in `PqOutput`.
 #[derive(Default)]
-pub(super) struct ServedProofs(BTreeMap<TargetKey, ServedProof>);
+pub(in crate::tile) struct ServedProofs(BTreeMap<TargetKey, ServedProof>);
 
 impl ServedProofs {
     /// Replaces the target's proof and releases the older pin. A lapped
     /// read leaves the older proof served.
-    pub(super) fn take(&mut self, proof: PqProof, reader: &mut typed::Reader<routes::BeaconState>) {
+    pub(in crate::tile) fn take(
+        &mut self,
+        proof: PqProof,
+        reader: &mut typed::Reader<routes::BeaconState>,
+    ) {
         let target = proof.target;
         let Some(pin) = reader.acquire_strict_in::<routes::PqOutput>(proof.read) else {
             silver_log::warn!(target = target.name(), slot = target.slot(), "PQ proof lapped");
@@ -48,7 +52,7 @@ impl ServedProofs {
 
     /// Every read, at `at` since genesis, trains the aggregator's deadlines;
     /// a served proof also counts as read. The served record's read, if any.
-    pub(super) fn read(
+    pub(in crate::tile) fn read(
         &self,
         target: TargetKey,
         at: Nanos,
@@ -62,12 +66,12 @@ impl ServedProofs {
         served.read()
     }
 
-    pub(super) fn block_proof(&self, slot: Slot) -> Option<&ServedProof> {
+    pub(in crate::tile) fn block_proof(&self, slot: Slot) -> Option<&ServedProof> {
         self.0.get(&TargetKey::BlockProof(slot))
     }
 
     /// Aggregate proofs live from `floor`, block proofs after it.
-    pub(super) fn prune_before(&mut self, floor: Slot) {
+    pub(in crate::tile) fn prune_before(&mut self, floor: Slot) {
         self.0.retain(|target, _| match target {
             TargetKey::AggregateProof(key) => key.slot >= floor,
             TargetKey::BlockProof(slot) => *slot > floor,

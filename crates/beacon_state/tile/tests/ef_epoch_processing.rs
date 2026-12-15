@@ -535,7 +535,7 @@ fn pq_aggregation_committee_window() {
         let mut buf = Vec::new();
         let lookahead =
             stf::EpochShuffling::lookahead(&view, &epoch_w.reader(), current_epoch, &mut buf);
-        stf::process_aggregation_committee_window(&view, &mut epoch_w, current_epoch, &lookahead);
+        stf::process_aggregation_window(&view, &mut epoch_w, current_epoch, &lookahead);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
     });
 }

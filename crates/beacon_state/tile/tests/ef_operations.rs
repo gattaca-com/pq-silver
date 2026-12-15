@@ -298,7 +298,7 @@ fn process_attestation(s: &mut LoadedState, op: &[u8], checks_bls: bool) -> bool
     }
     // A PQ attestation proves one statement per committee it names.
     let mut stark = (!checks_bls).then(|| {
-        let mut claims = stf::StarkClaims::default();
+        let mut claims = stf::ProofClaims::default();
         claims.begin(&list);
         claims
     });
@@ -915,7 +915,7 @@ fn pq_attester_slashing() {
         // The claims are collected on a view that is never committed, since
         // the spec checks the proofs before it slashes.
         let sid = s.state_id;
-        let mut claims = stf::StarkClaims::default();
+        let mut claims = stf::ProofClaims::default();
         claims.begin(&list);
         {
             let (mut view, eg, _) = s.view();

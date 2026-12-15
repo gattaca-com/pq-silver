@@ -1,4 +1,3 @@
-mod aggregation_committees;
 mod attestation;
 mod block;
 mod common;
@@ -11,17 +10,15 @@ mod gloas;
 mod heze;
 mod operations;
 mod slashings;
-mod stark;
 mod sync_aggregate;
 mod validator;
 mod withdrawals;
 
-pub use aggregation_committees::process_aggregation_committee_window;
 pub use attestation::{
     AttestedCommittees, BlockAttestations, collect_sigs_attestations,
     collect_sigs_single_attestation,
 };
-pub(crate) use attestation::{ParsedAttestationData, voted_block_slot};
+pub(crate) use attestation::{ParsedAttestationData, attester_signing_root, voted_block_slot};
 #[cfg(feature = "ef_tests")]
 pub use block::apply_signed_block_debug;
 pub use block::{
@@ -41,8 +38,9 @@ pub use epoch_transition::{EpochTransition, process_epoch};
 pub use fork_transition::{upgrade_to_gloas, upgrade_to_heze};
 pub use gloas::*;
 pub(crate) use gloas::{
-    RequestsLayout, apply_parent_execution_payload, get_expected_withdrawals_gloas, get_ptc,
-    hash_payload_attestation_data, payload_withdrawals_match_expected,
+    RequestsLayout, apply_parent_execution_payload, balance_weighted_draws,
+    get_expected_withdrawals_gloas, get_ptc, hash_payload_attestation_data,
+    payload_withdrawals_match_expected,
 };
 pub use heze::*;
 pub(crate) use operations::process_execution_requests;
@@ -59,7 +57,6 @@ pub use slashings::{
     process_proposer_slashings, validate_attester_slashing_for_gossip,
     validate_pq_attester_slashing_for_gossip, verify_proposer_slashing_signatures_pq,
 };
-pub use stark::StarkClaims;
 pub use sync_aggregate::{collect_sigs_sync_aggregate, process_sync_aggregate};
 pub(crate) use validator::{
     compute_consolidation_epoch_and_update_churn, compute_exit_epoch_and_update_churn,
@@ -73,3 +70,6 @@ pub(crate) use withdrawals::{
 pub use withdrawals::{
     process_blinded_payload, process_execution_payload, process_withdrawals_fulu,
 };
+
+pub(crate) use crate::pq_variant::AttestationStatements;
+pub use crate::pq_variant::{ProofClaims, process_aggregation_window};

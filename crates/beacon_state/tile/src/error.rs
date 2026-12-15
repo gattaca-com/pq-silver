@@ -182,7 +182,7 @@ pub enum Error {
     #[error("BLS sig batch verification failed")]
     SigBatchFailed,
     #[error("STARK proof invalid")]
-    StarkProofInvalid,
+    InvalidBlockProof,
 
     #[error("invalid attestation: {0}")]
     InvalidAttestation(#[from] AttestationError),

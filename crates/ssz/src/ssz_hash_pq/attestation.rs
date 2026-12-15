@@ -44,7 +44,7 @@ impl AttestationPqView {
 }
 
 impl ProgressiveContainer for IndexedAttestationPqView {
-    const ACTIVE_FIELDS: B256 = active_fields(3, &[]);
+    const ACTIVE_FIELDS: B256 = active_fields(4, &[2]);
 }
 
 impl IndexedAttestationPqView {

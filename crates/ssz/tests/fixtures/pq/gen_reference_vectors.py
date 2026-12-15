@@ -213,14 +213,10 @@ def execution_requests():
 def beacon_block_body():
     return spec.BeaconBlockBody(
         randao_reveal=vrf_proof(),
-        eth1_data=spec.Eth1Data(
-            deposit_root=b(spec.Root), deposit_count=u64(), block_hash=b(spec.Hash32)
-        ),
         graffiti=b(spec.Bytes32),
         proposer_slashings=up_to(2, spec.ProposerSlashings, proposer_slashing),
         attester_slashings=up_to(1, spec.AttesterSlashings, attester_slashing),
         attestations=up_to(5, spec.Attestations, attestation),
-        deposits=spec.Deposits(data=[]),
         signed_execution_payload_bid=signed_bid(),
         parent_execution_requests=execution_requests(),
         proof=proof(4000),

@@ -6,13 +6,13 @@ use silver_preset::{
 
 use super::{
     ATTESTATION_DATA_SIZE, AttestationDataView, BEACON_BLOCK_FIXED, BEACON_BLOCK_HEADER_SIZE,
-    BYTES_PER_KZG_COMMITMENT, DEPOSIT_SIZE, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_BID_MAX,
-    EXECUTION_PAYLOAD_BID_MIN, EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView,
-    ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_ATTESTER_SLASHINGS_ELECTRA,
-    MAX_BLOB_COMMITMENTS_PER_BLOCK, MAX_PAYLOAD_SIZE, MAX_PROPOSER_SLASHINGS,
-    MAX_VALIDATORS_PER_COMMITTEE, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_PREFERENCES_SIZE,
-    bitlist_ok, bitvector_ok, bitvector_word, fixed, fixed_list_ok, offsets_ok, u32_le, u64_le,
-    variable_field, variable_list_len, variable_list_ok,
+    BYTES_PER_KZG_COMMITMENT, EXECUTION_PAYLOAD_BID_MAX, EXECUTION_PAYLOAD_BID_MIN,
+    EXECUTION_PAYLOAD_ENVELOPE_MIN, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
+    ExecutionPayloadView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_BLOB_COMMITMENTS_PER_BLOCK,
+    MAX_PAYLOAD_SIZE, MAX_PROPOSER_SLASHINGS, MAX_VALIDATORS_PER_COMMITTEE,
+    PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_PREFERENCES_SIZE, bitlist_ok, bitvector_ok,
+    bitvector_word, fixed, fixed_list_ok, offsets_ok, u32_le, u64_le, variable_field,
+    variable_list_len, variable_list_ok,
 };
 use crate::{
     body_offsets::{BlockBodyError, OperationKind},
@@ -459,43 +459,30 @@ impl SignedBeaconBlockPqView {
     }
 }
 
-// -- BeaconBlockBody --------------------------------------------------
-//
-// ProgressiveContainer of width 14; the inactive `voluntary_exits`,
-// `sync_aggregate`, `bls_to_execution_changes` and `payload_attestations`
-// are not serialized. Fixed part 1156B.
-//   [0..1024)    randao_reveal (VRFProof)
-//   [1024..1096) eth1_data (72B)
-//   [1096..1128) graffiti
-//   [1128..1132) offset: proposer_slashings
-//   [1132..1136) offset: attester_slashings
-//   [1136..1140) offset: attestations
-//   [1140..1144) offset: deposits
-//   [1144..1148) offset: signed_execution_payload_bid
-//   [1148..1152) offset: parent_execution_requests
-//   [1152..1156) offset: proof
-//   [1156..)     variable region
-
-pub const BEACON_BLOCK_BODY_PQ_FIXED: usize = VRF_PROOF_SIZE + ETH1_DATA_SIZE + 32 + 7 * 4;
+const FIRST_OFFSET: usize = VRF_PROOF_SIZE + 32;
+pub const BEACON_BLOCK_BODY_PQ_FIXED: usize = FIRST_OFFSET + 6 * 4;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(C)]
 pub struct BeaconBlockBodyPqView;
 
 impl BeaconBlockBodyPqView {
-    pub const VARIABLE_OFFSETS: [usize; 7] = [1128, 1132, 1136, 1140, 1144, 1148, 1152];
+    pub const VARIABLE_OFFSETS: [usize; 6] = [
+        FIRST_OFFSET,
+        FIRST_OFFSET + 4,
+        FIRST_OFFSET + 8,
+        FIRST_OFFSET + 12,
+        FIRST_OFFSET + 16,
+        FIRST_OFFSET + 20,
+    ];
 
     #[inline]
     pub fn randao_reveal(buf: &[u8]) -> &VRFProof {
         fixed(buf, 0)
     }
     #[inline]
-    pub fn eth1_data(buf: &[u8]) -> &[u8; ETH1_DATA_SIZE] {
-        fixed(buf, VRF_PROOF_SIZE)
-    }
-    #[inline]
     pub fn graffiti(buf: &[u8]) -> &[u8; 32] {
-        fixed(buf, VRF_PROOF_SIZE + ETH1_DATA_SIZE)
+        fixed(buf, VRF_PROOF_SIZE)
     }
     #[inline]
     pub fn proposer_slashings(buf: &[u8]) -> &[u8] {
@@ -510,20 +497,16 @@ impl BeaconBlockBodyPqView {
         Self::field(buf, 2)
     }
     #[inline]
-    pub fn deposits(buf: &[u8]) -> &[u8] {
+    pub fn signed_execution_payload_bid(buf: &[u8]) -> &[u8] {
         Self::field(buf, 3)
     }
     #[inline]
-    pub fn signed_execution_payload_bid(buf: &[u8]) -> &[u8] {
+    pub fn parent_execution_requests(buf: &[u8]) -> &[u8] {
         Self::field(buf, 4)
     }
     #[inline]
-    pub fn parent_execution_requests(buf: &[u8]) -> &[u8] {
-        Self::field(buf, 5)
-    }
-    #[inline]
     pub fn proof(buf: &[u8]) -> &[u8] {
-        Self::field(buf, 6)
+        Self::field(buf, 5)
     }
 
     #[inline]
@@ -549,7 +532,6 @@ impl BeaconBlockBodyPqView {
                 UNCAPPED,
                 AttestationPqView::check_canonical,
             ) &&
-            fixed_list_ok(Self::deposits(body), DEPOSIT_SIZE, UNCAPPED) &&
             SignedExecutionPayloadBidPqView::check_canonical(Self::signed_execution_payload_bid(
                 body,
             )) &&
@@ -571,7 +553,6 @@ impl BeaconBlockBodyPqView {
         )?;
         OperationKind::Attestations
             .check_count(variable_list_len(Self::attestations(body)), MAX_ATTESTATIONS_PQ)?;
-        OperationKind::Deposits.check_count(Self::deposits(body).len() / DEPOSIT_SIZE, 0)?;
         ExecutionRequestsPqView::check_counts(Self::parent_execution_requests(body))?;
         Ok(())
     }

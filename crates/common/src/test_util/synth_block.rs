@@ -1,6 +1,7 @@
 use crate::{
     merkle::B256,
     ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
+    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_BODY_PQ_FIXED,
         BEACON_BLOCK_FIXED, BeaconBlockBodyPqView, EXECUTION_PAYLOAD_BID_MIN,
@@ -9,17 +10,6 @@ use crate::{
 };
 
 const EMPTY_FULU_EXECUTION_REQUESTS: [u8; 12] = [12, 0, 0, 0, 12, 0, 0, 0, 12, 0, 0, 0];
-/// Eight empty lists: every offset is the table's own length.
-const EMPTY_PQ_EXECUTION_REQUESTS: [u8; 8 * 4] = {
-    let mut ssz = [0; 8 * 4];
-    let mut at = 0;
-    while at < ssz.len() {
-        ssz[at] = ssz.len() as u8;
-        at += 4;
-    }
-    ssz
-};
-
 fn write_offset(buf: &mut [u8], at: usize, offset: usize) {
     buf[at..at + 4].copy_from_slice(&(offset as u32).to_le_bytes());
 }
@@ -184,23 +174,16 @@ fn heze_body(bid: SynthBid) -> Vec<u8> {
 /// requests, then an empty proof.
 fn pq_body(bid: SynthBid) -> Vec<u8> {
     const FIXED: usize = BEACON_BLOCK_BODY_PQ_FIXED;
-    let [
-        proposer_slashings,
-        attester_slashings,
-        attestations,
-        deposits,
-        bid_at,
-        requests_at,
-        proof_at,
-    ] = BeaconBlockBodyPqView::VARIABLE_OFFSETS;
+    let [proposer_slashings, attester_slashings, attestations, bid_at, requests_at, proof_at] =
+        BeaconBlockBodyPqView::VARIABLE_OFFSETS;
     let mut body = vec![0u8; FIXED];
-    for at in [proposer_slashings, attester_slashings, attestations, deposits, bid_at] {
+    for at in [proposer_slashings, attester_slashings, attestations, bid_at] {
         write_offset(&mut body, at, FIXED);
     }
     body.extend_from_slice(&bid.signed(SIGNED_PQ_FIXED));
     let requests_start = body.len();
     write_offset(&mut body, requests_at, requests_start);
-    body.extend_from_slice(&EMPTY_PQ_EXECUTION_REQUESTS);
+    body.extend_from_slice(&EMPTY_EXECUTION_REQUESTS_PQ);
     let proof_start = body.len();
     write_offset(&mut body, proof_at, proof_start);
     body

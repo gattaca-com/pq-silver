@@ -6,7 +6,7 @@ use crate::{
         merkleize_padded, mix_in_length, uint64_chunk,
     },
     progressive::active_fields,
-    ssz_hash::{hash_attestation_data, hash_eth1_data_bytes},
+    ssz_hash::hash_attestation_data,
     ssz_hash_gloas::RequestCountOutOfBounds,
     ssz_view::{
         AttestationPqView, AttesterSlashingPqView, BEACON_BLOCK_BODY_PQ_FIXED,
@@ -124,7 +124,7 @@ fn indexed_attestation(indices: &[u64], proof: &[u8]) -> Vec<u8> {
     ])
 }
 
-fn execution_requests(lists: [Vec<u8>; 8]) -> Vec<u8> {
+fn execution_requests<const N: usize>(lists: [Vec<u8>; N]) -> Vec<u8> {
     encode(&lists.map(Field::Variable))
 }
 
@@ -137,7 +137,6 @@ fn signed_bid() -> Vec<u8> {
 struct Body {
     proposer_slashings: Vec<u8>,
     attestations: Vec<Vec<u8>>,
-    deposits: Vec<u8>,
     requests: Vec<u8>,
     proof: Vec<u8>,
 }
@@ -147,8 +146,7 @@ impl Body {
         Self {
             proposer_slashings: pattern(PROPOSER_SLASHING_PQ_SIZE, 6),
             attestations: vec![attestation(&[0b1010_0101, 0b1])],
-            deposits: Vec::new(),
-            requests: execution_requests(Default::default()),
+            requests: execution_requests::<10>(Default::default()),
             proof: pattern(100, 7),
         }
     }
@@ -156,12 +154,10 @@ impl Body {
     fn encode(&self) -> Vec<u8> {
         encode(&[
             Field::Fixed(pattern(VRF_PROOF_SIZE, 8)),
-            Field::Fixed(pattern(72, 9)),
             Field::Fixed(pattern(32, 10)),
             Field::Variable(self.proposer_slashings.clone()),
             Field::Variable(Vec::new()),
             Field::Variable(encode_list(&self.attestations)),
-            Field::Variable(self.deposits.clone()),
             Field::Variable(signed_bid()),
             Field::Variable(self.requests.clone()),
             Field::Variable(self.proof.clone()),
@@ -248,7 +244,7 @@ fn attester_slashing_splits_indexed_attestations() {
         }
         chunk
     };
-    let expected_1 = progressive_container_ref(3, &[0, 1, 2], &[
+    let expected_1 = progressive_container_ref(4, &[0, 1, 3], &[
         mix_in_length(&merkleize_progressive_ref(&[packed], 1), 3),
         hash_attestation_data(&pattern(128, 3)),
         proof_root_ref(&proof),
@@ -343,17 +339,17 @@ fn canonical_network_maxima() {
 }
 
 #[test]
-fn execution_requests_skip_registration_slots() {
+fn execution_requests_include_registrations() {
     let exit_requests = pattern(64, 15);
     let validator_preregistrations = pattern(96, 16);
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[5] = validator_preregistrations.clone();
-    lists[7] = exit_requests.clone();
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[7] = validator_preregistrations.clone();
+    lists[9] = exit_requests.clone();
     let requests = execution_requests(lists);
 
     assert!(ExecutionRequestsPqView::check_canonical(&requests));
     assert_eq!(ExecutionRequestsPqView::check_counts(&requests), Ok(()));
-    assert_eq!(ExecutionRequestsPqView::sections(&requests)[7], exit_requests);
+    assert_eq!(ExecutionRequestsPqView::sections(&requests)[9], exit_requests);
 
     let empty_list = mix_in_length(&ZERO_HASH, 0);
     let exit_roots: Vec<B256> =
@@ -366,7 +362,9 @@ fn execution_requests_skip_registration_slots() {
         ],
         4,
     );
-    let expected = progressive_container_ref(10, &[0, 1, 2, 3, 4, 7, 8, 9], &[
+    let expected = progressive_container_ref(10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], &[
+        empty_list,
+        empty_list,
         empty_list,
         empty_list,
         empty_list,
@@ -378,15 +376,15 @@ fn execution_requests_skip_registration_slots() {
     ]);
     assert_eq!(ExecutionRequestsPqView::hash_tree_root(&requests), expected);
 
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[6] = pattern(5 * 64, 17);
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[8] = pattern(5 * 64, 17);
     assert_eq!(
         ExecutionRequestsPqView::check_counts(&execution_requests(lists)),
         Err(RequestCountOutOfBounds { kind: "builder_preregistration", count: 5, max: 4 }),
     );
 
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[7] = pattern(33, 18);
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[9] = pattern(33, 18);
     assert!(!ExecutionRequestsPqView::check_canonical(&execution_requests(lists)));
 }
 
@@ -397,7 +395,8 @@ fn block_body_reads_and_hashes_active_fields() {
     assert!(BeaconBlockBodyPqView::check_canonical(&encoded));
     assert!(BeaconBlockBodyPqView::check_operation_limits(&encoded).is_ok());
     assert_eq!(BeaconBlockBodyPqView::randao_reveal(&encoded)[..], pattern(VRF_PROOF_SIZE, 8));
-    let first_offset = u32::from_le_bytes(encoded[1128..1132].try_into().unwrap());
+    let first_offset =
+        u32::from_le_bytes(encoded[VRF_PROOF_SIZE + 32..VRF_PROOF_SIZE + 36].try_into().unwrap());
     assert_eq!(first_offset as usize, BEACON_BLOCK_BODY_PQ_FIXED);
     assert_eq!(BeaconBlockBodyPqView::proof(&encoded), body.proof);
     assert_eq!(BeaconBlockBodyPqView::signed_execution_payload_bid(&encoded), signed_bid());
@@ -411,9 +410,8 @@ fn block_body_reads_and_hashes_active_fields() {
         2,
     );
     let empty_list = mix_in_length(&ZERO_HASH, 0);
-    let expected = progressive_container_ref(14, &[0, 1, 2, 3, 4, 5, 6, 10, 12, 13], &[
+    let expected = progressive_container_ref(14, &[0, 2, 3, 4, 5, 10, 12, 13], &[
         hash_fixed_bytes(&pattern(VRF_PROOF_SIZE, 8)),
-        hash_eth1_data_bytes(&pattern(72, 9)),
         pattern(32, 10).try_into().unwrap(),
         mix_in_length(
             &merkleize_progressive_ref(
@@ -430,7 +428,6 @@ fn block_body_reads_and_hashes_active_fields() {
             ),
             1,
         ),
-        empty_list,
         bid_root,
         ExecutionRequestsPqView::hash_tree_root(&body.requests),
         proof_root_ref(&body.proof),
@@ -451,15 +448,8 @@ fn block_body_enforces_operation_limits() {
         })
     ));
 
-    let mut body = Body::new();
-    body.deposits = pattern(1240, 19);
-    assert!(matches!(
-        BeaconBlockBodyPqView::check_operation_limits(&body.encode()),
-        Err(BlockBodyError::OperationCountOutOfBounds { op: OperationKind::Deposits, .. })
-    ));
-
-    let mut lists: [Vec<u8>; 8] = Default::default();
-    lists[7] = pattern(17 * 32, 20);
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[9] = pattern(17 * 32, 20);
     let mut body = Body::new();
     body.requests = execution_requests(lists);
     assert!(matches!(
@@ -470,4 +460,20 @@ fn block_body_enforces_operation_limits() {
     let mut body = Body::new();
     body.proposer_slashings.push(0);
     assert!(!BeaconBlockBodyPqView::check_canonical(&body.encode()));
+}
+
+#[test]
+fn pre_fork_root_commits_to_the_seven_heze_lists() {
+    use crate::{
+        ssz_hash_gloas::ExecutionRequestsView, ssz_view::VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE,
+    };
+    let mut lists: [Vec<u8>; 10] = Default::default();
+    lists[5] = pattern(VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, 11);
+    let heze = execution_requests::<7>(std::array::from_fn(|i| lists[i].clone()));
+    lists[9] = pattern(32, 12);
+    let pq = execution_requests(lists);
+    assert_eq!(
+        ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(&pq),
+        ExecutionRequestsView::hash_tree_root(&heze)
+    );
 }

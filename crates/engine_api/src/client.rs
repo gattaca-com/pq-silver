@@ -457,13 +457,9 @@ mod tests {
             Duration::from_secs(10),
         );
 
-        for (fork, version) in [
-            (ForkName::Fulu, 5),
-            (ForkName::Gloas, 6),
-            (ForkName::Heze, 6),
-            (ForkName::Eip8483, 6),
-            (ForkName::Pq, 6),
-        ] {
+        for (fork, version) in
+            [(ForkName::Fulu, 5), (ForkName::Gloas, 6), (ForkName::Heze, 6), (ForkName::Pq, 6)]
+        {
             get_payload(&mut client, [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef], 7, fork);
 
             let id = client.id - 1;

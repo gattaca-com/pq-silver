@@ -1665,12 +1665,10 @@ impl BeaconStateTile {
         let encoded = if body_fork == BodyFork::Pq {
             let body = BeaconBlockBodyPq {
                 randao_reveal: proposal.randao_reveal.vrf()?,
-                eth1_data: &eth1_data,
                 graffiti: &proposal.graffiti,
                 proposer_slashings: operations.proposer_slashings,
                 attester_slashings: operations.attester_slashings,
                 attestations: operations.attestations,
-                deposits: &[],
                 signed_execution_payload_bid: &commitment.signed_bid,
                 parent_execution_requests: &commitment.parent_requests,
                 proof: operations.proof,

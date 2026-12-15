@@ -10,6 +10,7 @@ use tempfile::TempDir;
 pub use crate::spine::tcache::reader::TCacheReader as TestReader;
 use crate::{
     ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
+    ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
     ssz_view::{EXECUTION_PAYLOAD_FIXED_GLOAS, SIGNED_PQ_FIXED},
 };
 
@@ -29,7 +30,7 @@ pub fn empty_signed_envelope(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
     signed
 }
 
-/// [`empty_signed_envelope`] in the PQ layout: an XMSS signature, and eight
+/// [`empty_signed_envelope`] in the PQ layout: an XMSS signature, and ten
 /// empty request lists.
 pub fn empty_signed_envelope_pq(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
     let gloas = empty_signed_envelope(slot, block_root);
@@ -37,7 +38,7 @@ pub fn empty_signed_envelope_pq(slot: u64, block_root: [u8; 32]) -> Vec<u8> {
     let mut signed = vec![0; SIGNED_PQ_FIXED];
     signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     signed.extend_from_slice(message);
-    signed.extend((0..8).flat_map(|_| (8 * 4u32).to_le_bytes()));
+    signed.extend_from_slice(&EMPTY_EXECUTION_REQUESTS_PQ);
     signed
 }
 

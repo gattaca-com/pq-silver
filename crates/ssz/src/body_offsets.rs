@@ -133,7 +133,7 @@ const fn field(name: &'static str, slot: usize, offset_at: usize) -> VariableFie
 
 const FULU_AT: [usize; 9] = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
 const HEZE_AT: [usize; 8] = BeaconBlockBodyHezeView::VARIABLE_OFFSETS;
-const PQ_AT: [usize; 7] = BeaconBlockBodyPqView::VARIABLE_OFFSETS;
+const PQ_AT: [usize; 6] = BeaconBlockBodyPqView::VARIABLE_OFFSETS;
 
 const FULU_FIELDS: [VariableField; 9] = [
     field("proposer_slashings", 0, FULU_AT[0]),
@@ -179,14 +179,13 @@ const HEZE_FIELDS: [VariableField; 8] = [
 
 /// PQ drops voluntary exits, BLS changes and payload attestations, leaving
 /// slots 4, 5 and 7 empty; `proof` takes the slot past Gloas' fields.
-const PQ_FIELDS: [VariableField; 7] = [
+const PQ_FIELDS: [VariableField; 6] = [
     field("proposer_slashings", 0, PQ_AT[0]),
     field("attester_slashings", 1, PQ_AT[1]),
     field("attestations", 2, PQ_AT[2]),
-    field("deposits", 3, PQ_AT[3]),
-    field("signed_execution_payload_bid", 6, PQ_AT[4]),
-    field("parent_execution_requests", 8, PQ_AT[5]),
-    field("proof", 9, PQ_AT[6]),
+    field("signed_execution_payload_bid", 6, PQ_AT[3]),
+    field("parent_execution_requests", 8, PQ_AT[4]),
+    field("proof", 9, PQ_AT[5]),
 ];
 
 const FIELD_SLOTS: usize = 10;
@@ -316,8 +315,7 @@ impl<'a> BodyOffsets<'a> {
     #[inline]
     pub fn eth1_data(&self) -> Option<&'a [u8; ETH1_DATA_SIZE]> {
         match self.fork {
-            BodyFork::Heze => None,
-            BodyFork::Pq => Some(BeaconBlockBodyPqView::eth1_data(self.fixed)),
+            BodyFork::Heze | BodyFork::Pq => None,
             BodyFork::Fulu | BodyFork::FuluBlinded | BodyFork::Gloas => {
                 Some(BeaconBlockBodyFuluView::eth1_data(self.fixed))
             }

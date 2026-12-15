@@ -56,7 +56,7 @@ pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
 
 /// Validated Gloas variable-field offsets: the Fulu-shaped `shared` set (with
 /// `eph` repurposed as the inactivity/historical_summaries boundary) plus the
-/// four Gloas-only var bodies, then Heze's two or PQ's three. Fields a layout
+/// four Gloas-only var bodies, then two for Heze or PQ. Fields a layout
 /// lacks sit empty at the end of the SSZ.
 pub(crate) struct GloasOffsets {
     pub(crate) shared: Offsets,

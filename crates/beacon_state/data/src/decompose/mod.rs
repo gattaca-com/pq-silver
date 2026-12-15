@@ -47,9 +47,6 @@ impl BeaconState {
         if version == Some(cfg.pq_fork_version.as_slice()) {
             return gloas::decompose(ssz, cfg, None, StateLayout::Pq);
         }
-        if version == Some(cfg.eip8483_fork_version.as_slice()) {
-            return gloas::decompose(ssz, cfg, pubkeys, StateLayout::Gloas);
-        }
         if version == Some(cfg.heze_fork_version.as_slice()) {
             return gloas::decompose(ssz, cfg, pubkeys, StateLayout::Heze);
         }
@@ -89,17 +86,17 @@ impl BeaconState {
     }
 }
 
-/// Each validator's XMSS pubkey and VRF root in a PQ state's SSZ, in index
-/// order, read without decomposing the state: a devnet's `genesis.ssz` so
-/// names its genesis registry.
+const PQ_VALIDATORS: usize = StateLayout::Pq.at(F11_OFF);
+const PQ_BALANCES: usize = StateLayout::Pq.at(F12_OFF);
+
 pub fn pq_validator_keys(
     ssz: &[u8],
 ) -> Result<impl Iterator<Item = (&XMSSPubkey, &[u8; 32])>, DecomposeError> {
-    let need = F12_OFF + OFFSET;
+    let need = PQ_BALANCES + OFFSET;
     if ssz.len() < need {
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need });
     }
-    let (start, end) = (u32_le(ssz, F11_OFF) as usize, u32_le(ssz, F12_OFF) as usize);
+    let (start, end) = (u32_le(ssz, PQ_VALIDATORS) as usize, u32_le(ssz, PQ_BALANCES) as usize);
     if start > end {
         return Err(DecomposeError::NonMonotonicOffsets { i: 0, a: start, b: end });
     }
@@ -122,16 +119,16 @@ pub fn pq_validator_keys(
 mod tests {
     use std::path::PathBuf;
 
-    use super::{F11_OFF, F12_OFF, pq_validator_keys};
+    use super::{PQ_BALANCES, PQ_VALIDATORS, pq_validator_keys};
     use crate::validators::VALIDATOR_PQ_SSZ_SIZE;
 
     #[test]
     fn pq_validator_keys_reads_each_record_and_refuses_misframing() {
-        let start = F12_OFF + 4;
+        let start = PQ_BALANCES + 4;
         let mut ssz = vec![0; start + 2 * VALIDATOR_PQ_SSZ_SIZE];
-        ssz[F11_OFF..F11_OFF + 4].copy_from_slice(&(start as u32).to_le_bytes());
+        ssz[PQ_VALIDATORS..PQ_VALIDATORS + 4].copy_from_slice(&(start as u32).to_le_bytes());
         let end = ssz.len() as u32;
-        ssz[F12_OFF..F12_OFF + 4].copy_from_slice(&end.to_le_bytes());
+        ssz[PQ_BALANCES..PQ_BALANCES + 4].copy_from_slice(&end.to_le_bytes());
         ssz[start..start + 32].fill(0xaa);
         ssz[start + 32..start + 64].fill(0xa1);
         ssz[start + VALIDATOR_PQ_SSZ_SIZE..][..32].fill(0xbb);
@@ -140,7 +137,7 @@ mod tests {
 
         ssz.pop();
         assert!(pq_validator_keys(&ssz).is_err(), "the list now ends past the state");
-        assert!(pq_validator_keys(&ssz[..F12_OFF]).is_err());
+        assert!(pq_validator_keys(&ssz[..PQ_BALANCES]).is_err());
     }
 
     use super::common::{F2, FULU_FIXED_PART, u64_le};

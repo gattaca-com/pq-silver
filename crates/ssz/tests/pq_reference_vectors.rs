@@ -118,7 +118,6 @@ fn beacon_block_body() {
             (offsets.proposer_slashings(), BeaconBlockBodyPqView::proposer_slashings(&ssz)),
             (offsets.attester_slashings(), BeaconBlockBodyPqView::attester_slashings(&ssz)),
             (offsets.attestations(), BeaconBlockBodyPqView::attestations(&ssz)),
-            (offsets.deposits(), BeaconBlockBodyPqView::deposits(&ssz)),
             (offsets.signed_bid(), BeaconBlockBodyPqView::signed_execution_payload_bid(&ssz)),
         ];
         for (got, expected) in fields {
@@ -129,6 +128,8 @@ fn beacon_block_body() {
             BeaconBlockBodyPqView::parent_execution_requests(&ssz),
         );
         assert_eq!(offsets.proof(), BeaconBlockBodyPqView::proof(&ssz));
+        assert_eq!(offsets.deposits(), None);
+        assert_eq!(offsets.eth1_data(), None);
         assert_eq!(offsets.voluntary_exits(), None);
         assert_eq!(offsets.bls_changes(), None);
         assert_eq!(offsets.payload_attestations(), None);

@@ -186,7 +186,7 @@ impl StateLayout {
     }
 
     pub(crate) const fn has_eth1(self) -> bool {
-        !matches!(self, Self::Heze)
+        !matches!(self, Self::Heze | Self::Pq)
     }
 
     pub(crate) const fn has_sync_committees(self) -> bool {
@@ -201,7 +201,7 @@ impl StateLayout {
 /// PQ drops both sync committees; every later field moves down.
 const fn pq_position(gloas_pos: usize) -> usize {
     assert!(gloas_pos < F22 || gloas_pos >= F24_OFF, "sync committees have no PQ position");
-    if gloas_pos < F22 { gloas_pos } else { gloas_pos - (F24_OFF - F22) }
+    heze::position(gloas_pos) - if gloas_pos < F22 { 0 } else { F24_OFF - F22 }
 }
 
 /// Validated variable-field offsets, monotonic and within `ssz`.
@@ -369,7 +369,6 @@ impl Immutable {
         self.capella_fork_version = cfg.capella_fork_version;
         self.gloas_fork_version = cfg.gloas_fork_version;
         self.heze_fork_version = cfg.heze_fork_version;
-        self.eip8483_fork_version = cfg.eip8483_fork_version;
         self.pq_fork_version = cfg.pq_fork_version;
         self.pq_fork_epoch = cfg.pq_fork_epoch;
         self.x_max_committee_count_per_slot = cfg.x_max_committee_count_per_slot as usize;

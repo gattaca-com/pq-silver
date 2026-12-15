@@ -209,11 +209,11 @@ mod tests {
     }
 
     #[test]
-    fn heze_and_eip8483_use_distinct_bls_bodies() {
-        let spec = SpecConfig { heze_fork_epoch: 6, eip8483_fork_epoch: 7, ..spec() };
+    fn heze_and_gloas_use_distinct_bls_bodies() {
+        let spec = SpecConfig { heze_fork_epoch: 7, ..spec() };
         for (block, fork) in [
-            (SynthBlock::heze(6 * 32, SynthBid::new(&[])), BodyFork::Heze),
-            (SynthBlock::gloas(7 * 32, SynthBid::new(&[])), BodyFork::Gloas),
+            (SynthBlock::heze(7 * 32, SynthBid::new(&[])), BodyFork::Heze),
+            (SynthBlock::gloas(6 * 32, SynthBid::new(&[])), BodyFork::Gloas),
         ] {
             let bytes = block.bytes();
             let layout = SignedBlockLayout::of(&spec, bytes).unwrap();
@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(SignedBlockLayout::of(&spec(), &pq_block(GLOAS_EPOCH * 32)), None);
     }
 
-    /// Each reference body's root comes from the spec's SSZ library, so the
+    /// Each reference body has an independently computed root. The
     /// block root checks the PQ offsets and body hashing independently.
     #[test]
     fn pq_block_root_and_bid_read_the_reference_bodies() {

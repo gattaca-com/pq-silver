@@ -1140,7 +1140,7 @@ fn only_a_current_pq_aggregator_can_prepare_a_woof_header() {
 /// A canonical PQ envelope, its signature zeroed.
 fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     let requests_start = EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS;
-    let mut signed = vec![0; SIGNED_PQ_FIXED + requests_start + 8 * 4];
+    let mut signed = vec![0; SIGNED_PQ_FIXED + requests_start + 10 * 4];
     signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     let message = &mut signed[SIGNED_PQ_FIXED..];
     message[..4].copy_from_slice(&(EXECUTION_PAYLOAD_ENVELOPE_MIN as u32).to_le_bytes());
@@ -1154,7 +1154,7 @@ fn unsigned_self_built_envelope(slot: Slot, block_root: B256) -> Vec<u8> {
     }
     payload[532..540].copy_from_slice(&slot.to_le_bytes());
     for offset in message[requests_start..].chunks_exact_mut(4) {
-        offset.copy_from_slice(&32u32.to_le_bytes());
+        offset.copy_from_slice(&40u32.to_le_bytes());
     }
     signed
 }

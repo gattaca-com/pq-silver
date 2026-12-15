@@ -441,7 +441,6 @@ fn fork_version_key(fork: ForkName) -> &'static str {
         ForkName::Fulu => "FULU_FORK_VERSION",
         ForkName::Gloas => "GLOAS_FORK_VERSION",
         ForkName::Heze => "HEZE_FORK_VERSION",
-        ForkName::Eip8483 => "EIP8483_FORK_VERSION",
         ForkName::Pq => "PQ_FORK_VERSION",
     }
 }
@@ -457,7 +456,6 @@ fn fork_epoch_key(fork: ForkName) -> &'static str {
         ForkName::Fulu => "FULU_FORK_EPOCH",
         ForkName::Gloas => "GLOAS_FORK_EPOCH",
         ForkName::Heze => "HEZE_FORK_EPOCH",
-        ForkName::Eip8483 => "EIP8483_FORK_EPOCH",
         ForkName::Pq => "PQ_FORK_EPOCH",
     }
 }
@@ -596,8 +594,6 @@ mod tests {
             "GLOAS_FORK_EPOCH",
             "HEZE_FORK_VERSION",
             "HEZE_FORK_EPOCH",
-            "EIP8483_FORK_VERSION",
-            "EIP8483_FORK_EPOCH",
             "PQ_FORK_VERSION",
             "PQ_FORK_EPOCH",
             "DEPOSIT_CHAIN_ID",

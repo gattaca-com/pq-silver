@@ -2,7 +2,7 @@ use crate::{
     body_offsets::{BlockBodyError, BodyFork, BodyOffsets},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_BODY_PQ_FIXED,
-        ETH1_DATA_SIZE, SYNC_AGGREGATE_SIZE, SYNC_COMMITTEE_BITS_SIZE, VRFProof,
+        SYNC_AGGREGATE_SIZE, SYNC_COMMITTEE_BITS_SIZE, VRFProof,
     },
 };
 
@@ -170,24 +170,21 @@ impl<'a> BeaconBlockBodyGloas<'a> {
 /// attestations' signatures.
 pub struct BeaconBlockBodyPq<'a> {
     pub randao_reveal: &'a VRFProof,
-    pub eth1_data: &'a [u8; ETH1_DATA_SIZE],
     pub graffiti: &'a [u8; 32],
     pub proposer_slashings: &'a [u8],
     pub attester_slashings: &'a [u8],
     pub attestations: &'a [u8],
-    pub deposits: &'a [u8],
     pub signed_execution_payload_bid: &'a [u8],
     pub parent_execution_requests: &'a [u8],
     pub proof: &'a [u8],
 }
 
 impl BeaconBlockBodyPq<'_> {
-    fn variable_fields(&self) -> [&[u8]; 7] {
+    fn variable_fields(&self) -> [&[u8]; 6] {
         [
             self.proposer_slashings,
             self.attester_slashings,
             self.attestations,
-            self.deposits,
             self.signed_execution_payload_bid,
             self.parent_execution_requests,
             self.proof,
@@ -209,7 +206,7 @@ impl BeaconBlockBodyPq<'_> {
             at += field.len();
             offset
         });
-        let fixed: [&[u8]; 3] = [self.randao_reveal, self.eth1_data, self.graffiti];
+        let fixed: [&[u8]; 2] = [self.randao_reveal, self.graffiti];
         for part in fixed.into_iter().chain(offsets.iter().map(|o| &o[..])).chain(fields) {
             let (head, tail) = out.split_at_mut(part.len());
             head.copy_from_slice(part);

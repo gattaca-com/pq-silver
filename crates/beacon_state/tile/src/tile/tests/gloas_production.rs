@@ -76,7 +76,7 @@ impl ProductionRig {
         let mut spec =
             SpecConfig { fulu_fork_epoch: 0, gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
         if pq {
-            (spec.eip8483_fork_epoch, spec.pq_fork_epoch) = (0, 0);
+            (spec.heze_fork_epoch, spec.pq_fork_epoch) = (0, 0);
         }
         let state = BeaconState::from_checkpoint(&pre, &spec, &[]).unwrap();
         let slot = layout.slot(&block);

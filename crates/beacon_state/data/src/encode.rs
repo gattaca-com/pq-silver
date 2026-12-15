@@ -47,7 +47,7 @@ pub const GLOAS_CHECKPOINT_SECTIONS: usize = 1 + GLOAS_VAR_LEN_SECTIONS;
 /// aggregation committee window.
 pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 3;
 
-pub const PQ_CHECKPOINT_SECTIONS: usize = 1 + PQ_VAR_LEN_SECTIONS;
+pub const PQ_CHECKPOINT_SECTIONS: usize = GLOAS_CHECKPOINT_SECTIONS + 2;
 
 const BUILDER_PENDING_WITHDRAWAL_SSZ: usize = 36;
 const WITHDRAWAL_SSZ: usize = 44;
@@ -95,7 +95,7 @@ impl Section {
         Section::PendingConsolidations,
     ];
 
-    pub(crate) const PQ: [Section; PQ_CHECKPOINT_SECTIONS] = [
+    pub(crate) const GLOAS: [Section; GLOAS_CHECKPOINT_SECTIONS] = [
         Section::FixedPart,
         Section::HistoricalRoots,
         Section::Eth1Votes,
@@ -112,10 +112,19 @@ impl Section {
         Section::BuilderPendingWithdrawals,
         Section::LatestExecutionPayloadBid,
         Section::PayloadExpectedWithdrawals,
-        Section::ValidatorPreregistrations,
-        Section::BuilderPreregistrations,
-        Section::AggregationCommitteeWindow,
     ];
+
+    const PQ: [Section; PQ_CHECKPOINT_SECTIONS] = {
+        let mut sections = [Section::FixedPart; PQ_CHECKPOINT_SECTIONS];
+        sections
+            .first_chunk_mut::<{ GLOAS_CHECKPOINT_SECTIONS + 1 }>()
+            .unwrap()
+            .copy_from_slice(&Self::HEZE);
+        sections[PQ_CHECKPOINT_SECTIONS - 3] = Section::ValidatorPreregistrations;
+        sections[PQ_CHECKPOINT_SECTIONS - 2] = Section::BuilderPreregistrations;
+        sections[PQ_CHECKPOINT_SECTIONS - 1] = Section::AggregationCommitteeWindow;
+        sections
+    };
 
     /// Gloas without `eth1_data_votes` (EIP-8015), plus the two registration
     /// lists (EIP-8483). Offsets keep the Gloas indexing, with an empty
@@ -172,7 +181,6 @@ impl BeaconState {
     fn finalized_layout(&self) -> StateLayout {
         match self.finalized_fork() {
             ForkName::Pq => StateLayout::Pq,
-            ForkName::Eip8483 => StateLayout::Gloas,
             ForkName::Heze => StateLayout::Heze,
             ForkName::Gloas => StateLayout::Gloas,
             _ => StateLayout::Fulu,
@@ -293,7 +301,7 @@ impl BeaconState {
     pub(crate) fn checkpoint_sections(&self) -> &'static [Section] {
         match self.finalized_layout() {
             StateLayout::Fulu => &Section::FULU,
-            StateLayout::Gloas => &Section::PQ[..GLOAS_CHECKPOINT_SECTIONS],
+            StateLayout::Gloas => &Section::GLOAS,
             StateLayout::Pq => &Section::PQ,
             StateLayout::Heze => &Section::HEZE,
         }
@@ -827,7 +835,7 @@ mod tests {
         let mut bs = BeaconState::empty_test(0);
         bs.immutable.gloas_fork_version = cfg.gloas_fork_version;
         bs.immutable.heze_fork_version = cfg.heze_fork_version;
-        bs.immutable.eip8483_fork_version = cfg.eip8483_fork_version;
+        bs.immutable.pq_fork_version = cfg.pq_fork_version;
         let mut epoch = EpochStateFinalized::default();
         epoch.state.fork.current_version = version;
         bs.epoch = EpochGroup::new(epoch);
@@ -869,13 +877,10 @@ mod tests {
     }
 
     #[test]
-    fn encode_decompose_eip8483_uses_gloas_layout() {
+    fn encode_decompose_pq_fixed_point() {
         let cfg = SpecConfig::mainnet();
-        let bs = state_at_fork(cfg.eip8483_fork_version, &cfg);
-        let gloas = state_at_fork(cfg.gloas_fork_version, &cfg);
-        assert_eq!(bs.finalized_fork(), ForkName::Eip8483);
-        assert_eq!(bs.checkpoint_sections(), gloas.checkpoint_sections());
-        assert_eq!(bs.checkpoint_offsets(), gloas.checkpoint_offsets());
+        let bs = state_at_fork(cfg.pq_fork_version, &cfg);
+        assert_eq!(bs.finalized_fork(), ForkName::Pq);
         encode_round_trip(&bs, &cfg);
     }
 

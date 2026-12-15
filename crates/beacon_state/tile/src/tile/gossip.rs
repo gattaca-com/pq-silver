@@ -2717,7 +2717,7 @@ impl BeaconStateTile {
             Some(_) => return Err(Feedback::reject("attestation target root mismatch")),
             None => return Err(Feedback::Ignore),
         }
-        if matches!(self.spec.fork_at_slot(att_slot), ForkName::Eip8483 | ForkName::Pq) &&
+        if matches!(self.spec.fork_at_slot(att_slot), ForkName::Pq) &&
             self.fork_choice.node(idx).slot > att_slot
         {
             return Err(Feedback::reject("attestation block newer than slot"));

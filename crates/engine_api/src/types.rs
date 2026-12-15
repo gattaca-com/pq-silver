@@ -502,13 +502,13 @@ const FULU_REQUEST_TYPES: [u8; 3] = [0, 1, 2];
 const GLOAS_REQUEST_TYPES: [u8; RequestsLayout::Gloas.list_count()] = [0, 1, 2, 3, 4];
 const HEZE_REQUEST_TYPES: [u8; RequestsLayout::Heze.list_count()] = [0, 1, 2, 3, 4, 5, 6];
 /// PQ removed the 0x05 and 0x06 registrations.
-const PQ_REQUEST_TYPES: [u8; 8] = [0, 1, 2, 3, 4, 7, 8, 9];
+const PQ_REQUEST_TYPES: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 fn request_types(fork: ForkName) -> &'static [u8] {
     match fork {
         ForkName::Pq => &PQ_REQUEST_TYPES,
         ForkName::Heze => &HEZE_REQUEST_TYPES,
-        ForkName::Gloas | ForkName::Eip8483 => &GLOAS_REQUEST_TYPES,
+        ForkName::Gloas => &GLOAS_REQUEST_TYPES,
         _ => &FULU_REQUEST_TYPES,
     }
 }
@@ -1509,11 +1509,11 @@ mod tests {
         assert_eq!(reqs[4].as_str(), Some("0x0455"));
     }
 
-    /// PQ's eight lists skip the removed 0x05 and 0x06 registrations.
     #[test]
     fn write_new_payload_params_pq_request_types() {
         let payload = make_gloas_payload(&[], &[], 1);
-        let requests: [&[u8]; 8] = [&[0x11], &[], &[], &[], &[0x55], &[0x77], &[], &[0x99]];
+        let requests: [&[u8]; 10] =
+            [&[0x11], &[], &[], &[], &[0x55], &[0x66], &[0x88], &[0x77], &[], &[0x99]];
         let envelope = signed_envelope(XMSS_SIGNATURE_SIZE, &payload, &requests);
 
         let mut out = Vec::new();
@@ -1522,7 +1522,14 @@ mod tests {
         let val = simd_json::to_borrowed_value(&mut out).unwrap();
         let reqs: Vec<_> =
             val.as_array().unwrap()[3].as_array().unwrap().iter().map(|r| r.as_str()).collect();
-        assert_eq!(reqs, [Some("0x0011"), Some("0x0455"), Some("0x0777"), Some("0x0999")]);
+        assert_eq!(reqs, [
+            Some("0x0011"),
+            Some("0x0455"),
+            Some("0x0566"),
+            Some("0x0688"),
+            Some("0x0777"),
+            Some("0x0999")
+        ]);
     }
 
     #[test]
@@ -1735,7 +1742,6 @@ mod tests {
         }
         assert_eq!(frame.execution_requests, requests);
 
-        assert!(payload_frame_for_fork(&mut json.clone(), ForkName::Eip8483).is_err());
         assert!(payload_frame_for_fork(&mut json, ForkName::Gloas).is_err());
     }
 
@@ -1796,7 +1802,6 @@ mod tests {
         assert_eq!(frame.execution_requests, [20u32.to_le_bytes(); 5].as_flattened());
     }
 
-    /// PQ's eight lists skip the removed 0x05 and 0x06 registrations.
     #[test]
     fn get_payload_pq_places_each_request_type_in_its_list() {
         let pq_requests = |requests| {
@@ -1806,13 +1811,14 @@ mod tests {
             payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Pq)
         };
 
-        let bytes = pq_requests(simd_json::json!(["0x0011", "0x0722", "0x0933"])).unwrap();
+        let bytes =
+            pq_requests(simd_json::json!(["0x0011", "0x0555", "0x0666", "0x0722", "0x0933"]))
+                .unwrap();
         let frame = PayloadFrame::parse(&bytes).unwrap();
-        let offsets = [32u32, 33, 33, 33, 33, 33, 34, 34];
+        let offsets = [40u32, 41, 41, 41, 41, 41, 42, 43, 44, 44];
         let mut expected: Vec<u8> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
-        expected.extend([0x11, 0x22, 0x33]);
+        expected.extend([0x11, 0x55, 0x66, 0x22, 0x33]);
         assert_eq!(frame.execution_requests, expected);
-        assert!(pq_requests(simd_json::json!(["0x0500"])).is_err(), "removed in PQ");
     }
 
     #[test]

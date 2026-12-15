@@ -90,9 +90,7 @@ mod tests {
 
     #[test]
     fn decodes_both_group_formats_and_rejects_wrong_domains_versions_and_lengths() {
-        for format in
-            [ForkName::Fulu, ForkName::Gloas, ForkName::Heze, ForkName::Eip8483, ForkName::Pq]
-        {
+        for format in [ForkName::Fulu, ForkName::Gloas, ForkName::Heze, ForkName::Pq] {
             let domain = GossipDomain::new([1, 2, 3, 4], format);
             let domains = ActiveDomains::new(Some(domain));
             let mut metadata = [0; parts_metadata_len(4)];

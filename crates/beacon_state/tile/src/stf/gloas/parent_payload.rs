@@ -62,18 +62,24 @@ pub fn process_parent_execution_payload(
     // Parent was FULL: the carried requests must match the parent bid's
     // commitment. A bid from before Heze committed to the Gloas container,
     // which the upgrade cannot recompute.
-    let got = if layout == RequestsLayout::Heze &&
-        parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch
-    {
-        let [.., validator_pq_registrations, builder_pq_registrations] =
-            ExecutionRequestsView::sections(requests);
-        if !validator_pq_registrations.is_empty() || !builder_pq_registrations.is_empty() {
-            return Err(E::PqRegistrationsBeforeHeze);
-        }
-        ExecutionRequestsView::hash_tree_root_as(requests, BlsRequestsLayout::Gloas)
-    } else {
-        layout.hash_tree_root(requests)
-    };
+    let got =
+        if layout == RequestsLayout::Pq && parent_bid.slot / SLOTS_PER_EPOCH < cfg.pq_fork_epoch {
+            if layout.sections(requests)[7..].iter().any(|list| !list.is_empty()) {
+                return Err(E::Malformed);
+            }
+            ExecutionRequestsPqView::compute_pre_fork_execution_requests_root(requests)
+        } else if layout == RequestsLayout::Heze &&
+            parent_bid.slot / SLOTS_PER_EPOCH < cfg.heze_fork_epoch
+        {
+            let [.., validator_pq_registrations, builder_pq_registrations] =
+                ExecutionRequestsView::sections(requests);
+            if !validator_pq_registrations.is_empty() || !builder_pq_registrations.is_empty() {
+                return Err(E::PqRegistrationsBeforeHeze);
+            }
+            ExecutionRequestsView::hash_tree_root_as(requests, BlsRequestsLayout::Gloas)
+        } else {
+            layout.hash_tree_root(requests)
+        };
     let expected = parent_bid.execution_requests_root;
     if got != expected {
         return Err(E::RequestsRootMismatch { expected, got });
@@ -94,7 +100,6 @@ impl RequestsLayout {
     pub(crate) fn for_fork(fork: ForkName) -> Self {
         match fork {
             ForkName::Pq => Self::Pq,
-            ForkName::Eip8483 => Self::Gloas,
             ForkName::Heze => Self::Heze,
             _ => Self::Gloas,
         }
@@ -102,6 +107,17 @@ impl RequestsLayout {
 
     pub(crate) fn to_layout(self, requests: &[u8]) -> Box<[u8]> {
         match self {
+            Self::Pq if BlsRequestsLayout::of(requests) == Some(BlsRequestsLayout::Heze) => {
+                let mut out = Vec::with_capacity(requests.len() + 12);
+                for offset in requests[..28].as_chunks::<4>().0 {
+                    out.extend_from_slice(&(u32::from_le_bytes(*offset) + 12).to_le_bytes());
+                }
+                out.extend_from_slice(
+                    [(requests.len() as u32 + 12).to_le_bytes(); 3].as_flattened(),
+                );
+                out.extend_from_slice(&requests[28..]);
+                out.into()
+            }
             Self::Pq => requests.into(),
             Self::Gloas | Self::Heze => ExecutionRequestsView::to_layout(
                 requests,
@@ -151,10 +167,10 @@ impl RequestsLayout {
         }
     }
 
-    pub(crate) fn sections(self, requests: &[u8]) -> [&[u8]; 8] {
+    pub(crate) fn sections(self, requests: &[u8]) -> [&[u8]; 10] {
         match self {
             Self::Gloas | Self::Heze => {
-                let mut sections: [&[u8]; 8] = [&[]; 8];
+                let mut sections: [&[u8]; 10] = [&[]; 10];
                 sections[..7].copy_from_slice(&ExecutionRequestsView::sections(requests));
                 sections
             }
@@ -200,6 +216,8 @@ pub(crate) fn apply_parent_execution_payload(
         consolidations,
         builder_deposits,
         builder_exits,
+        validator_registrations,
+        builder_registrations,
         validator_requests,
         builder_requests,
         voluntary_exits,
@@ -229,8 +247,8 @@ pub(crate) fn apply_parent_execution_payload(
             process_voluntary_exit_requests(view, cfg, voluntary_exits);
         }
         RequestsLayout::Heze => {
-            process_validator_pq_registration_requests(view, validator_requests);
-            process_builder_pq_registration_requests(view, builder_requests);
+            process_validator_pq_registration_requests(view, validator_registrations);
+            process_builder_pq_registration_requests(view, builder_registrations);
         }
         RequestsLayout::Gloas => {}
     }

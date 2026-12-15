@@ -122,7 +122,7 @@ pub(crate) fn get_proposer_preferences(req: &Request<'_>, ctx: &ApiCtx, resp: &m
         }
     }
     let fork = match ctx.wall_fork() {
-        ForkName::Eip8483 | ForkName::Pq => ForkName::Pq,
+        ForkName::Pq => ForkName::Pq,
         fork => fork.max(ForkName::Gloas),
     };
     let preferences = ctx.proposer_preferences.matching(

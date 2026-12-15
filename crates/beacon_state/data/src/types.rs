@@ -241,7 +241,6 @@ pub struct Immutable {
     pub capella_fork_version: Version,
     pub gloas_fork_version: Version,
     pub heze_fork_version: Version,
-    pub eip8483_fork_version: Version,
     pub pq_fork_version: Version,
     pub pq_fork_epoch: Epoch,
     pub x_max_committee_count_per_slot: usize,
@@ -259,7 +258,6 @@ impl Default for Immutable {
             capella_fork_version: Version::default(),
             gloas_fork_version: GLOAS_FORK_VERSION,
             heze_fork_version: HEZE_FORK_VERSION,
-            eip8483_fork_version: [0xe8, 0x48, 0x30, 0],
             pq_fork_version: PQ_FORK_VERSION,
             pq_fork_epoch: FAR_FUTURE_EPOCH,
             x_max_committee_count_per_slot: MAX_COMMITTEES_PER_SLOT_PQ,
@@ -272,8 +270,6 @@ impl Immutable {
     pub fn fork_name(&self, version: Version) -> ForkName {
         if version == self.pq_fork_version {
             ForkName::Pq
-        } else if version == self.eip8483_fork_version {
-            ForkName::Eip8483
         } else if version == self.heze_fork_version {
             ForkName::Heze
         } else if version == self.gloas_fork_version {

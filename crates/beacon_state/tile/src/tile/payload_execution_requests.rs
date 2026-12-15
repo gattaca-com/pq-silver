@@ -55,14 +55,14 @@ mod tests {
         let lists = match layout {
             RequestsLayout::Gloas => 5,
             RequestsLayout::Heze => 7,
-            RequestsLayout::Pq => 8,
+            RequestsLayout::Pq => 10,
         };
         let start = 4 * lists as u32;
         let exits_end = start + BUILDER_EXIT_REQUEST_SIZE as u32;
         let offsets = (0..lists).map(|list| if list <= 4 { start } else { exits_end });
         let mut ssz: Vec<u8> = offsets.flat_map(u32::to_le_bytes).collect();
         ssz.extend_from_slice(&[fill; BUILDER_EXIT_REQUEST_SIZE]);
-        if lists == 8 {
+        if lists == 10 {
             ssz.extend_from_slice(&[!fill; VOLUNTARY_EXIT_REQUEST_SIZE]);
         }
         ssz

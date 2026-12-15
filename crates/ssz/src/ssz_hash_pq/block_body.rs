@@ -4,15 +4,14 @@ use super::{ExecutionRequestsPqView, attestation::attestation_proof_root};
 use crate::{
     merkle::{B256, FixedContainer, ZERO_HASH, hash_fixed_bytes, hash_variable_list},
     progressive::{ProgressiveContainer, ProgressiveHasher, active_fields},
-    ssz_hash::hash_eth1_data_bytes,
     ssz_view::{
-        AttestationPqView, AttesterSlashingPqView, BeaconBlockBodyPqView, DepositView,
-        ProposerSlashingPqView, SignedExecutionPayloadBidPqView,
+        AttestationPqView, AttesterSlashingPqView, BeaconBlockBodyPqView, ProposerSlashingPqView,
+        SignedExecutionPayloadBidPqView,
     },
 };
 
 impl ProgressiveContainer for BeaconBlockBodyPqView {
-    const ACTIVE_FIELDS: B256 = active_fields(14, &[7, 8, 9, 11]);
+    const ACTIVE_FIELDS: B256 = active_fields(14, &[1, 6, 7, 8, 9, 11]);
 }
 
 impl BeaconBlockBodyPqView {
@@ -23,7 +22,6 @@ impl BeaconBlockBodyPqView {
         }
         Self::root_of_active_fields(&[
             hash_fixed_bytes(Self::randao_reveal(body)),
-            hash_eth1_data_bytes(Self::eth1_data(body)),
             *Self::graffiti(body),
             ProposerSlashingPqView::hash_list(
                 ProgressiveHasher::new(),
@@ -39,7 +37,6 @@ impl BeaconBlockBodyPqView {
                 Self::attestations(body),
                 AttestationPqView::root_of_canonical,
             ),
-            DepositView::hash_list(ProgressiveHasher::new(), Self::deposits(body)),
             SignedExecutionPayloadBidPqView::hash_tree_root(Self::signed_execution_payload_bid(
                 body,
             )),

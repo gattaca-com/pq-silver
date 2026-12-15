@@ -40,12 +40,6 @@ def sparse_roots(vector_type):
     return vector_type(data=entries)
 
 
-def eth1_data():
-    return spec.Eth1Data(
-        deposit_root=b(spec.Root), deposit_count=small(), block_hash=b(spec.Hash32)
-    )
-
-
 def builder_pending_withdrawal():
     return spec.BuilderPendingWithdrawal(
         fee_recipient=b(spec.ExecutionAddress), amount=small(), builder_index=index(N_BUILDERS)
@@ -110,9 +104,6 @@ def state():
         block_roots=sparse_roots(spec.BlockRoots),
         state_roots=sparse_roots(spec.StateRoots),
         historical_roots=spec.HistoricalRoots(data=[b(spec.Root) for _ in range(2)]),
-        eth1_data=eth1_data(),
-        eth1_data_votes=spec.Eth1DataVotes(data=[eth1_data() for _ in range(3)]),
-        eth1_deposit_index=small(),
         validators=spec.Validators(data=[validator() for _ in range(n)]),
         balances=spec.Balances(data=[small() for _ in range(n)]),
         randao_mixes=sparse_roots(spec.RandaoMixes),
@@ -139,7 +130,6 @@ def state():
                 for _ in range(2)
             ]
         ),
-        deposit_requests_start_index=small(),
         deposit_balance_to_consume=small(),
         exit_balance_to_consume=small(),
         earliest_exit_epoch=small(),

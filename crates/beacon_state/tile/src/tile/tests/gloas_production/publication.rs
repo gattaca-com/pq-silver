@@ -1,5 +1,5 @@
 use silver_common::{
-    BroadcastValidation, GossipDomain, LocalGossipFailure, ProposedPayload, SszCache,
+    BroadcastValidation, ForkName, GossipDomain, LocalGossipFailure, ProposedPayload, SszCache,
     VerdictStanding, routes, ssz_view::SignedExecutionPayloadEnvelopeView, typed,
 };
 

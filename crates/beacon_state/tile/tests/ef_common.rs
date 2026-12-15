@@ -23,7 +23,7 @@ pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, sn
 pub fn pq_config() -> SpecConfig {
     SpecConfig {
         gloas_fork_epoch: 0,
-        eip8483_fork_epoch: 0,
+        heze_fork_epoch: 0,
         pq_fork_epoch: 0,
         ..SpecConfig::reference()
     }
@@ -477,10 +477,9 @@ pub fn ef_tile(state: silver_beacon_state_data::BeaconState) -> BeaconStateTile 
     }
     match state.finalized_fork() {
         ForkName::Pq => {
-            spec.eip8483_fork_epoch = 0;
+            spec.heze_fork_epoch = 0;
             spec.pq_fork_epoch = 0;
         }
-        ForkName::Eip8483 => spec.eip8483_fork_epoch = 0,
         ForkName::Heze => spec.heze_fork_epoch = 0,
         _ => {}
     }

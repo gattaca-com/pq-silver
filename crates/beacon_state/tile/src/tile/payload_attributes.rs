@@ -186,7 +186,7 @@ impl BeaconStateTile {
             (false, _) => get_expected_withdrawals(&fork.view).withdrawals,
             (true, true) => {
                 let layout = match context.fork {
-                    ForkName::Eip8483 | ForkName::Pq => RequestsLayout::for_fork(context.fork),
+                    ForkName::Pq => RequestsLayout::for_fork(context.fork),
                     _ => {
                         let parent_slot = fork.view.slot.state().latest_execution_payload_bid.slot;
                         requests_layout_at(&self.spec, parent_slot)

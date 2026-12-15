@@ -122,7 +122,7 @@ impl<'a> EpochReadView<'a> {
 
     #[inline]
     pub fn since_heze(&self, imm: &Immutable) -> bool {
-        self.fork_name(imm) == ForkName::Heze
+        self.fork_name(imm).since_heze()
     }
 
     #[inline]

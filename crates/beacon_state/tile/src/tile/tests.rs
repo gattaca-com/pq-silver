@@ -12,12 +12,12 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, ClObjectKind, ClOutcome, EngineFcuResp,
-    EngineGetPayloadResp, EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, ForkName,
-    GossipTopic, HeadChange, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult,
-    MessageId, NodeId, P2pStreamId, PayloadResolution, PayloadValidationStatus, PeerConnectionId,
-    PeerEvent, Pending, PoolChange, PqMeasurement, ProduceBlockFailure, ProposerPreparation,
-    SignedBlockLayout, StfGate, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer,
-    TCacheRead, TCacheTable, TProducer, block_root_fulu, routes,
+    EngineGetPayloadResp, EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic,
+    HeadChange, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId,
+    P2pStreamId, PayloadResolution, PayloadValidationStatus, PeerConnectionId, PeerEvent, Pending,
+    PoolChange, PqMeasurement, ProduceBlockFailure, ProposerPreparation, SignedBlockLayout,
+    StfGate, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable,
+    TProducer, block_root_fulu, routes,
     routes::BlockPin,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
@@ -2913,7 +2913,9 @@ fn backfill_block_response_is_not_parked() {
 
 #[test]
 fn pq_rpc_and_gossip_check_the_same_block_and_envelope_framing() {
-    use silver_common::{ForkName, GossipDomain, RpcOffence, ssz_view::*};
+    use silver_common::{
+        ForkName, GossipDomain, RpcOffence, ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ, ssz_view::*,
+    };
     let spec = SpecConfig { pq_fork_epoch: 1, ..SpecConfig::mainnet() };
     let digest = spec.fork_digest_at(1, &[0; 32]);
     let (mut tile, mut gossip, mut rpc, _spine, mut adapter) =
@@ -2930,11 +2932,13 @@ fn pq_rpc_and_gossip_check_the_same_block_and_envelope_framing() {
     block
         .extend((0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()));
 
-    let mut envelope =
-        vec![
-            0;
-            SIGNED_PQ_FIXED + EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS + 32
-        ];
+    let mut envelope = vec![
+        0;
+        SIGNED_PQ_FIXED +
+            EXECUTION_PAYLOAD_ENVELOPE_MIN +
+            EXECUTION_PAYLOAD_FIXED_GLOAS +
+            EMPTY_EXECUTION_REQUESTS_PQ.len()
+    ];
     envelope[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     let message = &mut envelope[SIGNED_PQ_FIXED..];
     let requests_start = EXECUTION_PAYLOAD_ENVELOPE_MIN + EXECUTION_PAYLOAD_FIXED_GLOAS;
@@ -2944,9 +2948,7 @@ fn pq_rpc_and_gossip_check_the_same_block_and_envelope_framing() {
         message[EXECUTION_PAYLOAD_ENVELOPE_MIN + pos..][..4]
             .copy_from_slice(&(EXECUTION_PAYLOAD_FIXED_GLOAS as u32).to_le_bytes());
     }
-    for offset in message[requests_start..].chunks_exact_mut(4) {
-        offset.copy_from_slice(&32u32.to_le_bytes());
-    }
+    message[requests_start..].copy_from_slice(&EMPTY_EXECUTION_REQUESTS_PQ);
     for (topic, kind, mut bytes) in [
         (GossipTopic::BeaconBlock, DataKind::Block, block),
         (GossipTopic::ExecutionPayload, DataKind::Envelope, envelope),
@@ -8881,6 +8883,32 @@ fn attached_validators_raise_custody_at_the_epoch_boundary() {
     assert_eq!(custody_changes(&mut sink), [(16, 16, 64)]);
     tile.slot_tick(64, &mut adapter.producers);
     assert!(custody_changes(&mut sink).is_empty(), "announced once");
+}
+
+#[cfg(feature = "ef_tests")]
+#[test]
+fn imports_a_block_with_a_real_leanvm_proof() {
+    let decode = |bytes| snap::Decoder::new().decompress_vec(bytes).unwrap();
+    let genesis = decode(include_bytes!("../../tests/fixtures/pq/genesis.ssz_snappy"));
+    let block = decode(include_bytes!("../../tests/fixtures/pq/proved_block.ssz_snappy"));
+    let spec = SpecConfig {
+        gloas_fork_epoch: 0,
+        heze_fork_epoch: 0,
+        pq_fork_epoch: 0,
+        ..SpecConfig::reference()
+    };
+    let state = BeaconState::from_checkpoint(&genesis, &spec, &[]).unwrap();
+    let slot = SignedBlockLayout::Pq.slot(&block);
+    let (mut tile, mut gossip, _rpc, mut spine, mut adapter) =
+        tile_with_producers_on(slot + 1, state, spec);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: BeaconStateEvent, _| {});
+    let (data, read) = publish_block_bytes(&mut gossip, &block);
+    let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
+    let feedback =
+        tile.apply_block(&data, &pin, BlockSource::Rpc, false, &mut adapter.producers, |_, _| {});
+    let Feedback::BlockImported(root) = feedback else { panic!("{feedback:?}") };
+    assert_eq!(block_stages(&mut sink), [(root, BlockStage::Applied, Some(StfGate::Verify))]);
 }
 
 mod leanvm_verifier {

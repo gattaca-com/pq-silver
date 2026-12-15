@@ -613,7 +613,8 @@ impl BeaconState {
         w_u32(w, offs[13])?;
         w_u32(w, offs[14])?;
         // ptc_window (Vector[Vector[ValidatorIndex, PTC_SIZE], PTC_WINDOW_LEN])
-        for committee in epoch_base.ptc_window.committees().iter() {
+        assert_eq!(epoch_base.ptc_window.committee_size(), layout.ptc_size());
+        for committee in epoch_base.ptc_window.committees() {
             for v in committee.iter() {
                 w_u64(w, *v)?;
             }
@@ -757,9 +758,9 @@ pub fn decode_checkpoint_pubkeys(bytes: &[u8]) -> Result<Vec<PublicKey>, Pubkeys
 #[cfg(test)]
 mod tests {
     use crate::{
-        BeaconState, BuilderPqRegistration, EpochGroup, EpochStateFinalized, ForkName,
-        PqRegistration, PqRegistrationsGroup, SpecConfig, ValSeed, ValidatorPqRegistration,
-        decode_checkpoint_pubkeys,
+        BeaconState, BuilderPqRegistration, EpochGroup, EpochState, EpochStateFinalized, Fork,
+        ForkName, PqRegistration, PqRegistrationsGroup, SpecConfig, ValSeed,
+        ValidatorPqRegistration, decode_checkpoint_pubkeys,
         encode::{PERSIST_CHUNK_BYTES, Section},
     };
 
@@ -832,8 +833,10 @@ mod tests {
         bs.immutable.gloas_fork_version = cfg.gloas_fork_version;
         bs.immutable.heze_fork_version = cfg.heze_fork_version;
         bs.immutable.pq_fork_version = cfg.pq_fork_version;
-        let mut epoch = EpochStateFinalized::default();
-        epoch.state.fork.current_version = version;
+        let epoch = EpochStateFinalized::from_state(EpochState {
+            fork: Fork { current_version: version, ..Default::default() },
+            ..Default::default()
+        });
         bs.epoch = EpochGroup::new(epoch);
         bs
     }

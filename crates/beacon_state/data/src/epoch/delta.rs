@@ -189,7 +189,10 @@ impl<'a> EpochWriteView<'a> {
     }
 
     #[inline]
-    pub fn set_ptc_window(&mut self, committees: Box<[PtcCommittee; PTC_WINDOW_LEN]>) {
+    pub fn set_ptc_window<const N: usize>(
+        &mut self,
+        committees: Box<[PtcCommittee<N>; PTC_WINDOW_LEN]>,
+    ) {
         self.fork.ptc_window.copy_committees(&committees);
     }
 
@@ -198,7 +201,7 @@ impl<'a> EpochWriteView<'a> {
     }
 
     #[inline]
-    pub fn rotate_ptc_window(&mut self, new_last_epoch: &[PtcCommittee]) {
+    pub fn rotate_ptc_window<const N: usize>(&mut self, new_last_epoch: &[PtcCommittee<N>]) {
         self.fork.ptc_window.rotate(new_last_epoch);
     }
 }

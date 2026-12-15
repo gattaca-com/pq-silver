@@ -366,6 +366,7 @@ fn arm_tile_state(
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         seeds.len(),
+        tile.spec.pq_fork_epoch,
     );
 
     let view = tile.state.read_view(anchor);
@@ -980,6 +981,7 @@ impl HeadRig {
             AnchorPayload::PreGloas([0u8; 32]),
             anchor,
             8,
+            tile.spec.pq_fork_epoch,
         );
         let mut rig = Self { sink, adapter, tile, anchor, gossip, _rpc: rpc, _spine: spine };
         let _ = rig.crank();
@@ -2122,6 +2124,7 @@ fn an_anchor_whose_state_outran_the_ring_reports_no_head_metadata() {
             AnchorPayload::PreGloas([0u8; 32]),
             tile.last_applied,
             4,
+            tile.spec.pq_fork_epoch,
         );
         tile
     };
@@ -3751,6 +3754,7 @@ fn block_known_parent_bad_sig_rejected() {
         AnchorPayload::PreGloas([0u8; 32]),
         tile.last_applied,
         0,
+        tile.spec.pq_fork_epoch,
     );
 
     // Valid structure, zeroed BLS signature → precheck reaches and fails
@@ -3871,6 +3875,7 @@ fn anchor_at_header_root(tile: &mut BeaconStateTile) -> B256 {
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         validators,
+        tile.spec.pq_fork_epoch,
     );
     root
 }

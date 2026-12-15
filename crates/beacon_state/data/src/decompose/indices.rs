@@ -62,7 +62,7 @@ impl BeaconState {
         }
 
         if self.is_finalized_post_gloas() {
-            for &index in epoch.ptc_window.committees().as_flattened() {
+            for &index in epoch.ptc_window.committees().flatten() {
                 in_range("ptc_window", index, validators)?;
             }
         }

@@ -64,6 +64,7 @@ pub struct ForkChoice {
     pub justified: JustifiedBalances,
 
     pub(super) current_slot: Slot,
+    pq_fork_epoch: Epoch,
 
     /// `recompute_head` scratch, reused so the per-attestation path stays
     /// allocation-free once warm.
@@ -109,6 +110,7 @@ impl ForkChoice {
         anchor_payload: AnchorPayload,
         state_id: StateId,
         capacity: usize,
+        pq_fork_epoch: Epoch,
     ) -> Self {
         let (execution_block_hash, bid_block_hash, anchor_is_gloas) = match anchor_payload {
             AnchorPayload::PreGloas(block_hash) => (block_hash, block_hash, false),
@@ -144,7 +146,7 @@ impl ForkChoice {
                 verified: !anchor_is_gloas,
                 is_gloas: anchor_is_gloas,
             },
-            ptc: PtcVotes::default(),
+            ptc: PtcVotes::new(finalized_slot, pq_fork_epoch),
             timely: true,
         });
         lookup.insert(finalized_block_root, 0);
@@ -164,6 +166,7 @@ impl ForkChoice {
             pending_votes: VoteBatch::with_capacity(capacity / SLOTS_PER_EPOCH as usize),
             justified: JustifiedBalances::with_capacity(capacity),
             current_slot: finalized_slot,
+            pq_fork_epoch,
             weight_deltas: Vec::with_capacity(FORK_CHOICE_NODES_HINT),
             head_moved: false,
         }
@@ -207,7 +210,7 @@ impl ForkChoice {
                 verified: b.payload_verified,
                 is_gloas: b.is_gloas,
             },
-            ptc: PtcVotes::default(),
+            ptc: PtcVotes::new(b.slot, self.pq_fork_epoch),
             timely: b.timely,
         });
         self.lookup.insert(b.block_root, node_idx);

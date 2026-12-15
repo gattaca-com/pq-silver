@@ -1,5 +1,5 @@
 use flux_profiler::timed;
-use silver_beacon_state_data::{B256, PTC_SIZE};
+use silver_beacon_state_data::B256;
 use silver_log::{info, warn};
 
 use super::{ExecutionStatus, ForkChoice, NULL, PTC_MASK_WORDS, PayloadStatus};
@@ -146,7 +146,7 @@ impl ForkChoice {
         let Some(idx) = self.find_node_idx(block_root) else {
             return;
         };
-        if ptc_idx >= PTC_SIZE {
+        if ptc_idx >= self.nodes[idx].ptc.len {
             return;
         }
         self.nodes[idx].ptc.record(ptc_idx, present, da);
@@ -168,18 +168,18 @@ impl ForkChoice {
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    pub fn ptc_timeliness_votes(&self, block_root: &B256) -> [Option<bool>; PTC_SIZE] {
+    pub fn ptc_timeliness_votes(&self, block_root: &B256) -> Vec<Option<bool>> {
         match self.find_node_idx(block_root) {
             Some(idx) => self.nodes[idx].ptc.timeliness(),
-            None => [None; PTC_SIZE],
+            None => Vec::new(),
         }
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    pub fn ptc_data_availability_votes(&self, block_root: &B256) -> [Option<bool>; PTC_SIZE] {
+    pub fn ptc_data_availability_votes(&self, block_root: &B256) -> Vec<Option<bool>> {
         match self.find_node_idx(block_root) {
             Some(idx) => self.nodes[idx].ptc.availability(),
-            None => [None; PTC_SIZE],
+            None => Vec::new(),
         }
     }
 }

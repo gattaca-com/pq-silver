@@ -1,5 +1,5 @@
 use silver_beacon_state_data::{
-    Epoch, EpochView, EpochWriteView, MIN_SEED_LOOKAHEAD, PTC_SIZE, RandaoMixesView,
+    Epoch, EpochView, EpochWriteView, MIN_SEED_LOOKAHEAD, PTC_SIZE, PTC_SIZE_PQ, RandaoMixesView,
     SLOTS_PER_EPOCH, StateWriterView, ValidatorsView, bls::DOMAIN_PTC_ATTESTER,
     gloas::PtcCommittee,
 };
@@ -13,7 +13,7 @@ pub(crate) fn get_ptc<'a>(
     gloas_fork_epoch: Epoch,
     state_epoch: u64,
     slot: u64,
-) -> Option<&'a PtcCommittee> {
+) -> Option<&'a [u64]> {
     let target_epoch = slot / SLOTS_PER_EPOCH;
     if target_epoch < gloas_fork_epoch {
         return None;
@@ -21,11 +21,11 @@ pub(crate) fn get_ptc<'a>(
     epoch
         .ptc_window()
         .epoch_committees(state_epoch, target_epoch)
-        .map(|committees| &committees[(slot % SLOTS_PER_EPOCH) as usize])
+        .and_then(|mut committees| committees.nth((slot % SLOTS_PER_EPOCH) as usize))
 }
 
-pub(crate) fn fill_epoch_ptc(
-    out: &mut [PtcCommittee],
+pub(crate) fn fill_epoch_ptc<const N: usize>(
+    out: &mut [PtcCommittee<N>],
     validators: &ValidatorsView,
     randao: &RandaoMixesView,
     shuffling: &EpochShuffling<'_>,
@@ -44,13 +44,13 @@ pub(crate) fn fill_epoch_ptc(
 
 /// `compute_ptc`: balance-weighted selection of `PTC_SIZE` indices (with
 /// duplicates) over the concatenation of `slot`'s committees.
-pub(crate) fn compute_ptc(
+pub(crate) fn compute_ptc<const N: usize>(
     validators: &ValidatorsView,
     shuffling: &EpochShuffling<'_>,
     epoch_seed: &Seed,
     slot: u64,
-) -> PtcCommittee {
-    let mut committee = [0u64; PTC_SIZE];
+) -> PtcCommittee<N> {
+    let mut committee = [0u64; N];
     let mut indices = Vec::new();
     for ci in 0..shuffling.committees_per_slot {
         indices.extend_from_slice(shuffling.committee(slot, ci));
@@ -101,7 +101,20 @@ pub fn process_ptc_window(
     current_epoch: u64,
     lookahead: &EpochShuffling<'_>,
 ) {
-    let mut new_epoch = vec![[0u64; PTC_SIZE]; SPE];
+    if epoch.reader().is_pq(view.imm) {
+        rotate::<PTC_SIZE_PQ>(view, epoch, current_epoch, lookahead);
+    } else {
+        rotate::<PTC_SIZE>(view, epoch, current_epoch, lookahead);
+    }
+}
+
+fn rotate<const N: usize>(
+    view: &StateWriterView,
+    epoch: &mut EpochWriteView,
+    current_epoch: u64,
+    lookahead: &EpochShuffling<'_>,
+) {
+    let mut new_epoch = vec![[0u64; N]; SPE];
     fill_epoch_ptc(
         &mut new_epoch,
         &view.validators.reader(),

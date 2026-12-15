@@ -1,6 +1,6 @@
 use flux_profiler::timed;
 use silver_beacon_state_data::{
-    B256, Epoch, MIN_SEED_LOOKAHEAD, PTC_SIZE, SLOTS_PER_EPOCH, ShufflingId, Slot,
+    B256, Epoch, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, ShufflingId, Slot,
 };
 use silver_common::PayloadResolution;
 
@@ -158,8 +158,8 @@ impl ForkChoice {
         if head.slot + 1 != slot {
             return full;
         }
-        full && head.ptc.untimely_count() <= PTC_SIZE / 2 &&
-            head.ptc.unavailable_count() <= PTC_SIZE / 2
+        full && head.ptc.untimely_count() <= head.ptc.threshold() &&
+            head.ptc.unavailable_count() <= head.ptc.threshold()
     }
 
     /// Spec `is_valid_dependent_root`: on some branch the block is, or can
@@ -281,7 +281,7 @@ impl ForkChoice {
         if !n.payload.verified {
             return false;
         }
-        if n.ptc.present_count() > PTC_SIZE / 2 && n.ptc.da_count() > PTC_SIZE / 2 {
+        if n.ptc.present_count() > n.ptc.threshold() && n.ptc.da_count() > n.ptc.threshold() {
             return true;
         }
         let boost = self.proposer_boost_root;

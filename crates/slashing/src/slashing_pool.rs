@@ -7,9 +7,9 @@ use silver_beacon_state_data::{
 use silver_common::{BeaconStateEvent, PoolChange, TCacheProducer, TCacheRead, TProducer};
 use silver_log::warn;
 use silver_ssz::ssz_view::{
-    AttesterSlashingPqView, AttesterSlashingView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
-    IndexedAttestationPqView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_PROPOSER_SLASHINGS,
-    PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE,
+    AttesterSlashingView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
+    MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_PROPOSER_SLASHINGS, PROPOSER_SLASHING_PQ_SIZE,
+    PROPOSER_SLASHING_SIZE,
 };
 
 const PROPOSER_SLASHINGS_CAPACITY: usize = 128;
@@ -128,29 +128,7 @@ impl SlashingPool {
         self.insert_attester(ssz, offenders, attestations, false, head, handoff)
     }
 
-    /// [`Self::insert_attester_slashing`] for a PQ `AttesterSlashing`.
-    pub fn insert_attester_slashing_pq(
-        &mut self,
-        ssz: &[u8],
-        offenders: &[u32],
-        head: &StateReadView,
-        handoff: &mut TProducer,
-    ) -> Admission {
-        debug_assert!(AttesterSlashingPqView::check_size(ssz));
-        let attestations = [
-            AttesterSlashingPqView::attestation_1(ssz),
-            AttesterSlashingPqView::attestation_2(ssz),
-        ]
-        .map(|attestation| {
-            (
-                IndexedAttestationPqView::attesting_indices(attestation),
-                IndexedAttestationPqView::data(attestation).target_epoch(),
-            )
-        });
-        self.insert_attester(ssz, offenders, attestations, true, head, handoff)
-    }
-
-    fn insert_attester(
+    pub(crate) fn insert_attester(
         &mut self,
         ssz: &[u8],
         offenders: &[u32],

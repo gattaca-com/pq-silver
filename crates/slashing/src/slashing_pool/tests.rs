@@ -3,7 +3,9 @@ use silver_beacon_state_data::{
     StateWriterView, ValSeed, Withdrawals,
 };
 use silver_common::{TCache, TCacheId};
-use silver_ssz::ssz_view::{INDEXED_ATTESTATION_PQ_FIXED, ProposerSlashingView};
+use silver_ssz::ssz_view::{
+    AttesterSlashingPqView, INDEXED_ATTESTATION_PQ_FIXED, ProposerSlashingView,
+};
 
 use super::*;
 

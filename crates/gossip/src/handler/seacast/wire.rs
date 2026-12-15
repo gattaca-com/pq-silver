@@ -10,7 +10,8 @@ use seacast_waggle::{
 };
 use seacast_woof::{Metadata, chunk_bits, have_bits, message_len, write_message};
 use silver_common::{
-    Error, GossipTraffic, TCacheProducer, TCacheRead, routes, typed, PeerConnectionId, WAGGLE_TYPES, TProducer, waggle_control_topic,
+    Error, GossipTraffic, PeerConnectionId, TCacheProducer, TCacheRead, TProducer, WAGGLE_TYPES,
+    routes, typed, waggle_control_topic,
 };
 
 use super::{
@@ -113,7 +114,12 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         if self.streams.open & (1 << topic) == 0 {
             return;
         }
-        (self.emit)(GossipHandlerEvent::SendWaggle { peer_id: self.connection, topic, tcache, traffic });
+        (self.emit)(GossipHandlerEvent::SendWaggle {
+            peer_id: self.connection,
+            topic,
+            tcache,
+            traffic,
+        });
     }
 
     /// Our stream of `topic` to the peer, our subscription, is opened if
@@ -161,7 +167,8 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         })
         .ok()?;
         if !with_claim {
-            *store.wire(frame) = Some(self.reader.acquire_in::<routes::ControlGossip>(read).into_inner());
+            *store.wire(frame) =
+                Some(self.reader.acquire_in::<routes::ControlGossip>(read).into_inner());
         }
         Some(read)
     }
@@ -193,7 +200,8 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
         let read = to_tcache(self.producer, frame_len, |out| write_message(&id, None, snappy, out))
             .ok()?;
         if !with_header {
-            *store.wire(frame) = Some(self.reader.acquire_in::<routes::ControlGossip>(read).into_inner());
+            *store.wire(frame) =
+                Some(self.reader.acquire_in::<routes::ControlGossip>(read).into_inner());
         }
         silver_log::debug!(target: "woof", peer, id = %named, index, header = with_header, len = bytes, "tx chunk");
         Some(read)

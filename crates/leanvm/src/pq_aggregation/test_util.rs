@@ -4,13 +4,13 @@ use silver_beacon_state_data::{B256, Slot, SpecConfig};
 use silver_common::{
     AcquiredRange, ChainCheckpoints, IngestionTime, LeafKey, MessageId, Nanos, PQ_COMMITTEE_RANGE,
     PqAggregateSample, PqAggregateVerdict, PqInput, PqMergeFailure, PqPooled, RefusalCode, TCache,
-    TCacheId, TCacheProducer, test_util::TestReader, TProducer, TRead, TReadMode, TargetKey,
-    WoofAggregateInput,
+    TCacheId, TCacheProducer, TProducer, TRead, TReadMode, TargetKey, WoofAggregateInput,
     leanvm::MAX_SIGNATURES,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SIGNED_PQ_FIXED,
         SINGLE_ATT_PQ_SIZE,
     },
+    test_util::TestReader,
     ticker::SlotTicker,
 };
 

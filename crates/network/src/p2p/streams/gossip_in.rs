@@ -502,7 +502,8 @@ mod tests {
             let mut data = frame[..len as usize].to_vec();
             data.extend_from_slice(&[5, 1, 2, 3, 4, 5]);
             let mut io = MockIo { data, pos: 0, eof: false };
-            let mut p2p_id = P2pStreamId::new(PeerConnectionId::new(0, 0), 8, StreamProtocol::Waggle, true);
+            let mut p2p_id =
+                P2pStreamId::new(PeerConnectionId::new(0, 0), 8, StreamProtocol::Waggle, true);
             let state = GossipReadState::reading_topic().read_topic(&mut io, &mut p2p_id, &topics);
             assert!(matches!(state, Ok(GossipReadState::Subscribed)));
             assert_eq!(p2p_id.topic(), aggregate);
@@ -549,7 +550,8 @@ mod tests {
     #[test]
     fn a_waggle_subscription_in_parts_and_unknown() {
         let topics = topics();
-        let mut p2p_id = P2pStreamId::new(PeerConnectionId::new(0, 0), 8, StreamProtocol::Waggle, true);
+        let mut p2p_id =
+            P2pStreamId::new(PeerConnectionId::new(0, 0), 8, StreamProtocol::Waggle, true);
         let mut state = GossipReadState::reading_topic();
         let frame = [6, 0x0a, 4, 1, 2, 3, 9];
         let mut io = MockIo { data: frame[..3].to_vec(), pos: 0, eof: false };

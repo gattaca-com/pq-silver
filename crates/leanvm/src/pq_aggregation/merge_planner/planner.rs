@@ -1,7 +1,7 @@
 use std::mem;
 
 use flux::spine::SpineProducers;
-use silver_common::{ChainCheckpoints, Nanos, PqEvent, PqProof, typed, routes, TargetKey};
+use silver_common::{ChainCheckpoints, Nanos, PqEvent, PqProof, TargetKey, routes, typed};
 
 use super::{
     super::{

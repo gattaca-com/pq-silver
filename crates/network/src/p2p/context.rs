@@ -1,9 +1,9 @@
 use fxhash::FxHashMap;
 use silver_common::{
-    PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol, TCacheError, TCacheProducer,
-    TProducer, routes,
+    GossipTopic, MAX_WAGGLE_TOPIC, PeerConnectionId, PeerId, ProtoIdentify, StreamProtocol,
+    TCacheError, TCacheProducer, TProducer, WAGGLE_AGGREGATE_TOPIC, WAGGLE_TOPICS, routes,
     ssz_view::{DATA_COLUMN_SIDECAR_MAX, MAX_PAYLOAD_SIZE},
-    typed, GossipTopic, WAGGLE_AGGREGATE_TOPIC, waggle_control_topic, MAX_WAGGLE_TOPIC, WAGGLE_TOPICS,
+    typed, waggle_control_topic,
 };
 
 use crate::{RemotePeer, p2p::streams::gossip_in::MAX_GOSSIP_RESERVATION_LEN};

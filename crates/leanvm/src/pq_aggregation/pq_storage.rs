@@ -1,8 +1,8 @@
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    ChainCheckpoints, LeafKey, Nanos, POOL_SLOTS, PqMergeFailure, TCacheRead, typed, routes,
-    TargetKey, ticker::SlotTicker,
+    ChainCheckpoints, LeafKey, Nanos, POOL_SLOTS, PqMergeFailure, TCacheRead, TargetKey, routes,
+    ticker::SlotTicker, typed,
 };
 
 use super::{

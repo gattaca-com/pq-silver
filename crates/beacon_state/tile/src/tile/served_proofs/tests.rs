@@ -20,7 +20,11 @@ struct Ring {
 impl Ring {
     fn new() -> Self {
         let producer = TCache::producer(TCacheId::PqOutput, 1 << 18);
-        let reader = silver_common::test_util::reader::<silver_common::routes::BeaconState>(producer.cache_ref(), "served", TReadMode::Sliding);
+        let reader = silver_common::test_util::reader::<silver_common::routes::BeaconState>(
+            producer.cache_ref(),
+            "served",
+            TReadMode::Sliding,
+        );
         Self { producer, reader: Box::new(reader.unwrap()) }
     }
 

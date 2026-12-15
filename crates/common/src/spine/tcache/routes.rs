@@ -20,7 +20,8 @@ caches!(
     BeaconStateHandoff,
     ProposedColumns,
     RpcColumns,
-    PqInput, PqOutput,
+    PqInput,
+    PqOutput,
 );
 
 cache_set!(PayloadCaches = ControlProcessing | NetworkProcessing);
@@ -124,6 +125,17 @@ reader!(BeaconApi as ApplicationBoundary {
     BoundaryProcessing, SlidingManualFree, "api_boundary_processing", [Control, BeaconState];
 });
 
+impl Accepts<PqOutput, Producer> for Control {}
+impl Accepts<PqOutput, BeaconApi> for Control {}
+
+impl Reader<Control> {
+    pub fn open_pq_output(&mut self) -> Result<(), Error> {
+        self.inner.open(PqOutput::ID, "ctl_pq_output", ReadMode::Sliding)?;
+        self.inner.declare(PqOutput::ID, &[emitter::<PqOutput, BeaconApi>()]);
+        Ok(())
+    }
+}
+
 impl Reader<Network> {
     /// Only negotiated partial-column sends reference the retained cell ring.
     pub fn open_partial_columns(&mut self) -> Result<(), Error> {
@@ -203,16 +215,5 @@ mod tests {
         let bytes = cache.write_with(1, |_| {}).unwrap();
         let pin = columns.acquire(Read::<RpcColumns>::produced(bytes));
         Read::<RpcColumns>::produced(pin.to_read().into_untyped());
-    }
-}
-
-impl Accepts<PqOutput, Producer> for Control {}
-impl Accepts<PqOutput, BeaconApi> for Control {}
-
-impl Reader<Control> {
-    pub fn open_pq_output(&mut self) -> Result<(), Error> {
-        self.inner.open(PqOutput::ID, "ctl_pq_output", ReadMode::Sliding)?;
-        self.inner.declare(PqOutput::ID, &[emitter::<PqOutput, BeaconApi>()]);
-        Ok(())
     }
 }

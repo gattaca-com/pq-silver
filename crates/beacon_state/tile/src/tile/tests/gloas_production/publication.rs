@@ -1,6 +1,6 @@
 use silver_common::{
-    BroadcastValidation, LocalGossipFailure, ProposedPayload, GossipDomain, SszCache, VerdictStanding, routes,
-    ssz_view::SignedExecutionPayloadEnvelopeView, typed,
+    BroadcastValidation, GossipDomain, LocalGossipFailure, ProposedPayload, SszCache,
+    VerdictStanding, routes, ssz_view::SignedExecutionPayloadEnvelopeView, typed,
 };
 
 use super::*;

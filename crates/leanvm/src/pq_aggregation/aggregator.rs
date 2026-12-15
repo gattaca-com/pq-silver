@@ -2,13 +2,14 @@ use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
     AcquiredRead, IngestionTime, LeafKey, Nanos, PqAggregateSample, PqAggregationCounters, PqEvent,
-    PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, RefusalCode, TCacheRead,
-    typed, routes, TargetKey, WoofAggregateInput,
+    PqInput, PqMeasurement, PqMergeFailure, PqPooled, PqProof, RefusalCode, TCacheRead, TargetKey,
+    WoofAggregateInput, routes,
     ssz_view::{
         AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SignedAggregateAndProofPqView,
         SignedAggregateHeaderPqView, WoofAggregatePqView,
     },
     ticker::SlotTicker,
+    typed,
 };
 
 use super::{

@@ -289,10 +289,13 @@ impl Peer {
     }
 
     fn gossip_queues(&self) -> impl Iterator<Item = &TrackedOutBuffer<OutboundGossip>> {
-        self.outbound_gossip.iter().chain(self.inbound_waggle[..WAGGLE_TYPES].iter().flatten()).filter_map(|id| match &self.streams.get(id)?.out_buffer {
-            OutboundBuffer::Gossip(queue) => Some(queue),
-            _ => None,
-        })
+        self.outbound_gossip
+            .iter()
+            .chain(self.inbound_waggle[..WAGGLE_TYPES].iter().flatten())
+            .filter_map(|id| match &self.streams.get(id)?.out_buffer {
+                OutboundBuffer::Gossip(queue) => Some(queue),
+                _ => None,
+            })
     }
 
     /// Earliest instant the oldest queued gossip message reaches the backlog
@@ -301,7 +304,10 @@ impl Peer {
         if self.gossip_backlog.above.is_some() {
             return None;
         }
-        self.gossip_queues().filter_map(TrackedOutBuffer::oldest).min().map(|at| at + self.gossip_backlog.marks.high)
+        self.gossip_queues()
+            .filter_map(TrackedOutBuffer::oldest)
+            .min()
+            .map(|at| at + self.gossip_backlog.marks.high)
     }
 
     /// Quiesce after a full transmit+spin+transmit cycle: stay dirty while
@@ -461,7 +467,12 @@ impl Peer {
         self.queue_on(stream_id, msg, now)
     }
 
-    fn queue_on(&mut self, stream_id: StreamId, msg: OutboundGossip, now: Instant) -> SendResult<OutboundGossip> {
+    fn queue_on(
+        &mut self,
+        stream_id: StreamId,
+        msg: OutboundGossip,
+        now: Instant,
+    ) -> SendResult<OutboundGossip> {
         self.dirty = true;
         if let Some(stream) = self.streams.get_mut(&stream_id) {
             if let OutboundBuffer::Gossip(buffer) = &mut stream.out_buffer {
@@ -1103,7 +1114,10 @@ impl Peer {
                         self.remove_stream(id, rpc_codec_pool);
                         // `stop_send` told of a stream it ended.
                         if !ended {
-                            on_event(NetEvent::StreamClosed { stream: p2p_id, application_id: None })
+                            on_event(NetEvent::StreamClosed {
+                                stream: p2p_id,
+                                application_id: None,
+                            })
                         }
                     } else if ended {
                         self.end_stream(id, now, rpc_codec_pool);
@@ -2487,7 +2501,12 @@ mod tests {
         let mut res = h.gossip_out_producer.reserve(1 + payload.len(), true).unwrap();
         res.write_all(&[payload.len() as u8]).unwrap();
         res.write_all(payload).unwrap();
-        res.flush().unwrap(); let read = h.context.reader.acquire_in::<silver_common::routes::ControlGossip>(res.read()).into_inner();
+        res.flush().unwrap();
+        let read = h
+            .context
+            .reader
+            .acquire_in::<silver_common::routes::ControlGossip>(res.read())
+            .into_inner();
         let now = Instant::now();
         peer.send_waggle(topic, read, GossipTraffic::CONTROL, &mut h.rpc_codec_pool, now)
     }

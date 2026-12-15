@@ -14,11 +14,10 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
     EngineGetPayloadReq, EngineGetPayloadResp, EnginePreparePayloadReq, EnginePreparePayloadResp,
-    EngineReq, TargetKey, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
-    SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead,
+    EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
+    SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead, TargetKey,
     block_contents::BLOCK_CONTENTS_FIXED,
-    routes,
-    hex32,
+    hex32, routes,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         AttestationPqView, BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT,
@@ -42,7 +41,7 @@ use super::{
     payload_execution_requests::requests_layout_at,
     served_proofs::ServedProofs,
 };
-use crate::stf::{self, BlockInput, for_each_ssz_list_item, decode_bid, get_expected_withdrawals};
+use crate::stf::{self, BlockInput, decode_bid, for_each_ssz_list_item, get_expected_withdrawals};
 
 mod attestation_rewards;
 mod bid_weight;

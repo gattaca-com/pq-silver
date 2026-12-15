@@ -1457,8 +1457,12 @@ mod tests {
             mgr.test_mesh_extend(topic, [connection_id(i as usize)]);
         }
 
-        let remote =
-            silver_common::P2pStreamId::new(connection_id(1), 0, silver_common::StreamProtocol::GossipSub, false);
+        let remote = silver_common::P2pStreamId::new(
+            connection_id(1),
+            0,
+            silver_common::StreamProtocol::GossipSub,
+            false,
+        );
         for (id, originator_stream_id, expected) in
             [(0xCD, silver_common::LOCAL_GOSSIP_STREAM_ID, vec![1, 3]), (0xCE, remote, vec![2, 3])]
         {

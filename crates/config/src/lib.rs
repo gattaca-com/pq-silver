@@ -57,7 +57,6 @@ const fn default_u64<const V: u64>() -> u64 {
     V
 }
 
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncCommitteeSubnets {
@@ -155,6 +154,7 @@ mod optional_address {
 pub const MAX_SURROUND_EPOCHS: u8 = 16;
 
 /// SEACAST's push degrees and its bounds on slow links. Read by a build with
+/// the `seacast` feature only.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SeacastConfig {
@@ -912,7 +912,8 @@ mod tests {
         // The lists fall back to their defaults (else a file config silently
         // advertises zero protocols/topics).
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
-        assert_eq!(cfg.supported_protocols().unwrap().len(), 12);
+        assert_eq!(cfg.supported_protocols().unwrap().len(), 13);
+        assert!(cfg.supported_protocols().unwrap().contains(&StreamProtocol::Waggle));
         assert!(cfg.supported_protocols().unwrap().contains(&StreamProtocol::GossipSubV13));
         assert_eq!(cfg.gossip_topics().unwrap().len(), 7);
         assert!(!cfg.metrics.enabled);

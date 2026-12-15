@@ -1,6 +1,7 @@
 use silver_common::{
-    AcquiredRange, TCacheProducer, TCacheRead, typed, routes, TProducer, TargetKey,
+    AcquiredRange, TCacheProducer, TCacheRead, TProducer, TargetKey, routes,
     ssz_view::{AttestationPqView, ProvedAttestationView},
+    typed,
 };
 
 use super::{
@@ -77,9 +78,12 @@ impl ProofOutput {
             self.refused = Some(len);
             return None;
         };
-        let pinned = reader.acquire_strict_in::<routes::PqOutput>(read).map(typed::Pin::into_inner).and_then(|pin| {
-            pin.with_range(len - proof.len(), proof.len()).map(|range| (read, range))
-        });
+        let pinned = reader
+            .acquire_strict_in::<routes::PqOutput>(read)
+            .map(typed::Pin::into_inner)
+            .and_then(|pin| {
+                pin.with_range(len - proof.len(), proof.len()).map(|range| (read, range))
+            });
         if pinned.is_none() {
             silver_log::error!(seq = read.seq(), "PqOutput lapped a proof before it was pinned");
         }

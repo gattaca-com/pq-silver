@@ -1051,8 +1051,11 @@ mod tests {
         let incoming = TCache::producer(TCacheId::NetworkIngress, 1 << 12);
         let protobuf = TCache::producer(TCacheId::ControlGossip, 1 << 16);
         let pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
-        let pq_input_reader =
-            silver_common::test_util::TestReader::single(pq_input.cache_ref(), "pq_input_test", TReadMode::Sliding);
+        let pq_input_reader = silver_common::test_util::TestReader::single(
+            pq_input.cache_ref(),
+            "pq_input_test",
+            TReadMode::Sliding,
+        );
         let mut pq_input_reader = pq_input_reader.unwrap();
         let mut handler = GossipHandler::new(
             TCacheTable::from_iter([incoming.cache_ref(), protobuf.cache_ref()]),

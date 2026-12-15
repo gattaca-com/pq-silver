@@ -70,15 +70,20 @@ fn boundary_tile_with_spec(
     let resp_p = TCache::producer(TCacheId::BoundaryProcessing, 1 << 16);
     let delivery = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
     let tcaches = TCacheTable::from_iter(
-        [TCacheId::PqOutput, TCacheId::ControlSlot, TCacheId::BeaconStateHandoff, TCacheId::NetworkProcessing]
-            .map(|id| TCache::producer(id, 1 << 16).cache_ref())
-            .into_iter()
-            .chain([
-                gossip_p.cache_ref(),
-                rpc_p.cache_ref(),
-                resp_p.cache_ref(),
-                delivery.cache_ref(),
-            ]),
+        [
+            TCacheId::PqOutput,
+            TCacheId::ControlSlot,
+            TCacheId::BeaconStateHandoff,
+            TCacheId::NetworkProcessing,
+        ]
+        .map(|id| TCache::producer(id, 1 << 16).cache_ref())
+        .into_iter()
+        .chain([
+            gossip_p.cache_ref(),
+            rpc_p.cache_ref(),
+            resp_p.cache_ref(),
+            delivery.cache_ref(),
+        ]),
     );
     let tile = ApplicationBoundaryTile::new(
         std::slice::from_ref(bind),

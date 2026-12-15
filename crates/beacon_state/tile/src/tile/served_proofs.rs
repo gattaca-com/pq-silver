@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::Slot;
 use silver_common::{
-    IngestionTime, Nanos, PqEvent, PqInput, PqMeasurement, PqProof, TCacheRead, typed, routes,
-    TargetKey,
+    IngestionTime, Nanos, PqEvent, PqInput, PqMeasurement, PqProof, TCacheRead, TargetKey, routes,
+    typed,
 };
 
 use super::Producers;

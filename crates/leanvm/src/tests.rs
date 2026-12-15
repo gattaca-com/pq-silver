@@ -15,12 +15,12 @@ use shimvm::{
 use silver_beacon_state_data::{Slot, SpecConfig};
 use silver_common::{
     Nanos, PqInput, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
-    test_util::TestReader, TCacheTable, TProducer, TReadMode, TargetKey,
+    TCacheTable, TProducer, TReadMode, TargetKey,
     leanvm::{
         Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE, claim,
     },
     ssz_view::ProvedAttestationView,
-    test_util::ShmemDir,
+    test_util::{ShmemDir, TestReader},
     ticker::SlotTicker,
 };
 

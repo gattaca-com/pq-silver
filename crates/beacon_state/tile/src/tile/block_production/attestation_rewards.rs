@@ -506,8 +506,12 @@ mod tests {
         let list = ProvedAttestationView::encode_attestation_list(&attestations);
         let proof = b"block proof";
         let mut producer = TCache::producer(TCacheId::PqOutput, 1 << 16);
-        let mut reader =
-            silver_common::test_util::reader::<silver_common::routes::BeaconState>(producer.cache_ref(), "served", TReadMode::Sliding).unwrap();
+        let mut reader = silver_common::test_util::reader::<silver_common::routes::BeaconState>(
+            producer.cache_ref(),
+            "served",
+            TReadMode::Sliding,
+        )
+        .unwrap();
         let read = producer
             .write_with(ProvedAttestationView::len(&list, proof), |out| {
                 ProvedAttestationView::write(out, &list, proof)

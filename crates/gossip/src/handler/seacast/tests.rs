@@ -9,11 +9,12 @@ use seacast_gossipsub::{build_chunk, group_key};
 use seacast_woof::Metadata;
 use silver_common::{
     AggregatePublicationOutcome, ForkName, GossipDomain, GossipTopic, TCache, TCacheId,
-    TCacheProducer, TCacheRead, typed, TCacheTable, TProducer,
+    TCacheProducer, TCacheRead, TCacheTable, TProducer,
     ssz_view::{
         ATTESTATION_PQ_FIXED, EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PQ_FIXED,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView,
     },
+    typed,
 };
 
 use super::*;
@@ -144,8 +145,12 @@ impl Node {
 
     /// The subscription of the peer's stream of `topic` was read.
     fn subscribed(&mut self, topic: u8) {
-        let mut stream_id =
-            silver_common::P2pStreamId::new(CONNECTION, 3, silver_common::StreamProtocol::Waggle, true);
+        let mut stream_id = silver_common::P2pStreamId::new(
+            CONNECTION,
+            3,
+            silver_common::StreamProtocol::Waggle,
+            true,
+        );
         stream_id.set_topic(topic);
         self.handler.seacast_peer_event(&PeerEvent::P2pStreamSubscribed { stream_id });
     }
@@ -156,7 +161,13 @@ impl Node {
 
     fn receive_from(&mut self, peer: usize, frame: &[u8], now: Instant) {
         let events = &mut self.events;
-        self.handler.seacast_waggle(silver_common::PeerConnectionId::new(peer, 0), frame[0], &frame[1..], now, &mut |e| events.push(e));
+        self.handler.seacast_waggle(
+            silver_common::PeerConnectionId::new(peer, 0),
+            frame[0],
+            &frame[1..],
+            now,
+            &mut |e| events.push(e),
+        );
     }
 
     /// The bodies handed on as received on `topic`, and whether each is to
@@ -254,8 +265,12 @@ fn a_closed_waggle_stream_leaves_its_topic() {
     };
     assert!(joined(&a, PAYLOADS) && joined(&a, AGGREGATES));
     let closed = |topic: u8| {
-        let mut stream_id =
-            silver_common::P2pStreamId::new(CONNECTION, 3, silver_common::StreamProtocol::Waggle, true);
+        let mut stream_id = silver_common::P2pStreamId::new(
+            CONNECTION,
+            3,
+            silver_common::StreamProtocol::Waggle,
+            true,
+        );
         stream_id.set_topic(topic);
         PeerEvent::P2pStreamClosed { stream_id, application_id: None }
     };
@@ -671,6 +686,12 @@ fn a_backlog_marks_the_link_slow_for_a_while() {
         wait_ms: 100,
         drain_ms: 0,
     };
+    assert_eq!(slow(&node), 0);
+    let mut stale = backlog(true);
+    if let PeerEvent::P2pGossipBacklog { p2p_peer, .. } = &mut stale {
+        *p2p_peer = PeerConnectionId::new(PEER, 1);
+    }
+    node.handler.seacast_peer_event(&stale);
     assert_eq!(slow(&node), 0);
     // Caught up from a fall not seen: no mark.
     node.handler.seacast_peer_event(&backlog(false));
@@ -1399,7 +1420,10 @@ fn woof_pull_only_pushes_at_the_source_and_announces_at_the_relay() {
     let start = Instant::now();
     let tuning = SeacastTuning { policy: SeacastPolicy::WoofPullOnly, ..SeacastTuning::default() };
     let (mut source, mut relay) = (woof_sink_by(start, tuning), woof_sink_by(start, tuning));
-    relay.handler.seacast.peers.insert(DOWNSTREAM, (silver_common::PeerConnectionId::new(DOWNSTREAM, 0), [DOWNSTREAM as u8; 32]));
+    relay.handler.seacast.peers.insert(
+        DOWNSTREAM,
+        (silver_common::PeerConnectionId::new(DOWNSTREAM, 0), [DOWNSTREAM as u8; 32]),
+    );
     let core = relay.handler.seacast.core.as_deref_mut().unwrap();
     core.connect(DOWNSTREAM, [DOWNSTREAM as u8; 32]);
     core.subscribed(DOWNSTREAM, AGGREGATES as u8);
@@ -1424,7 +1448,8 @@ fn woof_pull_only_pushes_at_the_source_and_announces_at_the_relay() {
     let mut announced = 0;
     for event in &relay.events {
         if let GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, .. } = *event &&
-            peer_id.index() == DOWNSTREAM && topic as usize == AGGREGATES
+            peer_id.index() == DOWNSTREAM &&
+            topic as usize == AGGREGATES
         {
             let bytes = relay.handler.mcache_publish.read_buffer(tcache).unwrap();
             let (frame, _) = seacast_waggle::split_frame(bytes, usize::MAX).unwrap().unwrap();
@@ -1511,6 +1536,7 @@ fn woof_sink_by(start: Instant, tuning: SeacastTuning) -> Node {
 /// Sends chunks on our subscription without subscribing to our announcements.
 fn connect_woof_source(node: &mut Node) -> usize {
     let peer = 2;
+    node.handler.seacast.peers.insert(peer, (PeerConnectionId::new(peer, 0), [peer as u8; 32]));
     let core = node.handler.seacast.core.as_deref_mut().unwrap();
     core.node.connect_peer(peer as PeerId, false, &mut core.env, &core.catalog);
     peer
@@ -2127,8 +2153,9 @@ fn a_peer_is_asked_for_one_chunk_at_a_time_by_the_rules_of_eip_8529() {
 #[test]
 fn a_prepared_woof_aggregate_publishes_once_after_its_local_verdict() {
     use silver_common::{
-        LocalGossipFailure, test_util::TestReader, TReadMode,
+        LocalGossipFailure, TReadMode,
         ssz_view::{ProvedAttestationView, bitvector_word},
+        test_util::TestReader,
     };
 
     let start = Instant::now();
@@ -2256,7 +2283,10 @@ fn a_rejected_header_costs_the_peer_it_came_from_alone() {
     // The header and a chunk from the peer, the other chunks from another.
     let sink = || {
         let mut node = woof_sink(start);
-        node.handler.seacast.peers.insert(OTHER, (silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]));
+        node.handler
+            .seacast
+            .peers
+            .insert(OTHER, (silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]));
         let core = node.handler.seacast.core.as_deref_mut().unwrap();
         core.connect(OTHER, [OTHER as u8; 32]);
         core.subscribed(OTHER, AGGREGATES as u8);
@@ -2330,7 +2360,10 @@ fn an_alternate_header_is_checked_when_the_first_is_rejected() {
     // The first header rejected: the second is handed on, the group kept.
     let sink = || {
         let mut node = woof_sink(start);
-        node.handler.seacast.peers.insert(OTHER, (silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]));
+        node.handler
+            .seacast
+            .peers
+            .insert(OTHER, (silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]));
         let core = node.handler.seacast.core.as_deref_mut().unwrap();
         core.connect(OTHER, [OTHER as u8; 32]);
         core.subscribed(OTHER, AGGREGATES as u8);
@@ -2437,8 +2470,9 @@ fn a_body_with_no_verdict_is_handed_on_again_and_not_failed() {
 /// to submit, with no signature.
 fn woof_preparation(node: &mut Node, body: &[u8]) -> ([u8; 32], Vec<u8>) {
     use silver_common::{
-        test_util::TestReader, TReadMode,
+        TReadMode,
         ssz_view::{ProvedAttestationView, bitvector_word},
+        test_util::TestReader,
     };
 
     let attestation = SignedAggregateAndProofPqView::aggregate(body);

@@ -501,7 +501,12 @@ fn slashing_from(
 ) -> NewGossipMsg {
     let slashing = pq_attester_slashing(0, &[vi.into()], &[vi.into()]);
     let mut msg = pq_gossip_msg(tile, gossip, &slashing, GossipTopic::AttesterSlashing);
-    msg.stream_id = P2pStreamId::new(silver_common::PeerConnectionId::new(peer, 0), 0, StreamProtocol::Unset, false);
+    msg.stream_id = P2pStreamId::new(
+        silver_common::PeerConnectionId::new(peer, 0),
+        0,
+        StreamProtocol::Unset,
+        false,
+    );
     msg.msg_hash = MessageId { id: [vi; 20] };
     msg
 }
@@ -1317,7 +1322,10 @@ fn serve_aggregate_returns_the_pinned_record() {
             served = ssz;
         }
     });
-    let pin = tile.reader.acquire_strict_in::<routes::PqOutput>(served.expect("a served record")).unwrap();
+    let pin = tile
+        .reader
+        .acquire_strict_in::<routes::PqOutput>(served.expect("a served record"))
+        .unwrap();
     let (record, _) = pin.buffer().unwrap();
     assert_eq!(ProvedAttestationView::attestation(record), attestation);
     assert_eq!(ProvedAttestationView::proof(record), proof);

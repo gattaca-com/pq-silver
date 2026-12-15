@@ -5,12 +5,12 @@ use silver_beacon_state_data::{AGGREGATORS_PER_COMMITTEE, B256, Slot, SpecConfig
 use silver_common::{
     IngestionTime, LeafKey, Nanos, PqAggregationCounters, PqEvent, PqInput, PqMeasurement,
     PqPooled, PqProof, PqVote, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
-    test_util::TestReader, TCacheTable, TProducer, TReadMode, TargetKey,
+    TCacheTable, TProducer, TReadMode, TargetKey,
     ssz_view::{
         AttestationPqView, MAX_COMMITTEES_PER_SLOT_PQ, ProvedAttestationView, SINGLE_ATT_PQ_SIZE,
         bitvector_word,
     },
-    test_util::ShmemDir,
+    test_util::{ShmemDir, TestReader},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
 };
 
@@ -124,7 +124,10 @@ impl Rig {
         let inputs = TCache::producer(TCacheId::PqInput, RING);
         let output = TCache::producer(TCacheId::PqOutput, RING);
         let refs = [inputs.cache_ref(), output.cache_ref()];
-        let mut reader = Box::new(silver_common::typed::Reader::<silver_common::routes::LeanVm>::new(TCacheTable::from_iter(refs)));
+        let mut reader =
+            Box::new(silver_common::typed::Reader::<silver_common::routes::LeanVm>::new(
+                TCacheTable::from_iter(refs),
+            ));
         reader.open().unwrap();
         let served =
             TestReader::single(output.cache_ref(), "test_served", TReadMode::Sliding).unwrap();

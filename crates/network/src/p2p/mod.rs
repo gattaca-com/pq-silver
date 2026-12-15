@@ -598,7 +598,8 @@ impl P2p {
 
     /// Opens the Waggle stream for `topic` to `peer_id`, if there is none.
     pub fn open_waggle(&mut self, peer_id: PeerConnectionId, topic: u8) -> SendResult {
-        self.peer_pass.touched = true; let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
+        self.peer_pass.touched = true;
+        let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
             Some(peer) => peer.open_waggle(topic),
             None => SendResult::UnknownPeer,
         };
@@ -616,7 +617,12 @@ impl P2p {
         context: &mut Context,
         now: Instant,
     ) -> SendResult {
-        self.peer_pass.touched = true; let result = match context.reader.acquire_strict_in::<routes::ControlGossip>(tcache).map(typed::Pin::into_inner) {
+        self.peer_pass.touched = true;
+        let result = match context
+            .reader
+            .acquire_strict_in::<routes::ControlGossip>(tcache)
+            .map(typed::Pin::into_inner)
+        {
             Some(acquired) => match peer_by_connection_mut(&mut self.peers, peer_id) {
                 Some(peer) => {
                     peer.send_waggle(topic, acquired, traffic, &mut self.rpc_codec_pool, now)

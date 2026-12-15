@@ -23,9 +23,8 @@ use silver_common::{
     HeadRoots, LOCAL_GOSSIP_STREAM_ID, LeafKey, NewGossipMsg, Origin, PayloadResolution,
     PayloadValidationStatus, PqInput, PqProof, ProduceBlockFailure, PtcObservation, ReplayBlock,
     RequestId, RpcInbound, RpcResponse, RpcResponseInbound, SidecarBidResponse, SilverSpine,
-    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, routes,
-    TCacheTable, TProducer, TargetKey, compute_subnet_for_attestation, hex32,
-    proposal_window,
+    SyncNeed, SyncUpdate, TCacheError, TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    TargetKey, compute_subnet_for_attestation, hex32, proposal_window, routes,
     ssz_view::{MAX_ATTESTING_INDICES, STATUS_V2_SIZE, SYNC_COMMITTEE_CONTRIBUTION_SIZE},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker, TickEvent},
     typed,
@@ -1416,7 +1415,9 @@ impl BeaconStateTile {
             GossipTopic::BeaconAttestation(_) |
             GossipTopic::SyncCommittee(_) |
             GossipTopic::PayloadAttestationMessage => return self.defer_vote(m, producers),
-            GossipTopic::BeaconAggregateAndProof if m.domain.format() != ForkName::Pq => return self.defer_aggregate(m, producers),
+            GossipTopic::BeaconAggregateAndProof if m.domain.format() != ForkName::Pq => {
+                return self.defer_aggregate(m, producers)
+            }
             GossipTopic::SyncCommitteeContributionAndProof => {}
             _ => self.flush_aggregates(producers),
         }

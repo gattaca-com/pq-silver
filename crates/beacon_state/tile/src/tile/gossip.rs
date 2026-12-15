@@ -17,12 +17,15 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, ExecutionBlockHeader, GossipTopic,
-    IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos,
-    NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, Pending, PqAggregateSample,
-    PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqVote, leanvm::claim, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed,
-    TCacheRead, MessageId, VerdictStanding, WoofAggregateInput, ssz_hash_pq::hash_tree_root_aggregate_header, compute_subnet_for_attestation, hex32,
+    IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, MessageId,
+    Nanos, NewGossipMsg, P2pStreamId, PayloadValidationStatus, PeerEvent, Pending,
+    PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput, PqMeasurement,
+    PqPooled, PqVote, SignedBlockLayout, SyncNeed, TCacheRead, VerdictStanding, WoofAggregateInput,
+    compute_subnet_for_attestation, hex32,
+    leanvm::claim,
     metrics::timed,
-    routes::{GossipPin, GossipCaches, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
+    routes::{ControlSlot, EnvelopePin, GossipCaches, GossipPin, PayloadCaches, PersistCaches},
+    ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
         AttestationDataView, AttesterSlashingView, BeaconBlockHeaderView, BuilderExitRequestView,
         ExecutionPayloadEnvelopeView as Envelope, ExecutionPayloadView,
@@ -51,10 +54,10 @@ use super::{
     attestation_pool::{InsertOutcome, Participants},
     block::lookahead_proposer,
     fork_data_roots::ForkDataRoots,
+    parked_slashings::ParkedSlashing,
     payload_execution_requests::requests_layout_at,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
-    parked_slashings::ParkedSlashing,
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
     shuffling_cache::ShufflingRequest,
@@ -2426,7 +2429,8 @@ impl BeaconStateTile {
             acquired.try_to_read::<PayloadCaches>().expect("disk envelopes bypass the engine");
         let verdict = EnvelopeBlocker::Verdict(block_root);
         debug_assert!(!self.envelope_met(verdict));
-        let meta = EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
+        let meta =
+            EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
         if !self.pending_envelopes.park(verdict, Pending { read: acquired, meta }) {
             self.pending_envelopes.request(block_root, slot, producers);
             return Feedback::Ignore;
@@ -2505,7 +2509,8 @@ impl BeaconStateTile {
             }
         }
 
-        let meta = EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
+        let meta =
+            EnvelopeMeta { verdict_owed: None, slot, arrival: EnvelopeArrival::Network(source) };
         let pending = Pending { read: acquired, meta };
         self.pending_envelopes.park(EnvelopeBlocker::BlockImported(block_root), pending);
         Feedback::AwaitBlock(block_root)
@@ -2549,7 +2554,8 @@ impl BeaconStateTile {
         }
         let envelope = stf::envelope_layout(ssz)?.envelope_message(ssz)?;
         let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
-        let pending = Pending { read: acquired, meta: EnvelopeMeta { verdict_owed: None, slot, arrival } };
+        let pending =
+            Pending { read: acquired, meta: EnvelopeMeta { verdict_owed: None, slot, arrival } };
         self.pending_envelopes
             .park(EnvelopeBlocker::BlockImported(block_root), pending)
             .then_some(slot)
@@ -2980,7 +2986,12 @@ impl BeaconStateTile {
                 self.handle_pq_proposer_slashing(data.try_into().expect("checked PQ slashing size"))
             }
             GossipTopic::BeaconAggregateAndProofSegment => self.handle_pq_aggregate_header(data),
-            GossipTopic::ExecutionPayload => match pin.clone().try_narrow::<PersistCaches>().expect("envelope cache").try_narrow::<PayloadCaches>() {
+            GossipTopic::ExecutionPayload => match pin
+                .clone()
+                .try_narrow::<PersistCaches>()
+                .expect("envelope cache")
+                .try_narrow::<PayloadCaches>()
+            {
                 Ok(payload) => self.handle_execution_payload_envelope(
                     payload.into(),
                     data,
@@ -3593,7 +3604,12 @@ impl BeaconStateTile {
             GossipTopic::ProposerSlashing => self.handle_proposer_slashing(data),
             GossipTopic::AttesterSlashing => self.handle_attester_slashing(data),
             GossipTopic::BlsToExecutionChange => self.handle_bls_to_execution_change(data),
-            GossipTopic::ExecutionPayload => match acquired.clone().try_narrow::<PersistCaches>().expect("envelope cache").try_narrow::<PayloadCaches>() {
+            GossipTopic::ExecutionPayload => match acquired
+                .clone()
+                .try_narrow::<PersistCaches>()
+                .expect("envelope cache")
+                .try_narrow::<PayloadCaches>()
+            {
                 Ok(payload) => self.handle_execution_payload_envelope(
                     payload.into(),
                     data,
@@ -3633,7 +3649,10 @@ impl BeaconStateTile {
             Feedback::RequestParent { .. } | Feedback::AwaitParentPayload { .. } => self
                 .park_block(
                     feedback,
-                    Pending { read: acquired.clone().try_narrow::<PersistCaches>().expect("block cache"), meta: BlockArrival::Gossip(m) },
+                    Pending {
+                        read: acquired.clone().try_narrow::<PersistCaches>().expect("block cache"),
+                        meta: BlockArrival::Gossip(m),
+                    },
                     data,
                     producers,
                 ),

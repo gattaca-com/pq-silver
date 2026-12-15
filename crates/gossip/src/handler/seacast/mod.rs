@@ -42,9 +42,9 @@ use seacast_waggle::{
 };
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, IngestionTime,
-    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, NewGossipMsg, PeerEvent,
-    SeacastPolicy, SszCache, TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC, WoofAggregateId,
-    WoofMeasurement, msg_id_valid_snappy,
+    LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, NewGossipMsg, PeerConnectionId,
+    PeerEvent, SeacastPolicy, SszCache, TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC,
+    WoofAggregateId, WoofMeasurement, msg_id_valid_snappy,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, COMMITTEE_BITS_SIZE_PQ,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
@@ -254,7 +254,7 @@ type Catalog = TopicCatalogs<Host, StoreCodec>;
 /// known, since a chunk topic and its chunk ids bind it.
 pub(super) struct Seacast {
     /// The connections, for the node made after them.
-    peers: FxHashMap<usize, (silver_common::PeerConnectionId, NodeId)>,
+    peers: FxHashMap<usize, (PeerConnectionId, NodeId)>,
     core: Option<Box<Core>>,
     /// A body sent as chunks is not sent whole, and one decoded from chunks
     /// is not forwarded whole: an envelope and an aggregate alike.
@@ -338,6 +338,10 @@ impl Default for SeacastTuning {
 }
 
 impl Seacast {
+    fn connected(&self, peer: PeerConnectionId) -> bool {
+        self.peers.get(&peer.index()).is_some_and(|&(current, _)| current == peer)
+    }
+
     fn enabled(&self, kind: usize) -> bool {
         match kind {
             PAYLOADS => self.payloads,
@@ -1606,12 +1610,15 @@ impl GossipHandler {
     /// A frame from `peer` on our Waggle stream of `topic`.
     pub(super) fn seacast_waggle(
         &mut self,
-        peer: silver_common::PeerConnectionId,
+        peer: PeerConnectionId,
         topic: u8,
         msg: &[u8],
         now: Instant,
         emit: &mut impl FnMut(GossipHandlerEvent),
     ) {
+        if !self.seacast.connected(peer) {
+            return;
+        }
         let Some((t, _)) = waggle_type(topic) else {
             return;
         };
@@ -1655,13 +1662,17 @@ impl GossipHandler {
                     core.connect(p2p_peer_id.index(), id);
                 }
             }
-            PeerEvent::P2pGossipBacklog { p2p_peer, high, .. } => {
+            PeerEvent::P2pGossipBacklog { p2p_peer, high, .. }
+                if self.seacast.connected(p2p_peer) =>
+            {
                 if let Some(core) = self.seacast.core.as_deref_mut() {
                     core.backlog(p2p_peer.index(), high, Instant::now());
                 }
             }
             PeerEvent::P2pStreamSubscribed { stream_id }
-                if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
+                if stream_id.protocol().is_waggle() &&
+                    stream_id.is_incoming() &&
+                    self.seacast.connected(stream_id.peer()) =>
             {
                 // Made here if it is not yet: the stream is not told again.
                 if let Some(core) = self.seacast_core(Instant::now()) {
@@ -1673,7 +1684,9 @@ impl GossipHandler {
             // A peer's Waggle stream ended, of either lane: it has left the
             // stream's type. The end of our own is not followed.
             PeerEvent::P2pStreamClosed { stream_id, .. }
-                if stream_id.protocol().is_waggle() && stream_id.is_incoming() =>
+                if stream_id.protocol().is_waggle() &&
+                    stream_id.is_incoming() &&
+                    self.seacast.connected(stream_id.peer()) =>
             {
                 if let Some(core) = self.seacast.core.as_deref_mut() {
                     let (peer, topic) = (stream_id.peer().index(), stream_id.topic());
@@ -1681,7 +1694,7 @@ impl GossipHandler {
                     core.leave(peer, topic);
                 }
             }
-            PeerEvent::P2pDisconnect { p2p_peer, .. } => {
+            PeerEvent::P2pDisconnect { p2p_peer, .. } if self.seacast.connected(p2p_peer) => {
                 silver_log::debug!(target: "woof", peer = ?p2p_peer, "peer gone");
                 self.seacast.peers.remove(&p2p_peer.index());
                 if let Some(core) = self.seacast.core.as_deref_mut() {
@@ -1775,7 +1788,9 @@ impl GossipHandler {
             };
         }
         peers.retain(|&peer| {
-            let Some(&(connection, _)) = self.seacast.peers.get(&(peer as usize)) else { return false };
+            let Some(&(connection, _)) = self.seacast.peers.get(&(peer as usize)) else {
+                return false
+            };
             // A JOIN that waited for the peer's streams goes ahead of the rest.
             let streams = core.streams[peer as usize];
             for t in (0..core.topics.len()).filter(|&t| streams.owed & (1 << t) != 0) {

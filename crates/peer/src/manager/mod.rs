@@ -436,7 +436,8 @@ impl PeerManager {
                         "stream close misbehaviour"
                     );
                     if !stream_id.is_incoming() &&
-                        self.fail_outbound_request(application_id, stream_id.peer(), protocol) && !forgiven
+                        self.fail_outbound_request(application_id, stream_id.peer(), protocol) &&
+                        !forgiven
                     {
                         self.on_rpc_misbehaviour(
                             stream_id.peer(),

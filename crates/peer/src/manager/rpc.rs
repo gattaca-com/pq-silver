@@ -462,7 +462,10 @@ impl PeerManager {
                         let protocol = stream_id.protocol();
                         let owed = error != RPC_ERR_RESOURCE_UNAVAILABLE ||
                             self.owed_the_request(stream_id.peer(), application_id, protocol);
-                        if !self.metadata_grace(protocol) && let Some(severity) = severity_for_error_response(error, protocol, owed) {
+                        if !self.metadata_grace(protocol) &&
+                            let Some(severity) =
+                                severity_for_error_response(error, protocol, owed)
+                        {
                             self.handle_event(
                                 PeerEvent::RpcMisbehaviour {
                                     p2p_peer: stream_id.peer(),
@@ -1325,7 +1328,7 @@ mod tests {
     }
 
     #[test]
-    fn resource_unavailable_by_root_only_penalizes_an_advertised_head() {
+    fn resource_unavailable_by_root_is_unscored_even_for_an_advertised_head() {
         let now = Instant::now();
         let peer = connection_id(1);
         let protocol = StreamProtocol::BeaconBlocksByRoot;
@@ -1335,12 +1338,12 @@ mod tests {
         let other_root = status_v2_ssz([0; 4], [0; 32], 0, [7; 32], 1);
         let status_v1 = PeerStatus::V1(StatusView::as_v1(&status).try_into().unwrap());
 
-        for (status, tracked, penalty) in [
-            (None, true, 0.0),
-            (Some(status_v1), true, 0.0),
-            (Some(PeerStatus::V2(other_root)), true, 0.0),
-            (Some(PeerStatus::V2(status)), false, 0.0),
-            (Some(PeerStatus::V2(status)), true, -200.0),
+        for (status, tracked, owed) in [
+            (None, true, false),
+            (Some(status_v1), true, false),
+            (Some(PeerStatus::V2(other_root)), true, false),
+            (Some(PeerStatus::V2(status)), false, false),
+            (Some(PeerStatus::V2(status)), true, true),
         ] {
             let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
             if tracked {
@@ -1351,6 +1354,7 @@ mod tests {
             if let Some(status) = status {
                 send_status(&mut mgr, &mut cap, peer, status);
             }
+            assert_eq!(mgr.owed_the_request(peer, id, protocol), owed);
             let before = mgr.peers[&peer].application_score;
             mgr.on_rpc_inbound(
                 RpcInbound::Response(RpcResponseInbound {
@@ -1365,7 +1369,7 @@ mod tests {
                 now,
                 &mut |c| cap.0.push(c),
             );
-            assert_eq!(mgr.peers[&peer].application_score, before + penalty);
+            assert_eq!(mgr.peers[&peer].application_score, before);
             assert!(mgr.outbound_attempts.is_empty());
         }
     }
@@ -1408,7 +1412,12 @@ mod tests {
         for _ in 0..n {
             mgr.handle_event(
                 PeerEvent::P2pStreamClosed {
-                    stream_id: P2pStreamId::new(connection_id(1), 9, StreamProtocol::Metadata, false),
+                    stream_id: P2pStreamId::new(
+                        connection_id(1),
+                        9,
+                        StreamProtocol::Metadata,
+                        false,
+                    ),
                     application_id: None,
                 },
                 now,
@@ -1465,7 +1474,12 @@ mod tests {
             mgr.on_rpc_inbound(
                 RpcInbound::Response(RpcResponseInbound {
                     application_id: 0,
-                    stream_id: P2pStreamId::new(connection_id(1), 9, StreamProtocol::Metadata, false),
+                    stream_id: P2pStreamId::new(
+                        connection_id(1),
+                        9,
+                        StreamProtocol::Metadata,
+                        false,
+                    ),
                     response: RpcResponse::Error { error: 2, msg: [0; 256], len: 0 },
                 }),
                 now,

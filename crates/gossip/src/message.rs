@@ -354,7 +354,12 @@ mod tests {
         let domains = ActiveDomains::new(Some(GossipDomain::new([0; 4], format)));
         let wire = topic.to_wire("00000000");
         let compressed = snap::raw::Encoder::new().compress_vec(bytes).unwrap();
-        let stream = P2pStreamId::new(silver_common::PeerConnectionId::new(1, 0), 3, StreamProtocol::GossipSubV13, true);
+        let stream = P2pStreamId::new(
+            silver_common::PeerConnectionId::new(1, 0),
+            3,
+            StreamProtocol::GossipSubV13,
+            true,
+        );
         let mut message = None;
         handle_incoming(
             &wire,
@@ -401,8 +406,14 @@ mod tests {
     fn a_full_pq_input_refuses_pq_gossip_while_other_gossip_flows() {
         let mut ssz = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
         let mut pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
-        let _held =
-            Box::new(silver_common::test_util::TestReader::single(pq_input.cache_ref(), "", TReadMode::Strict).unwrap());
+        let _held = Box::new(
+            silver_common::test_util::TestReader::single(
+                pq_input.cache_ref(),
+                "",
+                TReadMode::Strict,
+            )
+            .unwrap(),
+        );
         for size in [1024, 8] {
             while let Some(mut reservation) = pq_input.reserve(size, true) {
                 reservation.buffer().unwrap().fill(0);

@@ -1237,7 +1237,8 @@ impl BeaconApi {
                 if let Some(ssz) = ssz.filter(|_| request.aggregator_index.is_some()) {
                     let posted = reader.acquire_in::<routes::AggregateCaches>(ssz);
                     if posted.buffer().is_ok() {
-                        let prepare = request.prepare_request(request_id, posted.to_read().into_untyped());
+                        let prepare =
+                            request.prepare_request(request_id, posted.to_read().into_untyped());
                         requests.pending =
                             Some(Pending::PreparedWoof { request_id, request: *request });
                         return Some(prepare);
@@ -4442,7 +4443,10 @@ mod tests {
         let attestation = ProvedAttestationView::attestation(&proved);
         let aggregate_header =
             [&7u64.to_le_bytes()[..], &44u32.to_le_bytes(), &root, attestation].concat();
-        let prepared = server.control_processing.write_with(aggregate_header.len(), |out| out.copy_from_slice(&aggregate_header)).unwrap();
+        let prepared = server
+            .control_processing
+            .write_with(aggregate_header.len(), |out| out.copy_from_slice(&aggregate_header))
+            .unwrap();
         let preparation_id = [0x77; 32];
         server.answer(BeaconApiResponse::PreparedWoofAggregate {
             request_id,

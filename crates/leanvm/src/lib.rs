@@ -33,13 +33,15 @@ use shimvm::{
     lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
 };
 use silver_common::{
-    PqInput, RefusalCode, SilverSpine, TCacheError, TCacheId, TCacheProducer, typed, routes,
-    TCacheTable, TProducer,
+    PqInput, RefusalCode, SilverSpine, TCacheError, TCacheId, TCacheProducer, TCacheTable,
+    TProducer,
     leanvm::{
         Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_SIGNATURES, MAX_STARK_PROOF_SIZE,
         SIGNED_CLAIM_SIZE, XMSS_SIGNATURE_SIZE, claim,
     },
+    routes,
     ticker::SlotTicker,
+    typed,
 };
 
 type Producers = <SilverSpine as FluxSpine>::Producers;

@@ -1,8 +1,9 @@
 use silver_beacon_state_data::{B256, SpecConfig};
 pub(super) use silver_common::ssz_view::AGGREGATE_HEADER_PQ_FIXED as HEADER_FIXED;
 use silver_common::{
-    BeaconApiRequest, TCacheRead, routes, typed,
+    BeaconApiRequest, TCacheRead, routes,
     ssz_view::{AttestationPqView, SIGNED_AGG_HEADER_PQ_MAX, SIGNED_PQ_FIXED},
+    typed,
 };
 
 use crate::{

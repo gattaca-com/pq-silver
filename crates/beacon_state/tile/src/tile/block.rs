@@ -10,8 +10,8 @@ use silver_beacon_state_data::{
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, EngineFcuReq,
-    EngineNewPayloadReq, EngineReq, PqInput, PqMeasurement, SignedBlockLayout, StfGate, StfStamp, SyncNeed,
-    SyncUpdate, TCacheRead, hex32,
+    EngineNewPayloadReq, EngineReq, PqInput, PqMeasurement, SignedBlockLayout, StfGate, StfStamp,
+    SyncNeed, SyncUpdate, TCacheRead, hex32,
     routes::{BlockPin, BlockRead, EnvelopePin, PayloadCaches, StorageDelivery},
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{self, AttestationPqView, SignedBeaconBlockPqView, SignedBeaconBlockView},
@@ -20,7 +20,8 @@ use silver_common::{
 
 use super::{
     BeaconStateTile, Feedback, MAXIMUM_GOSSIP_CLOCK_DISPARITY, Producers, gossip::EnvelopeCheck,
-    shuffling_cache::ShufflingRequest, pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
+    pending_blocks::BlockBlocker, pending_envelopes::EnvelopeArrival,
+    shuffling_cache::ShufflingRequest,
 };
 use crate::{
     Error,

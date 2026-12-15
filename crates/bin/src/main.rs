@@ -40,7 +40,8 @@ use silver_gossip::GossipHandler;
 use silver_httpcore::Bind;
 use silver_leanvm::{LeanVmTile, ProverConfig};
 use silver_network::{
-    BacklogMarks, ClusterNodes, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig, WaggleTopics,
+    BacklogMarks, ClusterNodes, Context, InboundLimits, NetworkTile, P2p, TolerantCubicConfig,
+    WaggleTopics,
 };
 use silver_peer::PeerManager;
 use silver_storage::{latest_local_checkpoint, tile::StorageTile};

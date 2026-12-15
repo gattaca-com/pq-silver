@@ -1,4 +1,3 @@
-use silver_common::VerdictStanding;
 use std::{io::Write, sync::Arc, time::Duration};
 
 use silver_chain_spec::SpecConfig;
@@ -8,7 +7,7 @@ use silver_common::{
     LocalGossipResult, MessageId, Nanos, NewGossipMsg, P2pStreamId, PayloadResolution,
     PeerConnectionId, PeerId, RpcOffence, RpcSeverity, SlashingKind, SszCache, StreamProtocol,
     TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer, TReadMode, TileId,
-    routes,
+    VerdictStanding, routes,
     ssz_view::{
         PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PAYLOAD_ATTESTATION_MESSAGE_SIZE,
         PROPOSER_SLASHING_SIZE, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
@@ -57,7 +56,10 @@ impl Tile<SilverSpine> for Observer {
 #[test]
 fn reads_pq_output_forwarded_by_beacon_api() {
     let mut capture = GossipPublications::attach(GossipTopic::BeaconAggregateAndProof, &[]);
-    let mut api_reader = silver_common::test_util::TestReader::new(TCacheTable::from_iter([capture.pq_output.cache_ref()]));
+    let mut api_reader =
+        silver_common::test_util::TestReader::new(TCacheTable::from_iter([capture
+            .pq_output
+            .cache_ref()]));
     api_reader
         .open_forwarder(TileId::ApplicationBoundary, TCacheId::PqOutput, TReadMode::Sliding)
         .unwrap();
@@ -113,8 +115,18 @@ impl GossipPublications {
         outbound.declare(TCacheId::ControlGossip, &[TileId::Control]);
         let rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
         let tcaches = TCacheTable::from_iter(
-            [&incoming, &cluster_in, &rpc, &protobuf, &boundary, &proposed, &state, &rpc_columns, &pq_output]
-                .map(|p| p.cache_ref()),
+            [
+                &incoming,
+                &cluster_in,
+                &rpc,
+                &protobuf,
+                &boundary,
+                &proposed,
+                &state,
+                &rpc_columns,
+                &pq_output,
+            ]
+            .map(|p| p.cache_ref()),
         );
         let mut controller = Controller::new(
             PeerManager::new(

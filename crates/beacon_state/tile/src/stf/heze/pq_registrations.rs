@@ -74,6 +74,7 @@ mod tests {
     use silver_beacon_state_data::{
         Builder, EpochStateFinalized, SpecConfig, ValSeed, Withdrawals,
     };
+    use silver_ssz::ssz_view::HEZE_XMSS_PUBKEY_SIZE;
 
     use super::*;
     use crate::{
@@ -90,11 +91,12 @@ mod tests {
     }
 
     fn validator_request(source: [u8; 20], pubkey: u8, xmss: u8, vrf: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; 36], &[vrf; 36]].concat()
+        [&source[..], &[pubkey; 48], &[xmss; HEZE_XMSS_PUBKEY_SIZE], &[vrf; HEZE_XMSS_PUBKEY_SIZE]]
+            .concat()
     }
 
     fn builder_request(source: [u8; 20], pubkey: u8, xmss: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; 36]].concat()
+        [&source[..], &[pubkey; 48], &[xmss; HEZE_XMSS_PUBKEY_SIZE]].concat()
     }
 
     fn registered(view: &StateWriterView) -> Vec<(u64, u8, u8)> {

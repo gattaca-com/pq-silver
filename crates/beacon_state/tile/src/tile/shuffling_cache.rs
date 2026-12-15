@@ -105,6 +105,7 @@ impl ShufflingEntry {
             &view.validators,
             &view.randao_mixes,
             request.id.epoch,
+            (request.id.epoch >= view.imm.pq_fork_epoch).then(|| view.epoch.pq_tail()),
             &mut self.shuffled_indices,
         );
         self.required_validator_count = self.shuffled_indices.last().map_or(0, |&i| i as usize + 1);

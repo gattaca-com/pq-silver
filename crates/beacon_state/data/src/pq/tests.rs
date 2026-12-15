@@ -1,8 +1,10 @@
-use silver_crypto_simd::xmss::keccak::keccak256;
-use silver_ssz::ssz_view::{VRF_PROOF_SIZE, VRF_TREE_DEPTH};
+use silver_ssz::ssz_view::{VRF_PROOF_SIZE, VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE};
 
 use super::*;
-use crate::{types::Slot, xmss::SignatureCheck};
+use crate::{
+    types::Slot,
+    xmss::{SignatureCheck, test_signing::keccak256},
+};
 
 /// A BLS key's first byte has its compression flag set.
 fn legacy_key() -> BLSPubkey {
@@ -16,13 +18,16 @@ fn b256(hex: &str) -> B256 {
 }
 
 #[test]
-fn requests_name_xmss_keys_by_their_last_32_bytes() {
-    let xmss = xmss_pubkey_padded(&[0x22; 32]);
+fn requests_name_xmss_keys_by_their_key_suffix() {
+    let xmss = xmss_pubkey_padded(&[0x22; XMSS_PUBKEY_SIZE]);
     assert!(!KeyScheme::Xmss.is_legacy(&xmss));
     assert!(KeyScheme::Xmss.is_legacy(&legacy_key()));
     assert!(!KeyScheme::Bls.is_legacy(&legacy_key()), "a BLS registry has no legacy keys");
 
-    assert_eq!(KeyScheme::Xmss.request_pubkey(&legacy_key()), xmss_pubkey_padded(&[0x11; 32]));
+    assert_eq!(
+        KeyScheme::Xmss.request_pubkey(&legacy_key()),
+        xmss_pubkey_padded(&[0x11; XMSS_PUBKEY_SIZE])
+    );
     assert_eq!(KeyScheme::Bls.request_pubkey(&legacy_key()), legacy_key());
 }
 
@@ -37,9 +42,9 @@ fn legacy_deposits_derive_their_keys_from_the_bls_key() {
     assert_eq!(KeyScheme::Xmss.deposit_pubkey(&legacy_key()), xmss_pubkey_padded(&xmss));
     assert_eq!(deposit_vrf_root(&legacy_key(), &[0x33; 96]), vrf_root);
 
-    let fresh = xmss_pubkey_padded(&[0x22; 32]);
+    let fresh = xmss_pubkey_padded(&[0x22; XMSS_PUBKEY_SIZE]);
     assert_eq!(KeyScheme::Xmss.deposit_pubkey(&fresh), fresh);
-    assert_eq!(deposit_vrf_root(&fresh, &[0x33; 96]), [0x33; 32]);
+    assert_eq!(deposit_vrf_root(&fresh, &[0x33; 96]), [0x33; VRF_NODE_SIZE]);
 }
 
 /// leanVM's `VrfKey::new(seed, slot..slot + 1).proof(slot)`: the secret

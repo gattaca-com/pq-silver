@@ -105,8 +105,8 @@ impl Validators {
 mod tests {
     use super::*;
 
-    const A: XMSSPubkey = [0xaa; 32];
-    const B: XMSSPubkey = [0xbb; 32];
+    const A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
+    const B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
 
     fn sent_bodies(requests: &mut BeaconRequests) -> Vec<(RequestId, String)> {
         let mut sent = Vec::new();

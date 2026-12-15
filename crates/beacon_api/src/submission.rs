@@ -363,9 +363,9 @@ pub(crate) mod tests {
             test_keys::{privkey, sign},
         },
         pq::PQ_FORK_VERSION,
+        xmss::test_signing::{BottomTree, SecretKey},
     };
     use silver_common::{SyncUpdate, ssz_view::XMSSSignature};
-    use silver_crypto_simd::xmss::{BottomTree, SecretKey};
 
     use super::*;
     use crate::ctx::{ApiCtx, test_ctx};

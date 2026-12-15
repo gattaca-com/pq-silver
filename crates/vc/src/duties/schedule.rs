@@ -1,27 +1,12 @@
 use std::ops::Range;
 
-use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
 use silver_common::{SLOTS_PER_EPOCH, ssz_view::VRFProof};
 
+pub use crate::pq_variant::AttesterDuty;
 use crate::{
-    beacon_link::{
-        AttesterDuties, BeaconRequests, CommitteeSubscription, Head, RequestId, SlotDuties,
-    },
+    beacon_link::{AttesterDuties, BeaconRequests, Head, RequestId, SlotDuties},
     duties::validators::Validators,
 };
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AttesterDuty {
-    /// Position in `Validators`.
-    pub key: usize,
-    pub validator_index: u64,
-    pub committee_index: u64,
-    pub committees_at_slot: u64,
-    pub slot: u64,
-    /// Spec `get_aggregate_due_ms(position)` sets when it broadcasts.
-    pub aggregator_position: Option<u8>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
     clippy::large_enum_variant,
@@ -217,16 +202,7 @@ impl DutySchedule {
         let fetched = entry.attesters.answered(slot, entry.epoch, "attester", |attesters| {
             let dependent_root = duties.for_each(validators.len(), |duty| {
                 if let Some(key) = validators.key(&duty.pubkey) {
-                    attesters.push(AttesterDuty {
-                        key,
-                        validator_index: duty.validator_index,
-                        committee_index: duty.committee_index,
-                        committees_at_slot: duty.committees_at_slot,
-                        slot: duty.slot,
-                        aggregator_position: duty.aggregator_position().map(|position| {
-                            position.min(AGGREGATORS_PER_COMMITTEE as u64 - 1) as u8
-                        }),
-                    });
+                    attesters.push(duty.for_key(key));
                 }
             })?;
             attesters.sort_unstable_by_key(|duty| duty.slot);
@@ -336,13 +312,7 @@ impl DutySchedule {
             if attesters.is_empty() || from_slot > slot {
                 continue;
             }
-            let subscriptions = attesters.iter().map(|duty| CommitteeSubscription {
-                validator_index: duty.validator_index,
-                committee_index: duty.committee_index,
-                committees_at_slot: duty.committees_at_slot,
-                slot: duty.slot,
-                is_aggregator: duty.aggregator_position.is_some(),
-            });
+            let subscriptions = attesters.iter().map(AttesterDuty::subscription);
             entry.subscription = Fetch::InFlight(requests.committee_subscriptions(subscriptions));
         }
     }

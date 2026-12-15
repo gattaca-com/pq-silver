@@ -10,6 +10,8 @@ use silver_common::{
 };
 use silver_ssz::block_body::BeaconBlockBodyPq;
 
+use crate::pq_variant;
+
 pub fn signed_genesis_block(state: &SlotState, state_root: B256) -> io::Result<Vec<u8>> {
     if state.slot != 0 {
         return Err(io::Error::other("genesis block requires a slot-zero state"));
@@ -24,7 +26,7 @@ pub fn signed_genesis_block(state: &SlotState, state_root: B256) -> io::Result<V
         attestations: &[],
         signed_execution_payload_bid: &signed_bid,
         parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_PQ,
-        proof: &[],
+        tail: pq_variant::genesis_body_tail(),
     };
     let mut signed = vec![0; SIGNED_PQ_FIXED + BEACON_BLOCK_FIXED + body.ssz_len()];
     signed[..4].copy_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());

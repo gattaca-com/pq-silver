@@ -10,19 +10,18 @@ use silver_beacon_state_data::{
     FAR_FUTURE_EPOCH, ForkName, HISTORICAL_ROOTS_LIMIT, MAX_EXTRA_DATA_BYTES, MIN_SEED_LOOKAHEAD,
     PENDING_CONSOLIDATIONS_LIMIT, PENDING_DEPOSITS_LIMIT, PENDING_PARTIAL_WITHDRAWALS_LIMIT,
     SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE, SpecConfig,
-    TARGET_COMMITTEE_SIZE, VALIDATOR_REGISTRY_LIMIT, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
+    TARGET_COMMITTEE_SIZE, VALIDATOR_REGISTRY_LIMIT,
 };
 use silver_common::{
     BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, EPOCHS_PER_SUBNET_SUBSCRIPTION, NUMBER_OF_CUSTODY_GROUPS,
     SAMPLES_PER_SLOT, SUBNETS_PER_NODE, VALIDATOR_CUSTODY_REQUIREMENT,
     ssz_view::{
-        ATTESTER_SLASHING_PQ_MAX, MAX_ATTESTATIONS_PQ, MAX_BLOB_COMMITMENTS_PER_BLOCK,
+        ATTESTER_SLASHING_PQ_MAX, MAX_BLOB_COMMITMENTS_PER_BLOCK,
         MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_COMMITTEES_PER_SLOT,
-        MAX_COMMITTEES_PER_SLOT_PQ, MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB,
-        MAX_STARK_PROOF_SIZE, MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD,
-        MAX_VALIDATORS_PER_COMMITTEE, MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, NUMBER_OF_COLUMNS,
-        SIGNED_AGG_PROOF_PQ_MAX, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, VRF_TREE_DEPTH,
-        XMSS_SIGNATURE_SIZE,
+        MAX_PAYLOAD_SIZE, MAX_REQUEST_BLOCKS_DENEB, MAX_STARK_PROOF_SIZE,
+        MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD, MAX_VALIDATORS_PER_COMMITTEE,
+        MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD, NUMBER_OF_COLUMNS, SIGNED_AGG_PROOF_PQ_MAX,
+        SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, VRF_TREE_DEPTH, XMSS_SIGNATURE_SIZE,
     },
     ticker::{
         AGGREGATE_DUE_BPS, AGGREGATE_DUE_BPS_GLOAS, AGGREGATE_DUE_BPS_PQ, AGGREGATION_CUTOFF_BPS,
@@ -123,10 +122,7 @@ const PRESET: &[(&str, u64)] = &[
     ("CELLS_PER_EXT_BLOB", 128),
     ("NUMBER_OF_COLUMNS", NUMBER_OF_COLUMNS as u64),
     // pq.yaml
-    ("MAX_COMMITTEES_PER_SLOT_PQ", MAX_COMMITTEES_PER_SLOT_PQ as u64),
-    ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", MIN_ATTESTATION_INCLUSION_DELAY_PQ),
     ("MAX_STARK_PROOF_SIZE", MAX_STARK_PROOF_SIZE as u64),
-    ("MAX_ATTESTATIONS_PQ", MAX_ATTESTATIONS_PQ as u64),
     (
         "MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD",
         MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD as u64,
@@ -293,7 +289,7 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
         json.quoted_u64(spec.fork_epoch(fork));
     }
 
-    for (name, value) in configured(spec) {
+    for (name, value) in configured(spec).into_iter().chain(crate::pq_variant::configured(spec)) {
         json.key(name);
         json.quoted_u64(value);
     }
@@ -347,7 +343,7 @@ pub(crate) fn spec_body(spec: &SpecConfig) -> Vec<u8> {
     json.end_array();
     json.key("X_COMMITTEE_COUNTS");
     json.begin_array();
-    for count in &spec.x_committee_counts {
+    for count in &spec.pq.x_committee_counts {
         json.quoted_u64(*count);
     }
     json.end_array();
@@ -367,8 +363,6 @@ fn configured(spec: &SpecConfig) -> impl IntoIterator<Item = (&'static str, u64)
         ("MIN_GENESIS_TIME", spec.min_genesis_time),
         ("GENESIS_DELAY", spec.genesis_delay),
         ("TERMINAL_BLOCK_HASH_ACTIVATION_EPOCH", spec.terminal_block_hash_activation_epoch),
-        ("X_MAX_COMMITTEE_COUNT_PER_SLOT", spec.x_max_committee_count_per_slot),
-        ("ATTESTATION_SUBNET_COUNT_PQ", spec.attestation_subnet_count_pq),
         ("SECONDS_PER_SLOT", spec.seconds_per_slot()),
         // Teku and Nimbus reject a body whose two spellings of the slot length
         // disagree, so this is derived rather than a mainnet literal.
@@ -545,7 +539,8 @@ mod tests {
     #[test]
     fn committee_counts_are_an_array_of_quoted_decimals_in_order() {
         assert_eq!(spec_map(&SpecConfig::mainnet())["X_COMMITTEE_COUNTS"], serde_json::json!([]));
-        let spec = SpecConfig { x_committee_counts: vec![16, 8, 4, 2, 1], ..SpecConfig::mainnet() };
+        let mut spec = SpecConfig::mainnet();
+        spec.pq.x_committee_counts = vec![16, 8, 4, 2, 1];
         assert_eq!(
             spec_map(&spec)["X_COMMITTEE_COUNTS"],
             serde_json::json!(["16", "8", "4", "2", "1"])

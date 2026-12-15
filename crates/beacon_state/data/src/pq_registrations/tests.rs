@@ -1,5 +1,9 @@
 use rand::{Rng, SeedableRng, rngs::StdRng};
-use silver_ssz::{merkle::hash_list, progressive::ProgressiveHasher};
+use silver_ssz::{
+    merkle::hash_list,
+    progressive::ProgressiveHasher,
+    ssz_view::{BUILDER_PQ_DATA_SIZE, HEZE_XMSS_PUBKEY_SIZE, VALIDATOR_PQ_DATA_SIZE},
+};
 
 use super::{
     BuilderPqRegistration, PqRegistration, Registry, RegistryGroup, ValidatorPqRegistration,
@@ -26,14 +30,14 @@ fn ssz<R: PqRegistration>(list: &[R]) -> Vec<u8> {
 }
 
 fn xmss_pubkey(id: u16) -> XmssPubkey {
-    let mut pubkey = [0xa5; 36];
+    let mut pubkey = [0xa5; HEZE_XMSS_PUBKEY_SIZE];
     pubkey[..2].copy_from_slice(&id.to_le_bytes());
     pubkey
 }
 
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
-    let mut pq_data = [validator_index as u8; 72];
-    pq_data[..36].copy_from_slice(&xmss_pubkey(pubkey));
+    let mut pq_data = [validator_index as u8; VALIDATOR_PQ_DATA_SIZE];
+    pq_data[..HEZE_XMSS_PUBKEY_SIZE].copy_from_slice(&xmss_pubkey(pubkey));
     ValidatorPqRegistration { validator_index, pq_data }
 }
 
@@ -44,8 +48,8 @@ fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
 fn remerkleable_pins() {
     let validators: Vec<_> = (0..3u8)
         .map(|i| {
-            let mut pq_data = [0x60 + i; 72];
-            pq_data[..36].fill(0x50 + i);
+            let mut pq_data = [0x60 + i; VALIDATOR_PQ_DATA_SIZE];
+            pq_data[..HEZE_XMSS_PUBKEY_SIZE].fill(0x50 + i);
             ValidatorPqRegistration { validator_index: 7 + i as u64, pq_data }
         })
         .collect();
@@ -61,7 +65,10 @@ fn remerkleable_pins() {
     );
 
     let builders: Vec<_> = (0..2u8)
-        .map(|i| BuilderPqRegistration { builder_pubkey: [0x71 + i; 48], pq_data: [0x72 + i; 36] })
+        .map(|i| BuilderPqRegistration {
+            builder_pubkey: [0x71 + i; 48],
+            pq_data: [0x72 + i; BUILDER_PQ_DATA_SIZE],
+        })
         .collect();
     assert_eq!(
         builders[0].leaf(),

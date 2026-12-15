@@ -382,10 +382,13 @@ impl BeaconStateTile {
         validator_custody: ValidatorCustody,
         surround_epochs: u8,
     ) -> Self {
-        let (state, expected_root) = match checkpoint {
+        let (mut state, expected_root) = match checkpoint {
             CheckpointState::Trusted(state) => (state, None),
             CheckpointState::Downloaded { state, block_root } => (state, Some(block_root)),
         };
+        if state.slot_states.finalized_view().slot_number() == 0 && spec.is_pq_at(0) {
+            pq_variant::initialize_genesis(&mut state, &spec);
+        }
         let mut owner = BeaconStateOwner::new(state);
         let val_cap = owner.state().validators.finalized().capacity();
         let validators = owner.state().validators.finalized().validator_count();
@@ -703,7 +706,7 @@ impl BeaconStateTile {
 
     /// Only a genesis state has the active set the stages were chosen for.
     fn assert_committee_counts_fit_genesis(&mut self) {
-        if self.spec.x_committee_counts.is_empty() || self.head_state_slot() != 0 {
+        if self.spec.pq.x_committee_counts.is_empty() || self.head_state_slot() != 0 {
             return;
         }
         let view = self.state.read_view(self.last_applied);
@@ -713,7 +716,7 @@ impl BeaconStateTile {
             panic!(
                 "X_COMMITTEE_COUNTS {:?}: {count} committees per slot do not fit the {} \
                  validators active at genesis",
-                self.spec.x_committee_counts,
+                self.spec.pq.x_committee_counts,
                 active.len(),
             );
         }
@@ -1889,3 +1892,5 @@ impl Tile<SilverSpine> for BeaconStateTile {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) mod pq_variant;

@@ -205,6 +205,8 @@ mod tests {
         thread,
     };
 
+    use silver_common::ssz_view::VRF_NODE_SIZE;
+
     use super::*;
     use crate::signer::{remote_cache::RECORD_LEN, tests::key};
 
@@ -301,8 +303,10 @@ mod tests {
     #[test]
     fn a_genesis_key_loads_its_remote_record_by_public_parameter() {
         let (pubkeys, records): (Vec<_>, Vec<_>) = [2, 3].map(record).into_iter().unzip();
-        let metadata =
-            pubkeys.iter().flat_map(|pubkey| [&pubkey[..], &[0x77; 32]].concat()).collect();
+        let metadata = pubkeys
+            .iter()
+            .flat_map(|pubkey| [&pubkey[..], &[0x77; VRF_NODE_SIZE]].concat())
+            .collect();
         let url = serve(metadata, records.concat());
         let remote = RemoteCache::with_registry(&url, pubkeys.iter().copied()).unwrap();
 
@@ -320,7 +324,7 @@ mod tests {
         assert_eq!(load_alone(&key(2), dir.path(), Some(&remote)).0.pubkey, pubkeys[0]);
         assert!(remote.runs(&[Cache::of(&key(4), dir.path()).parameter]).is_empty());
         let mut stated = key(2);
-        stated.pubkey = Some([0xee; 32]);
+        stated.pubkey = Some([0xee; size_of::<XMSSPubkey>()]);
         let fresh = tempfile::tempdir().unwrap();
         assert!(load(&[stated], fresh.path(), Some(&remote)).is_err());
     }
@@ -328,8 +332,10 @@ mod tests {
     #[test]
     fn a_local_cache_path_loads_records_like_a_url() {
         let (pubkeys, records): (Vec<_>, Vec<_>) = [2, 3].map(record).into_iter().unzip();
-        let metadata: Vec<u8> =
-            pubkeys.iter().flat_map(|pubkey| [&pubkey[..], &[0x77; 32]].concat()).collect();
+        let metadata: Vec<u8> = pubkeys
+            .iter()
+            .flat_map(|pubkey| [&pubkey[..], &[0x77; VRF_NODE_SIZE]].concat())
+            .collect();
         let files = tempfile::tempdir().unwrap();
         fs::write(files.path().join("keys.bin"), metadata).unwrap();
         fs::write(files.path().join("keys.xmss"), records.concat()).unwrap();
@@ -350,7 +356,7 @@ mod tests {
     #[test]
     fn a_listed_key_outside_genesis_is_not_fetched() {
         let (pubkey, record) = record(5);
-        let metadata = [&pubkey[..], &[0x77; 32]].concat();
+        let metadata = [&pubkey[..], &[0x77; VRF_NODE_SIZE]].concat();
         let url = serve(metadata, record);
         let remote = RemoteCache::with_registry(&url, [[0x55; 32]].into_iter()).unwrap();
         let dir = tempfile::tempdir().unwrap();

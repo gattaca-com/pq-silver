@@ -165,9 +165,6 @@ impl<'a> BeaconBlockBodyGloas<'a> {
     }
 }
 
-/// [Modified in PQ] A progressive container without exits, the sync
-/// aggregate, BLS changes or payload attestations; `proof` proves the
-/// attestations' signatures.
 pub struct BeaconBlockBodyPq<'a> {
     pub randao_reveal: &'a VRFProof,
     pub graffiti: &'a [u8; 32],
@@ -176,21 +173,10 @@ pub struct BeaconBlockBodyPq<'a> {
     pub attestations: &'a [u8],
     pub signed_execution_payload_bid: &'a [u8],
     pub parent_execution_requests: &'a [u8],
-    pub proof: &'a [u8],
+    pub tail: &'a [u8],
 }
 
 impl BeaconBlockBodyPq<'_> {
-    fn variable_fields(&self) -> [&[u8]; 6] {
-        [
-            self.proposer_slashings,
-            self.attester_slashings,
-            self.attestations,
-            self.signed_execution_payload_bid,
-            self.parent_execution_requests,
-            self.proof,
-        ]
-    }
-
     pub fn ssz_len(&self) -> usize {
         BEACON_BLOCK_BODY_PQ_FIXED +
             self.variable_fields().iter().map(|field| field.len()).sum::<usize>()

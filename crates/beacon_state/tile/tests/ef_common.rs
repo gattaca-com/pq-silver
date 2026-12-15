@@ -19,15 +19,10 @@ mod loaded_state;
 #[allow(unused_imports)]
 pub use loaded_state::{LoadedState, load_state, load_state_gloas, loader_for, snappy_decode};
 
-/// The PQ EF config: mainnet preset with Gloas and PQ active from genesis.
-pub fn pq_config() -> SpecConfig {
-    SpecConfig {
-        gloas_fork_epoch: 0,
-        heze_fork_epoch: 0,
-        pq_fork_epoch: 0,
-        ..SpecConfig::reference()
-    }
-}
+#[path = "support/pq_variant.rs"]
+mod pq_variant;
+#[allow(unused_imports)]
+pub use pq_variant::pq_config;
 
 impl LoadedState {
     /// The loaded state's working slot number (resolved through the slot

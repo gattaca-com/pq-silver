@@ -12,3 +12,5 @@ pub use slashing_detection::{Offence, SlashingDetection};
 pub use slashing_pool::{Admission, Selection, SlashingPool};
 
 const PROOFS_CAPACITY: usize = 64;
+
+pub mod pq_variant;

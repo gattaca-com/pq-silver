@@ -1768,7 +1768,8 @@ mod tests {
             ATTESTATION_PQ_FIXED, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyPqView,
             DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN, ExecutionPayloadEnvelopeView,
             ProvedAttestationView, SIGNED_PQ_FIXED, SINGLE_ATT_PQ_SIZE, STATUS_V2_SIZE,
-            SignedBeaconBlockPqView, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
+            SignedBeaconBlockPqView, VRF_NODE_SIZE, VRF_PROOF_SIZE, VRF_TREE_DEPTH,
+            XMSS_SIGNATURE_SIZE,
         },
         test_util::{SynthBid, SynthBlock, TestReader, empty_signed_envelope_pq},
     };
@@ -4615,9 +4616,9 @@ mod tests {
         server.api.ctx = submission::pq_ctx();
         let mut client = connect(tcp_addr(&server));
         let slot = submission::SLOT + 1;
-        let root = format!("\"0x{}\"", "11".repeat(32));
+        let root = format!("\"0x{}\"", "11".repeat(VRF_NODE_SIZE));
         let request =
-            format!("{{\"randao_reveal\":[{}]}}", vec![root; VRF_PROOF_SIZE / 32].join(","));
+            format!("{{\"randao_reveal\":[{}]}}", vec![root; VRF_TREE_DEPTH + 1].join(","));
         write!(
             client,
             "POST /eth/v1/validator/pq_blocks/{slot} HTTP/1.1\r\nHost: localhost\r\n\

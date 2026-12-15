@@ -14,3 +14,5 @@ mod validator;
 
 pub use node::status::{HeadStatus, NodeStatus};
 pub use server::BeaconApi;
+
+mod pq_variant;

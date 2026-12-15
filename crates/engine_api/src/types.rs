@@ -501,7 +501,6 @@ fn write_execution_payload_obj(
 const FULU_REQUEST_TYPES: [u8; 3] = [0, 1, 2];
 const GLOAS_REQUEST_TYPES: [u8; RequestsLayout::Gloas.list_count()] = [0, 1, 2, 3, 4];
 const HEZE_REQUEST_TYPES: [u8; RequestsLayout::Heze.list_count()] = [0, 1, 2, 3, 4, 5, 6];
-/// PQ removed the 0x05 and 0x06 registrations.
 const PQ_REQUEST_TYPES: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
 fn request_types(fork: ForkName) -> &'static [u8] {

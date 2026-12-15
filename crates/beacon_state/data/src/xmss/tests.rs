@@ -1,4 +1,3 @@
-use silver_crypto_simd::xmss::{BottomTree, SecretKey};
 use silver_ssz::{
     ssz_hash::compute_signing_root,
     ssz_view::{
@@ -8,7 +7,10 @@ use silver_ssz::{
 };
 
 use super::SignatureCheck;
-use crate::types::B256;
+use crate::{
+    types::B256,
+    xmss::test_signing::{BottomTree, SecretKey},
+};
 
 const DOMAIN: B256 = [3; 32];
 

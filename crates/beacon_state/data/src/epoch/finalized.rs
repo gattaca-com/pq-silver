@@ -1,8 +1,7 @@
 use flux_profiler::timed;
 
 use super::{
-    aggregation_committee_window::AggregationCommitteeWindow, delta::EpochStateDelta,
-    effective_increments::EffectiveIncrements, ptc_window::PtcWindow,
+    delta::EpochStateDelta, effective_increments::EffectiveIncrements, ptc_window::PtcWindow,
 };
 use crate::{
     decompose::{
@@ -10,6 +9,7 @@ use crate::{
         gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
     },
     gloas::zeroed_ptc_window,
+    pq_variant::StateTail,
     types::{EpochState, PTC_SIZE},
 };
 
@@ -20,9 +20,8 @@ pub struct EpochStateFinalized {
     pub(crate) state: EpochState,
     /// [New in Gloas]
     pub(crate) ptc_window: PtcWindow,
+    pub(crate) pq_tail: StateTail,
     pub(crate) increments: EffectiveIncrements,
-    /// [New in PQ]
-    pub(crate) aggregation_committee_window: AggregationCommitteeWindow,
 }
 
 impl EpochStateFinalized {
@@ -45,8 +44,8 @@ impl EpochStateFinalized {
     pub(super) fn promote(&mut self, delta: &EpochStateDelta) {
         self.state = delta.state;
         self.ptc_window.clone_from(&delta.ptc_window);
+        self.pq_tail.clone_from(&delta.pq_tail);
         self.increments.clone_from(&delta.increments);
-        self.aggregation_committee_window.clone_from(&delta.aggregation_committee_window);
     }
 
     #[timed]
@@ -54,11 +53,7 @@ impl EpochStateFinalized {
         Self { state: read_epoch_state(ssz, StateLayout::Fulu, F37, F29), ..Default::default() }
     }
 
-    pub(crate) fn from_ssz_gloas(
-        ssz: &[u8],
-        layout: StateLayout,
-        aggregation_committee_window: AggregationCommitteeWindow,
-    ) -> Self {
+    pub(crate) fn from_ssz_gloas(ssz: &[u8], layout: StateLayout) -> Self {
         let ptc_window_at = layout.at(G_PTC_WINDOW);
         let mut ptc_window = zeroed_ptc_window();
         for (c, committee) in ptc_window.iter_mut().enumerate() {
@@ -75,8 +70,8 @@ impl EpochStateFinalized {
                 layout.at(G_DEPOSIT_BALANCE_TO_CONSUME),
             ),
             ptc_window: PtcWindow::new(ptc_window),
+            pq_tail: StateTail::default(),
             increments: EffectiveIncrements::default(),
-            aggregation_committee_window,
         }
     }
 }

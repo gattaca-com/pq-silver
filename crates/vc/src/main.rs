@@ -13,6 +13,7 @@ mod clock;
 mod config;
 mod duties;
 mod keys;
+mod pq_variant;
 mod signer;
 mod signing;
 mod tile;

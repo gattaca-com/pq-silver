@@ -829,7 +829,9 @@ impl BeaconStateTile {
         // `validate_on_attestation` to fork choice.
         let n = self.head_validator_count();
         for (vote, validators) in votes.votes.iter() {
-            if self.fork_choice.is_consistent_vote(vote) {
+            if parsed.fork == BlockFork::Pq {
+                self.record_pq_block_vote(vote, validators, n);
+            } else if self.fork_choice.is_consistent_vote(vote) {
                 self.fork_choice.record_votes(&vote.target, validators, n);
             }
         }

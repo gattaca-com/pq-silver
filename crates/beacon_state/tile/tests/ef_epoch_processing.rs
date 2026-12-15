@@ -518,7 +518,8 @@ fn ptc_window(fork: &str) {
         let current_epoch = view.slot.reader().current_epoch();
         let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
         let mut buf = Vec::new();
-        let lookahead = stf::EpochShuffling::lookahead(&view, current_epoch, &mut buf);
+        let lookahead =
+            stf::EpochShuffling::lookahead(&view, &epoch_w.reader(), current_epoch, &mut buf);
         stf::process_ptc_window(&view, &mut epoch_w, current_epoch, &lookahead);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
     });
@@ -532,7 +533,8 @@ fn pq_aggregation_committee_window() {
         let current_epoch = view.slot.reader().current_epoch();
         let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
         let mut buf = Vec::new();
-        let lookahead = stf::EpochShuffling::lookahead(&view, current_epoch, &mut buf);
+        let lookahead =
+            stf::EpochShuffling::lookahead(&view, &epoch_w.reader(), current_epoch, &mut buf);
         stf::process_aggregation_committee_window(&view, &mut epoch_w, current_epoch, &lookahead);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
     });

@@ -130,43 +130,7 @@ struct DutiesBody<'a> {
     data: &'a RawValue,
 }
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-pub struct AttesterDuty {
-    #[serde(deserialize_with = "bytes")]
-    pub pubkey: XMSSPubkey,
-    #[serde(deserialize_with = "uint64")]
-    pub validator_index: u64,
-    #[serde(deserialize_with = "uint64")]
-    pub committee_index: u64,
-    #[serde(deserialize_with = "uint64")]
-    pub committees_at_slot: u64,
-    #[serde(deserialize_with = "uint64")]
-    pub slot: u64,
-    #[serde(default)]
-    is_aggregator: Option<bool>,
-    /// Present only for a member of its committee's aggregation committee.
-    #[serde(default, deserialize_with = "optional_uint64")]
-    aggregator_position: Option<u64>,
-}
-
-impl AttesterDuty {
-    /// Its place in the order its committee's aggregators broadcast in. A
-    /// node that flags an aggregator without a position puts it first.
-    pub fn aggregator_position(&self) -> Option<u64> {
-        match (self.aggregator_position, self.is_aggregator) {
-            (Some(position), _) => Some(position),
-            (None, Some(true)) => Some(0),
-            (None, _) => None,
-        }
-    }
-}
-
-fn optional_uint64<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<u64>, D::Error> {
-    uint64(deserializer).map(Some)
-}
-
+use crate::pq_variant::AttesterAssignment as AttesterDuty;
 impl AttesterDuties<'_> {
     /// Returns the dependent root. Duties before a malformed one have already
     /// been handed over when the error returns.

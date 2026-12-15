@@ -3,7 +3,10 @@ use silver_beacon_state_data::{
     BLSPubkey, Epoch, FAR_FUTURE_EPOCH, PinnedState, StateReadView, ValidatorsView, Withdrawals,
     pq::KeyScheme,
 };
-use silver_common::{json_fields::parse_uint64, ssz_view::VRFNode};
+use silver_common::{
+    json_fields::parse_uint64,
+    ssz_view::{VRFNode, XMSSPubkey},
+};
 use silver_httpcore::{ChunkedResponse, Query, REQUEST_HEAD_MAX};
 
 use crate::{
@@ -27,7 +30,7 @@ const VALIDATORS_PER_BATCH: usize = 512;
 
 /// The longest record [`Json::validator`] writes, with its separator: every
 /// number at 20 digits, the longest status, and an XMSS key with its VRF root.
-const MAX_VALIDATOR_JSON: usize = 598;
+const MAX_VALIDATOR_JSON: usize = 470 + 2 * (size_of::<XMSSPubkey>() + size_of::<VRFNode>());
 
 /// A batch's chunk framing, and the envelope that opens the first batch and
 /// closes the last.
@@ -742,7 +745,7 @@ mod tests {
             status: ValidatorStatus::WithdrawalPossible,
             pubkey: [0xff; 48],
             scheme: KeyScheme::Xmss,
-            vrf_root: Some([0xff; 32]),
+            vrf_root: Some([0xff; size_of::<VRFNode>()]),
             withdrawal_credentials: Withdrawals([0xff; 32]),
             effective_balance: u64::MAX,
             lifecycle,

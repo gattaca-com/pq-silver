@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use hmac::{Hmac, Mac};
 use sha2::{Sha256, Sha512};
+use silver_common::ssz_view::XMSSPubkey;
 use unicode_normalization::UnicodeNormalization;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -126,7 +127,7 @@ impl AccountSeed {
     }
 
     /// `pubkey` is stated by the key's source, and checked as the key loads.
-    pub fn into_key(self, pubkey: Option<[u8; 32]>, source: PathBuf) -> ValidatorKey {
+    pub fn into_key(self, pubkey: Option<XMSSPubkey>, source: PathBuf) -> ValidatorKey {
         let mut key = ValidatorKey {
             privkey: Box::new([0; 32]),
             vrf_seed: Box::new([0; 32]),

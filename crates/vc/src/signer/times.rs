@@ -94,7 +94,10 @@ fn micros(duration: Duration) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::vc_spine::{KeyWork, SignPurpose};
+    use silver_common::{
+        ssz_view::XMSS_PUBKEY_SIZE,
+        vc_spine::{KeyWork, SignPurpose},
+    };
 
     use super::*;
 
@@ -103,7 +106,7 @@ mod tests {
         let request = |purpose| SignRequest {
             slot: 5,
             purpose,
-            pubkey: [0; 32],
+            pubkey: [0; XMSS_PUBKEY_SIZE],
             work: KeyWork::Sign { signing_root: [0; 32] },
         };
         let mut times = SigningTimes::default();

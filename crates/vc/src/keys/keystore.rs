@@ -119,7 +119,7 @@ fn open(
     }
     let pubkey_hex = keystore.pubkey.trim_start_matches("0x");
     let mut pubkey = [0; size_of::<XMSSPubkey>()];
-    hex::decode_to_slice(pubkey_hex, &mut pubkey).map_err(|_| "pubkey is not 32 bytes of hex")?;
+    hex::decode_to_slice(pubkey_hex, &mut pubkey).map_err(|_| "invalid hex pubkey or length")?;
 
     let candidates = [secrets.join(format!("0x{pubkey_hex}")), secrets.join(pubkey_hex)];
     let password_path = candidates

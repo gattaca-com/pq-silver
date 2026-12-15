@@ -61,7 +61,7 @@ mod tests {
     fn key_json(byte: u8) -> String {
         format!(
             r#"{{"pubkey":"0x{}","privkey":"0x{}","vrf_seed":"0x{}"}}"#,
-            hex::encode([byte; 32]),
+            hex::encode([byte; size_of::<XMSSPubkey>()]),
             hex::encode([0x11; 32]),
             hex::encode([0x22; 32])
         )
@@ -85,7 +85,10 @@ mod tests {
             .map(|key| key.pubkey)
             .collect::<Vec<_>>();
         pubkeys.sort_unstable();
-        assert_eq!(pubkeys, [Some([0xaa; 32]), Some([0xbb; 32])]);
+        assert_eq!(pubkeys, [
+            Some([0xaa; size_of::<XMSSPubkey>()]),
+            Some([0xbb; size_of::<XMSSPubkey>()])
+        ]);
     }
 
     #[test]

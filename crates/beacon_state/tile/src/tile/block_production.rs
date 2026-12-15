@@ -179,8 +179,7 @@ pub(super) struct Operations<'a> {
     pub(super) bls_to_execution_changes: &'a [u8],
     /// Gloas only.
     pub(super) payload_attestations: &'a [u8],
-    /// PQ only: proves `attestations`.
-    pub(super) proof: &'a [u8],
+    pub(super) body_tail: &'a [u8],
 }
 
 impl Operations<'static> {
@@ -192,7 +191,7 @@ impl Operations<'static> {
         sync_aggregate: &EMPTY_SYNC_AGGREGATE,
         bls_to_execution_changes: &[],
         payload_attestations: &[],
-        proof: &[],
+        body_tail: &[],
     };
 }
 
@@ -203,7 +202,7 @@ pub(super) struct PackedOperations {
     sync_aggregate: [u8; SYNC_AGGREGATE_SIZE],
     bls_to_execution_changes: Vec<u8>,
     payload_attestations: Vec<u8>,
-    proof: Vec<u8>,
+    body_tail: Vec<u8>,
 }
 
 impl Default for PackedOperations {
@@ -215,7 +214,7 @@ impl Default for PackedOperations {
             sync_aggregate: EMPTY_SYNC_AGGREGATE,
             bls_to_execution_changes: Vec::new(),
             payload_attestations: Vec::new(),
-            proof: Vec::new(),
+            body_tail: Vec::new(),
         }
     }
 }
@@ -228,7 +227,7 @@ impl PackedOperations {
         self.sync_aggregate = EMPTY_SYNC_AGGREGATE;
         self.bls_to_execution_changes.clear();
         self.payload_attestations.clear();
-        self.proof.clear();
+        self.body_tail.clear();
     }
 
     /// One proof covers the whole merge, so it is packed only if every
@@ -293,11 +292,11 @@ impl PackedOperations {
             return;
         }
         self.attestations.extend_from_slice(list);
-        self.proof.extend_from_slice(ProvedAttestationView::proof(record));
+        self.body_tail.extend_from_slice(ProvedAttestationView::proof(record));
         if !served.is_live() {
             silver_log::warn!(slot = block_slot, "merged proof lost to PqOutput; packed nothing");
             self.attestations.clear();
-            self.proof.clear();
+            self.body_tail.clear();
         }
     }
 
@@ -310,7 +309,7 @@ impl PackedOperations {
             sync_aggregate: &self.sync_aggregate,
             bls_to_execution_changes: &self.bls_to_execution_changes,
             payload_attestations: &self.payload_attestations,
-            proof: &self.proof,
+            body_tail: &self.body_tail,
         }
     }
 }
@@ -1672,7 +1671,7 @@ impl BeaconStateTile {
                 attestations: operations.attestations,
                 signed_execution_payload_bid: &commitment.signed_bid,
                 parent_execution_requests: &commitment.parent_requests,
-                proof: operations.proof,
+                tail: operations.body_tail,
             };
             let mut encoded = vec![0; body.ssz_len()];
             body.encode(&mut encoded);

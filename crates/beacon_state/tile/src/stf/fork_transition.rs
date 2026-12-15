@@ -105,6 +105,7 @@ fn build_ptc_window(view: &StateWriterView) -> Box<[PtcCommittee; PTC_WINDOW_LEN
             &randao,
             target_epoch,
             view.imm.committee_count(target_epoch),
+            None,
             &mut active,
         );
         fill_epoch_ptc(

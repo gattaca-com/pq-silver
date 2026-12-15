@@ -1,10 +1,13 @@
 use blst::min_pk::PublicKey;
 use silver_beacon_state_data::{
-    CommitteeCount, Epoch, MIN_SEED_LOOKAHEAD, RandaoMixesView, Slot, StateReadView,
-    StateWriterView, ValidatorsView, committee_range,
+    CommitteeCount, Epoch, EpochView, MIN_SEED_LOOKAHEAD, RandaoMixesView, Slot, StateReadView,
+    StateWriterView, ValidatorsView, committee_range, pq_variant::StateTail,
 };
 
-use crate::shuffling::{DOMAIN_BEACON_ATTESTER, Seed};
+use crate::{
+    pq_variant,
+    shuffling::{DOMAIN_BEACON_ATTESTER, Seed},
+};
 
 /// One epoch's attester shuffling and the committee split it implies.
 pub struct EpochShuffling<'a> {
@@ -26,17 +29,24 @@ impl<'a> EpochShuffling<'a> {
             &rv.randao_mixes,
             epoch,
             rv.imm.committee_count(epoch),
+            (epoch >= rv.imm.pq_fork_epoch).then(|| rv.epoch.pq_tail()),
             buf,
         )
     }
 
-    pub fn lookahead(view: &StateWriterView, current_epoch: Epoch, buf: &'a mut Vec<u32>) -> Self {
+    pub fn lookahead(
+        view: &StateWriterView,
+        state: &EpochView,
+        current_epoch: Epoch,
+        buf: &'a mut Vec<u32>,
+    ) -> Self {
         let target_epoch = current_epoch + MIN_SEED_LOOKAHEAD + 1;
         Self::from_views(
             &view.validators.reader(),
             &view.randao_mixes.reader(),
             target_epoch,
             view.imm.committee_count(target_epoch),
+            state.is_pq(view.imm).then(|| state.pq_tail()),
             buf,
         )
     }
@@ -46,9 +56,10 @@ impl<'a> EpochShuffling<'a> {
         randao: &RandaoMixesView,
         epoch: Epoch,
         committee_count: CommitteeCount,
+        tail: Option<&StateTail>,
         buf: &'a mut Vec<u32>,
     ) -> Self {
-        let seed = Self::unshuffled_into(validators, randao, epoch, buf);
+        let seed = Self::unshuffled_into(validators, randao, epoch, tail, buf);
         let required_validator_count = buf.last().map_or(0, |&i| i as usize + 1);
         seed.shuffle(buf);
         Self::new(buf, required_validator_count, committee_count)
@@ -59,9 +70,14 @@ impl<'a> EpochShuffling<'a> {
         validators: &ValidatorsView,
         randao: &RandaoMixesView,
         epoch: Epoch,
+        tail: Option<&StateTail>,
         buf: &mut Vec<u32>,
     ) -> Seed {
-        validators.active_indices_into(epoch, buf);
+        if let Some(tail) = tail {
+            pq_variant::attesting_indices(validators, tail, epoch, buf);
+        } else {
+            validators.active_indices_into(epoch, buf);
+        }
         Seed::from_randao(randao, epoch, DOMAIN_BEACON_ATTESTER)
     }
 

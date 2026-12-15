@@ -5,7 +5,7 @@ CONSENSUS_SPECS_TEST_VERSION ?= v1.7.0-beta.6
 # Each branch supplies the workflow run for its PQ layout.
 # Each preset artifact holds just `tests/<preset>/pq`, overlaid on the vectors above.
 # Downloading artifacts needs an authenticated `gh` (CI passes GH_TOKEN).
-PQ_TESTS_RUN_ID ?=
+include pq_variant.mk
 OUTPUT_DIR := ./consensus-spec-tests
 # One tarball per preset. `just test-minimal` needs `PRESETS="mainnet minimal"`,
 # which only an upstream release tag provides.

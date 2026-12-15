@@ -2,8 +2,8 @@ use std::io::{self, Write};
 
 use silver_ssz::ssz_view::{
     BUILDER_PREREGISTRATION_REQUEST_SIZE, BuilderPreregistrationRequestView,
-    VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VRFNode, ValidatorPreregistrationRequestView,
-    XMSSPubkey,
+    VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VRF_NODE_SIZE, VRFNode,
+    ValidatorPreregistrationRequestView, XMSS_PUBKEY_SIZE, XMSSPubkey,
 };
 
 use crate::{
@@ -26,12 +26,23 @@ pub trait Preregistration: Copy + Default + PartialEq {
     fn pubkey(&self) -> &XMSSPubkey;
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidatorPreregistration {
     pub pubkey: XMSSPubkey,
     pub withdrawal_credentials: B256,
     pub vrf_root: VRFNode,
     pub expiry_epoch: Epoch,
+}
+
+impl Default for ValidatorPreregistration {
+    fn default() -> Self {
+        Self {
+            pubkey: [0; XMSS_PUBKEY_SIZE],
+            withdrawal_credentials: B256::default(),
+            vrf_root: [0; VRF_NODE_SIZE],
+            expiry_epoch: 0,
+        }
+    }
 }
 
 impl Preregistration for ValidatorPreregistration {
@@ -70,11 +81,21 @@ impl Preregistration for ValidatorPreregistration {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuilderPreregistration {
     pub pubkey: XMSSPubkey,
     pub withdrawal_credentials: B256,
     pub expiry_epoch: Epoch,
+}
+
+impl Default for BuilderPreregistration {
+    fn default() -> Self {
+        Self {
+            pubkey: [0; XMSS_PUBKEY_SIZE],
+            withdrawal_credentials: B256::default(),
+            expiry_epoch: 0,
+        }
+    }
 }
 
 impl Preregistration for BuilderPreregistration {

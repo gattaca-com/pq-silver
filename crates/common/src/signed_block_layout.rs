@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use crate::{
         merkle::{merkleize, uint64_chunk},
-        ssz_view::BEACON_BLOCK_FIXED,
+        ssz_view::{BEACON_BLOCK_FIXED, BeaconBlockBodyPqView},
         test_util::{SynthBid, SynthBlock},
     };
 
@@ -243,6 +243,7 @@ mod tests {
             block.truncate(SIGNED_PQ_FIXED + BEACON_BLOCK_FIXED);
             block.extend_from_slice(&body);
 
+            assert!(BeaconBlockBodyPqView::check_canonical(&body));
             let layout = SignedBlockLayout::of(&spec(), &block).unwrap();
             assert!(layout.check_canonical(&block));
             assert!(layout.bid(&block).is_some());

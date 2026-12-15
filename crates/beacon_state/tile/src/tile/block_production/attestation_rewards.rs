@@ -525,7 +525,7 @@ mod tests {
         packed.pack_merge(&served, &rewards, BLOCK_SLOT);
 
         assert_eq!(packed.attestations, list);
-        assert_eq!(packed.proof, proof);
+        assert_eq!(packed.body_tail, proof);
     }
 
     /// Another target pays source only when the source is justified at the

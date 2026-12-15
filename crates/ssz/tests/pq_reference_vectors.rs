@@ -127,7 +127,6 @@ fn beacon_block_body() {
             offsets.parent_execution_requests(),
             BeaconBlockBodyPqView::parent_execution_requests(&ssz),
         );
-        assert_eq!(offsets.proof(), BeaconBlockBodyPqView::proof(&ssz));
         assert_eq!(offsets.deposits(), None);
         assert_eq!(offsets.eth1_data(), None);
         assert_eq!(offsets.voluntary_exits(), None);

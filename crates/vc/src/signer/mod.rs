@@ -416,7 +416,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let load = |keys: &[ValidatorKey]| Signer::load(keys, dir.path(), None, None, true);
         let mut stated_wrongly = key(4);
-        stated_wrongly.pubkey = Some([0xee; 32]);
+        stated_wrongly.pubkey = Some([0xee; size_of::<XMSSPubkey>()]);
         assert!(matches!(load(&[stated_wrongly]), Err(Error::ConfigError(_))));
         assert!(matches!(load(&[key(5), key(5)]), Err(Error::ConfigError(_))));
     }

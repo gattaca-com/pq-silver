@@ -1,11 +1,13 @@
+use silver_ssz::block_body::BeaconBlockBodyPq;
+
 use crate::{
     merkle::B256,
     ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
     ssz_hash_pq::EMPTY_EXECUTION_REQUESTS_PQ,
     ssz_view::{
-        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_BODY_PQ_FIXED,
-        BEACON_BLOCK_FIXED, BeaconBlockBodyPqView, EXECUTION_PAYLOAD_BID_MIN,
-        EXECUTION_PAYLOAD_FIXED, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
+        BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_FIXED,
+        EXECUTION_PAYLOAD_BID_MIN, EXECUTION_PAYLOAD_FIXED, SIGNED_BLS_FIXED, SIGNED_PQ_FIXED,
+        VRF_PROOF_SIZE,
     },
 };
 
@@ -170,21 +172,18 @@ fn heze_body(bid: SynthBid) -> Vec<u8> {
     body
 }
 
-/// Empty operation lists, the XMSS-signed bid, empty parent execution
-/// requests, then an empty proof.
 fn pq_body(bid: SynthBid) -> Vec<u8> {
-    const FIXED: usize = BEACON_BLOCK_BODY_PQ_FIXED;
-    let [proposer_slashings, attester_slashings, attestations, bid_at, requests_at, proof_at] =
-        BeaconBlockBodyPqView::VARIABLE_OFFSETS;
-    let mut body = vec![0u8; FIXED];
-    for at in [proposer_slashings, attester_slashings, attestations, bid_at] {
-        write_offset(&mut body, at, FIXED);
-    }
-    body.extend_from_slice(&bid.signed(SIGNED_PQ_FIXED));
-    let requests_start = body.len();
-    write_offset(&mut body, requests_at, requests_start);
-    body.extend_from_slice(&EMPTY_EXECUTION_REQUESTS_PQ);
-    let proof_start = body.len();
-    write_offset(&mut body, proof_at, proof_start);
-    body
+    let body = BeaconBlockBodyPq {
+        randao_reveal: &[0; VRF_PROOF_SIZE],
+        graffiti: &[0; 32],
+        proposer_slashings: &[],
+        attester_slashings: &[],
+        attestations: &[],
+        signed_execution_payload_bid: &bid.signed(SIGNED_PQ_FIXED),
+        parent_execution_requests: &EMPTY_EXECUTION_REQUESTS_PQ,
+        tail: &[],
+    };
+    let mut bytes = vec![0; body.ssz_len()];
+    body.encode(&mut bytes);
+    bytes
 }

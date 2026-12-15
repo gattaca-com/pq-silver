@@ -13,7 +13,7 @@ use silver_beacon_state_data::{
 use silver_preset::EPOCHS_PER_ETH1_VOTING_PERIOD;
 
 use crate::{
-    merkle,
+    merkle, pq_variant,
     shuffling::{self, DOMAIN_BEACON_PROPOSER},
     stf::validator::{
         ActiveStatus, get_balance_churn_limit, initiate_validator_exit, is_active,
@@ -910,7 +910,16 @@ pub fn process_proposer_lookahead(
         target_epoch,
         DOMAIN_BEACON_PROPOSER,
     );
-    view.validators.reader().active_indices_into(target_epoch, active_scratch);
+    if epoch.reader().is_pq(view.imm) {
+        pq_variant::proposer_candidates(
+            &view.validators.reader(),
+            epoch.reader().pq_tail(),
+            target_epoch,
+            active_scratch,
+        );
+    } else {
+        view.validators.reader().active_indices_into(target_epoch, active_scratch);
+    }
     if epoch.reader().since_gloas(view.imm) {
         retain_unslashed(active_scratch, &view.validators.reader());
     }

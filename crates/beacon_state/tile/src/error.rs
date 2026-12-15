@@ -172,6 +172,8 @@ impl PrecheckError {
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("malformed PQ attestations or proof")]
+    MalformedPqBody,
     #[error("invalid block (block_state_root=0x{}): {kind}", b256_hex(state_root))]
     InvalidBlock { state_root: B256, kind: BlockError },
 

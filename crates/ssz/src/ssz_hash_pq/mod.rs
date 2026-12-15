@@ -1,4 +1,4 @@
-mod attestation;
+pub(crate) mod attestation;
 mod block_body;
 mod execution_payload;
 mod execution_requests;

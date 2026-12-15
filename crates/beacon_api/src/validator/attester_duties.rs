@@ -1,11 +1,14 @@
 use silver_beacon_state_data::{
     Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateReadView, committee_at_position,
 };
-use silver_common::{SlotSubnets, SubnetsBySlot};
+#[cfg(test)]
+use silver_common::SlotSubnets;
+use silver_common::SubnetsBySlot;
 
 use crate::{
     ctx::ApiCtx,
     http::{response::Response, router::Request},
+    pq_variant::DutyFields,
     validator::{
         duties::{epoch_param, head_state_lags_boundary, requested_indices},
         shufflings::Shuffling,
@@ -52,16 +55,8 @@ pub(crate) fn post_attester_duties(req: &Request<'_>, ctx: &ApiCtx, resp: &mut R
                     AttesterDuty::read(&view, shuffling, epoch, validator_index)
                 })
                 .inspect(|duty| {
-                    if is_pq &&
-                        window.contains(&duty.slot) &&
-                        let Some(position) = duty.aggregator_position
-                    {
-                        by_slot.insert(SlotSubnets::pq_aggregator(
-                            duty.slot,
-                            duty.committees_at_slot,
-                            duty.committee_index,
-                            position,
-                        ));
+                    if is_pq && window.contains(&duty.slot) {
+                        duty.fields.subscribe(duty, &mut by_slot);
                     }
                 });
             json.attester_duties(id.dependent_root, ctx.node_status.execution_optimistic(), duties);
@@ -82,9 +77,7 @@ pub(crate) struct AttesterDuty<'a> {
     pub(crate) committees_at_slot: u64,
     pub(crate) validator_committee_index: u64,
     pub(crate) slot: Slot,
-    /// Its place in the committee's aggregation committee, which staggers
-    /// when aggregators cut off and broadcast.
-    pub(crate) aggregator_position: Option<u64>,
+    pub(crate) fields: DutyFields,
 }
 
 impl<'a> AttesterDuty<'a> {
@@ -103,11 +96,6 @@ impl<'a> AttesterDuty<'a> {
         let committee =
             committee_at_position(shuffling.shuffled_len(), committees_at_slot, position);
         let slot = epoch * SLOTS_PER_EPOCH + committee.slot_in_epoch;
-        let aggregator_position = view
-            .epoch
-            .aggregation_committee_window()
-            .committee(view.slot.current_epoch(), slot, committee.committee_index)
-            .and_then(|mut aggregators| aggregators.position(|member| member == validator_index));
         Some(Self {
             pubkey: view.validators.scheme().public_key(view.validators.pubkey(index)),
             validator_index,
@@ -116,7 +104,7 @@ impl<'a> AttesterDuty<'a> {
             committees_at_slot: committees_at_slot as u64,
             validator_committee_index: (position - committee.members.start) as u64,
             slot,
-            aggregator_position: aggregator_position.map(|position| position as u64),
+            fields: DutyFields::read(view, slot, committee.committee_index, validator_index),
         })
     }
 }

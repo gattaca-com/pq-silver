@@ -1,3 +1,5 @@
+use silver_ssz::ssz_view::XMSS_PUBKEY_SIZE;
+
 use super::{
     BuilderPreregistration, ListView, ListWriter, Preregistration, Preregistrations,
     PreregistrationsGroup, PreregistrationsId,
@@ -9,10 +11,14 @@ fn builder(seed: u8) -> BuilderPreregistration {
 }
 
 fn keyed(key: u32, expiry_epoch: u64) -> BuilderPreregistration {
-    let mut pubkey = [0; 32];
+    let mut pubkey = [0; XMSS_PUBKEY_SIZE];
     pubkey[..4].copy_from_slice(&key.to_le_bytes());
-    pubkey[31] = 1;
-    BuilderPreregistration { pubkey, withdrawal_credentials: pubkey, expiry_epoch }
+    pubkey[XMSS_PUBKEY_SIZE - 1] = 1;
+    BuilderPreregistration {
+        pubkey,
+        withdrawal_credentials: *pubkey.first_chunk().unwrap(),
+        expiry_epoch,
+    }
 }
 
 fn base_of(records: &[BuilderPreregistration]) -> Preregistrations {

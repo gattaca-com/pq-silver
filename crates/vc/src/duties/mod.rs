@@ -518,8 +518,8 @@ mod tests {
 
     const SLOT: u64 = 65;
     const FEE_RECIPIENT: [u8; 20] = [0xfe; 20];
-    const PUBKEY_A: XMSSPubkey = [0xaa; 32];
-    const PUBKEY_B: XMSSPubkey = [0xbb; 32];
+    const PUBKEY_A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
+    const PUBKEY_B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
     const GVR: [u8; 32] = [0x9e; 32];
 
     struct Harness {

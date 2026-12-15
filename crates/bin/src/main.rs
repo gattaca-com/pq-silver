@@ -166,7 +166,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     chain_config.require_committee_count_in_range()?;
     chain_config.require_committee_counts_valid()?;
     chain_config.require_subnet_count_in_range()?;
-    set_attestation_subnets_pq(chain_config.spec.attestation_subnet_count_pq as usize);
+    set_attestation_subnets_pq(chain_config.spec.pq.attestation_subnet_count_pq as usize);
     chain_config.claim_data_dir_preset()?;
     chain_config.claim_data_dir_committee_counts(
         latest_local_checkpoint(&chain_config.data_dir).is_some(),

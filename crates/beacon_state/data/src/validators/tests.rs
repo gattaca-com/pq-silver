@@ -1,8 +1,9 @@
 use blst::min_pk::{PublicKey, SecretKey};
+use silver_ssz::ssz_view::{VRF_NODE_SIZE, XMSS_PUBKEY_SIZE};
 
 use super::{
-    FinalizedValidators, ValSeed, ValidatorsDecodeError, ValidatorsGroup, ValidatorsWriteView,
-    finalized::DECODE_CHUNK, validator_hash,
+    FinalizedValidators, VALIDATOR_PQ_SSZ_SIZE, ValSeed, ValidatorsDecodeError, ValidatorsGroup,
+    ValidatorsWriteView, finalized::DECODE_CHUNK, validator_hash,
 };
 use crate::{
     B256, Withdrawals,
@@ -582,9 +583,9 @@ fn leaf_hashes_match_validator_hash() {
 
 /// PQ `Validator` records: pubkey, vrf_root, then the shared fields.
 fn xmss_record(i: u8, effective_balance: u64, epoch: u64) -> Vec<u8> {
-    let mut record = Vec::with_capacity(137);
-    record.extend_from_slice(&[i; 32]);
-    record.extend_from_slice(&[i.wrapping_add(100); 32]);
+    let mut record = Vec::with_capacity(VALIDATOR_PQ_SSZ_SIZE);
+    record.extend_from_slice(&[i; XMSS_PUBKEY_SIZE]);
+    record.extend_from_slice(&[i.wrapping_add(100); VRF_NODE_SIZE]);
     record.extend_from_slice(&creds(i).0);
     record.extend_from_slice(&effective_balance.to_le_bytes());
     record.push(i % 2);
@@ -600,15 +601,15 @@ fn xmss_registry_round_trips_its_ssz() {
     let f = FinalizedValidators::try_new_xmss(&ssz).unwrap();
     assert_eq!(f.scheme(), KeyScheme::Xmss);
     assert_eq!(f.validator_count(), 5);
-    assert_eq!(f.find_by_pubkey(&xmss_pubkey_padded(&[3; 32])), Some(2));
-    assert_eq!(f.scheme_keys.vrf_root(2), Some(&[103; 32]));
+    assert_eq!(f.find_by_pubkey(&xmss_pubkey_padded(&[3; XMSS_PUBKEY_SIZE])), Some(2));
+    assert_eq!(f.scheme_keys.vrf_root(2), Some(&[103; VRF_NODE_SIZE]));
 
     let mut encoded = Vec::new();
     f.write_ssz_range(0, 5, &mut encoded).unwrap();
     assert_eq!(encoded, ssz);
     assert!(matches!(
         FinalizedValidators::try_new_xmss(&ssz[1..]),
-        Err(ValidatorsDecodeError::LenNotMultiple { size: 137, .. })
+        Err(ValidatorsDecodeError::LenNotMultiple { size: VALIDATOR_PQ_SSZ_SIZE, .. })
     ));
 }
 
@@ -620,8 +621,8 @@ fn xmss_leaf_hashes_match_validator_hash() {
         let mut slashed = [0u8; 32];
         slashed[0] = (i as u8 + 1) % 2;
         let fields = [
-            [i as u8 + 1; 32],
-            [i as u8 + 101; 32],
+            hash_fixed_bytes(&[i as u8 + 1; XMSS_PUBKEY_SIZE]),
+            hash_fixed_bytes(&[i as u8 + 101; VRF_NODE_SIZE]),
             creds(i as u8 + 1).0,
             uint64_chunk(i as u64 + 1),
             slashed,
@@ -642,7 +643,7 @@ fn appended_xmss_validator_hashes_like_a_decoded_one() {
         HashFormat::Progressive,
     );
     let mut wv = g.roll_fresh();
-    let idx = wv.append_xmss(&[3; 32], [103; 32], creds(3));
+    let idx = wv.append_xmss(&[3; XMSS_PUBKEY_SIZE], [103; VRF_NODE_SIZE], creds(3));
     wv.set_effective_balance(idx, 5);
     wv.set_slashed(idx, true);
     for set in [
@@ -653,8 +654,8 @@ fn appended_xmss_validator_hashes_like_a_decoded_one() {
     ] {
         set(&mut wv, idx, 6);
     }
-    assert_eq!(wv.reader().vrf_root(idx as usize), Some(&[103; 32]));
-    assert_eq!(wv.find_by_pubkey(&xmss_pubkey_padded(&[3; 32])), Some(idx));
+    assert_eq!(wv.reader().vrf_root(idx as usize), Some(&[103; VRF_NODE_SIZE]));
+    assert_eq!(wv.find_by_pubkey(&xmss_pubkey_padded(&[3; XMSS_PUBKEY_SIZE])), Some(idx));
 
     let all: Vec<u8> = (1..=3).flat_map(|i| xmss_record(i, 5, 6)).collect();
     let decoded = ValidatorsGroup::new(

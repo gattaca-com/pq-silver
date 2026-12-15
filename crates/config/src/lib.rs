@@ -33,6 +33,7 @@ mod genesis;
 mod network;
 mod pbs_config;
 mod peer_score_params;
+mod pq_variant;
 mod retention_config;
 mod syncing_config;
 mod trusted_peer;
@@ -1347,7 +1348,7 @@ mod tests {
     fn committee_count_cap_must_fit_the_committee_bits() {
         let mut chain = Config::mainnet().unwrap().chain().unwrap();
         for (configured, accepted) in [(0, false), (1, true), (16, true), (17, false)] {
-            chain.spec.x_max_committee_count_per_slot = configured;
+            chain.spec.pq.x_max_committee_count_per_slot = configured;
             let checked = chain.require_committee_count_in_range();
             assert_eq!(checked.is_ok(), accepted, "{configured}");
             if let Err(err) = checked {
@@ -1359,7 +1360,7 @@ mod tests {
     #[test]
     fn committee_counts_must_be_distinct_powers_of_two_within_the_cap() {
         let mut chain = Config::mainnet().unwrap().chain().unwrap();
-        chain.spec.x_max_committee_count_per_slot = 8;
+        chain.spec.pq.x_max_committee_count_per_slot = 8;
         for (configured, accepted) in [
             (&[][..], true),
             (&[8, 4, 2, 1], true),
@@ -1370,7 +1371,7 @@ mod tests {
             (&[16], false),
             (&[4, 2, 4], false),
         ] {
-            chain.spec.x_committee_counts = configured.to_vec();
+            chain.spec.pq.x_committee_counts = configured.to_vec();
             let checked = chain.require_committee_counts_valid();
             assert_eq!(checked.is_ok(), accepted, "{configured:?}");
             if let Err(err) = checked {
@@ -1391,8 +1392,8 @@ mod tests {
             Config::load(None, Overrides { network: Some(devnet), ..Overrides::default() })
                 .and_then(|cfg| cfg.chain())
         };
-        assert_eq!(load("[16, 8, 4, 2, 1]").unwrap().spec.x_committee_counts, [16, 8, 4, 2, 1]);
-        assert_eq!(load("[]").unwrap().spec.x_committee_counts, [0; 0]);
+        assert_eq!(load("[16, 8, 4, 2, 1]").unwrap().spec.pq.x_committee_counts, [16, 8, 4, 2, 1]);
+        assert_eq!(load("[]").unwrap().spec.pq.x_committee_counts, [0; 0]);
         assert!(load("[16, eight]").is_err());
         assert!(load("16").is_err());
     }
@@ -1401,7 +1402,7 @@ mod tests {
     fn pq_subnet_count_must_be_a_power_of_two_within_the_attnets() {
         let mut chain = Config::mainnet().unwrap().chain().unwrap();
         for (configured, accepted) in [(0, false), (1, true), (2, true), (3, false), (32, false)] {
-            chain.spec.attestation_subnet_count_pq = configured;
+            chain.spec.pq.attestation_subnet_count_pq = configured;
             let checked = chain.require_subnet_count_in_range();
             assert_eq!(checked.is_ok(), accepted, "{configured}");
             if let Err(err) = checked {

@@ -4,20 +4,24 @@ use silver_beacon_state_data::{
     LongtailId, SLOTS_PER_EPOCH, SpecConfig, StateWriterView,
 };
 
-use crate::stf::{
-    EpochShuffling,
-    block::{maybe_upgrade_fork, process_slot, process_slots},
-    common::StfScratch,
-    epoch::{
-        FlagIncrements, HISTORICAL_SUMMARY_PERIOD, RegistryUpdates, apply_rewards_and_penalties,
-        process_effective_balance_updates, process_eth1_data_reset,
-        process_historical_summaries_update, process_justification_and_finalization,
-        process_participation_flag_updates, process_pending_consolidations,
-        process_pending_deposits, process_preregistration_expiry, process_proposer_lookahead,
-        process_randao_mixes_reset, process_slashings, process_slashings_reset,
-        process_sync_committee_updates, reseed_epoch_balances, sweep_validators,
+use crate::{
+    pq_variant,
+    stf::{
+        EpochShuffling,
+        block::{maybe_upgrade_fork, process_slot, process_slots},
+        common::StfScratch,
+        epoch::{
+            FlagIncrements, HISTORICAL_SUMMARY_PERIOD, RegistryUpdates,
+            apply_rewards_and_penalties, process_effective_balance_updates,
+            process_eth1_data_reset, process_historical_summaries_update,
+            process_justification_and_finalization, process_participation_flag_updates,
+            process_pending_consolidations, process_pending_deposits,
+            process_preregistration_expiry, process_proposer_lookahead, process_randao_mixes_reset,
+            process_slashings, process_slashings_reset, process_sync_committee_updates,
+            reseed_epoch_balances, sweep_validators,
+        },
+        process_builder_pending_payments, process_ptc_window,
     },
-    process_aggregation_committee_window, process_builder_pending_payments, process_ptc_window,
 };
 
 #[derive(Clone, Copy)]
@@ -91,16 +95,18 @@ impl EpochTransition {
             Stage::Rotation => {
                 rotate(view, epoch, longtail, longtail_idx, current_epoch, scratch);
                 if epoch.reader().since_gloas(view.imm) {
-                    let lookahead =
-                        EpochShuffling::lookahead(view, current_epoch, &mut scratch.active);
+                    if epoch.reader().is_pq(view.imm) {
+                        pq_variant::before_ptc_window(view, epoch, current_epoch);
+                    }
+                    let lookahead = EpochShuffling::lookahead(
+                        view,
+                        &epoch.reader(),
+                        current_epoch,
+                        &mut scratch.active,
+                    );
                     process_ptc_window(view, epoch, current_epoch, &lookahead);
                     if epoch.reader().is_pq(view.imm) {
-                        process_aggregation_committee_window(
-                            view,
-                            epoch,
-                            current_epoch,
-                            &lookahead,
-                        );
+                        pq_variant::after_ptc_window(view, epoch, current_epoch, &lookahead);
                         process_preregistration_expiry(view);
                     }
                 }

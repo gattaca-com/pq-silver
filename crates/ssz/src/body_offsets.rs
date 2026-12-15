@@ -1,4 +1,5 @@
 use crate::{
+    pq_variant::{FIELD_SLOTS, PQ_FIELDS},
     ssz_hash_gloas::{ExecutionRequestsView, RequestCountOutOfBounds, gloas_body_canonical},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_BODY_HEZE_FIXED, BEACON_BLOCK_BODY_PQ_FIXED,
@@ -121,19 +122,18 @@ impl BodyFork {
 
 /// `slot` indexes [`BodyOffsets`]' fields; `offset_at` is where the fixed part
 /// holds the field's offset.
-struct VariableField {
+pub(crate) struct VariableField {
     name: &'static str,
     slot: usize,
     offset_at: usize,
 }
 
-const fn field(name: &'static str, slot: usize, offset_at: usize) -> VariableField {
+pub(crate) const fn field(name: &'static str, slot: usize, offset_at: usize) -> VariableField {
     VariableField { name, slot, offset_at }
 }
 
 const FULU_AT: [usize; 9] = BeaconBlockBodyFuluView::VARIABLE_OFFSETS;
 const HEZE_AT: [usize; 8] = BeaconBlockBodyHezeView::VARIABLE_OFFSETS;
-const PQ_AT: [usize; 6] = BeaconBlockBodyPqView::VARIABLE_OFFSETS;
 
 const FULU_FIELDS: [VariableField; 9] = [
     field("proposer_slashings", 0, FULU_AT[0]),
@@ -176,19 +176,6 @@ const HEZE_FIELDS: [VariableField; 8] = [
     field("payload_attestations", 7, HEZE_AT[6]),
     field("parent_execution_requests", 8, HEZE_AT[7]),
 ];
-
-/// PQ drops voluntary exits, BLS changes and payload attestations, leaving
-/// slots 4, 5 and 7 empty; `proof` takes the slot past Gloas' fields.
-const PQ_FIELDS: [VariableField; 6] = [
-    field("proposer_slashings", 0, PQ_AT[0]),
-    field("attester_slashings", 1, PQ_AT[1]),
-    field("attestations", 2, PQ_AT[2]),
-    field("signed_execution_payload_bid", 6, PQ_AT[3]),
-    field("parent_execution_requests", 8, PQ_AT[4]),
-    field("proof", 9, PQ_AT[5]),
-];
-
-const FIELD_SLOTS: usize = 10;
 
 impl From<RequestCountOutOfBounds> for BlockBodyError {
     fn from(e: RequestCountOutOfBounds) -> Self {
@@ -459,11 +446,6 @@ impl<'a> BodyOffsets<'a> {
         self.fields[8].unwrap_or(&[])
     }
 
-    #[inline]
-    pub fn proof(&self) -> &'a [u8] {
-        self.fields[9].unwrap_or(&[])
-    }
-
     /// The first offset ends the fixed part; none decreases or passes the end.
     pub(crate) fn offsets_canonical(&self) -> bool {
         let mut prev = self.fixed.len();
@@ -478,7 +460,7 @@ impl<'a> BodyOffsets<'a> {
     /// Offset-table (in-bounds + monotone) and operation-count validation. The
     /// structural and shared-cap checks run for every pre-PQ fork; Gloas
     /// additionally caps payload attestations. A PQ body is checked whole,
-    /// down to its operations' layouts and the proof's size limit.
+    /// including the layout of its operations.
     pub fn validate(&self) -> Result<(), BlockBodyError> {
         if self.fork == BodyFork::Pq {
             let body = self.serialized.expect("a PQ body is parsed whole");

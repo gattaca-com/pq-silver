@@ -862,26 +862,14 @@ impl Json<'_> {
             self.proposer_slashing(slashing);
         }
         self.end_array();
-        self.key("attester_slashings");
-        self.begin_array();
-        for slashing in variable_list_items(BeaconBlockBodyPqView::attester_slashings(body)) {
-            self.attester_slashing(slashing);
-        }
-        self.end_array();
-        self.key("attestations");
-        self.begin_array();
-        for attestation in variable_list_items(BeaconBlockBodyPqView::attestations(body)) {
-            self.attestation_pq(attestation);
-        }
-        self.end_array();
+        self.pq_attestations(body);
         self.key("signed_execution_payload_bid");
         self.signed_execution_payload_bid_pq(BeaconBlockBodyPqView::signed_execution_payload_bid(
             body,
         ));
         self.key("parent_execution_requests");
         self.execution_requests_pq(BeaconBlockBodyPqView::parent_execution_requests(body));
-        self.key("proof");
-        self.hex(BeaconBlockBodyPqView::proof(body));
+        self.pq_body_tail(body);
         self.end_object();
     }
 
@@ -1189,12 +1177,7 @@ impl Json<'_> {
                     json.quoted_u64(duty.validator_committee_index);
                     json.key("slot");
                     json.quoted_u64(duty.slot);
-                    json.key("is_aggregator");
-                    json.bool(duty.aggregator_position.is_some());
-                    if let Some(position) = duty.aggregator_position {
-                        json.key("aggregator_position");
-                        json.quoted_u64(position);
-                    }
+                    duty.fields.write(json);
                 });
             }
         });

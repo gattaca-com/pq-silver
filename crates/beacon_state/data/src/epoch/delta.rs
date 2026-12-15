@@ -1,16 +1,14 @@
 use std::ops::Deref;
 
 use super::{
-    EpochGroup, EpochId,
-    aggregation_committee_window::{AggregationCommittee, AggregationCommitteeWindow},
-    effective_increments::EffectiveIncrements,
-    finalized::EpochStateFinalized,
+    EpochGroup, EpochId, effective_increments::EffectiveIncrements, finalized::EpochStateFinalized,
     ptc_window::PtcWindow,
 };
 use crate::{
-    ForkName,
+    AggregationCommittee, AggregationCommitteeWindow, ForkName,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
     pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
+    pq_variant::StateTail,
     ring::{Reset, Slot as RingSlot},
     types::{Epoch, EpochState, Fork, Immutable, MIN_ATTESTATION_INCLUSION_DELAY, Slot, Version},
 };
@@ -20,9 +18,8 @@ pub(crate) struct EpochStateDelta {
     pub(super) state: EpochState,
     // [New in Gloas]
     pub(super) ptc_window: PtcWindow,
+    pub(super) pq_tail: StateTail,
     pub(super) increments: EffectiveIncrements,
-    // [New in PQ]
-    pub(super) aggregation_committee_window: AggregationCommitteeWindow,
 }
 
 impl Reset for EpochStateDelta {
@@ -36,8 +33,8 @@ impl Reset for EpochStateDelta {
     fn reset_from(&mut self, other: &Self) {
         self.state = other.state;
         self.ptc_window.clone_from(&other.ptc_window);
+        self.pq_tail.clone_from(&other.pq_tail);
         self.increments.clone_from(&other.increments);
-        self.aggregation_committee_window.clone_from(&other.aggregation_committee_window);
     }
 }
 
@@ -82,14 +79,16 @@ impl<'a> EpochReadView<'a> {
     }
 
     #[inline]
-    pub fn ptc_window(&self) -> &'a PtcWindow {
-        self.delta.map_or(&self.base.ptc_window, |d| &d.ptc_window)
+    pub fn pq_tail(&self) -> &'a StateTail {
+        self.delta.map_or(&self.base.pq_tail, |d| &d.pq_tail)
     }
 
-    #[inline]
     pub fn aggregation_committee_window(&self) -> &'a AggregationCommitteeWindow {
-        self.delta
-            .map_or(&self.base.aggregation_committee_window, |d| &d.aggregation_committee_window)
+        &self.pq_tail().aggregation_committee_window
+    }
+
+    pub fn ptc_window(&self) -> &'a PtcWindow {
+        self.delta.map_or(&self.base.ptc_window, |d| &d.ptc_window)
     }
 
     /// Expected proposer at `lookahead_idx` (slots since the lookahead's
@@ -163,8 +162,8 @@ impl<'a> EpochWriteView<'a> {
     pub(super) fn fresh(base: &'a EpochStateFinalized, mut fork: RingSlot<'a, EpochGroup>) -> Self {
         fork.state = base.state;
         fork.ptc_window.clone_from(&base.ptc_window);
+        fork.pq_tail.clone_from(&base.pq_tail);
         fork.increments.clone_from(&base.increments);
-        fork.aggregation_committee_window.clone_from(&base.aggregation_committee_window);
         Self { base, fork }
     }
 
@@ -185,6 +184,18 @@ impl<'a> EpochWriteView<'a> {
     }
 
     #[inline]
+    pub fn pq_tail_mut(&mut self) -> &mut StateTail {
+        &mut self.fork.pq_tail
+    }
+
+    pub fn rotate_aggregation_committee_window(
+        &mut self,
+        committees_per_slot: usize,
+        committee: impl FnMut(usize, usize) -> AggregationCommittee,
+    ) {
+        self.pq_tail_mut().aggregation_committee_window.rotate(committees_per_slot, committee);
+    }
+
     pub fn state_mut(&mut self) -> &mut EpochState {
         &mut self.fork.state
     }
@@ -201,13 +212,5 @@ impl<'a> EpochWriteView<'a> {
     #[inline]
     pub fn rotate_ptc_window(&mut self, new_last_epoch: &[PtcCommittee]) {
         self.fork.ptc_window.rotate(new_last_epoch);
-    }
-
-    pub fn rotate_aggregation_committee_window(
-        &mut self,
-        committees_per_slot: usize,
-        committee: impl FnMut(usize, usize) -> AggregationCommittee,
-    ) {
-        self.fork.aggregation_committee_window.rotate(committees_per_slot, committee);
     }
 }

@@ -15,7 +15,6 @@ use silver_common::{
         NextProposals, ProposalDuty, SignAnswer, SignPurpose, SignRequest, SlotDuties, SlotReport,
         Vote,
     },
-    xmss::{SlotDuty, attestation_leaf},
 };
 
 use self::{
@@ -419,7 +418,6 @@ impl Duties {
             if view.slot() != slot || view.target_epoch() != epoch {
                 return Err("attestation data for another slot");
             }
-            let leaf = attestation_leaf(epoch).ok_or("no XMSS leaf for the epoch")?;
             let data_root = hash_attestation_data(data);
             let signing_root = domains.signing_root(DOMAIN_BEACON_ATTESTER, slot, &data_root);
             for duty in schedule.attesters_at(slot) {
@@ -427,7 +425,7 @@ impl Duties {
                     validator_index: duty.validator_index,
                     committee_index: duty.committee_index,
                 };
-                signs.sign(slot, purpose, validators.pubkey(duty.key), leaf, signing_root);
+                signs.sign(slot, purpose, validators.pubkey(duty.key), signing_root);
             }
             let block_root = *view.beacon_block_root();
             Ok(RoundSigned { data_root, block_root, payload_present: false })
@@ -445,13 +443,12 @@ impl Duties {
             if PayloadAttestationDataView::slot(data) != slot {
                 return Err("payload attestation data for another slot");
             }
-            let leaf = SlotDuty::PtcAttester.leaf(slot).ok_or("no XMSS leaf for the slot")?;
             let data_root = PayloadAttestationDataView::hash_tree_root(data);
             let signing_root = domains.signing_root(DOMAIN_PTC_ATTESTER, slot, &data_root);
             for duty in schedule.ptc_at(slot) {
                 let purpose =
                     SignPurpose::PayloadAttestation { validator_index: duty.validator_index };
-                signs.sign(slot, purpose, validators.pubkey(duty.key), leaf, signing_root);
+                signs.sign(slot, purpose, validators.pubkey(duty.key), signing_root);
             }
             Ok(RoundSigned {
                 data_root,
@@ -489,14 +486,10 @@ impl Duties {
             return;
         };
         let slot = aggregator.slot;
-        let Some(leaf) = SlotDuty::AggregateAndProof.leaf(slot) else {
-            silver_log::error!(slot, "no XMSS leaf for aggregates");
-            return;
-        };
         let signing_root = self.domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, slot, &root);
         let purpose =
             SignPurpose::Aggregate { validator_index: aggregator.validator_index, served };
-        signs.sign(slot, purpose, self.validators.pubkey(aggregator.key), leaf, signing_root);
+        signs.sign(slot, purpose, self.validators.pubkey(aggregator.key), signing_root);
     }
 }
 
@@ -737,7 +730,7 @@ mod tests {
     const EPOCH: u64 = SLOT / SLOTS_PER_EPOCH;
 
     #[test]
-    fn each_duty_is_signed_at_its_epoch_leaf_and_published_together() {
+    fn duties_are_signed_and_published_together() {
         let mut harness = Harness::attesters();
         let signing = harness.attest(data_json(SLOT, EPOCH));
 
@@ -749,7 +742,6 @@ mod tests {
         ssz[88..96].copy_from_slice(&EPOCH.to_le_bytes());
         ssz[96..128].fill(0x33);
         let work = KeyWork::Sign {
-            leaf_index: attestation_leaf(EPOCH).unwrap(),
             signing_root: signing_root(DOMAIN_BEACON_ATTESTER, &hash_attestation_data(&ssz)),
         };
         let asked = signing.iter().map(|request| (request.pubkey, request.purpose));
@@ -909,7 +901,6 @@ mod tests {
                 .concat();
         let root = hash_tree_root_aggregate_and_proof(7, &attestation, &[0xc0, 0xff, 0xee]);
         assert_eq!(signing[0].work, KeyWork::Sign {
-            leaf_index: SlotDuty::AggregateAndProof.leaf(SLOT).unwrap(),
             signing_root: signing_root(DOMAIN_AGGREGATE_AND_PROOF, &root),
         });
 
@@ -1018,10 +1009,9 @@ mod tests {
         };
         let root = hash_tree_root_aggregate_header(7, &attestation, &chunks_root);
         assert_eq!(hex::encode(root), expected_header);
-        let KeyWork::Sign { leaf_index, signing_root } = signing[0].work else {
+        let KeyWork::Sign { signing_root } = signing[0].work else {
             panic!("expected a header signing request");
         };
-        assert_eq!(leaf_index, SlotDuty::AggregateAndProof.leaf(SLOT).unwrap());
         assert_eq!(hex::encode(signing_root), expected_signing);
 
         harness.sign(&signing[0], 0xe1);
@@ -1146,7 +1136,6 @@ mod tests {
         let root = PayloadAttestationDataView::hash_tree_root(&ssz);
         assert_eq!(signing[0].purpose, SignPurpose::PayloadAttestation { validator_index: 7 });
         assert_eq!(signing[0].work, KeyWork::Sign {
-            leaf_index: SlotDuty::PtcAttester.leaf(SLOT).unwrap(),
             signing_root: signing_root(DOMAIN_PTC_ATTESTER, &root),
         });
 
@@ -1177,8 +1166,6 @@ mod tests {
             validator_index: 7,
             dependent_root: [0xd0; 32],
         });
-        let KeyWork::Sign { leaf_index, .. } = signing[0].work else { panic!("a signature") };
-        assert_eq!(leaf_index, SlotDuty::ProposerPreferences.leaf(SLOT).unwrap());
 
         harness.sign(&signing[0], 0xb2);
         let publish = harness.sent_json();
@@ -1194,7 +1181,7 @@ mod tests {
 
         assert!(send(&mut harness).is_empty());
         harness.answer_slot_duties("/eth/v2/validator/duties/proposer/2", proposer_duties());
-        assert!(send(&mut harness).is_empty(), "a refetch does not sign the leaf again");
+        assert!(send(&mut harness).is_empty(), "a refetch does not sign again");
     }
 
     /// A block produced with its payload, signed by `proposer_index`, and its
@@ -1249,7 +1236,6 @@ mod tests {
         let signing = harness.signing();
         assert_eq!(signing.len(), 1, "the envelope waits for its block");
         assert_eq!(signing[0].work, KeyWork::Sign {
-            leaf_index: SlotDuty::BeaconProposer.leaf(SLOT).unwrap(),
             signing_root: signing_root(DOMAIN_BEACON_PROPOSER, &block_root),
         });
         harness.sign(&signing[0], 0xb1);
@@ -1264,7 +1250,6 @@ mod tests {
         let signing = harness.signing();
         let envelope_root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(&envelope);
         assert_eq!(signing[0].work, KeyWork::Sign {
-            leaf_index: SlotDuty::ExecutionPayloadEnvelope.leaf(SLOT).unwrap(),
             signing_root: signing_root(DOMAIN_BEACON_BUILDER, &envelope_root),
         });
         harness.sign(&signing[0], 0xe1);

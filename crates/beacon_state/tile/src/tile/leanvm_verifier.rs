@@ -6,8 +6,6 @@ use silver_beacon_state_data::{ValidatorsView, pq::xmss_pubkey};
 use silver_common::leanvm::{Claim, claim};
 #[cfg(any(test, feature = "ef_tests"))]
 use silver_common::ssz_view::XMSS_SIGNATURE_SIZE;
-#[cfg(any(test, feature = "ef_tests"))]
-use silver_crypto_simd::xmss::leaf_index;
 
 use crate::stf::StarkClaims;
 
@@ -95,7 +93,6 @@ fn verify_concatenated(claims: impl IntoIterator<Item = Claim>, proof: &[u8]) ->
         signatures.next().is_some_and(|signature| {
             SignatureCheck {
                 public_key: pubkey,
-                leaf_index: u64::from(leaf_index(signature)),
                 signing_root: message.try_into().expect("64-byte claim"),
                 signature,
             }

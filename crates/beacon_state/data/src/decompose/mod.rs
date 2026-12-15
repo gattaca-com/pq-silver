@@ -1,6 +1,6 @@
 use common::{F3, F11_OFF, F12_OFF, OFFSET, u32_le};
 use flux_profiler::timed;
-use silver_ssz::ssz_view::XMSSPubkey;
+use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
 
 use crate::{
     BeaconState, SpecConfig, ValidatorsDecodeError, decode_checkpoint_pubkeys,
@@ -91,7 +91,7 @@ const PQ_BALANCES: usize = StateLayout::Pq.at(F12_OFF);
 
 pub fn pq_validator_keys(
     ssz: &[u8],
-) -> Result<impl Iterator<Item = (&XMSSPubkey, &[u8; 32])>, DecomposeError> {
+) -> Result<impl Iterator<Item = (&XMSSPubkey, &VRFNode)>, DecomposeError> {
     let need = PQ_BALANCES + OFFSET;
     if ssz.len() < need {
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need });

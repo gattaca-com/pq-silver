@@ -104,7 +104,7 @@ mod tests {
             slot: 5,
             purpose,
             pubkey: [0; 32],
-            work: KeyWork::Sign { leaf_index: 1, signing_root: [0; 32] },
+            work: KeyWork::Sign { signing_root: [0; 32] },
         };
         let mut times = SigningTimes::default();
         assert!(times.slot_started(5).is_none(), "no slot ended yet");

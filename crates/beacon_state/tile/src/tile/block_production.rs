@@ -9,7 +9,7 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BUILDER_INDEX_SELF_BUILD, BeaconBlockHeader, BodyFork, BodyOffsets, ExecutionAddress,
     ExecutionPayloadBid, SLOTS_PER_EPOCH, Slot, StateId, bls::G2_POINT_AT_INFINITY,
-    hash_tree_root_block_header, pq::is_valid_vrf_proof,
+    hash_tree_root_block_header, xmss::SignatureCheck,
 };
 use silver_common::{
     BeaconApiResponse, BidPolicy, BuilderBid, BuilderBidsRequest, BuilderBidsResponse,
@@ -845,10 +845,11 @@ impl BeaconStateTile {
                 self.sig_batch.push_one(pubkey, signature, signing_root);
                 self.sig_batch.verify_all()
             }
-            Reveal::Vrf(proof) => view
-                .validators
-                .vrf_root(proposer as usize)
-                .is_some_and(|vrf_root| is_valid_vrf_proof(proof, proposal.slot, vrf_root)),
+            Reveal::Vrf(proof) => {
+                view.validators.vrf_root(proposer as usize).is_some_and(|vrf_root| {
+                    SignatureCheck::is_valid_vrf_proof(proof, proposal.slot, vrf_root)
+                })
+            }
         }
     }
 

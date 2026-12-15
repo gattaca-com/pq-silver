@@ -12,7 +12,7 @@ use silver_beacon_state_data::{
     SyncSubcommittee,
     bls::{self, CheckedSignature, PublicKey, Signature, VerifiedSingleAttestation},
     pq::xmss_pubkey,
-    xmss::{LeafOffset, SignatureCheck, compute_xmss_leaf_index},
+    xmss::SignatureCheck,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
@@ -2948,12 +2948,6 @@ impl BeaconStateTile {
                 {
                     return Err(Feedback::reject("proposer slashing headers do not conflict"));
                 }
-                let expected = silver_common::xmss::SlotDuty::BeaconProposer.leaf(Header::slot(a));
-                for sig in [Slashing::signature_1(slashing), Slashing::signature_2(slashing)] {
-                    if expected != Some(silver_crypto_simd::xmss::leaf_index(sig)) {
-                        return Err(Feedback::reject("incorrect XMSS proposer slashing leaf"));
-                    }
-                }
             }
             _ => {}
         }
@@ -3323,10 +3317,6 @@ impl BeaconStateTile {
                 );
                 SignatureCheck {
                     public_key: pubkey,
-                    leaf_index: compute_xmss_leaf_index(
-                        target.attestation_slot,
-                        LeafOffset::AggregateAndProof,
-                    ),
                     signing_root: bls::compute_signing_root(&root, &domain),
                     signature: View::signature(header),
                 }

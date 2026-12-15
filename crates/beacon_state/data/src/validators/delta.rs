@@ -1,6 +1,6 @@
 use blst::min_pk::PublicKey;
 use flux_profiler::timed;
-use silver_ssz::ssz_view::XMSSPubkey;
+use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
 use silver_state_memory::RetainedVec;
 
 use super::{
@@ -261,7 +261,7 @@ impl<'a> ValidatorsView<'a> {
 
     /// `None` in a BLS registry.
     #[inline]
-    pub fn vrf_root(&self, ix: usize) -> Option<&'a B256> {
+    pub fn vrf_root(&self, ix: usize) -> Option<&'a VRFNode> {
         if ix < self.delta.base_count {
             self.base.scheme_keys.vrf_root(ix)
         } else {
@@ -766,7 +766,7 @@ impl<'a> ValidatorsWriteView<'a> {
 
     /// [`Self::append`] for a PQ registry.
     #[inline]
-    pub fn append_xmss(&mut self, pk: &XMSSPubkey, vrf_root: B256, creds: Withdrawals) -> u32 {
+    pub fn append_xmss(&mut self, pk: &XMSSPubkey, vrf_root: VRFNode, creds: Withdrawals) -> u32 {
         self.append_scheme(xmss_pubkey_padded(pk), SchemeKey::Xmss { vrf_root }, creds)
     }
 

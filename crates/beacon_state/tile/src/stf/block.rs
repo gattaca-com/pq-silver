@@ -7,7 +7,8 @@ use silver_beacon_state_data::{
     StateWriterView,
     bls::{self, SigBatch},
     hash_tree_root_block_header,
-    pq::{is_valid_vrf_proof, vrf_secret},
+    pq::vrf_secret,
+    xmss::SignatureCheck,
 };
 #[cfg(feature = "ef_tests")]
 use silver_beacon_state_data::{BodyFork, ValidatorsView};
@@ -753,11 +754,10 @@ pub fn process_randao_pq(
     block_slot: Slot,
 ) -> std::result::Result<(), BlockError> {
     let reveal = BeaconBlockBodyPqView::randao_reveal(body);
-    let is_valid_reveal = view
-        .validators
-        .reader()
-        .vrf_root(proposer_index as usize)
-        .is_some_and(|vrf_root| is_valid_vrf_proof(reveal, block_slot, vrf_root));
+    let is_valid_reveal =
+        view.validators.reader().vrf_root(proposer_index as usize).is_some_and(|vrf_root| {
+            SignatureCheck::is_valid_vrf_proof(reveal, block_slot, vrf_root)
+        });
     if !is_valid_reveal {
         return Err(BlockError::InvalidRandaoReveal { proposer_index: proposer_index as u64 });
     }

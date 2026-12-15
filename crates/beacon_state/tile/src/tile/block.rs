@@ -6,7 +6,7 @@ use flux_profiler::timed;
 use silver_beacon_state_data::{
     B256, BeaconBlockHeader, BodyFork, BodyOffsets, Checkpoint, Epoch, ForkWriter, SLOTS_PER_EPOCH,
     Slot, StateId, StateReadView, StateView, bls, hash_tree_root_block_header,
-    xmss::{LeafOffset, SignatureCheck, compute_xmss_leaf_index},
+    xmss::SignatureCheck,
 };
 use silver_common::{
     BeaconStateEvent, BlockSource, BlockStage, ClObject, ClObjectKind, EngineFcuReq,
@@ -1130,7 +1130,6 @@ impl BeaconStateTile {
         let Some(public_key) = rv.validator_xmss_pubkey(proposer_index) else { return false };
         SignatureCheck {
             public_key,
-            leaf_index: compute_xmss_leaf_index(block_slot, LeafOffset::BeaconProposer),
             signing_root,
             signature: SignedBeaconBlockPqView::signature(data),
         }

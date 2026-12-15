@@ -7,17 +7,16 @@ use std::{
 };
 
 use silver_beacon_state_data::pq_validator_keys;
-use silver_common::ssz_view::{VRF_PROOF_SIZE, VRFProof, XMSSPubkey};
+use silver_common::ssz_view::{
+    VRF_NODE_SIZE, VRF_PROOF_SIZE, VRF_TREE_DEPTH as DEPTH, VRFNode as Node, VRFProof, XMSSPubkey,
+};
 use silver_crypto_simd::xmss::keccak::keccak256;
 use zeroize::Zeroize;
 
 use super::source::Source;
 
-type Node = [u8; 32];
-
-const DEPTH: usize = 31;
 /// A validator derives these leaves itself. The published state holds the
-/// siblings above them, which no one could hash: the full tree has 2^31.
+/// siblings above them, which no one could hash: the full tree is too large.
 const POPULATED_DEPTH: usize = 20;
 /// The roots of subtrees this deep are kept, 32 KiB a key, so a proof
 /// hashes one subtree of 2^10 leaves.
@@ -25,14 +24,14 @@ const SUBTREE_DEPTH: usize = 10;
 const SUBTREE_LEAVES: usize = 1 << SUBTREE_DEPTH;
 const SUBTREES: usize = 1 << (POPULATED_DEPTH - SUBTREE_DEPTH);
 const UPPER: usize = DEPTH - POPULATED_DEPTH;
-const CACHE_LEN: usize = (SUBTREES + UPPER) * 32;
-/// The published state: a root, a slot (zero), and the slot's 31 siblings
+const CACHE_LEN: usize = (SUBTREES + UPPER) * VRF_NODE_SIZE;
+/// The published state: a root, a slot (zero), and the slot's siblings
 /// from leaf to root.
-const RECORD_LEN: usize = 32 + 4 + DEPTH * 32;
+const RECORD_LEN: usize = VRF_PROOF_SIZE + 4;
 const VRF_SECRET_DOMAIN: &[u8] = b"VRF_SECRET";
 const VRF_LEAF_DOMAIN: &[u8] = b"VRF_LEAF";
 
-const _: () = assert!(VRF_PROOF_SIZE == (1 + DEPTH) * 32);
+const _: () = assert!(VRF_PROOF_SIZE == (1 + DEPTH) * VRF_NODE_SIZE);
 
 /// A validator's VRF tree as pq-devnet-1 builds it (consensus-specs
 /// `b5d422b25`): leaf `i` commits to the secret for slot `i`, a node is
@@ -46,8 +45,8 @@ pub struct VrfTree {
 impl VrfTree {
     /// Hashes the 2^20 leaves a key proves at.
     pub fn build(seed: &[u8; 32], upper: [Node; UPPER]) -> Self {
-        let mut subtree_roots = Box::new([[0; 32]; SUBTREES]);
-        let mut leaves = [[0; 32]; SUBTREE_LEAVES];
+        let mut subtree_roots = Box::new([[0; VRF_NODE_SIZE]; SUBTREES]);
+        let mut leaves = [[0; VRF_NODE_SIZE]; SUBTREE_LEAVES];
         let mut hasher = VrfHasher::new(seed);
         for (subtree, root) in subtree_roots.iter_mut().enumerate() {
             hasher.fill_leaves(subtree, &mut leaves);
@@ -64,7 +63,7 @@ impl VrfTree {
     /// The level above the subtree roots, hashed into a half-size buffer so
     /// the roots themselves are never copied.
     fn subtree_root_parents(&self) -> [Node; SUBTREES / 2] {
-        let mut parents = [[0; 32]; SUBTREES / 2];
+        let mut parents = [[0; VRF_NODE_SIZE]; SUBTREES / 2];
         for (parent, [left, right]) in parents.iter_mut().zip(self.subtree_roots.as_chunks().0) {
             *parent = hash_pair(left, right);
         }
@@ -77,14 +76,14 @@ impl VrfTree {
             usize::try_from(slot).ok().filter(|&index| index < SUBTREES * SUBTREE_LEAVES)?;
         let (subtree, at) = (index / SUBTREE_LEAVES, index % SUBTREE_LEAVES);
         let mut proof = [0; VRF_PROOF_SIZE];
-        let mut nodes = proof.as_chunks_mut::<32>().0.iter_mut();
+        let mut nodes = proof.as_chunks_mut::<VRF_NODE_SIZE>().0.iter_mut();
         let mut push = |node: &Node| *nodes.next().expect("a node per level") = *node;
 
         let mut hasher = VrfHasher::new(seed);
         let mut secret = hasher.secret(slot);
         push(&secret);
         secret.zeroize();
-        let mut leaves = [[0; 32]; SUBTREE_LEAVES];
+        let mut leaves = [[0; VRF_NODE_SIZE]; SUBTREE_LEAVES];
         hasher.fill_leaves(subtree, &mut leaves);
         reduce(&mut leaves, at, &mut push);
         push(&self.subtree_roots[subtree ^ 1]);
@@ -118,8 +117,10 @@ impl VrfTree {
         if file.metadata().ok()?.len() != CACHE_LEN as u64 {
             return None;
         }
-        let mut tree =
-            Self { subtree_roots: Box::new([[0; 32]; SUBTREES]), upper: [[0; 32]; UPPER] };
+        let mut tree = Self {
+            subtree_roots: Box::new([[0; VRF_NODE_SIZE]; SUBTREES]),
+            upper: [[0; VRF_NODE_SIZE]; UPPER],
+        };
         file.read_exact(tree.subtree_roots.as_flattened_mut()).ok()?;
         file.read_exact(tree.upper.as_flattened_mut()).ok()?;
         Some(tree)
@@ -130,7 +131,7 @@ impl VrfTree {
 /// index and secret change between leaves, so the keccak inputs are reused.
 struct VrfHasher {
     secret_input: [u8; VRF_SECRET_DOMAIN.len() + 32 + 8],
-    leaf_input: [u8; VRF_LEAF_DOMAIN.len() + 32 + 8],
+    leaf_input: [u8; VRF_LEAF_DOMAIN.len() + VRF_NODE_SIZE + 8],
 }
 
 impl Drop for VrfHasher {
@@ -146,7 +147,7 @@ impl VrfHasher {
         let (domain, rest) = secret_input.split_at_mut(VRF_SECRET_DOMAIN.len());
         domain.copy_from_slice(VRF_SECRET_DOMAIN);
         rest[..32].copy_from_slice(seed);
-        let mut leaf_input = [0; VRF_LEAF_DOMAIN.len() + 32 + 8];
+        let mut leaf_input = [0; VRF_LEAF_DOMAIN.len() + VRF_NODE_SIZE + 8];
         leaf_input[..VRF_LEAF_DOMAIN.len()].copy_from_slice(VRF_LEAF_DOMAIN);
         Self { secret_input, leaf_input }
     }
@@ -159,7 +160,7 @@ impl VrfHasher {
     fn leaf(&mut self, index: u64) -> Node {
         *self.secret_input.last_chunk_mut().expect("8 bytes") = index.to_le_bytes();
         let rest = &mut self.leaf_input[VRF_LEAF_DOMAIN.len()..];
-        *rest.first_chunk_mut().expect("32 bytes") = keccak256(&self.secret_input);
+        *rest.first_chunk_mut().expect("VRF node") = keccak256(&self.secret_input);
         *rest.last_chunk_mut().expect("8 bytes") = index.to_le_bytes();
         keccak256(&self.leaf_input)
     }
@@ -172,9 +173,9 @@ impl VrfHasher {
 }
 
 fn hash_pair(left: &Node, right: &Node) -> Node {
-    let mut input = [0; 64];
-    input[..32].copy_from_slice(left);
-    input[32..].copy_from_slice(right);
+    let mut input = [0; 2 * VRF_NODE_SIZE];
+    input[..VRF_NODE_SIZE].copy_from_slice(left);
+    input[VRF_NODE_SIZE..].copy_from_slice(right);
     keccak256(&input)
 }
 
@@ -315,13 +316,13 @@ impl VrfStates {
         };
         let mut states = HashMap::new();
         for record in records {
-            let (root, rest) = record.split_first_chunk::<32>().expect("a root");
+            let (root, rest) = record.split_first_chunk::<VRF_NODE_SIZE>().expect("a root");
             let (slot, branch) = rest.split_first_chunk::<4>().expect("a slot");
             if *slot != [0; 4] {
                 return Err("a record not of slot zero".into());
             }
             if wanted(root) {
-                let upper = branch.as_chunks::<32>().0[POPULATED_DEPTH..].try_into();
+                let upper = branch.as_chunks::<VRF_NODE_SIZE>().0[POPULATED_DEPTH..].try_into();
                 states.insert(*root, upper.expect("UPPER"));
             }
         }
@@ -339,9 +340,9 @@ pub mod tests {
 
     /// Spec `is_valid_vrf_proof` (consensus-specs `b5d422b25`).
     pub fn is_valid_vrf_proof(proof: &VRFProof, slot: u64, root: &Node) -> bool {
-        let (secret, branch) = proof.split_first_chunk::<32>().unwrap();
+        let (secret, branch) = proof.split_first_chunk::<VRF_NODE_SIZE>().unwrap();
         let mut node = keccak256(&[&b"VRF_LEAF"[..], secret, &slot.to_le_bytes()].concat());
-        for (height, sibling) in branch.as_chunks::<32>().0.iter().enumerate() {
+        for (height, sibling) in branch.as_chunks::<VRF_NODE_SIZE>().0.iter().enumerate() {
             node = if (slot >> height) & 1 == 1 {
                 hash_pair(sibling, &node)
             } else {
@@ -354,7 +355,7 @@ pub mod tests {
     pub const SEED: [u8; 32] = [0x5e; 32];
 
     pub fn upper() -> [Node; UPPER] {
-        std::array::from_fn(|i| [i as u8 + 1; 32])
+        std::array::from_fn(|i| [i as u8 + 1; VRF_NODE_SIZE])
     }
 
     #[test]
@@ -369,7 +370,11 @@ pub mod tests {
         assert!(tree.proof(&SEED, 1 << 20).is_none(), "past the populated leaves");
 
         let secret = keccak256(&[&b"VRF_SECRET"[..], &SEED, &5u64.to_le_bytes()].concat());
-        assert_eq!(tree.proof(&SEED, 5).unwrap()[..32], secret, "the reveal opens with its secret");
+        assert_eq!(
+            tree.proof(&SEED, 5).unwrap()[..VRF_NODE_SIZE],
+            secret,
+            "the reveal opens with its secret"
+        );
     }
 
     #[test]
@@ -380,7 +385,7 @@ pub mod tests {
         assert_eq!(fs::read(&path).unwrap().len(), CACHE_LEN);
         let root = built.root();
         assert_eq!(VrfTree::cached(&root, &path).unwrap().root(), root);
-        assert!(VrfTree::cached(&[0; 32], &path).is_none(), "another key's root");
+        assert!(VrfTree::cached(&[0; VRF_NODE_SIZE], &path).is_none(), "another key's root");
 
         let mut bytes = fs::read(&path).unwrap();
         bytes[0] ^= 1;
@@ -394,7 +399,7 @@ pub mod tests {
         let proof = tree.proof(&SEED, 0).unwrap();
         let mut record = tree.root().to_vec();
         record.extend([0; 4]);
-        record.extend(&proof[32..]);
+        record.extend(&proof[VRF_NODE_SIZE..]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keys.vrf");
         fs::write(&path, &record).unwrap();
@@ -403,14 +408,14 @@ pub mod tests {
         assert_eq!(states.upper(&tree.root()), Some(&upper()));
         let mut past_genesis = record.clone();
         past_genesis[0] ^= 1;
-        let past_root: Node = past_genesis[..32].try_into().unwrap();
+        let past_root: Node = past_genesis[..VRF_NODE_SIZE].try_into().unwrap();
         fs::write(&path, [&record[..], &past_genesis[..]].concat()).unwrap();
         let states = VrfStates::fetch(path.to_str().unwrap(), 1, |_| true).unwrap();
         assert_eq!(states.upper(&tree.root()), Some(&upper()));
         assert_eq!(states.upper(&past_root), None, "a record past the genesis keys");
         let states = VrfStates::fetch(path.to_str().unwrap(), 3, |_| true).unwrap();
         assert_eq!(states.upper(&past_root), Some(&upper()), "a file short of the genesis keys");
-        record[32] = 1;
+        record[VRF_NODE_SIZE] = 1;
         fs::write(&path, &record).unwrap();
         assert!(
             VrfStates::fetch(&format!("file://{}", path.display()), 1, |_| true).is_err(),

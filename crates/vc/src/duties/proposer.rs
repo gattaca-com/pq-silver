@@ -11,7 +11,6 @@ use silver_common::{
         ProposerPreferencesView, XMSSSignature,
     },
     vc_spine::{ProposalOutcome, ProposalStage, SignPurpose},
-    xmss::SlotDuty,
 };
 
 use crate::{
@@ -140,8 +139,6 @@ pub struct Proposer {
     block_root: [u8; 32],
     produced: Produced,
     preparation: Fetch,
-    /// Preferences are signed once per proposal slot, in slot order: the slot
-    /// fixes their XMSS leaf.
     preferences_through: u64,
 }
 
@@ -215,10 +212,6 @@ impl Proposer {
         let after = self.preferences_through.max(slot);
         for (duty, dependent_root) in schedule.proposals().filter(|(duty, _)| duty.slot > after) {
             self.preferences_through = self.preferences_through.max(duty.slot);
-            let Some(leaf) = SlotDuty::ProposerPreferences.leaf(duty.slot) else {
-                silver_log::error!(slot = duty.slot, "no XMSS leaf for proposer preferences");
-                continue;
-            };
             let message = self.preferences(duty.slot, duty.validator_index, dependent_root);
             let root = ProposerPreferencesView::hash_tree_root(&message);
             let signing_root = domains.signing_root(DOMAIN_PROPOSER_PREFERENCES, duty.slot, &root);
@@ -226,7 +219,7 @@ impl Proposer {
                 validator_index: duty.validator_index,
                 dependent_root: *dependent_root,
             };
-            signs.sign(duty.slot, purpose, validators.pubkey(duty.key), leaf, signing_root);
+            signs.sign(duty.slot, purpose, validators.pubkey(duty.key), signing_root);
         }
     }
 
@@ -320,9 +313,8 @@ impl Proposer {
                 return Err("envelope for another block");
             }
         }
-        let leaf = SlotDuty::BeaconProposer.leaf(slot).ok_or("no XMSS leaf for the slot")?;
         let signing_root = domains.signing_root(DOMAIN_BEACON_PROPOSER, slot, &block_root);
-        signs.sign(slot, SignPurpose::Block, validators.pubkey(duty.key), leaf, signing_root);
+        signs.sign(slot, SignPurpose::Block, validators.pubkey(duty.key), signing_root);
         Ok(BlockSigning { key: duty.key, block_root })
     }
 
@@ -381,13 +373,9 @@ impl Proposer {
     ) -> bool {
         let Some(contents) = self.produced.contents() else { return false };
         let envelope = contents.expect("checked when produced").envelope;
-        let Some(leaf) = SlotDuty::ExecutionPayloadEnvelope.leaf(self.slot) else {
-            silver_log::error!(slot = self.slot, "no XMSS leaf for the envelope");
-            return false;
-        };
         let root = ExecutionPayloadEnvelopeView::hash_tree_root_pq(envelope);
         let signing_root = domains.signing_root(DOMAIN_BEACON_BUILDER, self.slot, &root);
-        signs.sign(self.slot, SignPurpose::Envelope, validators.pubkey(key), leaf, signing_root);
+        signs.sign(self.slot, SignPurpose::Envelope, validators.pubkey(key), signing_root);
         true
     }
 

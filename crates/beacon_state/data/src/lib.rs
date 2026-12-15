@@ -80,6 +80,7 @@ mod parsed;
 mod pending;
 pub mod pq;
 mod pq_registrations;
+pub mod pq_variant;
 mod preregistrations;
 mod reanchor;
 pub mod ring;

@@ -1,9 +1,9 @@
 use serde::Deserialize;
 use silver_beacon_state_data::{
-    B256, BLSPubkey, Epoch, FAR_FUTURE_EPOCH, PinnedState, StateReadView, ValidatorsView,
-    Withdrawals, pq::KeyScheme,
+    BLSPubkey, Epoch, FAR_FUTURE_EPOCH, PinnedState, StateReadView, ValidatorsView, Withdrawals,
+    pq::KeyScheme,
 };
-use silver_common::json_fields::parse_uint64;
+use silver_common::{json_fields::parse_uint64, ssz_view::VRFNode};
 use silver_httpcore::{ChunkedResponse, Query, REQUEST_HEAD_MAX};
 
 use crate::{
@@ -340,7 +340,7 @@ pub(crate) struct ValidatorRecord {
     pub(crate) status: ValidatorStatus,
     pub(crate) pubkey: BLSPubkey,
     pub(crate) scheme: KeyScheme,
-    pub(crate) vrf_root: Option<B256>,
+    pub(crate) vrf_root: Option<VRFNode>,
     pub(crate) withdrawal_credentials: Withdrawals,
     pub(crate) effective_balance: u64,
     pub(crate) lifecycle: Lifecycle,

@@ -139,7 +139,6 @@ pub struct ServedAggregate {
 #[repr(C, u8)]
 pub enum KeyWork {
     Sign {
-        leaf_index: u32,
         signing_root: [u8; 32],
     },
     /// The RANDAO reveal, which PQ makes a VRF proof of the slot rather than a

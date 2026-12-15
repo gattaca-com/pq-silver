@@ -4410,7 +4410,6 @@ mod tests {
         use silver_beacon_state_data::bls::DOMAIN_AGGREGATE_AND_PROOF;
         use silver_common::{
             ssz_hash_pq::hash_tree_root_aggregate_header, ssz_view::SignedAggregateHeaderPqView,
-            xmss::SlotDuty,
         };
 
         let mut server = server_with(64, LONG_TIMEOUT);
@@ -4464,12 +4463,7 @@ mod tests {
         assert!(parsed["data"].get("proof").is_none());
 
         let signing_header = hash_tree_root_aggregate_header(7, attestation, &root);
-        let leaf = SlotDuty::AggregateAndProof.leaf(slot).unwrap();
-        let signature = submission::xmss_signature(
-            DOMAIN_AGGREGATE_AND_PROOF,
-            &signing_header,
-            u64::from(leaf),
-        );
+        let signature = submission::xmss_signature(DOMAIN_AGGREGATE_AND_PROOF, &signing_header, 7);
         let signed = serde_json::json!({
             "preparation_id": parsed["preparation_id"],
             "signed_header": {

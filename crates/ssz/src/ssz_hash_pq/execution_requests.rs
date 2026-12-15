@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 use flux_profiler::timed;
 
 use crate::{
-    merkle::{B256, FixedContainer, merkleize},
+    merkle::{B256, FixedContainer, hash_fixed_bytes, merkleize},
     progressive::{
         ProgressiveContainer, active_fields, merkleize_progressive, mix_in_active_fields,
         packed_active_fields,
@@ -113,22 +113,27 @@ impl ExecutionRequestsPqView {
 impl FixedContainer for ValidatorPreregistrationRequestView {
     const SSZ_SIZE: usize = VALIDATOR_PREREGISTRATION_REQUEST_SIZE;
 
-    /// Every field is a `Bytes32`, so the serialization is the field chunks.
     #[timed]
     fn hash_tree_root(bytes: &[u8]) -> B256 {
-        let (fields, []) = bytes.as_chunks() else { unreachable!("whole chunks") };
-        merkleize(fields)
+        let request = bytes.try_into().unwrap();
+        merkleize(&[
+            hash_fixed_bytes(Self::pubkey(request)),
+            *Self::withdrawal_credentials(request),
+            hash_fixed_bytes(Self::vrf_root(request)),
+        ])
     }
 }
 
 impl FixedContainer for BuilderPreregistrationRequestView {
     const SSZ_SIZE: usize = BUILDER_PREREGISTRATION_REQUEST_SIZE;
 
-    /// Every field is a `Bytes32`, so the serialization is the field chunks.
     #[timed]
     fn hash_tree_root(bytes: &[u8]) -> B256 {
-        let (fields, []) = bytes.as_chunks() else { unreachable!("whole chunks") };
-        merkleize(fields)
+        let request = bytes.try_into().unwrap();
+        merkleize(&[
+            hash_fixed_bytes(Self::pubkey(request)),
+            *Self::withdrawal_credentials(request),
+        ])
     }
 }
 
@@ -138,6 +143,6 @@ impl FixedContainer for VoluntaryExitRequestView {
     /// A single-field container's root is its field's root.
     #[timed]
     fn hash_tree_root(bytes: &[u8]) -> B256 {
-        *Self::pubkey(bytes.try_into().unwrap())
+        hash_fixed_bytes(Self::pubkey(bytes.try_into().unwrap()))
     }
 }

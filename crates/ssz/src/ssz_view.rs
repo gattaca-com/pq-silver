@@ -2888,10 +2888,7 @@ impl BuilderExitRequestView {
 // All fixed, 140B.
 //   [0..20)    source_address
 //   [20..68)   validator_pubkey
-//   [68..140)  pq_data: leanXMSS pubkey (36) ++ 36 bytes reserved for VRF data
 
-pub const HEZE_XMSS_PUBKEY_SIZE: usize = 36;
-pub const VALIDATOR_PQ_DATA_SIZE: usize = HEZE_XMSS_PUBKEY_SIZE + 36;
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -2920,9 +2917,7 @@ impl ValidatorPqRegistrationRequestView {
 // All fixed, 104B.
 //   [0..20)    source_address
 //   [20..68)   builder_pubkey
-//   [68..104)  pq_data: leanXMSS pubkey
 
-pub const BUILDER_PQ_DATA_SIZE: usize = HEZE_XMSS_PUBKEY_SIZE;
 pub const BUILDER_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + BUILDER_PQ_DATA_SIZE;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

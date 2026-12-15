@@ -22,7 +22,7 @@ use silver_common::{
         PayloadAttestationDataView, ProposerPreferencesView, ProvedAttestationView,
         SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView,
         SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
-        SignedProposerPreferencesPqView, SingleAttestationPqView,
+        SignedProposerPreferencesPqView, SingleAttestationPqView, VRF_NODE_SIZE,
         ValidatorPqRegistrationRequestView, ValidatorPreregistrationRequestView,
         VoluntaryExitRequestView, WITHDRAWAL_SIZE, WithdrawalRequestView, WithdrawalView,
         XMSSSignature, variable_list_items,
@@ -853,7 +853,7 @@ impl Json<'_> {
     fn beacon_block_body_pq(&mut self, body: &[u8]) {
         self.begin_object();
         self.key("randao_reveal");
-        self.hex_items::<32>(BeaconBlockBodyPqView::randao_reveal(body));
+        self.hex_items::<VRF_NODE_SIZE>(BeaconBlockBodyPqView::randao_reveal(body));
         self.key("graffiti");
         self.hex(BeaconBlockBodyPqView::graffiti(body));
         self.key("proposer_slashings");

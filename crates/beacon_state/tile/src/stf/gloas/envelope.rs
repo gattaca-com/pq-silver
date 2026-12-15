@@ -186,9 +186,7 @@ pub fn verify_envelope_signature(
         } else {
             *xmss_pubkey(&builder()?.pubkey)
         };
-        let slot =
-            ExecutionPayloadView::slot_number(ExecutionPayloadEnvelopeView::payload(envelope));
-        SignatureCheck::execution_payload_envelope(signed, slot, &pubkey, &domain)
+        SignatureCheck::execution_payload_envelope(signed, &pubkey, &domain)
             .is_some_and(|check| check.verify())
     } else {
         let message_root = ExecutionPayloadEnvelopeView::hash_tree_root(envelope);

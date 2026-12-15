@@ -1,14 +1,12 @@
 use std::collections::HashSet;
 
-use silver_beacon_state_data::{B256, StateReadView, bls::PublicKey, xmss};
+use silver_beacon_state_data::{B256, StateReadView, bls::PublicKey, pq_variant::LANES, xmss};
 use silver_common::ssz_view::{XMSSPubkey, XMSSSignature};
-use silver_crypto_simd::xmss::LANES;
 
 pub(crate) struct SignatureCheck {
     /// A body may hold one entry per validator and epoch.
     pub(crate) validator: u64,
     pub(crate) epoch: u64,
-    pub(crate) leaf_index: u32,
     pub(crate) pubkey: XMSSPubkey,
     pub(crate) signing_root: B256,
     pub(crate) signature: XMSSSignature,
@@ -86,7 +84,6 @@ impl EntrySignatures {
         let valid = &mut valid[..self.pending.len()];
         let checks = self.pending.iter().map(|PendingCheck { check, .. }| xmss::SignatureCheck {
             public_key: &check.pubkey,
-            leaf_index: check.leaf_index.into(),
             signing_root: check.signing_root,
             signature: &check.signature,
         });
@@ -98,12 +95,10 @@ impl EntrySignatures {
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::xmss::compute_xmss_attestation_leaf_index;
     use silver_crypto_simd::xmss::{BottomTree, SecretKey};
 
     use super::*;
 
-    /// Attestation leaves of the first epochs share the first bottom tree.
     fn signer() -> (SecretKey, BottomTree) {
         let key = SecretKey::new(&[7; 32]);
         let bottom = key.bottom_tree(0);
@@ -117,14 +112,13 @@ mod tests {
         validator: u64,
     ) -> SignatureCheck {
         let signing_root = [epoch as u8; 32];
-        let leaf = compute_xmss_attestation_leaf_index(signed_epoch) as u32;
+        let leaf = signed_epoch as u32;
         SignatureCheck {
             validator,
             epoch,
-            leaf_index: compute_xmss_attestation_leaf_index(epoch) as u32,
             pubkey: key.public_key(),
             signing_root,
-            signature: key.sign(bottom, &signing_root, leaf),
+            signature: key.sign(bottom, &[signed_epoch as u8; 32], leaf),
         }
     }
 
@@ -148,7 +142,7 @@ mod tests {
 
     /// Past one lane group, so a forgery in either group is found.
     #[test]
-    fn only_entries_signed_at_another_leaf_are_forged() {
+    fn signatures_for_another_root_are_forged() {
         let key = signer();
         let body = (0..LANES as u64 + 3)
             .map(|epoch| {

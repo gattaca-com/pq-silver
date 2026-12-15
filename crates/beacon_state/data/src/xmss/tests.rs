@@ -7,12 +7,11 @@ use silver_ssz::{
     },
 };
 
-use super::{FIRST_SLOT_LEAF, LeafOffset, SignatureCheck, compute_xmss_leaf_index};
+use super::SignatureCheck;
 use crate::types::B256;
 
 const DOMAIN: B256 = [3; 32];
 
-/// Signs at the leaves around `FIRST_SLOT_LEAF`, which share one bottom tree.
 struct Signer {
     key: SecretKey,
     bottom: BottomTree,
@@ -21,7 +20,7 @@ struct Signer {
 impl Signer {
     fn new() -> Self {
         let key = SecretKey::new(&[7; 32]);
-        let bottom = key.bottom_tree((FIRST_SLOT_LEAF >> 16) as u32);
+        let bottom = key.bottom_tree(0);
         Self { key, bottom }
     }
 
@@ -31,7 +30,7 @@ impl Signer {
 }
 
 #[test]
-fn signature_at_another_message_types_leaf_is_rejected() {
+fn single_and_batch_accept_any_signed_leaf() {
     let signer = Signer::new();
     let pubkey = signer.key.public_key();
     let unsigned = [0u8; SIGNED_PROPOSER_PREFERENCES_PQ_SIZE];
@@ -41,22 +40,22 @@ fn signature_at_another_message_types_leaf_is_rejected() {
     let signed_at = |leaf_offset| {
         let mut signed = unsigned;
         signed[PROPOSER_PREFERENCES_SIZE..]
-            .copy_from_slice(&signer.sign(&signing_root, compute_xmss_leaf_index(0, leaf_offset)));
+            .copy_from_slice(&signer.sign(&signing_root, leaf_offset));
         signed
     };
-    let at_own_leaf = signed_at(LeafOffset::ProposerPreferences);
-    let at_ptc_leaf = signed_at(LeafOffset::PtcAttester);
+    let first = signed_at(33);
+    let second = signed_at(189);
 
-    let checks = [&at_own_leaf, &at_ptc_leaf]
+    let checks = [&first, &second]
         .map(|signed| SignatureCheck::proposer_preferences(signed, &pubkey, &DOMAIN));
     let mut valid = [false; 2];
     SignatureCheck::verify_batch(checks, &mut valid);
-    assert_eq!(valid, [true, false]);
+    assert_eq!(valid, [true, true]);
     assert_eq!(checks.map(|check| check.verify()), valid);
 }
 
 #[test]
-fn bid_verifies_only_at_a_bid_leaf() {
+fn bid_verifies_at_any_leaf() {
     let signer = Signer::new();
     let pubkey = signer.key.public_key();
     let mut signed_bid = vec![0u8; SIGNED_PQ_FIXED + EXECUTION_PAYLOAD_BID_MIN];
@@ -68,12 +67,13 @@ fn bid_verifies_only_at_a_bid_leaf() {
         &DOMAIN,
     );
 
-    let last_bid_leaf = FIRST_SLOT_LEAF - 1;
-    signed_bid[4..SIGNED_PQ_FIXED].copy_from_slice(&signer.sign(&signing_root, last_bid_leaf));
-    let check = SignatureCheck::execution_payload_bid(&signed_bid, &pubkey, &DOMAIN).unwrap();
-    assert!(check.verify());
-
-    let proposer_leaf = compute_xmss_leaf_index(0, LeafOffset::BeaconProposer);
-    signed_bid[4..SIGNED_PQ_FIXED].copy_from_slice(&signer.sign(&signing_root, proposer_leaf));
-    assert!(SignatureCheck::execution_payload_bid(&signed_bid, &pubkey, &DOMAIN).is_none());
+    for leaf in [0, 77] {
+        signed_bid[4..SIGNED_PQ_FIXED].copy_from_slice(&signer.sign(&signing_root, leaf));
+        let check = SignatureCheck::execution_payload_bid(&signed_bid, &pubkey, &DOMAIN).unwrap();
+        assert!(check.verify());
+        signed_bid[4] ^= 1;
+        assert!(
+            !SignatureCheck::execution_payload_bid(&signed_bid, &pubkey, &DOMAIN).unwrap().verify()
+        );
+    }
 }

@@ -1,3 +1,5 @@
+use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode};
+
 use super::{TreeGroup, TreeSpec, TreeView, TreeWriteView};
 use crate::{
     bls::DOMAIN_RANDAO,
@@ -61,11 +63,11 @@ impl RandaoMixesWriteView<'_> {
     /// Spec `process_randao`'s write under PQ: a VRF secret is not a
     /// signature a proposer could choose among, so it is hashed in rather
     /// than XORed.
-    pub fn mix_in_vrf_secret(&mut self, epoch: Epoch, secret: &B256) {
-        let mut preimage = [0u8; 2 * 32 + 4];
+    pub fn mix_in_vrf_secret(&mut self, epoch: Epoch, secret: &VRFNode) {
+        let mut preimage = [0u8; 32 + VRF_NODE_SIZE + 4];
         preimage[..32].copy_from_slice(&self.at_epoch(epoch));
-        preimage[32..64].copy_from_slice(secret);
-        preimage[64..].copy_from_slice(&DOMAIN_RANDAO.to_le_bytes());
+        preimage[32..32 + VRF_NODE_SIZE].copy_from_slice(secret);
+        preimage[32 + VRF_NODE_SIZE..].copy_from_slice(&DOMAIN_RANDAO.to_le_bytes());
         self.set(bucket(epoch) as u32, sha256(&preimage));
     }
 

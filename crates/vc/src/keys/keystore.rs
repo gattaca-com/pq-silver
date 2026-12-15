@@ -118,7 +118,7 @@ fn open(
         check_validator_path(&keystore.path, chain_id)?;
     }
     let pubkey_hex = keystore.pubkey.trim_start_matches("0x");
-    let mut pubkey: XMSSPubkey = [0; 32];
+    let mut pubkey = [0; size_of::<XMSSPubkey>()];
     hex::decode_to_slice(pubkey_hex, &mut pubkey).map_err(|_| "pubkey is not 32 bytes of hex")?;
 
     let candidates = [secrets.join(format!("0x{pubkey_hex}")), secrets.join(pubkey_hex)];

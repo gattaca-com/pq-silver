@@ -1,6 +1,8 @@
+use silver_crypto_simd::xmss::keccak::keccak256;
 use silver_ssz::ssz_view::{VRF_PROOF_SIZE, VRF_TREE_DEPTH};
 
 use super::*;
+use crate::{types::Slot, xmss::SignatureCheck};
 
 /// A BLS key's first byte has its compression flag set.
 fn legacy_key() -> BLSPubkey {
@@ -45,9 +47,9 @@ fn legacy_deposits_derive_their_keys_from_the_bls_key() {
 /// of the key's range, which leanVM replaces by surrogates.
 fn one_slot_key_proof(seed: &B256, slot: Slot) -> VRFProof {
     let mut proof = [0; VRF_PROOF_SIZE];
-    let (secret, siblings) = proof.split_at_mut(32);
+    let (secret, siblings) = proof.split_at_mut(VRF_NODE_SIZE);
     secret.copy_from_slice(&keccak256(&[b"VRF_SECRET", &seed[..], &slot.to_le_bytes()].concat()));
-    for (height, sibling) in siblings.chunks_exact_mut(32).enumerate() {
+    for (height, sibling) in siblings.chunks_exact_mut(VRF_NODE_SIZE).enumerate() {
         let index = (slot >> height) ^ 1;
         let surrogate =
             [b"VRF_SURROGATE", &seed[..], &index.to_le_bytes(), &[height as u8]].concat();
@@ -64,15 +66,18 @@ fn vrf_proofs_reveal_the_secret_their_slot_commits_to() {
     let seed = keccak256(b"leanxmss vrf test");
     let root_0 = b256("a642d9ee60c7f8f63e57df2c93caf0a7644e611311e534f800254039c0a324c2");
     let root_5 = b256("d2b0026ddf95eebe4a37660ccd1f7d089b573dbe4e348b6addf08bde1bc886f6");
-    assert!(is_valid_vrf_proof(&one_slot_key_proof(&seed, 0), 0, &root_0));
+    assert!(SignatureCheck::is_valid_vrf_proof(&one_slot_key_proof(&seed, 0), 0, &root_0));
 
     let proof = one_slot_key_proof(&seed, 5);
-    assert!(is_valid_vrf_proof(&proof, 5, &root_5));
-    assert!(!is_valid_vrf_proof(&proof, 4, &root_5), "wrong slot");
-    assert!(!is_valid_vrf_proof(&proof, 5 + (1 << VRF_TREE_DEPTH), &root_5), "high slot bits");
-    assert!(!is_valid_vrf_proof(&proof, 5, &root_0), "other validator");
+    assert!(SignatureCheck::is_valid_vrf_proof(&proof, 5, &root_5));
+    assert!(!SignatureCheck::is_valid_vrf_proof(&proof, 4, &root_5), "wrong slot");
+    assert!(
+        !SignatureCheck::is_valid_vrf_proof(&proof, 5 + (1 << VRF_TREE_DEPTH), &root_5),
+        "high slot bits"
+    );
+    assert!(!SignatureCheck::is_valid_vrf_proof(&proof, 5, &root_0), "other validator");
 
     let mut wrong_secret = proof;
     wrong_secret[0] ^= 1;
-    assert!(!is_valid_vrf_proof(&wrong_secret, 5, &root_5), "wrong secret");
+    assert!(!SignatureCheck::is_valid_vrf_proof(&wrong_secret, 5, &root_5), "wrong secret");
 }

@@ -8,9 +8,7 @@ use silver_common::{
         MAX_ATTESTING_INDICES_PQ, MAX_STARK_PROOF_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         SINGLE_ATT_PQ_SIZE, XMSSSignature,
     },
-    xmss::attestation_leaf,
 };
-use silver_crypto_simd::xmss::leaf_index;
 
 use crate::{
     ctx::ApiCtx,
@@ -56,10 +54,6 @@ impl SubmittedEntry for SubmittedAttestation {
 
     fn signature_check(&self, ctx: &ApiCtx) -> Result<Option<SignatureCheck>, &'static str> {
         let epoch = self.data.target.epoch;
-        let leaf_index = leaf_index(&self.signature);
-        if attestation_leaf(epoch) != Some(leaf_index) {
-            return Err("incorrect XMSS attestation leaf");
-        }
         let pubkey = ctx
             .read_state(|view| xmss_signing_key(&view, self.attester_index))
             .ok_or("attester_index names no XMSS validator")?;
@@ -67,7 +61,6 @@ impl SubmittedEntry for SubmittedAttestation {
         Ok(Some(SignatureCheck {
             validator: self.attester_index,
             epoch,
-            leaf_index,
             pubkey,
             signing_root: bls::compute_signing_root(&self.data.hash_tree_root(), &domain),
             signature: self.signature,
@@ -285,7 +278,6 @@ impl SubmittedEntry for BlsAttesterSlashing {
 pub(crate) mod tests {
     use std::sync::LazyLock;
 
-    use silver_beacon_state_data::xmss::compute_xmss_attestation_leaf_index;
     use silver_common::{
         TCacheProducer,
         ssz_hash::hash_attestation_data,
@@ -355,7 +347,7 @@ pub(crate) mod tests {
         data[56..88].copy_from_slice(&[0x22; 32]);
         data[88..96].copy_from_slice(&target_epoch.to_le_bytes());
         data[96..128].copy_from_slice(&[0x33; 32]);
-        let leaf = compute_xmss_attestation_leaf_index(target_epoch);
+        let leaf = target_epoch;
         xmss_signature(bls::DOMAIN_BEACON_ATTESTER, &hash_attestation_data(&data), leaf)
     }
 
@@ -429,13 +421,11 @@ pub(crate) mod tests {
         assert_eq!(failures[0]["message"], "attester_index names no XMSS validator");
     }
 
-    /// The leaf is checked before the registry is read or the signature
-    /// verified.
     #[test]
-    fn signature_at_another_epoch_s_leaf_fails_its_entry() {
+    fn signature_for_another_target_fails_its_entry() {
         let body = format!("[{}]", entry_signed(TARGET_EPOCH, 1, 0, &signature_targeting(299)));
         let response = submit(&pq_ctx(), &body).1;
-        assert_eq!(json_failures(&response)[0]["message"], "incorrect XMSS attestation leaf");
+        assert_eq!(json_failures(&response)[0]["message"], "invalid signature");
     }
 
     #[test]

@@ -8,7 +8,7 @@ mod vrf;
 
 use std::{
     collections::VecDeque,
-    fs::{self, File},
+    fs,
     os::unix::fs::DirBuilderExt,
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -17,10 +17,9 @@ use std::{
 
 use lean_xmss::{PUB_KEY_SIZE, SIG_SIZE};
 use silver_common::{
-    Error, SLOTS_PER_EPOCH,
-    ssz_view::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey},
+    Error,
+    ssz_view::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey, padded_signing_root},
     vc_spine::{KeyWork, SignAnswer, SignRequest, SigningReport},
-    xmss::{SlotDuty, attestation_leaf},
 };
 
 pub use self::tile::SignerTile;
@@ -47,7 +46,7 @@ pub enum Submitted {
 
 struct SigningKey {
     loaded: LoadedKey,
-    leaf_record: File,
+    guard: LeafGuard,
     cache: CacheFile,
     vrf: VrfKey,
 }
@@ -59,15 +58,10 @@ pub struct Signer {
     /// Sorted by pubkey.
     keys: Box<[SigningKey]>,
     vrf_source: Option<VrfSource>,
-    guard: LeafGuard,
     /// Each with when it was queued.
-    signs: VecDeque<(usize, SignRequest, Instant)>,
-    /// A leaf of each bottom tree every key prepares, front first.
-    trees: VecDeque<u32>,
-    /// The next key to prepare the front tree for.
-    next_key: usize,
-    /// The highest attestation and slot-duty trees queued for preparing.
-    prepared_trees: [Option<u32>; 2],
+    signs: VecDeque<(usize, SignRequest, Option<u32>, Instant)>,
+    trees: VecDeque<(usize, u32)>,
+    prepared_trees: Vec<Option<u32>>,
     times: SigningTimes,
 }
 
@@ -91,31 +85,28 @@ impl Signer {
             let pubkey = hex::encode(twice[0].0.pubkey);
             return Err(Error::ConfigError(format!("key 0x{pubkey} listed twice")));
         }
-        let records = loaded
-            .iter()
-            .map(|(key, _)| data_dir.join(format!("0x{}.leaves", hex::encode(key.pubkey))));
-        let (guard, leaf_records) = LeafGuard::open(records, init_leaf_records)?;
         let vrf_source = vrf_source.map(|source| {
             source.for_keys(|pubkey| {
                 loaded.binary_search_by_key(pubkey, |(key, _)| key.pubkey).is_ok()
             })
         });
-        let keys = loaded
+        let keys: Box<[SigningKey]> = loaded
             .into_iter()
-            .zip(leaf_records)
-            .map(|((loaded, cache), leaf_record)| {
+            .map(|(loaded, cache)| {
+                let path = data_dir.join(format!("0x{}.leaves", hex::encode(loaded.pubkey)));
+                let guard = LeafGuard::open(&path, init_leaf_records).map_err(|error| {
+                    Error::ConfigError(format!("leaf record {}: {error}", path.display()))
+                })?;
                 let vrf = VrfKey::new(&loaded.pubkey, vrf_source.as_ref(), data_dir);
-                SigningKey { loaded, leaf_record, cache, vrf }
+                Ok::<_, Error>(SigningKey { loaded, guard, cache, vrf })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         Ok(Self {
+            prepared_trees: vec![None; keys.len()],
             keys,
             vrf_source,
-            guard,
             signs: VecDeque::new(),
             trees: VecDeque::new(),
-            next_key: 0,
-            prepared_trees: [None; 2],
             times: SigningTimes::default(),
         })
     }
@@ -131,35 +122,33 @@ impl Signer {
         else {
             return Submitted::NotOurs;
         };
-        if let KeyWork::Sign { leaf_index, signing_root } = request.work {
-            let leaf_record = &self.keys[key].leaf_record;
-            if !self.guard.admit(key, leaf_index, &signing_root, leaf_record) {
-                self.times.answered(request, false, Duration::ZERO, Duration::ZERO);
-                return Submitted::Refused;
+        let leaf = match request.work {
+            KeyWork::Sign { signing_root } => {
+                let Some(leaf) = self.keys[key].guard.reserve(request, signing_root) else {
+                    self.times.answered(request, false, Duration::ZERO, Duration::ZERO);
+                    return Submitted::Refused;
+                };
+                Some(leaf)
             }
-        }
-        self.signs.push_back((key, *request, Instant::now()));
+            KeyWork::VrfProof => None,
+        };
+        self.signs.push_back((key, *request, leaf, Instant::now()));
         self.times.queued(self.signs.len());
         Submitted::Queued
     }
 
-    /// Queues, for every key, the attestation and slot-duty trees `slot`
-    /// signs in, then the tree after each. A slot-duty tree lasts 8192 slots,
-    /// so a boundary finds its tree long built.
-    pub fn prepare_for(&mut self, slot: u64) {
-        let leaves =
-            [attestation_leaf(slot / SLOTS_PER_EPOCH), SlotDuty::BeaconProposer.leaf(slot)];
-        for ahead in [0, 1] {
-            for (prepared, leaf) in self.prepared_trees.iter_mut().zip(leaves) {
-                let Some(tree) = leaf.map(|leaf| (leaf >> TREE_LEAVES_LOG2) + ahead) else {
-                    continue;
-                };
-                if prepared.is_some_and(|prepared| prepared >= tree) {
-                    continue;
-                }
-                *prepared = Some(tree);
-                silver_log::info!(keys = self.keys.len(), tree, "preparing bottom trees");
-                self.trees.push_back(tree << TREE_LEAVES_LOG2);
+    pub fn prepare_for(&mut self, _slot: u64) {
+        for (index, key) in self.keys.iter().enumerate() {
+            let Some(leaf) = key.guard.next() else { continue };
+            let tree = leaf >> TREE_LEAVES_LOG2;
+            if self.prepared_trees[index] == Some(tree) {
+                continue;
+            }
+            self.prepared_trees[index] = Some(tree);
+            silver_log::info!(index, tree, "preparing bottom trees");
+            self.trees.push_back((index, leaf));
+            if let Some(next) = leaf.checked_add(1 << TREE_LEAVES_LOG2) {
+                self.trees.push_back((index, next));
             }
         }
     }
@@ -173,41 +162,38 @@ impl Signer {
     /// Does the next job, a signature or proof before a bottom tree, and
     /// hands over its answer. False with nothing to do.
     pub fn work(&mut self, answered: impl FnOnce(&SignRequest, SignAnswer)) -> bool {
-        if let Some((key, request, queued)) = self.signs.pop_front() {
+        if let Some((key, request, leaf, queued)) = self.signs.pop_front() {
             let started = Instant::now();
-            let answer = self.sign(key, &request);
+            let answer = self.sign(key, &request, leaf);
             let ok = !matches!(answer, SignAnswer::Refused);
             self.times.answered(&request, ok, started - queued, started.elapsed());
             answered(&request, answer);
             return true;
         }
-        let Some(&leaf) = self.trees.front() else { return false };
-        let SigningKey { loaded, cache, .. } = &mut self.keys[self.next_key];
+        let Some((key, leaf)) = self.trees.pop_front() else { return false };
+        let SigningKey { loaded, cache, .. } = &mut self.keys[key];
         let started = Instant::now();
         let prepared = survive_panic(leaf, || loaded.xmss.prepare(leaf)).is_some();
         if prepared {
             cache.persist(loaded);
         }
         self.times.prepared(prepared, started.elapsed());
-        self.next_key += 1;
-        if self.next_key == self.keys.len() {
-            self.next_key = 0;
-            self.trees.pop_front();
-            silver_log::info!(tree = leaf >> TREE_LEAVES_LOG2, "bottom trees prepared");
-        }
+        silver_log::info!(key, tree = leaf >> TREE_LEAVES_LOG2, "bottom tree prepared");
         true
     }
 
-    fn sign(&mut self, key: usize, request: &SignRequest) -> SignAnswer {
-        let SigningKey { loaded, leaf_record, vrf, .. } = &mut self.keys[key];
+    fn sign(&mut self, key: usize, request: &SignRequest, leaf: Option<u32>) -> SignAnswer {
+        let SigningKey { loaded, guard, vrf, .. } = &mut self.keys[key];
         match request.work {
-            KeyWork::Sign { leaf_index, signing_root } => {
+            KeyWork::Sign { signing_root } => {
+                let leaf_index = leaf.expect("signing requests reserve a leaf");
                 let Some(signature) = survive_panic(leaf_index, || {
-                    lean_xmss::sign(&loaded.xmss, &signing_root, leaf_index).to_bytes()
+                    lean_xmss::sign(&loaded.xmss, &padded_signing_root(&signing_root), leaf_index)
+                        .to_bytes()
                 }) else {
                     return SignAnswer::Refused;
                 };
-                match leaf_record.sync_data() {
+                match guard.sync() {
                     Ok(()) => SignAnswer::Signature(signature),
                     Err(error) => {
                         silver_log::error!(%error, leaf_index, "not signed: leaf record not synced");
@@ -262,12 +248,12 @@ mod tests {
         Signer::load(&keys, data_dir, None, None, true).unwrap()
     }
 
-    fn request(pubkey: XMSSPubkey, leaf_index: u32, signing_root: [u8; 32]) -> SignRequest {
+    fn request(pubkey: XMSSPubkey, signing_root: [u8; 32]) -> SignRequest {
         SignRequest {
             slot: SLOT,
             purpose: SignPurpose::Attestation { validator_index: 7, committee_index: 3 },
             pubkey,
-            work: KeyWork::Sign { leaf_index, signing_root },
+            work: KeyWork::Sign { signing_root },
         }
     }
 
@@ -284,17 +270,16 @@ mod tests {
     fn signatures_verify_under_the_beacon_nodes_verifier() {
         let dir = tempfile::tempdir().unwrap();
         let mut signer = signer(&[1, 2], dir.path());
-        let leaf = attestation_leaf(SLOT / SLOTS_PER_EPOCH).unwrap();
         let pubkeys = signer.pubkeys().copied().collect::<Vec<_>>();
         for (pubkey, root) in pubkeys.into_iter().zip([[0x5a; 32], [0x5b; 32]]) {
-            assert_eq!(signer.submit(&request(pubkey, leaf, root)), Submitted::Queued);
+            assert_eq!(signer.submit(&request(pubkey, root)), Submitted::Queued);
         }
         for (request, answer) in answers(&mut signer, 2) {
-            let KeyWork::Sign { leaf_index, signing_root } = request.work else { unreachable!() };
+            let KeyWork::Sign { signing_root } = request.work else { unreachable!() };
             let SignAnswer::Signature(signature) = answer else { panic!("signed") };
             assert!(silver_crypto_simd::xmss::verify(
                 &request.pubkey,
-                u64::from(leaf_index),
+                0,
                 &signing_root,
                 &signature
             ));
@@ -302,12 +287,13 @@ mod tests {
     }
 
     #[test]
-    fn woof_and_legacy_aggregates_cannot_both_use_the_slot_leaf() {
+    fn woof_and_legacy_aggregates_conflict_in_the_same_slot() {
         use silver_beacon_state_data::bls::DOMAIN_AGGREGATE_AND_PROOF;
         use silver_chain_spec::SpecConfig;
         use silver_common::{
             ssz_hash_pq::{hash_tree_root_aggregate_and_proof, hash_tree_root_aggregate_header},
             ssz_view::ATTESTATION_PQ_FIXED,
+            vc_spine::ServedAggregate,
         };
 
         use crate::signing::SigningDomains;
@@ -315,7 +301,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut signer = signer(&[1], dir.path());
         let pubkey = *signer.pubkeys().next().unwrap();
-        let leaf = SlotDuty::AggregateAndProof.leaf(SLOT).unwrap();
+
         let mut aggregate = vec![0; ATTESTATION_PQ_FIXED + 1];
         aggregate[..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
         aggregate[4..12].copy_from_slice(&SLOT.to_le_bytes());
@@ -329,13 +315,20 @@ mod tests {
         let domains = SigningDomains::new(&SpecConfig::mainnet(), [0x8d; 32]);
         let header = domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, SLOT, &header);
         let legacy = domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, SLOT, &legacy);
-        let sign_header = request(pubkey, leaf, header);
+        let aggregate_request = |root| SignRequest {
+            purpose: SignPurpose::Aggregate {
+                validator_index: 7,
+                served: ServedAggregate { start: 0, end: 1 },
+            },
+            ..request(pubkey, root)
+        };
+        let sign_header = aggregate_request(header);
         assert_eq!(signer.submit(&sign_header), Submitted::Queued);
-        assert_eq!(signer.submit(&request(pubkey, leaf, legacy)), Submitted::Refused);
+        assert_eq!(signer.submit(&aggregate_request(legacy)), Submitted::Refused);
         let (_, SignAnswer::Signature(signature)) = answers(&mut signer, 1).remove(0) else {
             panic!("header signed");
         };
-        assert!(silver_crypto_simd::xmss::verify(&pubkey, leaf.into(), &header, &signature));
+        assert!(silver_crypto_simd::xmss::verify(&pubkey, 0, &header, &signature));
     }
 
     #[test]
@@ -343,9 +336,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut signer = signer(&[1, 2], dir.path());
         signer.prepare_for(SLOT);
-        let leaf = attestation_leaf(SLOT / SLOTS_PER_EPOCH).unwrap();
         let pubkey = *signer.pubkeys().nth(1).unwrap();
-        assert_eq!(signer.submit(&request(pubkey, leaf, [1; 32])), Submitted::Queued);
+        assert_eq!(signer.submit(&request(pubkey, [1; 32])), Submitted::Queued);
         let mut answered = None;
         assert!(signer.work(|request, _| answered = Some(*request)));
         assert_eq!(answered.map(|request| request.pubkey), Some(pubkey));
@@ -399,16 +391,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut signer = signer(&[3], dir.path());
         let pubkey = *signer.pubkeys().next().unwrap();
-        let leaf = SlotDuty::BeaconProposer.leaf(SLOT).unwrap();
 
-        assert_eq!(signer.submit(&request(pubkey, leaf, [1; 32])), Submitted::Queued);
-        assert_eq!(
-            signer.submit(&request(pubkey, leaf, [2; 32])),
-            Submitted::Refused,
-            "another root"
-        );
-        assert_eq!(signer.submit(&request([0xee; 32], leaf, [1; 32])), Submitted::NotOurs);
-        let reveal = SignRequest { work: KeyWork::VrfProof, ..request(pubkey, leaf, [1; 32]) };
+        assert_eq!(signer.submit(&request(pubkey, [1; 32])), Submitted::Queued);
+        assert_eq!(signer.submit(&request(pubkey, [2; 32])), Submitted::Refused, "another root");
+        assert_eq!(signer.submit(&request([0xee; 32], [1; 32])), Submitted::NotOurs);
+        let reveal = SignRequest { work: KeyWork::VrfProof, ..request(pubkey, [1; 32]) };
         assert_eq!(
             signer.submit(&reveal),
             Submitted::Queued,

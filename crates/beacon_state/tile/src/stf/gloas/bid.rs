@@ -6,13 +6,12 @@ use silver_beacon_state_data::{
     Immutable, SLOTS_PER_EPOCH, SpecConfig, StateWriterView, bid_signing_root,
     bls::{self, G2_POINT_AT_INFINITY, SigBatch},
     pq::xmss_pubkey,
-    xmss::{SignatureCheck, is_builder_bid_leaf_index},
+    xmss::SignatureCheck,
 };
 use silver_common::ssz_view::{
     ExecutionPayloadBidView, SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView,
     XMSS_SIGNATURE_SIZE,
 };
-use silver_crypto_simd::xmss::leaf_index;
 
 use crate::{
     error::ExecutionPayloadBidError as E, ssz_hash_gloas::hash_execution_payload_bid,
@@ -32,10 +31,6 @@ pub fn process_execution_payload_bid(
     let (bid, has_empty_signature) = if epoch.is_pq(view.imm) {
         let signature = SignedExecutionPayloadBidPqView::signature(signed_bid);
         let bid = decode_signed_bid(signed_bid, true)?;
-        let leaf_index = u64::from(leaf_index(signature));
-        if bid.builder_index != BUILDER_INDEX_SELF_BUILD && !is_builder_bid_leaf_index(leaf_index) {
-            return Err(E::LeafNotForBids { index: bid.builder_index, leaf_index });
-        }
         (bid, *signature == [0; XMSS_SIGNATURE_SIZE])
     } else {
         let signature = SignedExecutionPayloadBidView::signature(signed_bid);
@@ -169,8 +164,7 @@ pub fn verify_execution_payload_bid_signature_pq(
     let Some(check) =
         SignatureCheck::execution_payload_bid(signed_bid, xmss_pubkey(&builder_pubkey), &domain)
     else {
-        let leaf_index = leaf_index(SignedExecutionPayloadBidPqView::signature(signed_bid)).into();
-        return Err(E::LeafNotForBids { index, leaf_index });
+        return Err(E::BadSignature { index });
     };
     if !check.verify() {
         return Err(E::BadSignature { index });

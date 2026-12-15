@@ -7,8 +7,8 @@ use silver_common::{
         MAX_VALIDATORS_PER_COMMITTEE, SIGNED_AGG_PROOF_PQ_MIN, SIGNED_PQ_FIXED, XMSSSignature,
         bitvector_word,
     },
-    xmss::SlotDuty,
 };
+#[cfg(test)]
 use silver_crypto_simd::xmss::leaf_index;
 
 use crate::{
@@ -42,7 +42,7 @@ pub(crate) fn post_aggregate_header(req: &Request<'_>, ctx: &ApiCtx, resp: &mut 
     if !ctx.spec.is_pq_at_slot(message.aggregate.data.slot) {
         return resp.error(400, "WOOF aggregate headers require the PQ fork");
     }
-    if let Err(reason) = message.aggregate.validate(&signature) {
+    if let Err(reason) = message.aggregate.validate() {
         return resp.error(400, reason);
     }
     let len = SIGNED_PQ_FIXED + HEADER_FIXED + message.aggregate.ssz_len();
@@ -110,16 +110,13 @@ impl SubmittedAggregateAttestation {
         ATTESTATION_PQ_FIXED + self.aggregation_bits.as_bytes().len()
     }
 
-    fn validate(&self, signature: &XMSSSignature) -> Result<(), &'static str> {
+    fn validate(&self) -> Result<(), &'static str> {
         if bitvector_word(&self.committee_bits).count_ones() != 1 {
             return Err("committee_bits must name exactly one committee");
         }
         let bits = self.aggregation_bits.as_bytes();
         if bits.last().is_none_or(|&last| last == 0) {
             return Err("aggregation_bits is not a bitlist over one committee");
-        }
-        if SlotDuty::AggregateAndProof.leaf(self.data.slot) != Some(leaf_index(signature)) {
-            return Err("incorrect XMSS aggregate and proof leaf");
         }
         Ok(())
     }
@@ -134,7 +131,7 @@ impl SubmittedAggregateAttestation {
 
 impl SubmittedEntry for SubmittedAggregate<'_> {
     fn accept(&self, _ctx: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
-        self.message.aggregate.validate(&self.signature)?;
+        self.message.aggregate.validate()?;
         Ok([GossipTopic::BeaconAggregateAndProof])
     }
 
@@ -179,9 +176,7 @@ mod tests {
         hex::encode(signature)
     }
 
-    fn own_leaf() -> u32 {
-        SlotDuty::AggregateAndProof.leaf(SLOT).unwrap()
-    }
+    const LEAF: u32 = 7;
 
     /// One entry of the array a validator client posts, spelled as the
     /// schemas do.
@@ -208,7 +203,7 @@ mod tests {
 
     #[test]
     fn accepted_aggregate_encodes_as_the_gossip_message() {
-        let entries = format!("[{}]", entry("1a05", "0400", own_leaf()));
+        let entries = format!("[{}]", entry("1a05", "0400", LEAF));
         let mut submissions = submissions();
         let posted = posting("/eth/v2/validator/aggregate_and_proofs", &entries);
         let Outcome::AwaitingVerdicts(submission) =
@@ -220,7 +215,7 @@ mod tests {
         assert_eq!(accepted.topic, GossipTopic::BeaconAggregateAndProof);
         let ssz = submissions.read_buffer(accepted.ssz).unwrap();
         assert!(SignedAggregateAndProofPqView::check_size(ssz));
-        assert_eq!(leaf_index(SignedAggregateAndProofPqView::signature(ssz)), own_leaf());
+        assert_eq!(leaf_index(SignedAggregateAndProofPqView::signature(ssz)), LEAF);
         assert_eq!(SignedAggregateAndProofPqView::aggregator_index(ssz), 7);
         let data = SignedAggregateAndProofPqView::agg_data(ssz);
         assert_eq!(data.slot(), SLOT);
@@ -237,16 +232,16 @@ mod tests {
         let ctx = ctx();
         let entries = format!(
             "[{},{},{},{},{}]",
-            entry("1a05", "0400", own_leaf()),
-            entry("1a00", "0400", own_leaf()),
-            entry("", "0400", own_leaf()),
-            entry("1a05", "0600", own_leaf()),
-            entry("1a05", "0400", own_leaf() - 1),
+            entry("1a05", "0400", LEAF),
+            entry("1a00", "0400", LEAF),
+            entry("", "0400", LEAF),
+            entry("1a05", "0600", LEAF),
+            entry("1a05", "0400", LEAF - 1),
         );
         let Outcome::AwaitingVerdicts(submission) = submit(&ctx, &entries).0 else {
             panic!("the well-formed entry defers")
         };
-        assert_eq!(submission.accepted.len(), 1);
+        assert_eq!(submission.accepted.len(), 2);
         assert_eq!(submission.accepted[0].body_index, 0);
         let failed: Vec<_> =
             submission.failures.iter().map(|f| (f.body_index, f.message)).collect();
@@ -255,10 +250,9 @@ mod tests {
             (1, bitlist),
             (2, bitlist),
             (3, "committee_bits must name exactly one committee"),
-            (4, "incorrect XMSS aggregate and proof leaf"),
         ]);
 
-        let (outcome, response) = submit(&ctx, &format!("[{}]", entry("1a05", "0000", own_leaf())));
+        let (outcome, response) = submit(&ctx, &format!("[{}]", entry("1a05", "0000", LEAF)));
         assert_eq!(outcome, Outcome::Response(None));
         assert_eq!(status_code(&response), "400");
         let parsed: serde_json::Value = serde_json::from_slice(body(&response)).unwrap();
@@ -274,9 +268,9 @@ mod tests {
     #[test]
     fn pre_pq_shapes_are_a_malformed_body() {
         let too_long = "01".repeat(MAX_AGGREGATION_BITS_LEN + 1);
-        let old_width = entry("1a05", "0400000000000000", own_leaf());
-        let odd_proof = entry("1a05", "0400", own_leaf()).replace("0xabcdef", "0xabcde");
-        for entry in [entry(&too_long, "0400", own_leaf()), old_width, odd_proof] {
+        let old_width = entry("1a05", "0400000000000000", LEAF);
+        let odd_proof = entry("1a05", "0400", LEAF).replace("0xabcdef", "0xabcde");
+        for entry in [entry(&too_long, "0400", LEAF), old_width, odd_proof] {
             let (outcome, response) = submit(&ctx(), &format!("[{entry}]"));
             assert_eq!(outcome, Outcome::Response(None));
             assert_eq!(status_code(&response), "400");

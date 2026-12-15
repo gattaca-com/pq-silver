@@ -236,8 +236,6 @@ pub enum ExecutionPayloadBidError {
     BadBuilderPubkey { index: u64 },
     #[error("builder {index} bid signature is invalid")]
     BadSignature { index: u64 },
-    #[error("builder {index} bid signed at leaf {leaf_index}, which is not reserved for bids")]
-    LeafNotForBids { index: u64, leaf_index: u64 },
     #[error("self-build bid has no builder signature to verify")]
     SelfBuildUnsigned,
     #[error("{got} blob commitments exceeds max {max}")]
@@ -445,8 +443,6 @@ pub enum AttesterSlashingError {
     Malformed { len: usize },
     #[error("indexed attestation has no attesting indices")]
     NoAttestingIndices,
-    #[error("XMSS attestation leaf index overflows for target epoch {epoch}")]
-    AttestationLeafOverflow { epoch: u64 },
     #[error("no slashable validator in attesting-indices intersection")]
     NoSlashedIntersection,
 }

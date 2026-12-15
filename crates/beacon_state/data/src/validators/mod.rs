@@ -10,7 +10,7 @@ pub use delta::{ValidatorsView, ValidatorsWriteView};
 pub(crate) use finalized::VALIDATOR_PQ_SSZ_SIZE;
 pub use finalized::{FinalizedValidators, ValSeed, ValidatorsDecodeError};
 use flux_profiler::timed;
-use silver_ssz::ssz_view::XMSSPubkey;
+use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
 
 use crate::{
     Withdrawals,
@@ -167,7 +167,7 @@ pub fn validator_hash(
 #[inline]
 pub fn validator_hash_xmss(
     pubkey: &XMSSPubkey,
-    vrf_root: &B256,
+    vrf_root: &VRFNode,
     credentials: &Withdrawals,
     effective_balance: u64,
     slashed: bool,
@@ -180,8 +180,8 @@ pub fn validator_hash_xmss(
     slashed_chunk[0] = u8::from(slashed);
 
     let chunks = [
-        *pubkey,
-        *vrf_root,
+        hash_fixed_bytes(pubkey),
+        hash_fixed_bytes(vrf_root),
         credentials.0,
         uint64_chunk(effective_balance),
         slashed_chunk,

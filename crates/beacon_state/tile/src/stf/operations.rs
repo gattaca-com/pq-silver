@@ -16,8 +16,8 @@ use silver_common::ssz_view::{
     CONSOLIDATION_REQUEST_SIZE, ConsolidationRequestView, DEPOSIT_REQUEST_SIZE, DepositRequestView,
     SIGNED_BLS_CHANGE_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SignedBlsToExecutionChangeView,
     SignedVoluntaryExitView, VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE,
-    ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_REQUEST_SIZE,
-    WithdrawalRequestView, XMSSPubkey,
+    VRF_NODE_SIZE, ValidatorPreregistrationRequestView, VoluntaryExitRequestView,
+    WITHDRAWAL_REQUEST_SIZE, WithdrawalRequestView, XMSSPubkey,
 };
 
 use crate::{
@@ -162,7 +162,7 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
                 xmss_pubkey(&scheme.deposit_pubkey(&pubkey)),
                 |binding| {
                     binding.withdrawal_credentials == credentials.0 &&
-                        binding.vrf_root == signature[..32]
+                        binding.vrf_root == signature[..VRF_NODE_SIZE]
                 },
             )
         {

@@ -1,14 +1,14 @@
 use std::{collections::HashMap, thread, time::Duration};
 
 use lean_xmss::internals::{CACHED_BOTTOM_SIZE, CACHED_TREE_SIZE};
-use silver_common::ssz_view::XMSSPubkey;
+use silver_common::ssz_view::{VRF_NODE_SIZE, XMSS_PUBKEY_SIZE, XMSSPubkey};
 
 use super::source::Source;
 
 /// A top tree and the first attestation and slot-duty bottom trees.
 pub const RECORD_LEN: usize = CACHED_TREE_SIZE + 2 * CACHED_BOTTOM_SIZE;
 /// The companion `.bin`: each genesis validator's pubkey, then its VRF root.
-const METADATA_RECORD_LEN: usize = 32 + 32;
+const METADATA_RECORD_LEN: usize = XMSS_PUBKEY_SIZE + VRF_NODE_SIZE;
 const MAX_METADATA_LEN: usize = 1 << 24;
 /// About 0.9 MiB a request. The devnet's server takes ~0.85 s a request
 /// whatever its size (Teku's measurement), so records come in runs.
@@ -52,7 +52,7 @@ impl RemoteCache {
         let (records, []) = metadata.as_chunks::<METADATA_RECORD_LEN>() else {
             return Err(format!("{metadata_url} is not whole {METADATA_RECORD_LEN}-byte records"));
         };
-        let listed = records.iter().map(|record| *record.first_chunk().expect("32 bytes"));
+        let listed = records.iter().map(|record| *record.first_chunk().expect("XMSS pubkey"));
         let mut by_parameter = by_parameter(listed.enumerate());
         let before = by_parameter.len();
         by_parameter.retain(|parameter, (_, pubkey)| {
@@ -155,7 +155,7 @@ mod tests {
     }
 
     fn key(index: u8) -> XMSSPubkey {
-        let mut pubkey = [0; 32];
+        let mut pubkey = [0; XMSS_PUBKEY_SIZE];
         pubkey[16] = index;
         pubkey[0] = 0xff;
         pubkey

@@ -15,10 +15,9 @@ impl SignRequests {
         slot: u64,
         purpose: SignPurpose,
         pubkey: &XMSSPubkey,
-        leaf_index: u32,
         signing_root: [u8; 32],
     ) {
-        let work = KeyWork::Sign { leaf_index, signing_root };
+        let work = KeyWork::Sign { signing_root };
         self.0.push(SignRequest { slot, purpose, pubkey: *pubkey, work });
     }
 

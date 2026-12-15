@@ -8,7 +8,7 @@ use silver_beacon_state_data::{
     bls::{self, SigBatch},
     hash_tree_root_block_header,
     pq::xmss_pubkey,
-    xmss::{SignatureCheck, XMSS_RESERVED_LEAVES},
+    xmss::SignatureCheck,
 };
 use silver_common::ssz_view::{
     ATTESTATION_DATA_SIZE, AttestationDataView, AttesterSlashingPqView, BEACON_BLOCK_HEADER_SIZE,
@@ -390,29 +390,19 @@ impl<'a> SlashedAttestation<'a> {
         validator_count: usize,
     ) -> std::result::Result<[Self; 2], AttesterSlashingError> {
         let pair = Self::pair(slashing, is_pq)?;
-        Self::check_pair(&pair, validator_count, is_pq)?;
+        Self::check_pair(&pair, validator_count)?;
         Ok(pair)
     }
 
     fn check_pair(
         [first, second]: &[Self; 2],
         validator_count: usize,
-        is_pq: bool,
     ) -> std::result::Result<(), AttesterSlashingError> {
         if !is_slashable_attestation_data(first.data.as_bytes(), second.data.as_bytes()) {
             return Err(AttesterSlashingError::NotSlashableData);
         }
         check_attesting_indices(first.indices, validator_count)?;
         check_attesting_indices(second.indices, validator_count)?;
-        if is_pq {
-            // The aggregate proof verifier does not derive the XMSS leaf.
-            for attestation in [first, second] {
-                let epoch = attestation.data.target_epoch();
-                XMSS_RESERVED_LEAVES
-                    .checked_add(epoch)
-                    .ok_or(AttesterSlashingError::AttestationLeafOverflow { epoch })?;
-            }
-        }
         Ok(())
     }
 
@@ -485,7 +475,7 @@ pub fn validate_pq_attester_slashing_for_gossip(
     if !attesting_indices_name_unseen(first.indices, second.indices, seen, sort_buf) {
         return Ok(false);
     }
-    SlashedAttestation::check_pair(&pair, view.validators.count(), true)?;
+    SlashedAttestation::check_pair(&pair, view.validators.count())?;
 
     let current_epoch = view.slot.current_epoch();
     let mut slashable = false;

@@ -1,10 +1,14 @@
 use std::io::{self, Write};
 
-use silver_ssz::ssz_view::XMSSPubkey;
+use silver_ssz::ssz_view::{
+    BUILDER_PREREGISTRATION_REQUEST_SIZE, BuilderPreregistrationRequestView,
+    VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VRFNode, ValidatorPreregistrationRequestView,
+    XMSSPubkey,
+};
 
 use crate::{
     decompose::u64_le,
-    merkle::{merkleize, uint64_chunk},
+    merkle::{hash_fixed_bytes, merkleize, uint64_chunk},
     types::{B256, Epoch},
 };
 
@@ -26,19 +30,21 @@ pub trait Preregistration: Copy + Default + PartialEq {
 pub struct ValidatorPreregistration {
     pub pubkey: XMSSPubkey,
     pub withdrawal_credentials: B256,
-    pub vrf_root: B256,
+    pub vrf_root: VRFNode,
     pub expiry_epoch: Epoch,
 }
 
 impl Preregistration for ValidatorPreregistration {
-    const SSZ_SIZE: usize = 32 + 32 + 32 + 8;
-
+    const SSZ_SIZE: usize = VALIDATOR_PREREGISTRATION_REQUEST_SIZE + 8;
     fn from_ssz(s: &[u8]) -> Self {
+        let request = s.first_chunk().unwrap();
         Self {
-            pubkey: s[..32].try_into().unwrap(),
-            withdrawal_credentials: s[32..64].try_into().unwrap(),
-            vrf_root: s[64..96].try_into().unwrap(),
-            expiry_epoch: u64_le(s, 96),
+            pubkey: *ValidatorPreregistrationRequestView::pubkey(request),
+            withdrawal_credentials: *ValidatorPreregistrationRequestView::withdrawal_credentials(
+                request,
+            ),
+            vrf_root: *ValidatorPreregistrationRequestView::vrf_root(request),
+            expiry_epoch: u64_le(s, VALIDATOR_PREREGISTRATION_REQUEST_SIZE),
         }
     }
 
@@ -51,9 +57,9 @@ impl Preregistration for ValidatorPreregistration {
 
     fn hash_tree_root(&self) -> B256 {
         merkleize(&[
-            self.pubkey,
+            hash_fixed_bytes(&self.pubkey),
             self.withdrawal_credentials,
-            self.vrf_root,
+            hash_fixed_bytes(&self.vrf_root),
             uint64_chunk(self.expiry_epoch),
         ])
     }
@@ -72,13 +78,16 @@ pub struct BuilderPreregistration {
 }
 
 impl Preregistration for BuilderPreregistration {
-    const SSZ_SIZE: usize = 32 + 32 + 8;
-
+    const SSZ_SIZE: usize = BUILDER_PREREGISTRATION_REQUEST_SIZE + 8;
     fn from_ssz(s: &[u8]) -> Self {
+        let request = s.first_chunk().unwrap();
         Self {
-            pubkey: s[..32].try_into().unwrap(),
-            withdrawal_credentials: s[32..64].try_into().unwrap(),
-            expiry_epoch: u64_le(s, 64),
+            pubkey: *BuilderPreregistrationRequestView::pubkey(request),
+            withdrawal_credentials: *BuilderPreregistrationRequestView::withdrawal_credentials(
+                request,
+            ),
+
+            expiry_epoch: u64_le(s, BUILDER_PREREGISTRATION_REQUEST_SIZE),
         }
     }
 
@@ -89,7 +98,11 @@ impl Preregistration for BuilderPreregistration {
     }
 
     fn hash_tree_root(&self) -> B256 {
-        merkleize(&[self.pubkey, self.withdrawal_credentials, uint64_chunk(self.expiry_epoch)])
+        merkleize(&[
+            hash_fixed_bytes(&self.pubkey),
+            self.withdrawal_credentials,
+            uint64_chunk(self.expiry_epoch),
+        ])
     }
 
     #[inline]

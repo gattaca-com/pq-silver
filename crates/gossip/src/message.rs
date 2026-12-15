@@ -446,8 +446,9 @@ mod tests {
         let read = |len, format| read_message_length(&snappy_length_prefix(len), &topic, format);
         assert_eq!(read(240, ForkName::Gloas).unwrap(), 240);
         assert!(matches!(read(241, ForkName::Gloas), Err(Error::GossipPayloadTooLarge)));
-        assert_eq!(read(2548, ForkName::Pq).unwrap(), 2548);
-        assert!(matches!(read(2549, ForkName::Pq), Err(Error::GossipPayloadTooLarge)));
+        let size = topic.max_uncompressed_size(ForkName::Pq);
+        assert_eq!(read(size, ForkName::Pq).unwrap(), size);
+        assert!(matches!(read(size + 1, ForkName::Pq), Err(Error::GossipPayloadTooLarge)));
         assert!(matches!(read(240, ForkName::Pq), Err(Error::GossipPayloadTooSmall)));
     }
 

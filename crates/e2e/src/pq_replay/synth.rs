@@ -12,7 +12,6 @@ use silver_common::{
         hash_tree_root_fork_data,
     },
     ssz_view::{ATTESTATION_DATA_SIZE, XMSSPubkey, XMSSSignature},
-    xmss::attestation_leaf,
 };
 use silver_config::Network;
 
@@ -72,7 +71,7 @@ impl SynthPlan {
             DOMAIN_BEACON_ATTESTER,
             &hash_tree_root_fork_data(spec.fork_version_at(epoch), &anchor.genesis_validators_root),
         );
-        let leaf = attestation_leaf(epoch).expect("an attestation leaf");
+        let leaf = u32::try_from(epoch).map_err(|_| "replay epoch exceeds the XMSS leaf range")?;
         let datas: Vec<_> = self.slots.clone().map(|slot| anchor.attestation_data(slot)).collect();
         let signers: Vec<_> = (datas.iter().zip(&anchor.committees))
             .flat_map(|(data, committee)| {

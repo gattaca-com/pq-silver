@@ -6,7 +6,7 @@ use silver_common::{
     RandaoReveal,
     json_fields::{bytes, parse_hex, parse_uint64, uint64},
     routes,
-    ssz_view::VRF_PROOF_SIZE,
+    ssz_view::{VRF_PROOF_SIZE, VRF_TREE_DEPTH, VRFNode},
     typed,
 };
 use silver_pbs::BuilderConfig;
@@ -79,8 +79,14 @@ pub(crate) fn produce_pq_block(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
     let Ok(body) = serde_json::from_slice::<PqBlockBody>(req.body) else {
         return resp.error(400, "invalid request body");
     };
-    let proof = body.randao_reveal.map(|Bytes32(node)| node);
-    let Some(randao_reveal) = resp.hold(proof.as_flattened()) else {
+    if body.randao_reveal.len() != VRF_TREE_DEPTH + 1 {
+        return resp.error(400, "wrong number of VRF nodes");
+    }
+    let mut proof = [0; VRF_PROOF_SIZE];
+    for (out, RevealNode(node)) in proof.as_chunks_mut().0.iter_mut().zip(body.randao_reveal) {
+        *out = node;
+    }
+    let Some(randao_reveal) = resp.hold(&proof) else {
         return;
     };
     resp.defer(Outcome::AwaitingProducedBlock(ProduceBlockRequest {
@@ -96,10 +102,13 @@ pub(crate) fn produce_pq_block(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Respo
 /// The VRF proof comes as its leaf and branch, one hex root each.
 #[derive(Deserialize)]
 struct PqBlockBody {
-    randao_reveal: [Bytes32; VRF_PROOF_SIZE / 32],
+    randao_reveal: Vec<RevealNode>,
     #[serde(default)]
     graffiti: Option<Bytes32>,
 }
+
+#[derive(Deserialize)]
+struct RevealNode(#[serde(deserialize_with = "bytes")] VRFNode);
 
 #[derive(Deserialize)]
 struct Bytes32(#[serde(deserialize_with = "bytes")] [u8; 32]);
@@ -548,15 +557,16 @@ mod tests {
     }
 
     fn vrf_roots(count: usize) -> String {
-        let roots: Vec<_> =
-            (0..count).map(|i| format!("\"0x{}\"", hex::encode([i as u8; 32]))).collect();
+        let roots: Vec<_> = (0..count)
+            .map(|i| format!("\"0x{}\"", hex::encode([i as u8; size_of::<VRFNode>()])))
+            .collect();
         roots.join(",")
     }
 
     /// ethlambda's `BeaconNodeClient::produce_pq_block`.
     #[test]
     fn ethlambda_pq_block_request_defers_for_local_block_contents() {
-        let roots = VRF_PROOF_SIZE / 32;
+        let roots = VRF_TREE_DEPTH + 1;
         let body = format!(
             "{{\"randao_reveal\":[{}],\"graffiti\":\"0x{}\"}}",
             vrf_roots(roots),
@@ -565,7 +575,7 @@ mod tests {
         let mut submissions = submissions();
         let request = post_pq_block(&pq_ctx(), SLOT + 1, &body, &mut submissions).unwrap();
         let RandaoReveal::Vrf(reveal) = request.randao_reveal else { panic!("a PQ reveal") };
-        let expected: Vec<_> = (0..roots).flat_map(|i| [i as u8; 32]).collect();
+        let expected: Vec<_> = (0..roots).flat_map(|i| [i as u8; size_of::<VRFNode>()]).collect();
         assert_eq!(submissions.read_buffer(reveal).unwrap(), expected);
         assert_eq!(request, ProduceBlockRequest {
             slot: SLOT + 1,
@@ -583,7 +593,7 @@ mod tests {
 
     #[test]
     fn pq_block_request_refuses_a_malformed_body_or_a_pre_pq_slot() {
-        let roots = VRF_PROOF_SIZE / 32;
+        let roots = VRF_TREE_DEPTH + 1;
         let reveal = |count| format!("{{\"randao_reveal\":[{}]}}", vrf_roots(count));
         for body in [
             reveal(roots - 1),

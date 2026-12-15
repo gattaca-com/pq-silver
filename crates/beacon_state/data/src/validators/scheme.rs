@@ -1,9 +1,10 @@
 use std::sync::LazyLock;
 
 use blst::min_pk::PublicKey;
+use silver_ssz::ssz_view::{VRF_NODE_SIZE, VRFNode};
 use silver_state_memory::RetainedVec;
 
-use crate::{pq::KeyScheme, types::B256};
+use crate::pq::KeyScheme;
 
 /// The infinity point: no signature verifies against it, so BLS checks on an
 /// XMSS registry fail closed.
@@ -15,7 +16,7 @@ pub enum SchemeKey {
     /// Decompressed once, for signature checks.
     Bls(PublicKey),
     Xmss {
-        vrf_root: B256,
+        vrf_root: VRFNode,
     },
 }
 
@@ -29,7 +30,7 @@ impl SchemeKey {
     }
 
     #[inline]
-    pub(super) fn vrf_root(&self) -> Option<&B256> {
+    pub(super) fn vrf_root(&self) -> Option<&VRFNode> {
         match self {
             Self::Bls(_) => None,
             Self::Xmss { vrf_root } => Some(vrf_root),
@@ -40,7 +41,7 @@ impl SchemeKey {
 /// [`SchemeKey`] for every finalized validator, in the registry's one scheme.
 pub(super) enum SchemeColumn {
     Bls(RetainedVec<PublicKey>),
-    Xmss(RetainedVec<B256>),
+    Xmss(RetainedVec<VRFNode>),
 }
 
 impl SchemeColumn {
@@ -62,7 +63,7 @@ impl SchemeColumn {
     pub(super) fn resize(&mut self, count: usize) {
         match self {
             Self::Bls(keys) => keys.resize(count, PublicKey::default()),
-            Self::Xmss(roots) => roots.resize(count, B256::default()),
+            Self::Xmss(roots) => roots.resize(count, [0; VRF_NODE_SIZE]),
         }
     }
 
@@ -91,7 +92,7 @@ impl SchemeColumn {
     }
 
     #[inline]
-    pub(super) fn vrf_root(&self, i: usize) -> Option<&B256> {
+    pub(super) fn vrf_root(&self, i: usize) -> Option<&VRFNode> {
         match self {
             Self::Bls(_) => None,
             Self::Xmss(roots) => Some(&roots[i]),

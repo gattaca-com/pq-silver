@@ -11,9 +11,7 @@ use silver_common::{
     ssz_hash::HashedBody,
     ssz_view::{ExecutionPayloadHeaderFuluView, SignedBeaconBlockPqView, SignedBeaconBlockView},
     typed,
-    xmss::SlotDuty,
 };
-use silver_crypto_simd::xmss::leaf_index;
 
 use crate::{
     ctx::ApiCtx,
@@ -79,10 +77,6 @@ pub(crate) fn post_block_v2(req: &Request<'_>, ctx: &ApiCtx, resp: &mut Response
     let slot = SignedBeaconBlockPqView::slot(body);
     if ctx.spec.fork_at_slot(slot) != ForkName::Pq {
         return resp.error(400, "PQ block slot precedes the PQ fork");
-    }
-    let signature = SignedBeaconBlockPqView::signature(body);
-    if SlotDuty::BeaconProposer.leaf(slot) != Some(leaf_index(signature)) {
-        return resp.error(400, "incorrect XMSS proposer leaf");
     }
     let Ok(offsets) = BodyOffsets::validated(SignedBeaconBlockPqView::body(body), BodyFork::Pq)
     else {
@@ -297,7 +291,7 @@ pub(crate) mod tests {
             body_root: HashedBody::of(&BodyOffsets::validated(body, BodyFork::Pq).unwrap()).root,
             ..BeaconBlockHeader::default()
         };
-        let leaf = xmss::compute_xmss_leaf_index(SLOT + 1, xmss::LeafOffset::BeaconProposer);
+        let leaf = 17;
         let signature = xmss_signature(
             bls::DOMAIN_BEACON_PROPOSER,
             &hash_tree_root_block_header(&header),

@@ -12,9 +12,8 @@ pub use decompose::{DecomposeError, pq_validator_keys};
 pub use delta_view::{StateView, StateWriterView};
 pub use encode::{FULU_CHECKPOINT_SECTIONS, PubkeysDecodeError, decode_checkpoint_pubkeys};
 pub use epoch::{
-    AGGREGATION_COMMITTEE_WINDOW_LEN, AGGREGATORS_PER_COMMITTEE, AggregationCommittee,
-    AggregationCommitteeWindow, EffectiveIncrements, EpochGroup, EpochId, EpochReadView,
-    EpochStateFinalized, EpochView, EpochWriteView, PtcWindow,
+    EffectiveIncrements, EpochGroup, EpochId, EpochReadView, EpochStateFinalized, EpochView,
+    EpochWriteView, PtcWindow,
 };
 pub use eth1::{Eth1Group, Eth1Id, Eth1View, Eth1Votes, Eth1WriteView};
 pub use fork_writer::ForkWriter;
@@ -34,6 +33,10 @@ pub use pq_registrations::{
     BuilderPqRegistration, BuilderPqRegistrationsId, PqRegistration, PqRegistrationsGroup,
     PqRegistrationsView, PqRegistrationsWriteView, PqRegistryView, PqRegistryWriteView,
     ValidatorPqRegistration, ValidatorPqRegistrationsId, XmssPubkey,
+};
+pub use pq_variant::{
+    AGGREGATION_COMMITTEE_WINDOW_LEN, AGGREGATORS_PER_COMMITTEE, AggregationCommittee,
+    AggregationCommitteeWindow,
 };
 pub use preregistrations::{
     BuilderPreregistration, FinalizedList, ListView, ListWriter, Preregistration, Preregistrations,

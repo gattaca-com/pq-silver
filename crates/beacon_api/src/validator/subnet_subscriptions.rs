@@ -67,9 +67,8 @@ impl CommitteeSubscription {
     /// when the head state does not show it, so its votes are cut off latest.
     fn aggregator_position(&self, ctx: &ApiCtx) -> u64 {
         let position = ctx.read_state(|view| {
-            let window = view.epoch.aggregation_committee_window();
             let index = usize::try_from(self.committee_index).ok()?;
-            let mut aggregators = window.committee(view.slot.current_epoch(), self.slot, index)?;
+            let mut aggregators = view.aggregators(self.slot, index)?;
             aggregators.position(|member| member == self.validator_index)
         });
         position.map_or(SlotSubnets::POSITIONS_PER_SUBNET - 1, |position| position as u64)

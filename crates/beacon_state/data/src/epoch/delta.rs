@@ -5,7 +5,7 @@ use super::{
     ptc_window::PtcWindow,
 };
 use crate::{
-    AggregationCommittee, AggregationCommitteeWindow, ForkName,
+    ForkName,
     gloas::{PTC_WINDOW_LEN, PtcCommittee},
     pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
     pq_variant::StateTail,
@@ -81,10 +81,6 @@ impl<'a> EpochReadView<'a> {
     #[inline]
     pub fn pq_tail(&self) -> &'a StateTail {
         self.delta.map_or(&self.base.pq_tail, |d| &d.pq_tail)
-    }
-
-    pub fn aggregation_committee_window(&self) -> &'a AggregationCommitteeWindow {
-        &self.pq_tail().aggregation_committee_window
     }
 
     pub fn ptc_window(&self) -> &'a PtcWindow {
@@ -186,14 +182,6 @@ impl<'a> EpochWriteView<'a> {
     #[inline]
     pub fn pq_tail_mut(&mut self) -> &mut StateTail {
         &mut self.fork.pq_tail
-    }
-
-    pub fn rotate_aggregation_committee_window(
-        &mut self,
-        committees_per_slot: usize,
-        committee: impl FnMut(usize, usize) -> AggregationCommittee,
-    ) {
-        self.pq_tail_mut().aggregation_committee_window.rotate(committees_per_slot, committee);
     }
 
     pub fn state_mut(&mut self) -> &mut EpochState {

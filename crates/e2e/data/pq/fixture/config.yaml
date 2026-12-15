@@ -60,7 +60,7 @@ GLOAS_FORK_VERSION: 0x80132629
 GLOAS_FORK_EPOCH: 0
 # Heze
 HEZE_FORK_VERSION: 0x90132629
-HEZE_FORK_EPOCH: 18446744073709551615
+HEZE_FORK_EPOCH: 0
 
 # Time parameters
 # ---------------------------------------------------------------

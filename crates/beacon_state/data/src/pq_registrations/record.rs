@@ -3,7 +3,7 @@ use std::{
     io::{self, Write},
 };
 
-use silver_ssz::ssz_view::{BUILDER_PQ_DATA_SIZE, HEZE_XMSS_PUBKEY_SIZE, VALIDATOR_PQ_DATA_SIZE};
+use silver_ssz::ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE};
 
 use crate::{
     decompose::u64_le,
@@ -11,7 +11,7 @@ use crate::{
     types::{B256, BLSPubkey},
 };
 
-pub type XmssPubkey = [u8; HEZE_XMSS_PUBKEY_SIZE];
+pub type XmssPubkey = [u8; XMSS_PUBKEY_SIZE];
 
 /// One element of an EIP-8483 registration list. `Key` names the registrant,
 /// who holds at most one live registration.

@@ -2,7 +2,7 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use silver_ssz::{
     merkle::hash_list,
     progressive::ProgressiveHasher,
-    ssz_view::{BUILDER_PQ_DATA_SIZE, HEZE_XMSS_PUBKEY_SIZE, VALIDATOR_PQ_DATA_SIZE},
+    ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE},
 };
 
 use super::{
@@ -30,38 +30,36 @@ fn ssz<R: PqRegistration>(list: &[R]) -> Vec<u8> {
 }
 
 fn xmss_pubkey(id: u16) -> XmssPubkey {
-    let mut pubkey = [0xa5; HEZE_XMSS_PUBKEY_SIZE];
+    let mut pubkey = [0xa5; XMSS_PUBKEY_SIZE];
     pubkey[..2].copy_from_slice(&id.to_le_bytes());
     pubkey
 }
 
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
     let mut pq_data = [validator_index as u8; VALIDATOR_PQ_DATA_SIZE];
-    pq_data[..HEZE_XMSS_PUBKEY_SIZE].copy_from_slice(&xmss_pubkey(pubkey));
+    pq_data[..XMSS_PUBKEY_SIZE].copy_from_slice(&xmss_pubkey(pubkey));
     ValidatorPqRegistration { validator_index, pq_data }
 }
 
-/// Roots pinned from the consensus-specs reference implementation
-/// (eth-remerkleable 0.1.31) over `ProgressiveList[ValidatorPQRegistration]`
-/// and `ProgressiveList[BuilderPQRegistration]`.
+/// consensus-specs at `4aa9b2e5d`.
 #[test]
-fn remerkleable_pins() {
+fn heze_reference_roots() {
     let validators: Vec<_> = (0..3u8)
         .map(|i| {
             let mut pq_data = [0x60 + i; VALIDATOR_PQ_DATA_SIZE];
-            pq_data[..HEZE_XMSS_PUBKEY_SIZE].fill(0x50 + i);
+            pq_data[..XMSS_PUBKEY_SIZE].fill(0x50 + i);
             ValidatorPqRegistration { validator_index: 7 + i as u64, pq_data }
         })
         .collect();
     assert_eq!(
         validators[0].leaf(),
-        hex_b32("b23a3a11a050cade73c6ca9a803f403825225b9c3d2549c99b4a0abceaa249aa"),
+        hex_b32("9dc1cd6ad3f3591b0fffdba8d45ead84c42f9b5168c8798867a11cf472e3149b"),
     );
     let mut group = Group::new(Registry::from_ssz(&ssz(&validators)).unwrap());
     let id = group.roll_fresh().commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("76fdc25426084733ea66b0211515b3d3a1598144d3d66b93643df04f3e28c8df"),
+        hex_b32("3612013ba9ff997110176bec082dc0db89b44f9b32f209ca07382717244036ff"),
     );
 
     let builders: Vec<_> = (0..2u8)
@@ -72,7 +70,7 @@ fn remerkleable_pins() {
         .collect();
     assert_eq!(
         builders[0].leaf(),
-        hex_b32("4890840efa3942efa194d95cfbc64eb7c99c70e71d92af9bcb407fbedd82e1b1"),
+        hex_b32("73544b493b25f835be3877adc42c501327955e68e0df2ce83d2b3dc7462c6151"),
     );
     let mut group = RegistryGroup::<BuilderPqRegistration>::new(Registry::default());
     let mut fork = group.roll_fresh();
@@ -84,7 +82,7 @@ fn remerkleable_pins() {
     let id = fork.commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("858138d28ad30add2e018f321e8bf4f3f14841759592af9f907fe692146c44ed"),
+        hex_b32("88b04d55418d034edd9b64398e3d03dea9c8a774edb6b3e30bd8eabdfc02c317"),
     );
 }
 

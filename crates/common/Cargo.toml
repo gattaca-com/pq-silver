@@ -55,6 +55,7 @@ thread_park = ["flux/park"]
 
 
 [dev-dependencies]
+lean_xmss.workspace = true
 c-kzg.workspace = true
 shared_memory = "0.12"
 tempfile = "3"

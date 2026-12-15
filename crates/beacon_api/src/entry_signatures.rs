@@ -95,22 +95,11 @@ impl EntrySignatures {
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::xmss::test_signing::{BottomTree, SecretKey};
+    use silver_beacon_state_data::xmss::test_signing::SecretKey;
 
     use super::*;
 
-    fn signer() -> (SecretKey, BottomTree) {
-        let key = SecretKey::new(&[7; 32]);
-        let bottom = key.bottom_tree(0);
-        (key, bottom)
-    }
-
-    fn check(
-        (key, bottom): &(SecretKey, BottomTree),
-        signed_epoch: u64,
-        epoch: u64,
-        validator: u64,
-    ) -> SignatureCheck {
+    fn check(key: &SecretKey, signed_epoch: u64, epoch: u64, validator: u64) -> SignatureCheck {
         let signing_root = [epoch as u8; 32];
         let leaf = signed_epoch as u32;
         SignatureCheck {
@@ -118,7 +107,7 @@ mod tests {
             epoch,
             pubkey: key.public_key(),
             signing_root,
-            signature: key.sign(bottom, &[signed_epoch as u8; 32], leaf),
+            signature: key.sign(&[signed_epoch as u8; 32], leaf),
         }
     }
 
@@ -133,7 +122,7 @@ mod tests {
 
     #[test]
     fn a_body_holds_one_entry_per_validator_and_epoch() {
-        let key = signer();
+        let key = SecretKey::new(&[7; 32]);
         let mut signatures = EntrySignatures::new();
         let body = || vec![check(&key, 1, 1, 0), check(&key, 1, 1, 0), check(&key, 2, 2, 0)];
         assert_eq!(verified(&mut signatures, body()), [vec![1], vec![]]);
@@ -143,7 +132,7 @@ mod tests {
     /// Past one lane group, so a forgery in either group is found.
     #[test]
     fn signatures_for_another_root_are_forged() {
-        let key = signer();
+        let key = SecretKey::new(&[7; 32]);
         let body = (0..LANES as u64 + 3)
             .map(|epoch| {
                 let signed_epoch = if epoch == 2 || epoch == LANES as u64 + 1 { 0 } else { epoch };

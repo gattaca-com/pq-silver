@@ -583,7 +583,7 @@ mod tests {
             "/eth/v2/validator/duties/proposer/3",
             "/eth/v1/validator/duties/ptc/3"
         ]);
-        let json = proposers_json(0xc0, &[(A, 7, 65), ([0xcc; 32], 100, 66)]);
+        let json = proposers_json(0xc0, &[(A, 7, 65), ([0xcc; size_of::<XMSSPubkey>()], 100, 66)]);
         schedule.on_proposer_duties(fetches[1].0, &SlotDuties(json.as_bytes()), &validators, 64);
         let duty = ProposerDuty { key: 0, validator_index: 7, slot: 65, randao: Reveal::Unasked };
         assert_eq!(schedule.proposer_at(65), Some(&duty));

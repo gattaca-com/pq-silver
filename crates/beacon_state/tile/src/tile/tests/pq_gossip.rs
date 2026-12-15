@@ -107,15 +107,10 @@ fn preferences_are_accepted_only_with_valid_signatures() {
     let domain = domain(bls::DOMAIN_PROPOSER_PREFERENCES);
     let check = SignatureCheck::proposer_preferences(&signed, &pubkey, &domain);
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, accepted) in [(1, false), (9, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!accepted);
-        signed[PROPOSER_PREFERENCES_SIZE..].copy_from_slice(&key.sign(
-            &bottom,
-            &signing_root,
-            leaf as u32,
-        ));
+        signed[PROPOSER_PREFERENCES_SIZE..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let msg = pq_gossip_msg(&tile, &mut gossip, &signed, GossipTopic::ProposerPreferences);
         tile.handle_gossip(msg.ssz, msg, true, &mut adapter.producers);
 
@@ -146,8 +141,7 @@ fn signed_attestation(
         &domain(bls::DOMAIN_BEACON_ATTESTER),
     );
     let leaf = leaf_epoch;
-    let bottom = key.bottom_tree((leaf >> 16) as u32);
-    buf[144..].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+    buf[144..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
 
     let view = tile.state.read_view(tile.canonical_state_id());
     let mut indices = Vec::new();
@@ -261,11 +255,10 @@ fn payload_attestation_is_accepted_only_with_a_valid_signature() {
     let domain = domain(bls::DOMAIN_PTC_ATTESTER);
     let check = SignatureCheck::payload_attestation_message(&message, &pubkey, &domain);
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, accepted) in [(1, false), (9, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!accepted);
-        message[50..].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+        message[50..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let msg =
             pq_gossip_msg(&tile, &mut gossip, &message, GossipTopic::PayloadAttestationMessage);
         tile.on_gossip(msg, &mut adapter.producers);
@@ -286,8 +279,7 @@ fn proposer_slashing_needs_both_signatures() {
     slashing[SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE + 16] = 1;
     let checks =
         SignatureCheck::proposer_slashing(&slashing, &pubkey, &domain(bls::DOMAIN_BEACON_PROPOSER));
-    let bottom = key.bottom_tree(0);
-    let [first, second] = [0, 1].map(|i| key.sign(&bottom, &checks[i].signing_root, i as u32));
+    let [first, second] = [0, 1].map(|i| key.sign(&checks[i].signing_root, i as u32));
 
     for (second, accepted) in [(first, false), (second, true)] {
         slashing[BEACON_BLOCK_HEADER_SIZE..][..XMSS_SIGNATURE_SIZE].copy_from_slice(&first);
@@ -363,11 +355,10 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
     let check = SignatureCheck::execution_payload_envelope(&signed, &pubkey, &domain)
         .expect("a canonical PQ envelope");
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, parked) in [(12, false), (13, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!parked);
-        signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+        signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let read =
             tile.reader.acquire_in::<routes::PayloadCaches>(tcache_write(&mut gossip, &signed));
         let feedback = tile.handle_execution_payload_envelope(

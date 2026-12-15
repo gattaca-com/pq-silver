@@ -17,7 +17,7 @@ pub struct ValidatorTile {
     duties: Duties,
     requests: BeaconRequests,
     signs: SignRequests,
-    prepared_slot: Option<u64>,
+    reported_slot: Option<u64>,
     /// The latest the node announced.
     head_slot: u64,
     loading: LoadingKeys,
@@ -48,7 +48,7 @@ impl ValidatorTile {
             duties: Duties::new(config, Vec::new()),
             requests: BeaconRequests::default(),
             signs: SignRequests::default(),
-            prepared_slot: None,
+            reported_slot: None,
             head_slot: 0,
             loading: LoadingKeys { pubkeys: Vec::new(), signers_loading: config.signer_tiles },
         })
@@ -72,7 +72,7 @@ impl Tile<VcSpine> for ValidatorTile {
     }
 
     fn loop_body(&mut self, adapter: &mut SpineAdapter<VcSpine>) {
-        let Self { beacon_link, duties, requests, signs, prepared_slot, head_slot, loading } = self;
+        let Self { beacon_link, duties, requests, signs, reported_slot, head_slot, loading } = self;
         beacon_link.spin(requests, |event| {
             if let BeaconEvent::Head(head) = &event {
                 *head_slot = head.slot;
@@ -98,10 +98,10 @@ impl Tile<VcSpine> for ValidatorTile {
             }));
         }
         if let Some(slot) = duties.current_slot() &&
-            *prepared_slot != Some(slot)
+            *reported_slot != Some(slot)
         {
-            *prepared_slot = Some(slot);
-            adapter.produce(SignerRequest::PrepareFor { slot });
+            *reported_slot = Some(slot);
+            adapter.produce(SignerRequest::SlotStarted { slot });
         }
         signs.drain(|request| adapter.produce(SignerRequest::Sign(request)));
         adapter.consume(|event: SignerEvent, _| match event {
@@ -122,11 +122,15 @@ mod tests {
     fn keys_join_sorted_once_every_signer_is_ready() {
         let mut loading = LoadingKeys { pubkeys: Vec::new(), signers_loading: 2 };
         let mut added = Vec::new();
-        loading.pubkeys.extend([[3; 32], [1; 32]]);
+        loading.pubkeys.extend([[3; size_of::<XMSSPubkey>()], [1; size_of::<XMSSPubkey>()]]);
         loading.on_ready(|pubkey| added.push(pubkey));
         assert!(added.is_empty(), "one signer tile still loading");
-        loading.pubkeys.push([2; 32]);
+        loading.pubkeys.push([2; size_of::<XMSSPubkey>()]);
         loading.on_ready(|pubkey| added.push(pubkey));
-        assert_eq!(added, [[1; 32], [2; 32], [3; 32]]);
+        assert_eq!(added, [
+            [1; size_of::<XMSSPubkey>()],
+            [2; size_of::<XMSSPubkey>()],
+            [3; size_of::<XMSSPubkey>()]
+        ]);
     }
 }

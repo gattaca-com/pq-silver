@@ -566,12 +566,19 @@ pub mod tests {
     #[test]
     fn validator_indices_body_lists_pubkeys_as_ids() {
         let mut requests = BeaconRequests::default();
-        let first = requests.validator_indices([&[0xaa; 32], &[0xbb; 32]]);
+        let first = requests.validator_indices([
+            &[0xaa; size_of::<XMSSPubkey>()],
+            &[0xbb; size_of::<XMSSPubkey>()],
+        ]);
         let second = requests.validator_indices([]);
         assert_ne!(first, second);
 
         let path = "/eth/v1/beacon/states/head/validators";
-        let ids = format!(r#"{{"ids":["0x{}","0x{}"]}}"#, "aa".repeat(32), "bb".repeat(32));
+        let ids = format!(
+            r#"{{"ids":["0x{}","0x{}"]}}"#,
+            "aa".repeat(size_of::<XMSSPubkey>()),
+            "bb".repeat(size_of::<XMSSPubkey>())
+        );
         assert_eq!(drained(&mut requests), [
             (first, "POST", path.into(), ids),
             (second, "POST", path.into(), r#"{"ids":[]}"#.into())

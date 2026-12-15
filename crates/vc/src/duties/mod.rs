@@ -655,7 +655,7 @@ mod tests {
     fn proposer_duties() -> Value {
         json!({"dependent_root": hex32(0xd0), "data": [
             {"pubkey": pubkey_hex(PUBKEY_A), "validator_index": "7", "slot": SLOT.to_string()},
-            {"pubkey": pubkey_hex([0xcc; 32]), "validator_index": "100", "slot": "66"},
+            {"pubkey": pubkey_hex([0xcc; size_of::<XMSSPubkey>()]), "validator_index": "100", "slot": "66"},
         ]})
     }
 

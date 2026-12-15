@@ -119,6 +119,8 @@ pub fn pq_validator_keys(
 mod tests {
     use std::path::PathBuf;
 
+    use silver_ssz::ssz_view::{VRF_NODE_SIZE, XMSS_PUBKEY_SIZE};
+
     use super::{PQ_BALANCES, PQ_VALIDATORS, pq_validator_keys};
     use crate::validators::VALIDATOR_PQ_SSZ_SIZE;
 
@@ -129,11 +131,14 @@ mod tests {
         ssz[PQ_VALIDATORS..PQ_VALIDATORS + 4].copy_from_slice(&(start as u32).to_le_bytes());
         let end = ssz.len() as u32;
         ssz[PQ_BALANCES..PQ_BALANCES + 4].copy_from_slice(&end.to_le_bytes());
-        ssz[start..start + 32].fill(0xaa);
-        ssz[start + 32..start + 64].fill(0xa1);
-        ssz[start + VALIDATOR_PQ_SSZ_SIZE..][..32].fill(0xbb);
+        ssz[start..start + XMSS_PUBKEY_SIZE].fill(0xaa);
+        ssz[start + XMSS_PUBKEY_SIZE..start + XMSS_PUBKEY_SIZE + VRF_NODE_SIZE].fill(0xa1);
+        ssz[start + VALIDATOR_PQ_SSZ_SIZE..][..XMSS_PUBKEY_SIZE].fill(0xbb);
         let keys = pq_validator_keys(&ssz).unwrap().map(|(k, r)| (*k, *r)).collect::<Vec<_>>();
-        assert_eq!(keys, [([0xaa; 32], [0xa1; 32]), ([0xbb; 32], [0; 32])]);
+        assert_eq!(keys, [
+            ([0xaa; XMSS_PUBKEY_SIZE], [0xa1; XMSS_PUBKEY_SIZE]),
+            ([0xbb; XMSS_PUBKEY_SIZE], [0; XMSS_PUBKEY_SIZE])
+        ]);
 
         ssz.pop();
         assert!(pq_validator_keys(&ssz).is_err(), "the list now ends past the state");

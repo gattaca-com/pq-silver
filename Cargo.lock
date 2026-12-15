@@ -2828,7 +2828,7 @@ dependencies = [
 [[package]]
 name = "keccak256"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.3#30aca5341476737441f6b6a1e943269ffa44d936"
+source = "git+https://github.com/leanEthereum/leanVM?tag=bindings-v0.24.0-beta.1#bf2fbc09607809b6f000755e0a2d435c1005b074"
 
 [[package]]
 name = "kv-log-macro"
@@ -2852,9 +2852,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
+name = "lean_vrf"
+version = "0.1.0"
+source = "git+https://github.com/leanEthereum/leanVM?tag=bindings-v0.24.0-beta.1#bf2fbc09607809b6f000755e0a2d435c1005b074"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
 name = "lean_xmss"
 version = "0.1.0"
-source = "git+https://github.com/gattaca-com/leanVM?tag=bindings-v0.19.2-gattaca.3#30aca5341476737441f6b6a1e943269ffa44d936"
+source = "git+https://github.com/leanEthereum/leanVM?tag=bindings-v0.24.0-beta.1#bf2fbc09607809b6f000755e0a2d435c1005b074"
 dependencies = [
  "keccak256",
 ]
@@ -4957,11 +4965,14 @@ dependencies = [
  "flux",
  "flux-profiler",
  "hex",
+ "lean_vrf",
+ "lean_xmss",
  "parking_lot",
  "rand 0.8.6",
  "ring",
  "rustc-hash",
  "serde",
+ "sha3",
  "silver_chain_spec",
  "silver_crypto_simd",
  "silver_log",
@@ -5023,6 +5034,7 @@ dependencies = [
  "foldhash 0.2.0",
  "fxhash",
  "hex",
+ "lean_xmss",
  "libc",
  "quinn-proto",
  "rand 0.8.6",
@@ -5486,6 +5498,7 @@ dependencies = [
  "flux-sse",
  "hex",
  "hmac",
+ "lean_vrf",
  "lean_xmss",
  "mio",
  "serde",
@@ -5495,7 +5508,6 @@ dependencies = [
  "silver_chain_spec",
  "silver_common",
  "silver_config",
- "silver_crypto_simd",
  "silver_log",
  "tempfile",
  "unicode-normalization",

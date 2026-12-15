@@ -23,7 +23,6 @@ pub struct SignerTile {
     state: State,
 }
 
-#[expect(clippy::large_enum_variant, reason = "one per signer tile")]
 enum State {
     Loading(SignerConfig),
     Signing(Signer),
@@ -76,12 +75,11 @@ impl Tile<VcSpine> for SignerTile {
                     producers.produce(SignerEvent::Signed { request, answer });
                 }
             }
-            SignerRequest::PrepareFor { slot } => {
+            SignerRequest::SlotStarted { slot } => {
                 if let Some(report) = signer.slot_started(slot) {
                     let report = SigningReport { signer: shard.index as u32, ..report };
                     producers.produce(VcStat::Signing(report));
                 }
-                signer.prepare_for(slot);
             }
         });
         if signer.work(|request, answer| {
@@ -111,9 +109,10 @@ fn load(config: &SignerConfig, shard: Shard) -> Result<Signer, Error> {
                 .inspect_err(|error| silver_log::warn!(url, error, "remote expanded keys"))
                 .ok()
         });
-    // A cached VRF tree needs only the genesis roots; the published state
-    // is fetched only if a tree must be built.
-    let vrf = registry.map(|registry| VrfSource::new(registry, config.vrf_state_url.clone()));
+    let vrf = registry
+        .map(|registry| VrfSource::new(registry, config.vrf_state_url.clone()))
+        .transpose()
+        .map_err(Error::ConfigError)?;
     if config.vrf_state_url.is_some() && vrf.is_none() {
         silver_log::warn!("VRF states unusable without the network's genesis.ssz");
     }

@@ -196,8 +196,7 @@ serde = { version = "1.0.228", features = ["derive"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1.0.135"
 serde_yml = "0.0.12"
-# Switch to the release tag once shimvm PR-5 is tagged.
-shimvm = { git = "https://github.com/gattaca-com/shimvm", rev = "3859719c6903220d52c6beb294877a766786eb98" }
+shimvm = { git = "https://github.com/gattaca-com/shimvm", tag = "v0.2.0-beta.1" }
 # Read the CPU tier from the same dispatch instance as shimvm.
 experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0-beta.1" }
 simd-json = "0.17.0"

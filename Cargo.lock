@@ -5446,7 +5446,7 @@ dependencies = [
 [[package]]
 name = "shimvm"
 version = "0.2.0-beta.1"
-source = "git+https://github.com/gattaca-com/shimvm?rev=3859719c6903220d52c6beb294877a766786eb98#3859719c6903220d52c6beb294877a766786eb98"
+source = "git+https://github.com/gattaca-com/shimvm?tag=v0.2.0-beta.1#bc6b5ac4ce8296007cb74f0958f5382be1e3ef73"
 dependencies = [
  "experimental_dispatch",
  "lean_vm",
@@ -5458,7 +5458,7 @@ dependencies = [
 [[package]]
 name = "shimvm_api"
 version = "0.2.0-beta.1"
-source = "git+https://github.com/gattaca-com/shimvm?rev=3859719c6903220d52c6beb294877a766786eb98#3859719c6903220d52c6beb294877a766786eb98"
+source = "git+https://github.com/gattaca-com/shimvm?tag=v0.2.0-beta.1#bc6b5ac4ce8296007cb74f0958f5382be1e3ef73"
 dependencies = [
  "libc",
  "tracing",

@@ -71,6 +71,7 @@ fn boundary_tile_with_spec(
     let delivery = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
     let tcaches = TCacheTable::from_iter(
         [
+            TCacheId::PqInput,
             TCacheId::PqOutput,
             TCacheId::ControlSlot,
             TCacheId::BeaconStateHandoff,

@@ -14,6 +14,7 @@ fn main() {
     let local_enr = Enr::empty(keypair.secret_key()).unwrap();
     let state = BeaconStateOwner::published_empty_test(0).reader();
 
+    let mut submissions = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
     let tcaches = TCacheTable::from_iter(
         [
             TCacheId::ControlProcessing,
@@ -22,8 +23,12 @@ fn main() {
             TCacheId::StorageDelivery,
             TCacheId::BeaconStateHandoff,
             TCacheId::RpcColumns,
+            TCacheId::PqInput,
+            TCacheId::PqOutput,
         ]
-        .map(|id| TCache::producer(id, 1 << 12).cache_ref()),
+        .map(|id| TCache::producer(id, 1 << 12).cache_ref())
+        .into_iter()
+        .chain([submissions.cache_ref()]),
     );
 
     let mut readiness = Readiness::new(1024);
@@ -44,7 +49,6 @@ fn main() {
         ClientVersion::silver(""),
     );
     api.open_tcaches().unwrap();
-    let mut submissions = TCache::producer(TCacheId::BoundaryProcessing, 1 << 12);
     println!("serving on {:?}", api.local_addrs());
     loop {
         readiness.wait(Duration::ZERO);

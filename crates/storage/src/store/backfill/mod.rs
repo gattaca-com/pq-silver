@@ -1,3 +1,4 @@
+mod bid;
 mod pending;
 
 pub(super) use pending::{Pending, VerifiedColumns, envelope_block_root, sidecar_head};

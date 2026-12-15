@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use silver_common::{
-    ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerStatus, TCache,
-    TCacheId, TCacheProducer,
+    ForkName, GossipDomain, GossipTopic, P2pSend, PeerControl, PeerEvent, PeerStatus, RpcOutbound,
+    RpcRequest, RpcRequestOutbound, TCache, TCacheId, TCacheProducer,
 };
 use silver_config::ScoreParams;
 
@@ -232,4 +232,40 @@ fn neighbouring_status_is_accepted_during_overlap() {
     );
     assert!(manager.database.peer_status_bytes(connection_id(1)).is_some());
     assert_eq!(manager.peers[&connection_id(1)].application_score, 0.0);
+}
+
+#[test]
+fn pq_retires_sync_topics_even_while_heze_drains() {
+    let topics = vec![
+        GossipTopic::SyncCommittee(1),
+        GossipTopic::SyncCommitteeContributionAndProof,
+        GossipTopic::BeaconBlock,
+    ];
+    let (mut manager, mut captured) = fixture(topics, ScoreParams::default());
+    let old = GossipDomain::new(OLD, ForkName::Heze);
+    let new = GossipDomain::new(NEW, ForkName::Pq);
+    manager.set_active_gossip_domains(old, Some(new), &mut |_| {});
+    assert!(matches!(manager.metadata_request(), RpcRequest::MetaData));
+    assert_eq!(manager.required_syncnets, 2);
+    assert_eq!(manager.our_subscriptions().filter(|(t, _)| t.is_sync_committee()).count(), 2);
+    manager.deficit_syncnets = 2;
+    manager.set_active_gossip_domains(new, Some(old), &mut |event| captured.0.push(event));
+    connect(&mut manager, &mut captured, connection_id(1), 1, Instant::now());
+    assert!(captured.0.iter().any(|event| matches!(
+        event,
+        PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Request(RpcRequestOutbound {
+            request: RpcRequest::MetaDataV4,
+            ..
+        })))
+    )));
+    assert_eq!((manager.required_syncnets, manager.deficit_syncnets), (0, 0));
+    assert!(
+        captured.0.iter().any(|e| matches!(e, PeerControl::UpdateEnrSyncnets { syncnets: None }))
+    );
+    assert!(!manager.our_subscriptions().any(|(topic, _)| topic.is_sync_committee()));
+    assert!(
+        manager
+            .our_subscriptions()
+            .any(|(topic, digest)| topic == GossipTopic::BeaconBlock && digest == NEW)
+    );
 }

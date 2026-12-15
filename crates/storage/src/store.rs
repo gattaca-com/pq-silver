@@ -9,7 +9,7 @@ use std::{
 use flux_disk::{DiskConfig, DiskIo};
 use flux_profiler::timed;
 use fxhash::{FxHashMap, FxHashSet};
-use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     BeaconApiResponse, BlockLookup, CustodyChange, Enr, P2pSend, P2pStreamId, PayloadResolution,
     PeerConnectionId, PeerEvent, RpcOutbound, RpcRequestInbound, RpcResponse, RpcResponseOutbound,
@@ -753,8 +753,13 @@ impl Store {
         );
     }
 
-    pub(super) fn backfill_envelope(&mut self, signed: TRead, emit: &mut impl FnMut(IoEvent)) {
-        self.history.backfill_envelope(signed, &self.finalized, &mut self.write_queue, emit);
+    pub(super) fn backfill_envelope(
+        &mut self,
+        signed: TRead,
+        state: &BeaconStateReader,
+        emit: &mut impl FnMut(IoEvent),
+    ) {
+        self.history.backfill_envelope(signed, state, &self.finalized, &mut self.write_queue, emit);
     }
 
     pub(super) fn backfill_data_column(

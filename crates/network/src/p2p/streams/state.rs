@@ -212,7 +212,7 @@ impl StreamState {
             }
             StreamState::IncomingRpc { .. } => protocol == StreamProtocol::Goodbye,
             StreamState::OutgoingRpc { rpc, .. } => {
-                matches!(rpc, RpcOut::ReadResponse(_)) || protocol == StreamProtocol::Metadata
+                matches!(rpc, RpcOut::ReadResponse(_)) || protocol.is_metadata()
             }
             StreamState::IncomingIdentify(_) => false,
             StreamState::OutgoingIdentify(_) => true,
@@ -319,13 +319,17 @@ impl StreamState {
                             }
                             rpc => {
                                 if id.is_incoming() {
-                                    if rpc == StreamProtocol::Metadata {
+                                    if rpc.is_metadata() {
                                         // Per spec MetaData has no request body —
                                         // emit the inbound request now so the
                                         // controller can issue a response without
                                         // silver trying to read a non-existent
                                         // varint+snappy body off the wire.
-                                        let request = RpcRequest::MetaData;
+                                        let request = if rpc == StreamProtocol::MetadataV4 {
+                                            RpcRequest::MetaDataV4
+                                        } else {
+                                            RpcRequest::MetaData
+                                        };
                                         match admit_inbound_rpc(
                                             &mut inbound_limits.rpc,
                                             *id,

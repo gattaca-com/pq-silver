@@ -11,7 +11,7 @@ use silver_common::{
         DATA_COLUMN_SIDECAR_MAX, DC_BY_RANGE_REQ_MAX, DC_BY_RANGE_REQ_MIN, DC_BY_ROOT_REQ_MAX,
         DC_BY_ROOT_SINGLE_SIZE, EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE,
         EXECUTION_PAYLOAD_ENVELOPES_BY_ROOT_REQ_MAX, GOODBYE_SIZE, MAX_PAYLOAD_SIZE, METADATA_SIZE,
-        PING_SIZE, SIGNED_BEACON_BLOCK_MAX, SIGNED_BEACON_BLOCK_MIN,
+        METADATA_V4_SIZE, PING_SIZE, SIGNED_BEACON_BLOCK_MAX, SIGNED_BEACON_BLOCK_MIN,
         SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, STATUS_V1_SIZE, STATUS_V2_SIZE,
     },
     typed,
@@ -26,7 +26,7 @@ fn payload_bounds(id: &P2pStreamId) -> RangeInclusive<usize> {
             StreamProtocol::StatusV2 => exact(STATUS_V2_SIZE),
             StreamProtocol::Ping => exact(PING_SIZE),
             StreamProtocol::Goodbye => exact(GOODBYE_SIZE),
-            StreamProtocol::Metadata => 0..=0,
+            StreamProtocol::Metadata | StreamProtocol::MetadataV4 => 0..=0,
             StreamProtocol::BeaconBlocksByRange => exact(BLOCKS_BY_RANGE_REQ_SIZE),
             StreamProtocol::ExecutionPayloadEnvelopesByRange => {
                 exact(EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE)
@@ -46,6 +46,7 @@ fn payload_bounds(id: &P2pStreamId) -> RangeInclusive<usize> {
             StreamProtocol::StatusV2 => exact(STATUS_V2_SIZE),
             StreamProtocol::Ping => exact(PING_SIZE),
             StreamProtocol::Metadata => exact(METADATA_SIZE),
+            StreamProtocol::MetadataV4 => exact(METADATA_V4_SIZE),
             StreamProtocol::BeaconBlocksByRange | StreamProtocol::BeaconBlocksByRoot => {
                 SIGNED_BEACON_BLOCK_MIN..=SIGNED_BEACON_BLOCK_MAX.min(MAX_PAYLOAD_SIZE)
             }
@@ -102,6 +103,7 @@ pub fn alloc_incoming_rpc(
                 (Rpc::Request(RpcRequest::Goodbye([0u8; GOODBYE_SIZE])), None)
             }
             StreamProtocol::Metadata => (Rpc::Request(RpcRequest::MetaData), None),
+            StreamProtocol::MetadataV4 => (Rpc::Request(RpcRequest::MetaDataV4), None),
             StreamProtocol::BeaconBlocksByRange => {
                 (Rpc::Request(RpcRequest::BlocksByRange([0u8; BLOCKS_BY_RANGE_REQ_SIZE])), None)
             }
@@ -155,6 +157,9 @@ pub fn alloc_incoming_rpc(
                 (Rpc::Response(RpcResponse::StatusV2([0u8; STATUS_V2_SIZE])), None)
             }
             StreamProtocol::Ping => (Rpc::Response(RpcResponse::Ping([0u8; PING_SIZE])), None),
+            StreamProtocol::MetadataV4 => {
+                (Rpc::Response(RpcResponse::MetaDataV4([0u8; METADATA_V4_SIZE])), None)
+            }
             StreamProtocol::Metadata => {
                 (Rpc::Response(RpcResponse::MetaData([0u8; METADATA_SIZE])), None)
             }
@@ -272,7 +277,7 @@ impl RpcReservation {
                 RpcRequest::StatusV2(s) => &mut s[self.offset..],
                 RpcRequest::Ping(p) => &mut p[self.offset..],
                 RpcRequest::Goodbye(g) => &mut g[self.offset..],
-                RpcRequest::MetaData => &mut [],
+                RpcRequest::MetaData | RpcRequest::MetaDataV4 => &mut [],
                 RpcRequest::BlocksByRange(b) => &mut b[self.offset..],
                 RpcRequest::BlockByRoot(_) => match &mut self.tcache {
                     Some(reservation) => reservation.remaining_buffer()?,
@@ -294,6 +299,7 @@ impl RpcReservation {
                 RpcResponse::StatusV2(s) => &mut s[self.offset..],
                 RpcResponse::Ping(p) => &mut p[self.offset..],
                 RpcResponse::MetaData(m) => &mut m[self.offset..],
+                RpcResponse::MetaDataV4(m) => &mut m[self.offset..],
                 RpcResponse::BeaconBlock { fork_digest, ssz: _ } |
                 RpcResponse::DataColumnSidecar { fork_digest, ssz: _ } |
                 RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz: _ } => {

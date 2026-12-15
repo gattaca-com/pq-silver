@@ -25,6 +25,7 @@ thread_park = ["flux/park"]
 workspace = true
 
 [dev-dependencies]
+silver_beacon_state_data = { workspace = true, features = ["test-util"] }
 c-kzg.workspace = true
 silver_common = { workspace = true, features = ["test-util"] }
 rand.workspace = true

@@ -153,13 +153,16 @@ impl GossipTopic {
         )
     }
 
+    pub const fn is_sync_committee(self) -> bool {
+        matches!(self, Self::SyncCommitteeContributionAndProof | Self::SyncCommittee(_))
+    }
+
     pub const fn is_removed_in_pq(self) -> bool {
         self.removed_by_variant() ||
+            self.is_sync_committee() ||
             matches!(
                 self,
                 Self::VoluntaryExit |
-                    Self::SyncCommitteeContributionAndProof |
-                    Self::SyncCommittee(_) |
                     Self::LightClientFinalityUpdate |
                     Self::LightClientOptimisticUpdate |
                     Self::BlsToExecutionChange

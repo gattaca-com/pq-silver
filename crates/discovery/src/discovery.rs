@@ -46,7 +46,7 @@ pub trait Discovery {
 
     fn update_enr_attnets(&mut self, _attnets: [u8; 8]) {}
 
-    fn update_enr_syncnets(&mut self, _syncnets: u8) {}
+    fn update_enr_syncnets(&mut self, _syncnets: Option<u8>) {}
 
     fn update_enr_cgc(&mut self, _custody_group_count: u64) {}
 

@@ -10,8 +10,8 @@ use std::{
 use flux_profiler::timed;
 use rand::seq::SliceRandom;
 use silver_common::{
-    ATTESTATION_SUBNETS, GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS, P2pSend,
-    PeerConnectionId, PeerControl, PeerId, RpcRequestOutbound, StreamProtocol,
+    ATTESTATION_SUBNETS, ForkName, GossipDomain, GossipTopic, IpBytes, MAX_ROUTABLE_GOSSIP_DOMAINS,
+    P2pSend, PeerConnectionId, PeerControl, PeerId, RpcRequest, RpcRequestOutbound, StreamProtocol,
     column_util::columns_of, rpc_rate_limit::RpcRateLimit, ssz_view::MetadataView,
 };
 
@@ -41,10 +41,22 @@ const OPPORTUNISTIC_GRAFT_INTERVAL: Duration = Duration::from_secs(60);
 const OPPORTUNISTIC_GRAFT_PEERS: usize = 2;
 
 impl PeerManager {
+    pub(super) fn is_pq(&self) -> bool {
+        self.active_gossip_domains[0].is_some_and(|domain| domain.format() == ForkName::Pq)
+    }
+
+    pub(super) fn metadata_request(&self) -> RpcRequest {
+        if self.is_pq() { RpcRequest::MetaDataV4 } else { RpcRequest::MetaData }
+    }
+
     fn digests(
         domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
     ) -> [Option<[u8; 4]>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
         domains.map(|domain| domain.map(|domain| domain.digest()))
+    }
+
+    fn suppress_sync_topic(current: Option<GossipDomain>, topic: GossipTopic) -> bool {
+        topic.is_sync_committee() && current.is_some_and(|domain| domain.format() == ForkName::Pq)
     }
 
     fn topic_domains(
@@ -52,6 +64,9 @@ impl PeerManager {
         topic: GossipTopic,
     ) -> [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
         let mut out = [None; MAX_ROUTABLE_GOSSIP_DOMAINS];
+        if Self::suppress_sync_topic(domains[0], topic) {
+            return out;
+        }
         let mut len = 0;
         for domain in domains.into_iter().flatten() {
             if topic.supports_format(domain.format()) {
@@ -85,7 +100,8 @@ impl PeerManager {
         topic: GossipTopic,
         digest: [u8; 4],
     ) -> bool {
-        Self::topic_on_domains(domains.into_iter().flatten(), topic, digest)
+        !Self::suppress_sync_topic(domains[0], topic) &&
+            Self::topic_on_domains(domains.into_iter().flatten(), topic, digest)
     }
 
     pub(super) fn topic_on_domains(
@@ -164,6 +180,7 @@ impl PeerManager {
             }
         }
 
+        let metadata_request = self.metadata_request();
         let Some(state) = self.peers.occupy(conn) else {
             silver_log::error!(?conn, ?peer_id, "connection id beyond the peer table; refused");
             emit(PeerControl::P2pDisconnect { p2p: peer_id, p2p_connection: conn });
@@ -203,7 +220,7 @@ impl PeerManager {
         // have no ENR, and pings wait for the next round.
         let request_metadata =
             self.database.by_peer_id(&peer_id).is_none_or(|record| record.metadata.is_none()) &&
-                state.try_admit_outbound(conn, StreamProtocol::Metadata, 1, now, true);
+                state.try_admit_outbound(conn, metadata_request.protocol(), 1, now, true);
 
         self.peers_by_id.insert(peer_id, conn);
         self.database.add_peer_id(peer_id, conn);
@@ -222,11 +239,7 @@ impl PeerManager {
 
         if request_metadata {
             emit(PeerControl::P2pSend(P2pSend::Rpc(silver_common::RpcOutbound::Request(
-                RpcRequestOutbound {
-                    application_id: 0,
-                    peer: conn,
-                    request: silver_common::RpcRequest::MetaData,
-                },
+                RpcRequestOutbound { application_id: 0, peer: conn, request: metadata_request },
             ))));
         }
 
@@ -430,6 +443,14 @@ impl PeerManager {
             return;
         }
         let old_domains = std::mem::replace(&mut self.active_gossip_domains, wanted_domains);
+        if current.format() == ForkName::Pq &&
+            old_domains[0].is_none_or(|old| old.format() != ForkName::Pq)
+        {
+            self.metadata[16] = 0;
+            let seq = MetadataView::seq_number(&self.metadata) + 1;
+            self.metadata[..8].copy_from_slice(&seq.to_le_bytes());
+            emit(PeerControl::UpdateEnrSyncnets { syncnets: None });
+        }
         self.active_gossip_digests = wanted;
         self.subscriptions_generation += 1;
         let capacity = self.params.d_high as usize;
@@ -603,13 +624,11 @@ impl PeerManager {
         let (attnets, syncnets) = build_subnet_masks(&self.our_topics);
         let attnets = u64::from_le_bytes(attnets) | self.duty_attnets;
         let mut active_mask = 0;
-        let mut has_sync = false;
         for domain in self.active_gossip_domains.into_iter().flatten() {
             active_mask |= silver_common::attestation_subnet_mask(domain.format());
-            has_sync |= GossipTopic::SyncCommittee(0).supports_format(domain.format());
         }
         self.required_attnets = (attnets & active_mask).to_le_bytes();
-        self.required_syncnets = if has_sync { syncnets } else { 0 };
+        self.required_syncnets = if self.is_pq() { 0 } else { syncnets };
         for (deficit, required) in self.deficit_attnets.iter_mut().zip(self.required_attnets) {
             *deficit &= required;
         }
@@ -628,20 +647,17 @@ impl PeerManager {
     }
 
     fn advertise_syncnets(&mut self, emit: &mut impl FnMut(PeerControl)) {
-        let syncnets = if self.active_gossip_domains[0]
-            .is_some_and(|domain| domain.format() == silver_common::ForkName::Pq)
-        {
-            0
-        } else {
-            self.long_lived_syncnets | self.required_syncnets
-        };
+        if self.is_pq() {
+            return;
+        }
+        let syncnets = self.long_lived_syncnets | self.required_syncnets;
         if syncnets == MetadataView::syncnets(&self.metadata) {
             return;
         }
         let seq = MetadataView::seq_number(&self.metadata) + 1;
         self.metadata[..8].copy_from_slice(&seq.to_le_bytes());
         self.metadata[16] = syncnets;
-        emit(PeerControl::UpdateEnrSyncnets { syncnets });
+        emit(PeerControl::UpdateEnrSyncnets { syncnets: Some(syncnets) });
     }
 
     pub fn grow_custody(
@@ -1600,7 +1616,7 @@ mod tests {
             cap.0
                 .iter()
                 .filter_map(|event| match event {
-                    PeerControl::UpdateEnrSyncnets { syncnets } => Some(*syncnets),
+                    PeerControl::UpdateEnrSyncnets { syncnets } => *syncnets,
                     _ => None,
                 })
                 .collect()

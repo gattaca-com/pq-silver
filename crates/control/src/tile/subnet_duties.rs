@@ -63,6 +63,12 @@ impl SubnetDuties {
         Self { long_lived, joined: long_lived, ..Self::default() }
     }
 
+    pub(super) fn retire_sync_committees(&mut self) {
+        self.sync_epochs = Default::default();
+        self.long_lived.syncnets = 0;
+        self.evaluated_at = None;
+    }
+
     pub(super) fn long_lived(&self) -> Subnets {
         self.long_lived
     }
@@ -317,6 +323,16 @@ mod tests {
         let mut duties = SubnetDuties::default();
         duties.add_sync([10, 0, 0, 0], epoch(10));
         assert_eq!(duties.advance(epoch(10)), None);
+    }
+
+    #[test]
+    fn pq_retires_both_duty_and_long_lived_sync_subnets() {
+        let mut duties = SubnetDuties::new(Subnets { attnets: 0, syncnets: 1 });
+        duties.add_sync([0, 1, 0, 0], 0);
+        assert_eq!(duties.advance(0), sync_changes(2, 0));
+        duties.retire_sync_committees();
+        assert_eq!(duties.advance(0), sync_changes(0, 3));
+        assert_eq!(duties.advance(1), None);
     }
 
     #[test]

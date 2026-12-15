@@ -24,12 +24,12 @@ const WITHDRAWAL_LIST: usize = HEADER_ROOM + 3 * 9 + 21;
 
 /// The execution block header a payload describes, for computing the block
 /// hash without the execution client.
-pub struct ExecutionBlockHeader<'a> {
+pub struct ExecutionBlockHeader<'a, const N: usize = MAX_REQUEST_LISTS> {
     payload: &'a [u8],
     withdrawals: &'a [u8],
     parent_beacon_block_root: &'a B256,
     /// Request lists in request-type order; an empty list is left out.
-    requests: [&'a [u8]; MAX_REQUEST_LISTS],
+    requests: [&'a [u8]; N],
     /// The Gloas fields, absent from earlier headers.
     access_list_and_slot: Option<(&'a [u8], u64)>,
 }
@@ -40,6 +40,20 @@ impl<'a> ExecutionBlockHeader<'a> {
         payload: &'a [u8],
         parent_beacon_block_root: &'a B256,
         execution_requests: &'a [u8],
+    ) -> Option<Self> {
+        Self::with_request_lists(
+            payload,
+            parent_beacon_block_root,
+            ExecutionRequestsView::sections(execution_requests),
+        )
+    }
+}
+
+impl<'a, const N: usize> ExecutionBlockHeader<'a, N> {
+    pub fn with_request_lists(
+        payload: &'a [u8],
+        parent_beacon_block_root: &'a B256,
+        requests: [&'a [u8]; N],
     ) -> Option<Self> {
         if payload.len() < EXECUTION_PAYLOAD_FIXED_GLOAS {
             return None;
@@ -53,7 +67,7 @@ impl<'a> ExecutionBlockHeader<'a> {
             payload,
             withdrawals: &payload[withdrawals_at..access_list_at],
             parent_beacon_block_root,
-            requests: ExecutionRequestsView::sections(execution_requests),
+            requests,
             access_list_and_slot: Some((
                 &payload[access_list_at..],
                 ExecutionPayloadView::slot_number(payload),

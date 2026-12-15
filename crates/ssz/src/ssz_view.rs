@@ -1594,11 +1594,26 @@ impl StatusView {
 //   [17..25)  custody_group_count (new in Fulu)
 
 pub const METADATA_SIZE: usize = 25;
+pub const METADATA_V4_SIZE: usize = METADATA_SIZE - 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MetadataView;
 
 impl MetadataView {
+    pub fn to_v4(metadata: &[u8; METADATA_SIZE]) -> [u8; METADATA_V4_SIZE] {
+        let mut v4 = [0; METADATA_V4_SIZE];
+        v4[..16].copy_from_slice(&metadata[..16]);
+        v4[16..].copy_from_slice(&metadata[17..]);
+        v4
+    }
+
+    pub fn from_v4(v4: &[u8; METADATA_V4_SIZE]) -> [u8; METADATA_SIZE] {
+        let mut metadata = [0; METADATA_SIZE];
+        metadata[..16].copy_from_slice(&v4[..16]);
+        metadata[17..].copy_from_slice(&v4[16..]);
+        metadata
+    }
+
     #[inline]
     pub fn seq_number(buf: &[u8; METADATA_SIZE]) -> u64 {
         u64_le(buf, 0)

@@ -529,6 +529,9 @@ impl Controller {
         if self.gossip_handler.current_domain() != Some(update.current) {
             silver_log::info!(domain = ?update.current, "fork digest changed; gossip subscriptions updated");
         }
+        if self.spec.is_pq_at_slot(wall_slot) {
+            self.subnet_duties.retire_sync_committees();
+        }
         self.gossip_handler.set_domains(update.current, update.neighbours());
         self.peer_manager.set_active_gossip_domains(
             update.current,
@@ -668,6 +671,9 @@ impl Controller {
                 if self.gossip_handler.current_domain() != Some(domain) {
                     silver_log::info!(?domain, "fork digest changed; gossip subscriptions updated");
                 }
+                if self.spec.is_pq_at_slot(wall_slot) {
+                    self.subnet_duties.retire_sync_committees();
+                }
                 self.gossip_handler.set_domains(domain, None);
                 self.peer_manager.set_active_gossip_domains(domain, None, &mut |event| {
                     handle_peer_control(
@@ -697,6 +703,7 @@ impl Controller {
             RpcResponse::StatusV2(_) |
             RpcResponse::Ping(_) |
             RpcResponse::MetaData(_) |
+            RpcResponse::MetaDataV4(_) |
             RpcResponse::Error { .. } |
             RpcResponse::Complete => None,
             RpcResponse::BeaconBlock { .. } |
@@ -831,7 +838,9 @@ impl Tile<SilverSpine> for Controller {
                 }
             }
             BeaconApiRequest::SyncCommitteeSubscriptions { until_epochs } => {
-                if let Some(wall_slot) = wall_slot {
+                if let Some(wall_slot) = wall_slot &&
+                    !self.spec.is_pq_at_slot(wall_slot)
+                {
                     self.subnet_duties.add_sync(until_epochs, wall_slot);
                 }
             }

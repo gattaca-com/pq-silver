@@ -8,10 +8,8 @@
 //!
 //! Behaviour stack: `request_response::Behaviour` over a custom
 //! `Eth2RpcCodec` that does the eth2 framing
-//! (`varint(ssz_len) || snappy_frames`). One behaviour instance covers all
-//! request-response RPC protocols silver speaks (Ping/Status/MetaData
-//! today; BlocksByRange/Root etc. plug in the same way once we need
-//! them).
+//! (`varint(ssz_len) || snappy_frames`). Range tests use a single chunk
+//! because the codec reads to EOF.
 //!
 //! Auto-response mode (`set_auto_response`): when silver dials and sends
 //! a request, the test client automatically replies with a canned result.
@@ -48,11 +46,22 @@ pub const IDENTIFY_AGENT_VERSION: &str = "lh-test/0.1";
 /// for the request-response subset.
 pub const PING_PROTOCOL: &str = "/eth2/beacon_chain/req/ping/1/ssz_snappy";
 pub const STATUS_V2_PROTOCOL: &str = "/eth2/beacon_chain/req/status/2/ssz_snappy";
+pub const METADATA_V4_PROTOCOL: &str = "/eth2/beacon_chain/req/metadata/4/ssz_snappy";
 pub const METADATA_V3_PROTOCOL: &str = "/eth2/beacon_chain/req/metadata/3/ssz_snappy";
+
+pub const BLOCKS_BY_RANGE_PROTOCOL: &str =
+    "/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy";
+pub const ENVELOPES_BY_RANGE_PROTOCOL: &str =
+    "/eth2/beacon_chain/req/execution_payload_envelopes_by_range/1/ssz_snappy";
+pub const RANGE_DIGEST: [u8; 4] = [0x12, 0x34, 0x56, 0x78];
+
+fn has_context(protocol: &StreamProtocol) -> bool {
+    matches!(protocol.as_ref(), BLOCKS_BY_RANGE_PROTOCOL | ENVELOPES_BY_RANGE_PROTOCOL)
+}
 
 /// Whether a given protocol has a SSZ request body. MetaData is empty.
 fn has_request_body(p: &StreamProtocol) -> bool {
-    p.as_ref() != METADATA_V3_PROTOCOL
+    !matches!(p.as_ref(), METADATA_V3_PROTOCOL | METADATA_V4_PROTOCOL)
 }
 
 #[derive(Default, Clone)]
@@ -86,7 +95,7 @@ impl Codec for Eth2RpcCodec {
 
     async fn read_response<T>(
         &mut self,
-        _protocol: &Self::Protocol,
+        protocol: &Self::Protocol,
         io: &mut T,
     ) -> io::Result<(u8, Vec<u8>)>
     where
@@ -94,6 +103,13 @@ impl Codec for Eth2RpcCodec {
     {
         let mut result = [0u8; 1];
         io.read_exact(&mut result).await?;
+        if result[0] == 0 && has_context(protocol) {
+            let mut digest = [0; 4];
+            io.read_exact(&mut digest).await?;
+            if digest != RANGE_DIGEST {
+                return Err(io::Error::other("unexpected fork digest"));
+            }
+        }
         let body = read_ssz_chunk(io).await?;
         Ok((result[0], body))
     }
@@ -115,7 +131,7 @@ impl Codec for Eth2RpcCodec {
 
     async fn write_response<T>(
         &mut self,
-        _protocol: &Self::Protocol,
+        protocol: &Self::Protocol,
         io: &mut T,
         (result_byte, body): (u8, Vec<u8>),
     ) -> io::Result<()>
@@ -123,6 +139,9 @@ impl Codec for Eth2RpcCodec {
         T: AsyncWrite + Unpin + Send,
     {
         io.write_all(&[result_byte]).await?;
+        if result_byte == 0 && has_context(protocol) {
+            io.write_all(&RANGE_DIGEST).await?;
+        }
         write_ssz_chunk(io, &body).await
     }
 }
@@ -480,10 +499,17 @@ impl Default for LhClient {
 }
 
 fn eth2_protocols() -> Vec<(StreamProtocol, ProtocolSupport)> {
-    [PING_PROTOCOL, STATUS_V2_PROTOCOL, METADATA_V3_PROTOCOL]
-        .into_iter()
-        .map(|p| (StreamProtocol::new(p), ProtocolSupport::Full))
-        .collect()
+    [
+        PING_PROTOCOL,
+        STATUS_V2_PROTOCOL,
+        METADATA_V3_PROTOCOL,
+        METADATA_V4_PROTOCOL,
+        BLOCKS_BY_RANGE_PROTOCOL,
+        ENVELOPES_BY_RANGE_PROTOCOL,
+    ]
+    .into_iter()
+    .map(|p| (StreamProtocol::new(p), ProtocolSupport::Full))
+    .collect()
 }
 
 /// libp2p's `StreamProtocol::new` requires `&'static str`. Map the runtime
@@ -493,6 +519,9 @@ fn static_protocol(p: &str) -> &'static str {
         PING_PROTOCOL => PING_PROTOCOL,
         STATUS_V2_PROTOCOL => STATUS_V2_PROTOCOL,
         METADATA_V3_PROTOCOL => METADATA_V3_PROTOCOL,
+        METADATA_V4_PROTOCOL => METADATA_V4_PROTOCOL,
+        BLOCKS_BY_RANGE_PROTOCOL => BLOCKS_BY_RANGE_PROTOCOL,
+        ENVELOPES_BY_RANGE_PROTOCOL => ENVELOPES_BY_RANGE_PROTOCOL,
         other => panic!("unknown eth2 protocol {other}"),
     }
 }

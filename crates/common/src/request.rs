@@ -104,7 +104,8 @@ impl<C: flux::type_hash::TypeHash> RpcRequest<C> {
             RpcRequest::StatusV2(_) |
             RpcRequest::Ping(_) |
             RpcRequest::Goodbye(_) |
-            RpcRequest::MetaData => 1,
+            RpcRequest::MetaData |
+            RpcRequest::MetaDataV4 => 1,
             RpcRequest::BlocksByRange(ssz) => BeaconBlocksByRangeRequestView::count(ssz),
             RpcRequest::BlockByRoot(read) => {
                 fixed_width_list_tokens(read.read_buffer(rpc_in)?.len(), 32)

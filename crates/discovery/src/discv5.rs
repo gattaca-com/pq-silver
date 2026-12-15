@@ -1178,8 +1178,8 @@ impl Discovery for DiscV5 {
         self.reencode_local_enr();
     }
 
-    fn update_enr_syncnets(&mut self, syncnets: u8) {
-        if self.local_enr.syncnets() == Some(syncnets) {
+    fn update_enr_syncnets(&mut self, syncnets: Option<u8>) {
+        if self.local_enr.syncnets() == syncnets {
             return;
         }
         if let Err(e) = self.local_enr.set_syncnets(syncnets, &self.local_key) {
@@ -1187,7 +1187,7 @@ impl Discovery for DiscV5 {
             return;
         }
         self.reencode_local_enr();
-        silver_log::info!(syncnets = format_args!("{syncnets:#06b}"), "updated local ENR syncnets");
+        silver_log::info!(?syncnets, "updated local ENR syncnets");
     }
 
     fn update_enr_cgc(&mut self, custody_group_count: u64) {
@@ -1880,14 +1880,23 @@ mod tests {
         let mut d = DiscV5::new(DiscoveryConfig::default(), sk, enr, [0; 4]);
 
         let seq_before = d.local_enr.seq();
-        d.update_enr_syncnets(0b0101);
+        d.update_enr_syncnets(Some(0b0101));
         assert_eq!(d.local_enr.syncnets(), Some(0b0101));
         assert!(d.local_enr.seq() > seq_before);
         assert!(d.local_enr.verify());
 
         let seq_after = d.local_enr.seq();
-        d.update_enr_syncnets(0b0101);
+        d.update_enr_syncnets(Some(0b0101));
         assert_eq!(d.local_enr.seq(), seq_after);
+
+        d.update_enr_syncnets(Some(0));
+        assert_eq!(d.local_enr.syncnets(), Some(0));
+        d.update_enr_syncnets(None);
+        let decoded = Enr::from_base64(&d.local_enr.to_base64(), true).unwrap();
+        assert_eq!(decoded.syncnets(), None);
+        assert_eq!(decoded.seq(), seq_after + 2);
+        d.update_enr_syncnets(None);
+        assert_eq!(d.local_enr.seq(), decoded.seq());
     }
 
     #[test]

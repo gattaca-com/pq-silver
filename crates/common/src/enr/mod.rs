@@ -170,8 +170,12 @@ impl Enr {
         self.apply(key, |enr| enr.attnets = Some(attnets))
     }
 
-    pub fn set_syncnets(&mut self, syncnets: u8, key: &SecretKey) -> Result<u64, Error> {
-        self.apply(key, |enr| enr.syncnets = Some(syncnets))
+    pub fn set_syncnets(
+        &mut self,
+        syncnets: impl Into<Option<u8>>,
+        key: &SecretKey,
+    ) -> Result<u64, Error> {
+        self.apply(key, |enr| enr.syncnets = syncnets.into())
     }
 
     pub fn set_cgc(&mut self, cgc: u64, key: &SecretKey) -> Result<u64, Error> {

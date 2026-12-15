@@ -159,6 +159,7 @@ impl PeerManager {
         });
         let status =
             if work.status { self.status().copied().map(RpcRequest::StatusV2) } else { None };
+        let is_pq = self.is_pq();
         let active_domains = self.active_gossip_domains;
         let is_active = |&(digest, topic): &TopicKey| {
             Self::topic_active_on_domains(active_domains, topic, digest)
@@ -208,7 +209,7 @@ impl PeerManager {
                     }
                 }
                 let coloc = *peers_by_prefix.get(&peer.ip_prefix).unwrap_or(&1);
-                peer.last_breakdown = scoring::score_breakdown(peer, params, coloc, now);
+                peer.last_breakdown = scoring::score_breakdown(peer, params, coloc, now, is_pq);
                 peer.cached_score = peer.last_breakdown.total;
                 peer.score_valid_at = now;
                 if peer.is_trusted || peer.cached_score >= params.graylist_threshold {

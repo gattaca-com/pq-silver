@@ -25,14 +25,16 @@ const PROPOSAL_WINDOW: Slot = MIN_ATTESTATION_INCLUSION_DELAY_PQ - 1 + POOL_SLOT
 
 /// The attestation slots a block at `block_slot` may include.
 pub fn pool(block_slot: Slot) -> RangeInclusive<Slot> {
-    let newest = block_slot.saturating_sub(MIN_ATTESTATION_INCLUSION_DELAY_PQ);
+    let Some(newest) = block_slot.checked_sub(MIN_ATTESTATION_INCLUSION_DELAY_PQ) else {
+        return RangeInclusive::new(1, 0);
+    };
     (newest + 1).saturating_sub(POOL_SLOTS)..=newest
 }
 
 /// The block slots at `wall_slot` whose proofs may take aggregates now.
 /// The last is the last block whose pool holds `wall_slot`.
 pub fn proposal_window(wall_slot: Slot) -> RangeInclusive<Slot> {
-    wall_slot + 1..=wall_slot + PROPOSAL_WINDOW
+    (wall_slot + 1).max(MIN_ATTESTATION_INCLUSION_DELAY_PQ)..=wall_slot + PROPOSAL_WINDOW
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, TypeHash)]

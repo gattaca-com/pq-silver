@@ -17,7 +17,7 @@ use silver_common::{
     EngineReq, PayloadFrame, ProduceBlockFailure, ProducedBlock, ProducedEnvelope, RandaoReveal,
     SidecarBidRequest, SidecarBidResponse, TCacheProducer, TCacheRead, TargetKey,
     block_contents::BLOCK_CONTENTS_FIXED,
-    routes,
+    pool, routes,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT, BuilderBidFuluView,
@@ -1020,7 +1020,9 @@ impl BeaconStateTile {
         if self.spec.is_pq_at_slot(proposal.slot) {
             packed.clear();
             self.slashing_pool.select(&pre_state, &mut packed.slashings);
-            if let Some(rewards) = &rewards {
+            if let Some(rewards) = &rewards &&
+                !pool(proposal.slot).is_empty()
+            {
                 let (target, at) =
                     (TargetKey::BlockProof(proposal.slot), self.ticker.since_genesis());
                 self.served_proofs.read(target, at, producers);

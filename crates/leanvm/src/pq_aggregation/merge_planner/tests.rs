@@ -818,6 +818,15 @@ fn a_vote_with_a_duty_feeds_its_aggregate_proof_and_the_block_proof() {
 }
 
 #[test]
+fn the_first_block_proof_can_include_genesis_votes_at_slot_two() {
+    assert!(pool(0).is_empty());
+    assert!(pool(1).is_empty());
+    assert_eq!(pool(2), 0..=0);
+    assert_eq!(proposal_window(0).next(), Some(2));
+    assert_eq!(proposal_window(1).next(), Some(2));
+}
+
+#[test]
 fn the_proposal_window_ends_at_the_last_block_whose_pool_holds_the_wall_slot() {
     let window = proposal_window(SLOT);
     assert_eq!(*window.start(), SLOT + 1);

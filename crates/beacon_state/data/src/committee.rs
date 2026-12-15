@@ -151,10 +151,10 @@ mod tests {
     #[test]
     fn committee_count_follows_the_rotation_stage_of_the_epoch() {
         let mut imm = Immutable { pq_fork_epoch: 0, ..Default::default() };
-        let cap = imm.x_max_committee_count_per_slot as u64;
+        let cap = imm.pq.x_max_committee_count_per_slot;
         assert_eq!(imm.committee_count(8), CommitteeCount::Capped(cap));
 
-        imm.x_committee_counts = [4, 1, 2].into();
+        imm.pq.x_committee_counts = [4, 1, 2].into();
         for (epoch, count) in [(0, 4), (7, 4), (8, 1), (15, 1), (16, 2), (23, 2), (24, 4), (32, 1)]
         {
             assert_eq!(imm.committee_count(epoch), CommitteeCount::Exact(count), "epoch {epoch}");

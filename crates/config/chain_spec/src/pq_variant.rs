@@ -80,3 +80,15 @@ mod tests {
         }
     }
 }
+
+impl PqConfig {
+    /// An empty schedule leaves the number of committees capped by the preset.
+    pub fn committee_limit(&self, epoch: u64) -> u64 {
+        let stages = &self.x_committee_counts;
+        if stages.is_empty() {
+            return self.x_max_committee_count_per_slot;
+        }
+        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
+        stages[stage as usize]
+    }
+}

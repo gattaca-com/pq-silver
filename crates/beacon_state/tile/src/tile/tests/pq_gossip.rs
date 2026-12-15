@@ -106,7 +106,7 @@ fn arm_pq_state(
     );
     if !committee_counts.is_empty() {
         state.immutable.pq_fork_epoch = 0;
-        state.immutable.x_committee_counts = committee_counts.into();
+        state.immutable.pq.x_committee_counts = committee_counts.into();
     }
     arm_tile_state(tile, state, &seeds, slot);
 }

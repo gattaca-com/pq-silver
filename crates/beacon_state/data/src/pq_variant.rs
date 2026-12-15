@@ -1,15 +1,16 @@
 mod aggregation_committee_window;
+use std::io::{self, Write};
+
 pub use aggregation_committee_window::{
     AGGREGATION_COMMITTEE_WINDOW_LEN, AGGREGATORS_PER_COMMITTEE, AggregationCommittee,
     AggregationCommitteeWindow,
 };
-
-use crate::{EpochReadView, EpochWriteView, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH, StateReadView};
-use std::io::{self, Write};
-
 pub use silver_preset::pq_variant::PQ_FORK_VERSION;
 
-use crate::{B256, DecomposeError, decompose::common::u32_le, types::Slot};
+use crate::{
+    B256, DecomposeError, EpochReadView, EpochWriteView, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH,
+    StateReadView, decompose::common::u32_le, types::Slot,
+};
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = 2;
 
 #[derive(Clone, Default)]

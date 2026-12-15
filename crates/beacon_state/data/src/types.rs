@@ -2,6 +2,7 @@ use std::mem;
 
 use flux::type_hash_derive::TypeHash;
 use flux_profiler::timed;
+use silver_chain_spec::pq_variant::PqConfig;
 pub use silver_preset::{
     EPOCHS_PER_ETH1_VOTING_PERIOD, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR,
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, MAX_WITHDRAWALS_PER_PAYLOAD, PENDING_CONSOLIDATIONS_LIMIT,
@@ -9,7 +10,7 @@ pub use silver_preset::{
     PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
     TARGET_COMMITTEE_SIZE,
 };
-use silver_ssz::ssz_view::{MAX_COMMITTEES_PER_SLOT, MAX_COMMITTEES_PER_SLOT_PQ};
+use silver_ssz::ssz_view::MAX_COMMITTEES_PER_SLOT;
 pub use silver_ssz::ssz_view::{SYNC_COMMITTEE_SUBNETS, SYNC_SUBCOMMITTEE_SIZE};
 pub use silver_state_hashing::HashFormat;
 
@@ -18,7 +19,6 @@ use crate::{
     CurrentParticipationId, DecomposeError, EpochId, Eth1Id, ForkName, InactivityId, LongtailId,
     PayloadWithdrawals, PendingId, PreregistrationsId, PreviousParticipationId, RandaoMixesId,
     SlashingsId, SlotStateId, StateRootsId, ValidatorPqRegistrationsId, ValidatorsId,
-    X_COMMITTEE_COUNT_STAGE_EPOCHS,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -243,8 +243,7 @@ pub struct Immutable {
     pub heze_fork_version: Version,
     pub pq_fork_version: Version,
     pub pq_fork_epoch: Epoch,
-    pub x_max_committee_count_per_slot: usize,
-    pub x_committee_counts: Box<[u64]>,
+    pub pq: PqConfig,
 }
 
 impl Default for Immutable {
@@ -260,8 +259,7 @@ impl Default for Immutable {
             heze_fork_version: HEZE_FORK_VERSION,
             pq_fork_version: PQ_FORK_VERSION,
             pq_fork_epoch: FAR_FUTURE_EPOCH,
-            x_max_committee_count_per_slot: MAX_COMMITTEES_PER_SLOT_PQ,
-            x_committee_counts: Box::default(),
+            pq: PqConfig::default(),
         }
     }
 }
@@ -294,12 +292,12 @@ impl Immutable {
         if epoch < self.pq_fork_epoch {
             return CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64);
         }
-        let stages = &self.x_committee_counts;
-        if stages.is_empty() {
-            return CommitteeCount::Capped(self.x_max_committee_count_per_slot as u64);
+        let limit = self.pq.committee_limit(epoch);
+        if self.pq.x_committee_counts.is_empty() {
+            CommitteeCount::Capped(limit)
+        } else {
+            CommitteeCount::Exact(limit)
         }
-        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
-        CommitteeCount::Exact(stages[stage as usize])
     }
 }
 

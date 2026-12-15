@@ -83,7 +83,9 @@ pub const MAX_EXTRA_DATA_BYTES: usize = 32;
 // non-finality, so these size the steady state, not the worst case.
 pub const LONGTAILS_RING_N: usize = 8;
 pub const EPOCHS_RING_N: usize = 16;
-pub const SLOTS_RING_N: usize = 256;
+// Before the first finalization at epoch four, a block, its payload and a
+// local proposal can each consume a slot entry. Leave room for all three.
+pub const SLOTS_RING_N: usize = 512;
 
 // No `Default`: a bundle must not exist before its per-tier
 // entries do — ids surface only from a writer's `commit`.

@@ -16,7 +16,7 @@ rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 silver_beacon_state.workspace = true
-silver_beacon_state_data.workspace = true
+silver_beacon_state_data = { workspace = true, features = ["test-util"] }
 silver_columns.workspace = true
 silver_common = { workspace = true, features = ["test-util"] }
 silver_config.workspace = true

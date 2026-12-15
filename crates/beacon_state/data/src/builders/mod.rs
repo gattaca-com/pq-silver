@@ -7,6 +7,7 @@ mod tests;
 use delta::BuildersDelta;
 pub use delta::{BuildersView, BuildersWriteView};
 pub use finalized::FinalizedBuilders;
+pub(crate) use finalized::ssz_size;
 use flux_profiler::timed;
 
 use crate::{

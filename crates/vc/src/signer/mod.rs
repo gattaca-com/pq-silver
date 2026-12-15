@@ -70,23 +70,24 @@ impl Signer {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
         let mut loaded = keys
             .iter()
-            .map(|key| LoadedKey::load(key, data_dir, remote))
+            .map(|key| LoadedKey::load(key, data_dir, remote).map(|loaded| (loaded, key)))
             .collect::<Result<Vec<_>, _>>()?;
-        loaded.sort_unstable_by_key(|key| key.pubkey);
-        if let Some(twice) = loaded.windows(2).find(|pair| pair[0].pubkey == pair[1].pubkey) {
-            let pubkey = hex::encode(twice[0].pubkey);
+        loaded.sort_unstable_by_key(|(key, _)| key.pubkey);
+        if let Some(twice) = loaded.windows(2).find(|pair| pair[0].0.pubkey == pair[1].0.pubkey) {
+            let pubkey = hex::encode(twice[0].0.pubkey);
             return Err(Error::ConfigError(format!("key 0x{pubkey} listed twice")));
         }
         let keys: Box<[SigningKey]> = loaded
             .into_iter()
-            .map(|loaded| {
+            .map(|(loaded, key)| {
                 let path = data_dir.join(format!("0x{}.leaves", hex::encode(loaded.pubkey)));
-                let guard = LeafGuard::open(&path, init_leaf_records).map_err(|error| {
+                let guard = LeafGuard::open(&path, init_leaf_records, loaded.xmss.leaf_indices())
+                    .map_err(|error| {
                     Error::ConfigError(format!("leaf record {}: {error}", path.display()))
                 })?;
                 let vrf = vrf_source
                     .as_ref()
-                    .and_then(|source| source.load(&loaded.pubkey, &loaded.vrf_seed, data_dir));
+                    .and_then(|source| source.load(&loaded.pubkey, &key.vrf_seed, data_dir));
                 Ok::<_, Error>(SigningKey { loaded, guard, vrf })
             })
             .collect::<Result<_, _>>()?;
@@ -259,6 +260,58 @@ mod tests {
     }
 
     #[test]
+    fn pr4_validator_signs_across_a_restart() {
+        use crate::{
+            config::SignerConfig,
+            keys::{Shard, load_keys},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr4");
+        let stem = fixture.join("7f975911eaca7091-1-validator");
+        let metadata = fs::read(stem.with_extension("bin")).unwrap();
+        let (pubkey, rest) = metadata.split_first_chunk::<XMSS_PUBKEY_SIZE>().unwrap();
+        let registry = [(*pubkey, rest.try_into().unwrap())];
+        let id = format!("0x{}", hex::encode(pubkey));
+        let key_dir = dir.path().join("keys");
+        fs::create_dir_all(key_dir.join(&id)).unwrap();
+        fs::copy(
+            fixture.join("voting-keystore.json"),
+            key_dir.join(&id).join("voting-keystore.json"),
+        )
+        .unwrap();
+        let secret = dir.path().join(&id);
+        fs::write(&secret, "G1jbh8dgE0NXOccGsmjNSSL2bcjPJyCtr9o3QmzBspI=").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let keys = load_keys(
+            &SignerConfig {
+                deposit_chain_id: 1,
+                keystores_dir: Some(key_dir),
+                secrets_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+            Shard::WHOLE,
+        )
+        .unwrap();
+        let remote = RemoteCache::with_registry(
+            stem.with_extension("xmss").to_str().unwrap(),
+            [*pubkey].into_iter(),
+        )
+        .unwrap();
+        let source =
+            VrfSource::new(&registry, Some(stem.with_extension("vrf").display().to_string()))
+                .unwrap();
+        let mut signer =
+            Signer::load(&keys, dir.path(), Some(&remote), Some(source), true).unwrap();
+        assert!(signer.keys[0].vrf.is_some());
+        assert_eq!(sign_block(&mut signer, *pubkey), 32257);
+        assert_eq!(signer.submit(&request(*pubkey, [3; 32])), Submitted::Queued);
+        signer.keys[0].guard.sync().unwrap();
+        drop(signer);
+        let mut signer = Signer::load(&keys, dir.path(), Some(&remote), None, false).unwrap();
+        assert_eq!(sign_block(&mut signer, *pubkey), 32259);
+    }
+
+    #[test]
     fn block_signatures_verify_after_other_duties() {
         let dir = tempfile::tempdir().unwrap();
         let mut signer = signer(&[7], dir.path());
@@ -267,7 +320,7 @@ mod tests {
             assert_eq!(signer.submit(&request(pubkey, [1; 32])), Submitted::Queued);
         }
         answers(&mut signer, 17);
-        assert_eq!(sign_block(&mut signer, pubkey), 17);
+        assert_eq!(sign_block(&mut signer, pubkey), 18);
     }
 
     #[test]

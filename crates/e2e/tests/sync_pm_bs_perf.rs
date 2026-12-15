@@ -37,3 +37,34 @@ fn sync_pm_bs_perf() {
         panic!("perf regression: {e}");
     }
 }
+
+#[test]
+#[ignore = "run with just perf-local"]
+fn pq_committee_perf() {
+    use std::time::Instant;
+
+    use silver_beacon_state_data::xmss::SignatureCheck;
+    use silver_e2e::pq_replay::synth::key;
+
+    let signing_root = [0x53; 32];
+    let votes = (0..32)
+        .map(|validator| {
+            let secret = key(validator);
+            (secret.public_key(), secret.sign(&signing_root, 31))
+        })
+        .collect::<Vec<_>>();
+    let mut valid = [false; 32];
+    let started = Instant::now();
+    for _ in 0..128 {
+        SignatureCheck::verify_batch(
+            votes.iter().map(|(public_key, signature)| SignatureCheck {
+                public_key,
+                signing_root,
+                signature,
+            }),
+            &mut valid,
+        );
+        assert!(valid.iter().all(|&ok| ok));
+    }
+    println!("PQ votes per second {:.0}", 4096.0 / started.elapsed().as_secs_f64());
+}

@@ -10,7 +10,6 @@ use crate::keys::ValidatorKey;
 pub struct LoadedKey {
     pub pubkey: XMSSPubkey,
     pub xmss: LeanXmssExpandedSecretKey,
-    pub vrf_seed: Box<[u8; 32]>,
 }
 
 impl LoadedKey {
@@ -63,6 +62,6 @@ impl LoadedKey {
                 key.source.display()
             )));
         }
-        Ok(Self { pubkey, xmss, vrf_seed: key.vrf_seed.clone() })
+        Ok(Self { pubkey, xmss })
     }
 }

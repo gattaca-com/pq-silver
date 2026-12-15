@@ -1,7 +1,11 @@
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
 
 use lean_vrf::VrfKey;
-use silver_beacon_state_data::pq_validator_keys;
+use silver_beacon_state_data::{pq_builder_keys, pq_validator_keys};
 use silver_common::ssz_view::{VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_PUBKEY_SIZE, XMSSPubkey};
 
 use super::{remote_cache::indices, source::Source};
@@ -9,7 +13,18 @@ use super::{remote_cache::indices, source::Source};
 pub fn genesis_registry(genesis_state: &Path) -> Result<Vec<(XMSSPubkey, VRFNode)>, String> {
     let state = fs::read(genesis_state).map_err(|e| format!("{}: {e}", genesis_state.display()))?;
     let keys = pq_validator_keys(&state).map_err(|e| format!("genesis registry: {e}"))?;
-    Ok(keys.map(|(pubkey, root)| (*pubkey, *root)).collect())
+    let builders = pq_builder_keys(&state).map_err(|e| format!("genesis builders: {e}"))?;
+    let builders = builders.collect::<HashSet<_>>();
+    keys.map(|(pubkey, root)| {
+        if builders.contains(pubkey) {
+            return Err(format!(
+                "validator key 0x{} also belongs to a builder",
+                hex::encode(pubkey)
+            ));
+        }
+        Ok((*pubkey, *root))
+    })
+    .collect()
 }
 
 pub struct VrfSource {

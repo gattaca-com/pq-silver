@@ -1,10 +1,10 @@
-use common::{F3, F11_OFF, F12_OFF, OFFSET, u32_le};
+use common::{F3, F11_OFF, F12_OFF, OFFSET, checked_count, u32_le};
 use flux_profiler::timed;
 use silver_ssz::ssz_view::{VRFNode, XMSSPubkey};
 
 use crate::{
-    BeaconState, SpecConfig, ValidatorsDecodeError, decode_checkpoint_pubkeys,
-    validators::VALIDATOR_PQ_SSZ_SIZE,
+    BeaconState, SpecConfig, ValidatorsDecodeError, builders, decode_checkpoint_pubkeys,
+    gloas::BUILDER_REGISTRY_LIMIT, pq::KeyScheme, validators::VALIDATOR_PQ_SSZ_SIZE,
 };
 
 pub(crate) mod common;
@@ -89,19 +89,41 @@ impl BeaconState {
 const PQ_VALIDATORS: usize = StateLayout::Pq.at(F11_OFF);
 const PQ_BALANCES: usize = StateLayout::Pq.at(F12_OFF);
 
+pub fn pq_builder_keys(ssz: &[u8]) -> Result<impl Iterator<Item = &XMSSPubkey>, DecomposeError> {
+    const SIZE: usize = builders::ssz_size(KeyScheme::Xmss);
+    let records = pq_records(
+        ssz,
+        StateLayout::Pq.at(gloas::G_BUILDERS_OFF),
+        StateLayout::Pq.at(gloas::G_BUILDER_PENDING_WITHDRAWALS_OFF),
+    )?;
+    checked_count(records.len(), SIZE, "builders", BUILDER_REGISTRY_LIMIT)?;
+    Ok(records.as_chunks::<SIZE>().0.iter().map(|record| record.first_chunk().unwrap()))
+}
+
 pub fn pq_validator_keys(
     ssz: &[u8],
 ) -> Result<impl Iterator<Item = (&XMSSPubkey, &VRFNode)>, DecomposeError> {
-    let need = PQ_BALANCES + OFFSET;
+    let records = pq_records(ssz, PQ_VALIDATORS, PQ_BALANCES)?;
+    let records = pq_validator_records(records)?;
+    Ok(records.iter().map(|record| {
+        let (pubkey, rest) = record.split_first_chunk().expect("a record starts with its pubkey");
+        (pubkey, rest.first_chunk().expect("then its VRF root"))
+    }))
+}
+
+fn pq_records(ssz: &[u8], start_at: usize, end_at: usize) -> Result<&[u8], DecomposeError> {
+    let need = end_at + OFFSET;
     if ssz.len() < need {
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need });
     }
-    let (start, end) = (u32_le(ssz, PQ_VALIDATORS) as usize, u32_le(ssz, PQ_BALANCES) as usize);
+    let (start, end) = (u32_le(ssz, start_at) as usize, u32_le(ssz, end_at) as usize);
     if start > end {
         return Err(DecomposeError::NonMonotonicOffsets { i: 0, a: start, b: end });
     }
-    let records =
-        ssz.get(start..end).ok_or(DecomposeError::OffsetPastEnd { off: end, len: ssz.len() })?;
+    ssz.get(start..end).ok_or(DecomposeError::OffsetPastEnd { off: end, len: ssz.len() })
+}
+
+fn pq_validator_records(records: &[u8]) -> Result<&[[u8; VALIDATOR_PQ_SSZ_SIZE]], DecomposeError> {
     if !records.len().is_multiple_of(VALIDATOR_PQ_SSZ_SIZE) {
         let error = ValidatorsDecodeError::LenNotMultiple {
             len: records.len(),
@@ -109,10 +131,7 @@ pub fn pq_validator_keys(
         };
         return Err(error.into());
     }
-    Ok(records.as_chunks::<VALIDATOR_PQ_SSZ_SIZE>().0.iter().map(|record| {
-        let (pubkey, rest) = record.split_first_chunk().expect("a record starts with its pubkey");
-        (pubkey, rest.first_chunk().expect("then its VRF root"))
-    }))
+    Ok(records.as_chunks::<VALIDATOR_PQ_SSZ_SIZE>().0)
 }
 
 #[cfg(test)]

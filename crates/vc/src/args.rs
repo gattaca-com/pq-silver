@@ -46,11 +46,11 @@ pub struct Args {
     /// never signed with another record: a lost record lets a leaf sign twice.
     #[arg(long)]
     init_leaf_records: bool,
-    /// The devnet's precomputed expanded keys, one record per genesis
-    /// validator. A key whose record is missing or refused is built instead.
+    /// Path or URL of the .xmss cache. Its .json manifest selects the leaf
+    /// range.
     #[arg(long)]
     xmss_cache_url: Option<String>,
-    /// The devnet's published slot-zero VRF records, an HTTP(S) URL or a local
+    /// The devnet's .vrf cache, an HTTP(S) URL or a local
     /// path. RANDAO reveals, and so proposals, need it.
     #[arg(long)]
     vrf_state_url: Option<String>,

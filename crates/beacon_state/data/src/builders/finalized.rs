@@ -112,7 +112,7 @@ impl FinalizedBuilders {
     }
 }
 
-fn ssz_size(scheme: KeyScheme) -> usize {
+pub(crate) const fn ssz_size(scheme: KeyScheme) -> usize {
     let pubkey_len = match scheme {
         KeyScheme::Bls => 48,
         KeyScheme::Xmss => XMSS_PUBKEY_SIZE,

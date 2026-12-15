@@ -389,6 +389,12 @@ impl Requests {
         self.receiving_since.is_some_and(|since| now.duration_since(since) > deadline)
     }
 
+    fn between_requests(&self) -> bool {
+        self.pending.is_none() &&
+            !self.http.has_buffered_input() &&
+            self.http.pending_write().is_empty()
+    }
+
     /// A 408 can always be framed: the deadline runs only while a request is
     /// arriving, before anything is framed for it.
     fn time_out(
@@ -446,7 +452,7 @@ impl Requests {
             // The answer, not the exhaustion, is what ends the connection.
             while let Ok(space) = self.http.read_space() {
                 match stream.read(space) {
-                    Ok(0) if !self.http.has_buffered_input() => return Ok(true),
+                    Ok(0) if self.between_requests() => return Ok(true),
                     Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                     Ok(n) => {
                         self.last_activity = now;
@@ -1692,6 +1698,10 @@ impl BeaconApi {
                     "beacon api connection still sending {:?} after its answer, closing",
                     now.duration_since(*since)
                 ),
+                State::Requests(requests) if requests.between_requests() => silver_log::debug!(
+                    "beacon api keep-alive expired after {:?}, closing",
+                    now.duration_since(requests.last_activity)
+                ),
                 State::Requests(requests) => silver_log::warn!(
                     "beacon api connection idle for {:?}, closing",
                     now.duration_since(requests.last_activity)
@@ -2405,6 +2415,22 @@ mod tests {
 
         release.send(()).unwrap();
         assert_eq!(holding.join().unwrap(), PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn a_connection_is_idle_only_between_requests() {
+        let mut requests = Requests::new(Instant::now());
+        assert!(requests.between_requests());
+        requests.pending = Some(Pending::WoofPublication { request_id: 1 });
+        assert!(!requests.between_requests());
+        requests.pending = None;
+        requests.http.write_buf_mut().push(b'H');
+        assert!(!requests.between_requests());
+        requests.http.commit_write(1);
+        assert!(requests.between_requests());
+        requests.http.read_space().unwrap()[0] = b'G';
+        requests.http.commit_read(1);
+        assert!(!requests.between_requests());
     }
 
     #[test]

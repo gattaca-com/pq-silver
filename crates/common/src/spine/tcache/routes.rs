@@ -115,6 +115,7 @@ reader!(Engine {
 });
 
 reader!(BeaconApi as ApplicationBoundary {
+    PqInput, Sliding, "api_pq_input", [BeaconState];
     PqOutput, SlidingManualFree, forward, [BeaconState];
     ControlProcessing, Sliding, "api_control_processing", [BeaconState, Columns];
     NetworkProcessing, Sliding, "api_network_processing", [BeaconState, Columns];

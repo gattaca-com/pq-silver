@@ -1013,7 +1013,7 @@ impl BeaconApi {
         if !self.has_subscriber(Channel::SingleAttestation) {
             return;
         }
-        let attestation = self.reader.acquire_in::<routes::PersistCaches>(ssz);
+        let attestation = self.reader.acquire_in::<routes::GossipCaches>(ssz);
         match attestation.buffer() {
             Ok((buf, _)) => match buf.try_into() {
                 Ok(buf) => self.publish(Channel::SingleAttestation, "single_attestation", |json| {
@@ -1799,6 +1799,7 @@ mod tests {
         served: TProducer,
         handoff: TProducer,
         control_processing: TProducer,
+        pq_input: TProducer,
         /// Stands in for the `beacon_api_requests` queue.
         requests: Vec<BeaconApiRequest>,
         /// Stands in for the boundary tile's producer handlers publish into.
@@ -1823,6 +1824,7 @@ mod tests {
             let cache = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
             let handoff = TCache::producer(TCacheId::BeaconStateHandoff, 1 << 16);
             let control_processing = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
+            let pq_input = TCache::producer(TCacheId::PqInput, 1 << 16);
             let submissions = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
             let tcaches = TCacheTable::from_iter(
                 [
@@ -1838,6 +1840,7 @@ mod tests {
                     submissions.cache_ref(),
                     handoff.cache_ref(),
                     control_processing.cache_ref(),
+                    pq_input.cache_ref(),
                 ]),
             );
             let mut api = BeaconApi::new(
@@ -1864,6 +1867,7 @@ mod tests {
                 served: cache,
                 handoff,
                 control_processing,
+                pq_input,
                 requests: Vec::new(),
                 submissions,
                 sidecar: Vec::new(),
@@ -2780,6 +2784,7 @@ mod tests {
                 beacon_state.cache_ref(),
                 network.cache_ref(),
                 pq_output.cache_ref(),
+                server.pq_input.cache_ref(),
                 server.submissions.cache_ref(),
             ]),
         ));
@@ -2998,21 +3003,15 @@ mod tests {
     #[test]
     fn relayed_attestations_render_as_the_posted_json() {
         let mut server = server_with(64, LONG_TIMEOUT);
-        let mut gossip = TCache::producer(TCacheId::ControlProcessing, 1 << 16);
-        server.api.reader = typed::Reader::new(TCacheTable::from_iter([gossip.cache_ref()]));
-        server
-            .api
-            .reader
-            .dynamic()
-            .open(TCacheId::ControlProcessing, "api_test", TReadMode::Sliding)
-            .unwrap();
         let mut client = connect(tcp_addr(&server));
         subscribe(&mut client, "single_attestation");
         let reader = read_events_until_marker(client);
         pump_until(&mut server, "subscribed", |server| subscribers(server) == 1);
 
         let attesters = [(2, 0), (7, 3)];
-        for (attester_index, committee_index) in attesters {
+        for ((attester_index, committee_index), gossip) in
+            attesters.into_iter().zip([&mut server.control_processing, &mut server.pq_input])
+        {
             let ssz = single_attestation_ssz(attester_index, committee_index);
             let mut reservation = gossip.reserve(ssz.len(), true).unwrap();
             reservation.write_all(&ssz).unwrap();

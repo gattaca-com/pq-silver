@@ -199,22 +199,30 @@ impl BeaconNode {
                 return;
             };
             let InFlight { id, request, sent, .. } = in_flight.swap_remove(at);
-            let ok = matches!(answer, Ok(HttpResponse { status: 200 | 204, .. }));
-            calls.record(request, ok, now.elapsed_since(sent));
-            match answer {
-                Ok(response) if response.status == 200 => on_event(request.answered(id, &response)),
-                Ok(HttpResponse { status: 204, .. }) => {
-                    on_event(BeaconEvent::NoContent { id, request })
+            let event = match answer {
+                Ok(response) if response.status == 200 => request.answered(id, &response),
+                Ok(HttpResponse { status: 204, .. }) => BeaconEvent::NoContent { id, request },
+                Ok(HttpResponse { status: 404, .. })
+                    if request == BeaconRequest::AggregateAttestation =>
+                {
+                    silver_log::debug!(?id, "no matching aggregate");
+                    BeaconEvent::NoContent { id, request }
                 }
                 Ok(HttpResponse { status, .. }) => {
                     silver_log::warn!(?request, status, "beacon node request refused");
-                    on_event(BeaconEvent::Failed { id, request, transient: status >= 500 });
+                    BeaconEvent::Failed { id, request, transient: status >= 500 }
                 }
                 Err(reason) => {
                     silver_log::warn!(?request, ?reason, "beacon node request failed");
-                    on_event(BeaconEvent::Failed { id, request, transient: true });
+                    BeaconEvent::Failed { id, request, transient: true }
                 }
-            }
+            };
+            calls.record(
+                request,
+                !matches!(event, BeaconEvent::Failed { .. }),
+                now.elapsed_since(sent),
+            );
+            on_event(event);
         });
 
         drive_event_stream(event_stream, endpoint, health, net, on_event);

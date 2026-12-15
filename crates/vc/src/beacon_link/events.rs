@@ -56,8 +56,7 @@ pub enum BeaconEvent<'a> {
         /// Not sent, not answered, or a 5xx: the same request may succeed.
         transient: bool,
     },
-    /// A 204: the node has nothing to give, such as payload attestation data
-    /// for a slot without a block.
+    /// A 204 or an aggregate lookup with no matching proof (404).
     NoContent {
         id: RequestId,
         request: BeaconRequest,

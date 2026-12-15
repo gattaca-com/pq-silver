@@ -199,6 +199,34 @@ mod tests {
     }
 
     #[test]
+    fn only_an_aggregate_lookup_treats_404_as_no_data() {
+        let mut link = beacon_link();
+        let mut requests = BeaconRequests::default();
+        healthy(&mut link, &mut requests);
+        let aggregate = requests.aggregate_attestation(65, 0, 1, &[0xab; 32], Some(7));
+        let other = requests.attestation_data(66);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (mut missing, mut failed) = (false, false);
+        while !missing || !failed {
+            assert!(Instant::now() < deadline, "missing responses");
+            link.spin(&mut requests, |event| match event {
+                BeaconEvent::NoContent { id, .. } => {
+                    assert_eq!(id, aggregate);
+                    missing = true;
+                }
+                BeaconEvent::Failed { id, .. } => {
+                    assert_eq!(id, other);
+                    failed = true;
+                }
+                _ => {}
+            });
+        }
+        let calls = link.take_calls();
+        assert_eq!(calls[BeaconCall::AggregateAttestation as usize].ok, 1);
+        assert_eq!(calls[BeaconCall::AttestationData as usize].failed, 1);
+    }
+
+    #[test]
     fn a_request_on_a_connection_the_node_closed_is_sent_again() {
         let mut beacon_link = beacon_link_closing_after(Some(Duration::from_millis(50)));
         let mut requests = BeaconRequests::default();

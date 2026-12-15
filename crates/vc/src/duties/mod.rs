@@ -1,4 +1,4 @@
-mod aggregations;
+use crate::pq_variant::aggregations;
 mod proposer;
 mod round;
 mod schedule;

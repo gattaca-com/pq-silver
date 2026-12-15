@@ -1,3 +1,5 @@
+pub(crate) mod aggregate_attestation;
+pub(crate) mod aggregate_submission;
 use serde::Deserialize;
 use silver_beacon_state_data::{
     Slot, SpecConfig, StateReadView, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,

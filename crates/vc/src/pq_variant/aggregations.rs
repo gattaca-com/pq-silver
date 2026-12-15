@@ -10,7 +10,7 @@ use silver_common::{
 
 use crate::{
     beacon_link::{Aggregate, BeaconRequests, RequestId},
-    duties::schedule::AttesterDuty,
+    pq_variant::AttesterDuty,
 };
 
 /// Times a signed WOOF header is posted, the first included.
@@ -35,7 +35,7 @@ struct Post {
 /// A slot's positions fetch in turn, so its fetches and served objects
 /// accumulate until the next slot.
 pub struct Aggregations {
-    pub(super) woof: bool,
+    pub(crate) woof: bool,
     slot: u64,
     fetches: Vec<Fetch>,
     /// Legacy proved objects or WOOF submission bodies up to the signature.

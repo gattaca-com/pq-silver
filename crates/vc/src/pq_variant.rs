@@ -1,3 +1,4 @@
+pub(crate) mod aggregations;
 use serde::Deserialize;
 use silver_beacon_state_data::AGGREGATORS_PER_COMMITTEE;
 use silver_common::{

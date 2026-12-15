@@ -1,5 +1,4 @@
-pub(crate) mod aggregate_attestation;
-pub(crate) mod aggregate_submission;
+pub(crate) use crate::pq_variant::{aggregate_attestation, aggregate_submission};
 pub(crate) mod attestation_data;
 pub(crate) mod attester_duties;
 pub(crate) mod builder_preferences;

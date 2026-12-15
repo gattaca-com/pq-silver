@@ -257,3 +257,110 @@ pub(crate) fn apply_parent_execution_payload(
     slot.set_payload_available(parent_slot, true);
     slot.latest_block_hash = parent_block_hash;
 }
+
+#[cfg(test)]
+mod tests {
+    use silver_beacon_state_data::{
+        BodyFork, EpochState, EpochStateFinalized, ExecutionPayloadBid, Fork, pq::PQ_FORK_VERSION,
+    };
+    use silver_ssz::{
+        block_body::BeaconBlockBodyPq,
+        ssz_view::{
+            BUILDER_PREREGISTRATION_REQUEST_SIZE, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+            VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
+        },
+    };
+
+    use super::*;
+    use crate::test_state::TestState;
+
+    const PARENT_HASH: B256 = [1; 32];
+    const PARENT_SLOT: Slot = SLOTS_PER_EPOCH - 1;
+
+    fn at_pq_fork(requests: &[u8], commitment: B256, parent_block_hash: B256) -> Result<(), E> {
+        let cfg = SpecConfig {
+            pq_fork_epoch: 1,
+            heze_fork_epoch: 0,
+            gloas_fork_epoch: 0,
+            ..SpecConfig::mainnet()
+        };
+        let mut state = TestState::new(
+            EpochStateFinalized::from_state(EpochState {
+                fork: Fork { current_version: PQ_FORK_VERSION, epoch: 1, ..Default::default() },
+                ..Default::default()
+            }),
+            &[],
+        );
+        let (mut view, epoch, _) = state.view();
+        view.slot.state_mut().slot = SLOTS_PER_EPOCH;
+        view.slot.state_mut().latest_execution_payload_bid = ExecutionPayloadBid {
+            slot: PARENT_SLOT,
+            block_hash: PARENT_HASH,
+            execution_requests_root: commitment,
+            ..Default::default()
+        };
+        let mut signed_bid = Vec::new();
+        ExecutionPayloadBid { parent_block_hash, ..Default::default() }
+            .write_signed_ssz(&[0; XMSS_SIGNATURE_SIZE], &mut signed_bid);
+        let body = BeaconBlockBodyPq {
+            randao_reveal: &[0; VRF_PROOF_SIZE],
+            graffiti: &[0; 32],
+            proposer_slashings: &[],
+            attester_slashings: &[],
+            attestations: &[],
+            signed_execution_payload_bid: &signed_bid,
+            parent_execution_requests: requests,
+            tail: &[],
+        };
+        let mut bytes = vec![0; body.ssz_len()];
+        body.encode(&mut bytes);
+        let body = BodyOffsets::validated(&bytes, BodyFork::Pq).unwrap();
+        let result = process_parent_execution_payload(
+            &mut view,
+            &epoch.finalized_view(),
+            &cfg,
+            &body,
+            PARENT_SLOT,
+        );
+        let applied = result.is_ok() && parent_block_hash == PARENT_HASH;
+        assert_eq!(view.slot.state().payload_available(PARENT_SLOT), applied);
+        assert_eq!(
+            view.slot.state().latest_block_hash,
+            if applied { PARENT_HASH } else { [0; 32] }
+        );
+        result
+    }
+
+    #[test]
+    fn full_heze_parent_requires_heze_commitment_and_empty_pq_lists() {
+        let heze_root = RequestsLayout::Heze.empty_root();
+        let empty = RequestsLayout::Pq.empty();
+        at_pq_fork(empty, heze_root, PARENT_HASH).unwrap();
+        assert!(matches!(
+            at_pq_fork(empty, RequestsLayout::Pq.empty_root(), PARENT_HASH),
+            Err(E::RequestsRootMismatch { .. })
+        ));
+
+        for (list, size) in [
+            (7, VALIDATOR_PREREGISTRATION_REQUEST_SIZE),
+            (8, BUILDER_PREREGISTRATION_REQUEST_SIZE),
+            (9, VOLUNTARY_EXIT_REQUEST_SIZE),
+        ] {
+            let mut requests = empty.to_vec();
+            let end = (requests.len() + size) as u32;
+            for offset in requests[4 * (list + 1)..].chunks_exact_mut(4) {
+                offset.copy_from_slice(&end.to_le_bytes());
+            }
+            requests.resize(end as usize, 1);
+            assert!(matches!(at_pq_fork(&requests, heze_root, PARENT_HASH), Err(E::Malformed)));
+        }
+    }
+
+    #[test]
+    fn empty_heze_parent_carries_only_empty_pq_requests() {
+        let mut requests = RequestsLayout::Pq.empty().to_vec();
+        at_pq_fork(&requests, [2; 32], [0; 32]).unwrap();
+        requests.extend([1; VOLUNTARY_EXIT_REQUEST_SIZE]);
+        assert!(matches!(at_pq_fork(&requests, [2; 32], [0; 32]), Err(E::EmptyParentHasRequests)));
+    }
+}

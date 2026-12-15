@@ -24,7 +24,9 @@ pub(crate) fn initiate_validator_exit(
     view.validators.set_exit_epoch(vi, exit_epoch);
     view.validators
         .set_withdrawable_epoch(vi, exit_epoch + cfg.min_validator_withdrawability_delay);
-    view.pq_registrations.validators.remove(&(vi as u64));
+    if !cfg.is_pq_at(current_epoch) {
+        view.pq_registrations.validators.remove(&(vi as u64));
+    }
 }
 
 #[timed]

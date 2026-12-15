@@ -11,6 +11,7 @@ use silver_beacon_state_data::{
     Withdrawals,
     bls::{self, SigBatch},
     pq::{KeyScheme, xmss_pubkey, xmss_pubkey_padded},
+    pq_variant::validator_deposit_pubkey,
 };
 use silver_common::ssz_view::{
     CONSOLIDATION_REQUEST_SIZE, ConsolidationRequestView, DEPOSIT_REQUEST_SIZE, DepositRequestView,
@@ -157,16 +158,16 @@ pub fn process_deposit_requests(view: &mut StateWriterView, data: &[u8]) {
         let amount = DepositRequestView::amount(d);
         let signature = *DepositRequestView::signature(d);
 
-        if scheme == KeyScheme::Xmss &&
-            !view.preregistrations.validators().admit_deposit(
-                xmss_pubkey(&scheme.deposit_pubkey(&pubkey)),
-                |binding| {
-                    binding.withdrawal_credentials == credentials.0 &&
-                        binding.vrf_root == signature[..VRF_NODE_SIZE]
-                },
-            )
-        {
-            continue;
+        if scheme == KeyScheme::Xmss {
+            let Some(key) = validator_deposit_pubkey(&pubkey, &credentials.0, true) else {
+                continue;
+            };
+            if !view.preregistrations.validators().admit_deposit(xmss_pubkey(&key), |binding| {
+                binding.withdrawal_credentials == credentials.0 &&
+                    binding.vrf_root == signature[..VRF_NODE_SIZE]
+            }) {
+                continue;
+            }
         }
         view.pending.deposits.push(PendingDeposit {
             pubkey,
@@ -207,9 +208,7 @@ pub fn process_validator_preregistration_requests(view: &mut StateWriterView, da
 /// signature, so any pending deposit for a key counts.
 fn pending_validator_keys(pending: &PendingView) -> FxHashSet<XMSSPubkey> {
     let deposits = &pending.deposits;
-    (0..deposits.len())
-        .map(|i| *xmss_pubkey(&KeyScheme::Xmss.deposit_pubkey(&deposits.get(i).pubkey)))
-        .collect()
+    (0..deposits.len()).map(|i| *xmss_pubkey(&deposits.get(i).pq_pubkey())).collect()
 }
 
 #[timed]
@@ -410,7 +409,9 @@ fn process_consolidation_request(
         source_index: source_idx as u64,
         target_index: target_idx as u64,
     });
-    view.pq_registrations.validators.remove(&(source_idx as u64));
+    if !cfg.is_pq_at(current_epoch) {
+        view.pq_registrations.validators.remove(&(source_idx as u64));
+    }
 }
 
 /// Spec `process_voluntary_exit_request`: the system contract verified each
@@ -550,12 +551,113 @@ fn switch_to_compounding_validator(
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::{FinalizedValidators, HashFormat, ValidatorsGroup};
+    use silver_beacon_state_data::{
+        BeaconState, Builder, BuilderPqRegistration, Checkpoint, EpochState, EpochStateFinalized,
+        FAR_FUTURE_EPOCH, FinalizedValidators, HashFormat, ValSeed, ValidatorPqRegistration,
+        ValidatorsGroup,
+    };
+    use silver_ssz::ssz_view::{BUILDER_PQ_DATA_SIZE, VALIDATOR_PQ_DATA_SIZE, XMSS_PUBKEY_SIZE};
 
     use super::*;
-    use crate::test_signing::{
-        INVALID_PUBKEYS, pubkey_bytes, pubkey_pk, sign_bls_to_execution_change,
+    use crate::{
+        stf::{process_builder_exit_request, process_preregistration_expiry},
+        test_signing::{INVALID_PUBKEYS, pubkey_bytes, pubkey_pk, sign_bls_to_execution_change},
+        test_state::TestState,
     };
+
+    #[test]
+    fn validator_binding_survives_conflicts_until_consumed() {
+        let mut state = BeaconState::empty_test(0);
+        state.validators = ValidatorsGroup::new(
+            FinalizedValidators::try_new_xmss(&[]).unwrap(),
+            HashFormat::Progressive,
+        );
+        let mut view = state.fresh_fork_writer().view;
+        let key = [7; XMSS_PUBKEY_SIZE];
+        let credentials = Withdrawals::eth1(&[1; 20]).0;
+        let vrf = [2; VRF_NODE_SIZE];
+        let request = [&key[..], &credentials, &vrf].concat();
+        process_validator_preregistration_requests(&mut view, &request);
+        let conflict = [&key[..], &[3; 32], &vrf].concat();
+        process_validator_preregistration_requests(&mut view, &conflict);
+
+        view.slot.state_mut().slot = PREREGISTRATION_EXPIRY_EPOCHS * SLOTS_PER_EPOCH;
+        process_preregistration_expiry(&mut view);
+        let mut deposit = [0; DEPOSIT_REQUEST_SIZE];
+        deposit[..48].copy_from_slice(&xmss_pubkey_padded(&key));
+        deposit[88..88 + VRF_NODE_SIZE].copy_from_slice(&vrf);
+        process_deposit_requests(&mut view, &deposit);
+        deposit[48..80].copy_from_slice(&credentials);
+        deposit[88 + VRF_NODE_SIZE - 1] ^= 1;
+        process_deposit_requests(&mut view, &deposit);
+        assert_eq!(view.pending.deposits.reader().len(), 0);
+        assert_eq!(view.preregistrations.validators().reader().len(), 1);
+
+        deposit[88 + VRF_NODE_SIZE - 1] ^= 1;
+        process_deposit_requests(&mut view, &deposit);
+        assert_eq!(view.pending.deposits.reader().len(), 1);
+        assert!(view.preregistrations.validators().reader().is_empty());
+        process_validator_preregistration_requests(&mut view, &request);
+        assert!(view.preregistrations.validators().reader().is_empty());
+    }
+
+    #[test]
+    fn pq_exits_keep_registrations() {
+        let cfg = SpecConfig {
+            gloas_fork_epoch: 0,
+            heze_fork_epoch: 0,
+            pq_fork_epoch: 1,
+            ..SpecConfig::mainnet()
+        };
+        let epoch = cfg.shard_committee_period;
+        let key = [7; XMSS_PUBKEY_SIZE];
+        let mut state = TestState::new(
+            EpochStateFinalized::from_state(EpochState {
+                finalized_checkpoint: Checkpoint { epoch, ..Default::default() },
+                ..Default::default()
+            }),
+            &[ValSeed {
+                pubkey: xmss_pubkey_padded(&key),
+                activation_epoch: 0,
+                effective_balance: MIN_ACTIVATION_BALANCE,
+                ..Default::default()
+            }],
+        );
+        let (mut view, ..) = state.view();
+        let validator =
+            ValidatorPqRegistration { validator_index: 0, pq_data: [7; VALIDATOR_PQ_DATA_SIZE] };
+        view.pq_registrations.validators.register(validator);
+        view.pending.partial_withdrawals.push(PendingPartialWithdrawal {
+            index: 0,
+            amount: 1,
+            withdrawable_epoch: epoch + 1,
+        });
+        process_voluntary_exit_requests(&mut view, &cfg, &key);
+        assert_eq!(view.validators.exit_epoch(0), FAR_FUTURE_EPOCH);
+        view.pending.partial_withdrawals.drain(1);
+        process_voluntary_exit_requests(&mut view, &cfg, &key.repeat(2));
+        assert_eq!(view.validators.exit_epoch(0), epoch + 1 + cfg.max_seed_lookahead);
+        assert!(view.pq_registrations.validators.reader().iter().eq([validator]));
+
+        let builder = BuilderPqRegistration {
+            builder_pubkey: xmss_pubkey_padded(&[8; XMSS_PUBKEY_SIZE]),
+            pq_data: [8; BUILDER_PQ_DATA_SIZE],
+        };
+        view.builders.push(Builder {
+            pubkey: builder.builder_pubkey,
+            execution_address: [9; 20],
+            withdrawable_epoch: FAR_FUTURE_EPOCH,
+            ..Default::default()
+        });
+        view.pq_registrations.builders.register(builder);
+        let exit = [&[9; 20][..], &builder.builder_pubkey].concat();
+        process_builder_exit_request(&mut view, &cfg, epoch, &exit);
+        assert_eq!(
+            view.builders.reader().get(0).unwrap().withdrawable_epoch,
+            epoch + cfg.min_builder_withdrawability_delay
+        );
+        assert!(view.pq_registrations.builders.reader().iter().eq([builder]));
+    }
 
     /// An empty registry skips the credential check, so the change reaches the
     /// key decode whatever its `from_bls_pubkey`.

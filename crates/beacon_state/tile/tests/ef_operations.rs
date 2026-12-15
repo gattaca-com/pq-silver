@@ -737,8 +737,11 @@ fn heze_parent_execution_payload() {
 }
 
 fn parent_execution_payload(fork: &str) {
-    let cfg = fork_cfg(fork);
-    operations_handler_fork(fork, "parent_execution_payload", "block", true, |s, op| {
+    operations_handler_cases(fork, "parent_execution_payload", "block", true, |dir, s, op| {
+        let mut cfg = fork_cfg(fork);
+        if fork == "pq" {
+            cfg.pq_fork_epoch = config_u64(dir, "PQ_FORK_EPOCH").unwrap_or(cfg.pq_fork_epoch);
+        }
         // op is a BeaconBlock: the body offset sits at [80..84).
         if op.len() < 84 {
             return false;

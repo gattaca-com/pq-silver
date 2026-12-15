@@ -287,6 +287,8 @@ pub struct SpecConfig {
     /// Delay between exit_epoch and withdrawability.
     #[serde(default = "default_u64::<256>")]
     pub min_validator_withdrawability_delay: u64,
+    #[serde(default = "default_u64::<16_384>")]
+    pub unregistered_validator_withdrawability_delay: u64,
     /// Delay from a builder's exit to its balance becoming withdrawable.
     #[serde(default = "default_u64::<64>")]
     pub min_builder_withdrawability_delay: u64,
@@ -778,6 +780,7 @@ impl SpecConfig {
             // Identical to mainnet preset / config below this line.
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,
+            unregistered_validator_withdrawability_delay: 16_384,
             min_builder_withdrawability_delay: 64,
             max_seed_lookahead: 4,
             min_per_epoch_churn_limit: 4,
@@ -858,6 +861,7 @@ impl SpecConfig {
             // Identical to mainnet preset / config below this line.
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,
+            unregistered_validator_withdrawability_delay: 16_384,
             min_builder_withdrawability_delay: 64,
             max_seed_lookahead: 4,
             min_per_epoch_churn_limit: 4,
@@ -926,6 +930,7 @@ impl SpecConfig {
             eth1_follow_distance: 2048,
             shard_committee_period: 256,
             min_validator_withdrawability_delay: 256,
+            unregistered_validator_withdrawability_delay: 16_384,
             min_builder_withdrawability_delay: 64,
             max_seed_lookahead: 4,
             min_per_epoch_churn_limit: 4,

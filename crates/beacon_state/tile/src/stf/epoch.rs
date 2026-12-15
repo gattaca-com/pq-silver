@@ -601,8 +601,7 @@ pub(super) fn reseed_epoch_balances(view: &mut StateWriterView, next_epoch: Epoc
 pub fn process_preregistration_expiry(view: &mut StateWriterView) {
     let latest_payload_epoch =
         view.slot.state().latest_execution_payload_bid.slot / SLOTS_PER_EPOCH;
-    view.preregistrations.validators().retain(|b| latest_payload_epoch < b.expiry_epoch);
-    view.preregistrations.builders().retain(|b| latest_payload_epoch < b.expiry_epoch);
+    view.preregistrations.expire(latest_payload_epoch);
 }
 
 pub fn process_eth1_data_reset(eth1: &mut Eth1WriteView, current_epoch: Epoch) {
@@ -625,7 +624,7 @@ pub fn process_pending_deposits(
     let available =
         dep_balance_to_consume + get_deposit_churn_limit(cfg, &view.slot, current_epoch);
     let finalized_slot = epoch.state_mut().finalized_checkpoint.epoch * SLOTS_PER_EPOCH;
-    let heze = epoch.reader().fork_name(view.imm) == common::ForkName::Heze;
+    let since_heze = epoch.reader().since_heze(view.imm);
 
     postponed.clear();
     let mut processed_amount: u64 = 0;
@@ -644,15 +643,17 @@ pub fn process_pending_deposits(
             break;
         }
 
-        let registry_pubkey = scheme.deposit_pubkey(&deposit.pubkey);
+        let registry_pubkey = match scheme {
+            KeyScheme::Bls => deposit.pubkey,
+            KeyScheme::Xmss => deposit.pq_pubkey(),
+        };
         let vi = view.validators.find_by_pubkey(&registry_pubkey);
         let is_exited = vi.is_some_and(|v| view.validators.exit_epoch(v as usize) != u64::MAX);
         let is_withdrawn =
             vi.is_some_and(|v| view.validators.withdrawable_epoch(v as usize) < next_epoch);
 
-        // A legacy deposit's validator is never active, so it takes no churn.
-        if is_withdrawn || scheme.is_legacy(&deposit.pubkey) {
-            apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, heze);
+        if is_withdrawn {
+            apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, since_heze);
         } else if is_exited {
             postponed.push(deposit);
         } else {
@@ -661,7 +662,7 @@ pub fn process_pending_deposits(
                 break;
             }
             processed_amount += deposit.amount;
-            apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, heze);
+            apply_pending_deposit(cfg, view, &deposit, &registry_pubkey, vi, since_heze);
         }
         next_deposit_index += 1;
     }
@@ -680,7 +681,7 @@ fn apply_pending_deposit(
     deposit: &common::PendingDeposit,
     registry_pubkey: &BLSPubkey,
     registry_index: Option<u32>,
-    heze: bool,
+    since_heze: bool,
 ) {
     let scheme = view.validators.reader().scheme();
     if let Some(v) = registry_index {
@@ -688,7 +689,7 @@ fn apply_pending_deposit(
         view.balances.set(v, balance.saturating_add(deposit.amount));
         return;
     }
-    if heze && deposit.withdrawal_credentials.has_bls_credential() {
+    if since_heze && deposit.withdrawal_credentials.has_bls_credential() {
         return;
     }
     let idx = match scheme {

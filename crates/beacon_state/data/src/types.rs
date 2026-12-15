@@ -27,6 +27,7 @@ use crate::{
         merkleize, uint64_chunk,
     },
     pq::PQ_FORK_VERSION,
+    pq_variant::validator_deposit_pubkey,
 };
 
 const EPH_FIXED_PART: usize = 584;
@@ -465,6 +466,13 @@ pub struct PendingDeposit {
     pub amount: u64,
     pub signature: BLSSignature,
     pub slot: Slot,
+}
+
+impl PendingDeposit {
+    pub fn pq_pubkey(&self) -> BLSPubkey {
+        validator_deposit_pubkey(&self.pubkey, &self.withdrawal_credentials.0, false)
+            .expect("queued deposits always have a registry key")
+    }
 }
 
 #[derive(Clone, Copy, Default)]

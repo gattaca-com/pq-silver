@@ -2,7 +2,20 @@ use std::io::{self, Write};
 
 pub use silver_preset::pq_variant::PQ_FORK_VERSION;
 
-use crate::{B256, DecomposeError, MIN_ATTESTATION_INCLUSION_DELAY, types::Slot};
+use crate::{
+    B256, BLSPubkey, DecomposeError, MIN_ATTESTATION_INCLUSION_DELAY, pq::KeyScheme, types::Slot,
+};
+
+/// Only a new request may be dropped. Queued deposits always have a registry
+/// key.
+pub fn validator_deposit_pubkey(
+    pubkey: &BLSPubkey,
+    _withdrawal_credentials: &B256,
+    _from_request: bool,
+) -> Option<BLSPubkey> {
+    Some(KeyScheme::Xmss.deposit_pubkey(pubkey))
+}
+
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = MIN_ATTESTATION_INCLUSION_DELAY;
 
 #[derive(Clone, Default)]

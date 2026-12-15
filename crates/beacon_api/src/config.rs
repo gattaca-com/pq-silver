@@ -357,6 +357,10 @@ fn configured(spec: &SpecConfig) -> impl IntoIterator<Item = (&'static str, u64)
         ("ETH1_FOLLOW_DISTANCE", spec.eth1_follow_distance),
         ("SHARD_COMMITTEE_PERIOD", spec.shard_committee_period),
         ("MIN_VALIDATOR_WITHDRAWABILITY_DELAY", spec.min_validator_withdrawability_delay),
+        (
+            "UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY",
+            spec.unregistered_validator_withdrawability_delay,
+        ),
         ("MIN_BUILDER_WITHDRAWABILITY_DELAY", spec.min_builder_withdrawability_delay),
         ("MAX_SEED_LOOKAHEAD", spec.max_seed_lookahead),
         ("MIN_PER_EPOCH_CHURN_LIMIT", spec.min_per_epoch_churn_limit),
@@ -582,6 +586,7 @@ mod tests {
             ("MAX_VALIDATOR_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "64"),
             ("MAX_BUILDER_PREREGISTRATION_REQUESTS_PER_PAYLOAD", "4"),
             ("MAX_VOLUNTARY_EXIT_REQUESTS_PER_PAYLOAD", "16"),
+            ("UNREGISTERED_VALIDATOR_WITHDRAWABILITY_DELAY", "16384"),
             (
                 "MAX_SIGNED_EXECUTION_PAYLOAD_BID_SIZE_PQ",
                 SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX.to_string().as_str(),

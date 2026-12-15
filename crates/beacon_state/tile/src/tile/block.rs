@@ -623,7 +623,7 @@ impl BeaconStateTile {
     }
 
     /// Run the per-block STF against a COW child of the parent post-state,
-    /// commit it. Holds the `&mut
+    /// verify the block's STARK proofs, and commit it. Holds the `&mut
     /// self.state` borrow for the whole transition (ending at `commit`).
     #[timed]
     fn apply_stf_and_commit(
@@ -633,6 +633,7 @@ impl BeaconStateTile {
     ) -> crate::Result<(AppliedBlock, StfDone)> {
         let pq = parsed.fork == BlockFork::Pq;
         if let Some(applied) = self.block_production.take_produced_state(&parsed.block_root) {
+            // Its proofs are this node's own, so none is verified.
             let gate = if pq { StfGate::OwnBlock } else { StfGate::Now };
             return Ok((applied, StfDone { at: Nanos::now(), gate }));
         }
@@ -687,7 +688,24 @@ impl BeaconStateTile {
         }
         let at = Nanos::now();
 
-        let gate = if !pq { StfGate::Now } else { StfGate::NoAttestations };
+        let gate = if !pq {
+            StfGate::Now
+        } else {
+            let validators = &fork.read().validators;
+            match self.leanvm_verifier.stark_proofs_valid(&self.stf_scratch.stark, data, validators)
+            {
+                Some(0) => StfGate::NoAttestations,
+                Some(_) => StfGate::Verify,
+                None => {
+                    silver_log::warn!(
+                        block = hex32(&parsed.block_root),
+                        "leanVM rejected the block's STARK proofs"
+                    );
+                    self.stf_scratch.votes.recycle(votes);
+                    return Err(Error::StarkProofInvalid);
+                }
+            }
+        };
 
         let applied = AppliedBlock::commit(fork, &parsed.header, parsed.fork, votes);
         Ok((applied, StfDone { at, gate }))
@@ -733,6 +751,7 @@ impl BeaconStateTile {
             votes,
         } = applied;
 
+        self.pq_aggregator.on_block_imported(parsed.header.slot);
         let is_gloas = parsed.fork.since_gloas();
         let (parent_payload_status, bid_block_hash, payload_verified) = if is_gloas {
             (parsed.parent_payload_status, bid_block_hash, false)
@@ -752,6 +771,7 @@ impl BeaconStateTile {
             if self.fork_choice.is_consistent_vote(vote) {
                 self.fork_choice.record_votes(&vote.target, validators, n);
             }
+            self.pq_aggregator.on_chain(vote.target.attestation_slot, validators);
         }
 
         // Spec `on_block` takes the head before the new block joins the store.

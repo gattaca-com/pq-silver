@@ -10,6 +10,7 @@ mod harness;
 pub mod inject;
 pub mod mainnet_api;
 pub mod perf;
+pub mod pq_replay;
 mod stack;
 mod stats;
 pub mod utils;

@@ -30,6 +30,12 @@ cooldown-check:
   out=$(cargo +{{nightly}} update --dry-run -Z min-publish-age 2>&1 | grep -E "Downgrading|is too new" || true); \
   if [ -n "$out" ]; then echo "WARNING: lockfile pins crates younger than the publish-age cooldown:"; echo "$out"; fi
 
+# The production binary: runs on any x86-64 CPU with AVX2 and PCLMULQDQ, with
+# leanVM's prover built per CPU tier and the fastest picked at run time
+# (scripts/build-prod.sh).
+build-prod *args:
+  scripts/build-prod.sh --features silver/metrics --bin silver --bin silver_surfer {{args}}
+
 # Regenerate the checked-in protobuf code after editing a `.proto`; needs `buf`.
 proto:
   cargo run -q -p silver_proto_gen
@@ -93,7 +99,7 @@ nextest:
   cargo nextest r --locked --features "silver_beacon_state/ef_tests,silver_e2e/lh-client" --cargo-profile release-with-debug --no-fail-fast --status-level skip
 
 # Run the perf-regression harness on the committed mainnet fixtures.
-# Release-only (no debug-assertions — they skew the counters); reads crates/e2e/data/perf (git-lfs). CI runs this too.
+# Release-only (no debug-assertions — they skew the counters); reads crates/e2e/data/perf (git-lfs).
 # Pass a path to also dump the raw #[timed] FXT trace (Perfetto/magic-trace), e.g. `just perf-local perf-local.fxt`.
 perf-local file="" events="instructions,cycles,l1d-misses,l2-misses,l3-misses":
   PERF_FXT="{{file}}" PERF_EVENTS="{{events}}" cargo test --locked --release -p silver_e2e --features perf-counters,alloc-profile --test sync_pm_bs_perf -- --ignored --nocapture
@@ -110,6 +116,24 @@ da-fixtures host:
 # 128)
 da-local *args='':
   cargo run --release -p silver_e2e --features alloc-profile --bin da_replay -- {{args}}
+
+# Replay a named vote distribution on the bundled fixture through the beacon tile and leanVM.
+pq-aggregator *args='':
+  #!/usr/bin/env bash
+  set -euo pipefail
+  manifest=$(cargo metadata --locked --format-version 1 | grep -o '"manifest_path":"[^"]*/crates/lean_vm/Cargo.toml"' | head -n 1 | cut -d'"' -f4)
+  tier_rustc=${manifest%/crates/lean_vm/Cargo.toml}/scripts/tier-rustc
+  mkdir -p target
+  wrapper=$PWD/target/leanvm-tier-rustc
+  cmp -s "$tier_rustc" "$wrapper" || cp "$tier_rustc" "$wrapper"
+  chmod +x "$wrapper"
+  # leanVM's tag and git rev, for the report's setup header.
+  leanvm=$(sed -n '/^name = "lean_vm"$/,/^source/ s/^source = ".*tag=\(.*\)"$/\1/p' Cargo.lock)
+  rev=${leanvm#*#}
+  PQ_REPLAY_LEANVM_VERSION="${leanvm%%#*} @ ${rev:0:7}" \
+  RUSTFLAGS="-C target-cpu=x86-64 -C target-feature=+avx2,+pclmulqdq" RUSTC_WRAPPER="$wrapper" cargo build --profile release-prod --locked \
+    -p silver_e2e --features silver_e2e/pq-replay,silver_e2e/leanvm_cpu_tiers --bin pq_replay
+  LEANVM_TIER=${LEANVM_TIER:-x86v4} RUST_LOG=${RUST_LOG:-warn} target/release-prod/pq_replay {{args}}
 
 # Run surfer (the metrics TUI). It folds the watched silver's `#[timed]` perf
 # counters into the flamegraph whenever that silver published them (the producer

@@ -21,8 +21,9 @@ use silver_common::{
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         BEACON_BLOCK_BODY_FIXED, BEACON_BLOCK_FIXED, BYTES_PER_KZG_COMMITMENT, BuilderBidFuluView,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SYNC_AGGREGATE_SIZE,
-        SignedBuilderBidFuluView, SignedExecutionPayloadBidView, VRFProof, XMSS_SIGNATURE_SIZE,
+        ExecutionPayloadEnvelopeView, ExecutionPayloadView, MAX_ATTESTATIONS_PQ,
+        SYNC_AGGREGATE_SIZE, SignedBuilderBidFuluView, SignedExecutionPayloadBidView, VRFProof,
+        XMSS_SIGNATURE_SIZE,
     },
     typed, wei_saturating,
 };
@@ -38,6 +39,7 @@ use super::{
     gossip::BidSignature,
     payload_attributes::{PayloadBasis, PayloadContext},
     payload_execution_requests::requests_layout_at,
+    pq_aggregation::PqAggregator,
 };
 use crate::stf::{self, BlockInput, decode_bid, get_expected_withdrawals};
 
@@ -227,6 +229,50 @@ impl PackedOperations {
         self.bls_to_execution_changes.clear();
         self.payload_attestations.clear();
         self.proof.clear();
+    }
+
+    /// One proof covers the whole merge, so it is packed only if every
+    /// attestation in it is includable.
+    fn pack_merge(
+        &mut self,
+        aggregator: &PqAggregator,
+        rewards: &AttestationRewards<'_>,
+        block_slot: Slot,
+    ) {
+        let Some((attestations, proof)) = aggregator.block_proof(block_slot) else {
+            silver_log::warn!(slot = block_slot, "no merged proof; packed no attestations");
+            return;
+        };
+        if attestations.len() > MAX_ATTESTATIONS_PQ {
+            silver_log::warn!(
+                slot = block_slot,
+                attestations = attestations.len(),
+                "merge covers too many attestation data; packed no attestations"
+            );
+            return;
+        }
+        let value: Option<u64> =
+            attestations.iter().map(|attestation| rewards.attestation_value(attestation)).sum();
+        let Some(value) = value else {
+            silver_log::warn!(
+                slot = block_slot,
+                attestations = attestations.len(),
+                "merge holds an attestation the block may not include; packed no attestations"
+            );
+            return;
+        };
+        if value == 0 {
+            return;
+        }
+        let mut at = 4 * attestations.len();
+        for attestation in &attestations {
+            self.attestations.extend_from_slice(&(at as u32).to_le_bytes());
+            at += attestation.len();
+        }
+        attestations
+            .iter()
+            .for_each(|attestation| self.attestations.extend_from_slice(attestation));
+        self.proof.extend_from_slice(proof);
     }
 
     fn operations(&self) -> Operations<'_> {
@@ -995,7 +1041,7 @@ impl BeaconStateTile {
         proposal: &Proposal,
         builds_on_full_parent: bool,
         packed: &mut PackedOperations,
-        _producers: &mut Producers,
+        producers: &mut Producers,
     ) {
         let Ok((parent, _)) = self.proposal_parent(proposal) else {
             return packed.clear();
@@ -1020,6 +1066,10 @@ impl BeaconStateTile {
         if self.spec.is_pq_at_slot(proposal.slot) {
             packed.clear();
             self.slashing_pool.select(&pre_state, &mut packed.slashings);
+            if let Some(rewards) = &rewards {
+                self.pq_aggregator.on_block_proof_read(proposal.slot, &self.ticker, producers);
+                packed.pack_merge(&self.pq_aggregator, rewards, proposal.slot);
+            }
             return;
         }
         self.slashing_pool.select(&pre_state, &mut packed.slashings);

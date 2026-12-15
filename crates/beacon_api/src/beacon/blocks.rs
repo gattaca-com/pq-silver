@@ -370,7 +370,9 @@ fn respond_attestations(
         json.versioned_flagged_envelope(version, flags, |json| {
             json.begin_array();
             for attestation in variable_items(list) {
-                if fork != BodyFork::Pq {
+                if fork == BodyFork::Pq {
+                    json.attestation_pq(attestation);
+                } else {
                     json.bls_attestation(attestation);
                 }
             }

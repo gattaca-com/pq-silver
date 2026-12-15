@@ -1,15 +1,16 @@
 use std::collections::HashSet;
 
+use flux::timing::Nanos;
 use ratatui::widgets::TableState;
 use silver_common::{GossipTopic, PeerId};
 use silver_observe::{DiscoveredSources, sort_key};
 
 use crate::{
     flamegraph::Flamegraph,
-    render::events::EventsPane,
+    render::{attestations::AttestationsPane, events::EventsPane},
     search::Search,
     sources::{
-        counters::CounterSet, peers::Peers, tilemetrics::TileMetricsSet, timings::TimingSet,
+        counters::CounterSet, peers::Peers, tilemetrics::TileMetricsSet, timings::TimingSet, vc::Vc,
     },
 };
 
@@ -22,11 +23,13 @@ pub enum Pane {
     Peers,
     Cluster,
     Gossip,
+    Attestations,
+    Vc,
     Events,
     Flamegraph,
 }
 
-pub const PANES: [Pane; 9] = [
+pub const PANES: [Pane; 11] = [
     Pane::Counters,
     Pane::TCaches,
     Pane::Timings,
@@ -34,6 +37,8 @@ pub const PANES: [Pane; 9] = [
     Pane::Peers,
     Pane::Cluster,
     Pane::Gossip,
+    Pane::Attestations,
+    Pane::Vc,
     Pane::Events,
     Pane::Flamegraph,
 ];
@@ -48,6 +53,8 @@ impl Pane {
             Pane::Peers => "Peers",
             Pane::Cluster => "Cluster",
             Pane::Gossip => "Gossip",
+            Pane::Attestations => "Attestations",
+            Pane::Vc => "VC",
             Pane::Events => "Events",
             Pane::Flamegraph => "Flamegraph",
         }
@@ -61,7 +68,9 @@ impl Pane {
             Pane::Tiles => Pane::Peers,
             Pane::Peers => Pane::Cluster,
             Pane::Cluster => Pane::Gossip,
-            Pane::Gossip => Pane::Events,
+            Pane::Gossip => Pane::Attestations,
+            Pane::Attestations => Pane::Vc,
+            Pane::Vc => Pane::Events,
             Pane::Events => Pane::Flamegraph,
             Pane::Flamegraph => Pane::Counters,
         }
@@ -76,7 +85,9 @@ impl Pane {
             Pane::Peers => Pane::Tiles,
             Pane::Cluster => Pane::Peers,
             Pane::Gossip => Pane::Cluster,
-            Pane::Events => Pane::Gossip,
+            Pane::Attestations => Pane::Gossip,
+            Pane::Vc => Pane::Attestations,
+            Pane::Events => Pane::Vc,
             Pane::Flamegraph => Pane::Events,
         }
     }
@@ -105,6 +116,12 @@ pub struct App {
     /// Topic selection by identity, mirroring the peers pane.
     pub gossip_selected: Option<GossipTopic>,
     pub gossip_display_order: Vec<GossipTopic>,
+    pub attestations: AttestationsPane,
+    pub vc: Vc,
+    /// By slot, so the highlight stays on it as new slots arrive. `None` is
+    /// every slot together.
+    pub vc_selected: Option<u64>,
+    pub vc_display_order: Vec<Option<u64>>,
     pub events: EventsPane,
     /// When true, the active pane renders only the plot for the
     /// selected row, full-area. Toggled by Enter; Esc exits.
@@ -124,6 +141,7 @@ pub struct App {
     pub tiles_table_state: TableState,
     pub peers_table_state: TableState,
     pub gossip_table_state: TableState,
+    pub vc_table_state: TableState,
     pub flamegraph: Flamegraph,
     pub build_info: Option<String>,
     pub search: Search,
@@ -136,13 +154,16 @@ const SPLIT_MAX: u16 = 80;
 const SPLIT_STEP: i32 = 5;
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         counters: Vec<CounterSet>,
         tcaches: Vec<CounterSet>,
         timings: Vec<TimingSet>,
         tilemetrics: Vec<TileMetricsSet>,
         peers: Peers,
+        vc: Vc,
         events: EventsPane,
+        attestations: AttestationsPane,
         flamegraph: Flamegraph,
     ) -> Self {
         Self {
@@ -162,6 +183,10 @@ impl App {
             peers_sort_desc: true,
             gossip_selected: None,
             gossip_display_order: Vec::new(),
+            attestations,
+            vc,
+            vc_selected: None,
+            vc_display_order: Vec::new(),
             events,
             drilled_in: false,
             split_pct: SPLIT_DEFAULT,
@@ -171,6 +196,7 @@ impl App {
             tiles_table_state: TableState::default(),
             peers_table_state: TableState::default(),
             gossip_table_state: TableState::default(),
+            vc_table_state: TableState::default(),
             flamegraph,
             build_info: None,
             search: Search::default(),
@@ -322,6 +348,8 @@ impl App {
         for t in &mut self.tilemetrics {
             t.drain();
         }
+        self.attestations.sample(Nanos::now());
+        self.vc.sample();
         self.peers.sample();
         self.events.sample();
     }
@@ -356,6 +384,8 @@ impl App {
             Pane::Tiles => self.move_tile_selection(dir),
             Pane::Peers => self.move_peer_selection(dir),
             Pane::Gossip => self.move_gossip_selection(dir),
+            Pane::Attestations => {}
+            Pane::Vc => self.move_vc_selection(dir),
             Pane::Cluster => {}
             Pane::Events => self.events.move_selection(dir),
             Pane::Flamegraph => self.flamegraph.scroll_by(dir),
@@ -392,6 +422,12 @@ impl App {
                 .map(|id| self.peers.get(id).map_or_else(String::new, |row| row.search_text(id)))
                 .collect(),
             Pane::Gossip => self.gossip_display_order.iter().map(ToString::to_string).collect(),
+            Pane::Attestations => Vec::new(),
+            Pane::Vc => self
+                .vc_display_order
+                .iter()
+                .map(|row| row.map_or_else(|| "all".to_string(), |slot| slot.to_string()))
+                .collect(),
             Pane::Cluster => Vec::new(),
             Pane::Events => self.events.rows_text(),
             Pane::Flamegraph => self.flamegraph.tree().lines().map(str::to_string).collect(),
@@ -420,6 +456,10 @@ impl App {
                 .gossip_selected
                 .and_then(|t| self.gossip_display_order.iter().position(|x| *x == t))
                 .unwrap_or(0),
+            Pane::Attestations => 0,
+            Pane::Vc => {
+                self.vc_display_order.iter().position(|&row| row == self.vc_selected).unwrap_or(0)
+            }
             Pane::Cluster => 0,
             Pane::Events => self.events.selected_row(),
             Pane::Flamegraph => self.flamegraph.scroll() as usize,
@@ -434,6 +474,8 @@ impl App {
             Pane::Tiles => self.tiles_selection = pos,
             Pane::Peers => self.peers_selected = Some(self.peers_display_order[pos]),
             Pane::Gossip => self.gossip_selected = Some(self.gossip_display_order[pos]),
+            Pane::Attestations => {}
+            Pane::Vc => self.vc_selected = self.vc_display_order[pos],
             Pane::Cluster => {}
             Pane::Events => self.events.select_row(pos),
             Pane::Flamegraph => self.flamegraph.scroll_to(pos),
@@ -472,6 +514,15 @@ impl App {
             .unwrap_or(0);
         let new = pos.saturating_add_signed(dir as isize).min(self.gossip_display_order.len() - 1);
         self.gossip_selected = Some(self.gossip_display_order[new]);
+    }
+
+    fn move_vc_selection(&mut self, dir: i32) {
+        let order = &self.vc_display_order;
+        if order.is_empty() {
+            return;
+        }
+        let pos = order.iter().position(|&row| row == self.vc_selected).unwrap_or(0);
+        self.vc_selected = order[pos.saturating_add_signed(dir as isize).min(order.len() - 1)];
     }
 
     /// Peers pane: jump selection to the first row of the current sort.

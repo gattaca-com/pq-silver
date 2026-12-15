@@ -43,7 +43,9 @@ pub(crate) const GLOAS_VAR_LEN_SECTIONS: usize = 15;
 /// Number of checkpoint sections for Gloas: the fixed part + the 15 var bodies.
 pub const GLOAS_CHECKPOINT_SECTIONS: usize = 1 + GLOAS_VAR_LEN_SECTIONS;
 
-pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 2;
+/// Gloas's variable fields plus the two preregistration lists and the
+/// aggregation committee window.
+pub(crate) const PQ_VAR_LEN_SECTIONS: usize = GLOAS_VAR_LEN_SECTIONS + 3;
 
 pub const PQ_CHECKPOINT_SECTIONS: usize = 1 + PQ_VAR_LEN_SECTIONS;
 
@@ -73,6 +75,7 @@ pub(crate) enum Section {
     BuilderPqRegistrations,
     ValidatorPreregistrations,
     BuilderPreregistrations,
+    AggregationCommitteeWindow,
 }
 
 impl Section {
@@ -111,6 +114,7 @@ impl Section {
         Section::PayloadExpectedWithdrawals,
         Section::ValidatorPreregistrations,
         Section::BuilderPreregistrations,
+        Section::AggregationCommitteeWindow,
     ];
 
     /// Gloas without `eth1_data_votes` (EIP-8015), plus the two registration
@@ -211,16 +215,21 @@ impl BeaconState {
         let layout = self.finalized_layout();
         let eth1_votes = self.eth1.finalized().len() * ETH1_DATA_SSZ;
         debug_assert!(layout.has_eth1() || eth1_votes == 0);
-        let [validator_len, builder_len] = match layout {
+        let [validator_len, builder_len, window_len] = match layout {
             StateLayout::Heze => [
                 self.pq_registrations.validators.with_finalized_locked(|r| r.ssz_len()),
                 self.pq_registrations.builders.with_finalized_locked(|r| r.ssz_len()),
+                0,
             ],
             StateLayout::Pq => {
                 let preregistrations = self.preregistrations.finalized();
-                [preregistrations.validators.ssz_len(), preregistrations.builders.ssz_len()]
+                [
+                    preregistrations.validators.ssz_len(),
+                    preregistrations.builders.ssz_len(),
+                    self.epoch.finalized().aggregation_committee_window.ssz_len(),
+                ]
             }
-            StateLayout::Fulu | StateLayout::Gloas => [0; 2],
+            StateLayout::Fulu | StateLayout::Gloas => [0; 3],
         };
         let sl = self.slot_states.finalized().state();
         [
@@ -241,6 +250,7 @@ impl BeaconState {
             sl.payload_expected_withdrawals.len() * WITHDRAWAL_SSZ,
             validator_len,
             builder_len,
+            window_len,
         ]
     }
 
@@ -394,6 +404,9 @@ impl BeaconState {
             }
             Section::BuilderPreregistrations => {
                 self.preregistrations.finalized().builders.write_ssz(w)
+            }
+            Section::AggregationCommitteeWindow => {
+                self.epoch.finalized().aggregation_committee_window.write_ssz(w)
             }
         }
     }

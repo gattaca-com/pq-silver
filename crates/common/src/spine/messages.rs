@@ -239,6 +239,7 @@ pub struct SlotSubnets {
     pub slot: u64,
     pub attesting: u64,
     pub aggregating: u64,
+    /// PQ only: per subnet, one bit per place in its aggregation committee.
     pub aggregator_positions: u64,
 }
 
@@ -1916,6 +1917,12 @@ pub enum ELSyncStatus {
 #[repr(C)]
 pub struct EngineHealthEvent {
     pub sync_status: ELSyncStatus,
+}
+
+#[derive(Clone, Copy, Debug, TypeHash)]
+#[repr(C)]
+pub struct LeanVmReady {
+    pub allows_rate_1: bool,
 }
 
 impl BeaconStateEvent {

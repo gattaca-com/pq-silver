@@ -1,3 +1,4 @@
+mod aggregation_committees;
 mod attestation;
 mod block;
 mod common;
@@ -10,15 +11,17 @@ mod gloas;
 mod heze;
 mod operations;
 mod slashings;
+mod stark;
 mod sync_aggregate;
 mod validator;
 mod withdrawals;
 
-pub(crate) use attestation::ParsedAttestationData;
+pub use aggregation_committees::process_aggregation_committee_window;
 pub use attestation::{
     AttestedCommittees, BlockAttestations, collect_sigs_attestations,
     collect_sigs_single_attestation,
 };
+pub(crate) use attestation::{ParsedAttestationData, voted_block_slot};
 #[cfg(feature = "ef_tests")]
 pub use block::apply_signed_block_debug;
 pub use block::{
@@ -51,10 +54,12 @@ pub use operations::{
 };
 pub(crate) use slashings::signing_root_for_block_header;
 pub use slashings::{
-    attester_slashing_names_unseen, collect_sigs_attester_slashings,
-    collect_sigs_proposer_slashings, process_attester_slashings, process_proposer_slashings,
-    validate_attester_slashing_for_gossip, verify_proposer_slashing_signatures_pq,
+    attester_slashing_equivocators, attester_slashing_names_unseen,
+    collect_sigs_attester_slashings, collect_sigs_proposer_slashings, process_attester_slashings,
+    process_proposer_slashings, validate_attester_slashing_for_gossip,
+    validate_pq_attester_slashing_for_gossip, verify_proposer_slashing_signatures_pq,
 };
+pub use stark::StarkClaims;
 pub use sync_aggregate::{collect_sigs_sync_aggregate, process_sync_aggregate};
 pub(crate) use validator::{
     compute_consolidation_epoch_and_update_churn, compute_exit_epoch_and_update_churn,

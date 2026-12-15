@@ -29,6 +29,10 @@ pub struct Args {
     /// Builder API URL of the PBS sidecar, e.g. `http://localhost:18550`.
     #[arg(long)]
     pbs_endpoint: Option<String>,
+    /// How many cores the leanVM prover uses: the first physical cores after
+    /// the config's `tile_cores`. Default: all of them. 0: no prover.
+    #[arg(long)]
+    leanvm_cores: Option<usize>,
     /// Measurement families to export over OTLP gRPC, comma separated: `pq`,
     /// `cl`, `bandwidth`. `OTEL_RESOURCE_ATTRIBUTES` must set `eth.node.id`.
     #[arg(long, value_delimiter = ',')]
@@ -52,6 +56,7 @@ impl Args {
             jwt_secret: self.jwt_secret,
             unsafe_no_el: self.unsafe_no_el,
             pbs_endpoint: self.pbs_endpoint,
+            leanvm_cores: self.leanvm_cores,
             telemetry_events: self.telemetry_events,
             telemetry_endpoint: self.telemetry_endpoint,
             beacon_api_bind: self.beacon_api_bind,

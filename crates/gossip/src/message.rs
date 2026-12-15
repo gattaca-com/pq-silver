@@ -354,7 +354,11 @@ mod tests {
 
     #[test]
     fn pq_variable_size_gossip_bounds_before_decompression() {
-        for (topic, max) in [(GossipTopic::ExecutionPayloadBid, 199_240)] {
+        for (topic, max) in [
+            (GossipTopic::BeaconAggregateAndProof, 1_055_231),
+            (GossipTopic::AttesterSlashing, 2_621_720),
+            (GossipTopic::ExecutionPayloadBid, 199_240),
+        ] {
             let read = |n| read_message_length(&snappy_length_prefix(n), &topic, ForkName::Pq);
             assert_eq!(read(max).unwrap(), max);
             assert!(matches!(read(max + 1), Err(Error::GossipPayloadTooLarge)));

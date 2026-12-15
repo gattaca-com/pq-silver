@@ -17,7 +17,7 @@ pub use builders::{
     process_builder_preregistration_requests,
 };
 pub use committee::process_ptc_window;
-pub(crate) use committee::{fill_epoch_ptc, get_ptc};
+pub(crate) use committee::{balance_weighted_draws, fill_epoch_ptc, get_ptc};
 pub(crate) use envelope::{envelope_execution_requests, payload_withdrawals_match_expected};
 pub use envelope::{envelope_layout, verify_envelope_signature, verify_execution_payload_envelope};
 pub use parent_payload::process_parent_execution_payload;

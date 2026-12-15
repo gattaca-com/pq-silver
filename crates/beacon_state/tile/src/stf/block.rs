@@ -21,7 +21,7 @@ use crate::{
     merkle,
     ssz_hash::{self, BlockFork},
     stf::{
-        BlockAttestations, BlockVotes, DepositSignatures, ShufflingRef, StfScratch,
+        BlockAttestations, BlockVotes, DepositSignatures, ShufflingRef, StarkClaims, StfScratch,
         collect_sigs_attestations, collect_sigs_attester_slashings,
         collect_sigs_bls_to_execution_changes, collect_sigs_execution_payload_bid,
         collect_sigs_proposer_slashings, collect_sigs_sync_aggregate, collect_sigs_voluntary_exits,
@@ -177,7 +177,7 @@ pub fn apply_signed_block_debug(
     };
     let block_root = hash_tree_root_block_header(&header);
     // The pyspec stubs XMSS in its vectors, since an XMSS key takes minutes to
-    // generate: every PQ signature verifies, so none is checked.
+    // generate: every PQ signature and STARK proof verifies, so none is checked.
     let is_pq = layout == SignedBlockLayout::Pq;
     if !is_pq &&
         !verify_block_sig(
@@ -475,18 +475,16 @@ pub fn process_block_body(
     }
     offsets.check_no_deposits().map_err(|e| input.invalid(e.into()))?;
 
-    if input.fork == BlockFork::Pq &&
-        (offsets.attestations().is_some_and(|s| !s.is_empty()) ||
-            offsets.attester_slashings().is_some_and(|s| !s.is_empty()) ||
-            !offsets.proof().is_empty())
-    {
-        return Err(Error::UnsupportedPqAttestations);
-    }
-    let StfScratch { active, .. } = scratch;
+    let StfScratch { active, stark, .. } = scratch;
+    let mut stark_claims = None;
     if let Some(sig_batch) = sig_batch {
         // Pass 1 is read-only: hand it the read-only sibling over the same fork.
         if input.fork == BlockFork::Pq {
             verify_xmss_signatures_pq(&fork.read(), offsets, input)?;
+            // STARK proofs are verified once the transition passes, so the
+            // claims are collected while applying it.
+            stark.begin(offsets.serialized().expect("a PQ body is parsed whole"));
+            stark_claims = Some(stark);
         } else {
             sig_batch.clear();
             collect_sigs_block_body(cfg, &fork.read(), active, sig_batch, offsets, input)?;
@@ -496,7 +494,7 @@ pub fn process_block_body(
         }
     }
 
-    apply_block_body(cfg, fork, input, parent_slot, scratch, out)
+    apply_block_body(cfg, fork, input, parent_slot, active, stark_claims, out)
 }
 
 fn apply_block_body(
@@ -504,7 +502,8 @@ fn apply_block_body(
     fork: &mut ForkWriter,
     input: &BlockInput<'_>,
     parent_slot: Slot,
-    scratch: &mut StfScratch,
+    active: &mut Vec<u32>,
+    mut stark: Option<&mut StarkClaims>,
     out: &mut BlockVotes,
 ) -> Result<()> {
     let offsets = &input.body;
@@ -557,15 +556,36 @@ fn apply_block_body(
         proposer_reward += process_proposer_slashings(&mut *view, epoch, cfg, section)?;
     }
     if let Some(section) = offsets.attester_slashings() {
-        proposer_reward +=
-            process_attester_slashings(&mut *view, epoch, cfg, section, &mut out.slashed)?;
+        proposer_reward += process_attester_slashings(
+            &mut *view,
+            epoch,
+            cfg,
+            section,
+            &mut out.slashed,
+            stark.as_deref_mut(),
+        )?;
     }
+    let block_statements = stark.as_deref().map_or(0, StarkClaims::statement_count);
     if let Some(section) = offsets.attestations() {
         let parent_slot = since_gloas.then_some(parent_slot);
         let attestations =
-            BlockAttestations::new(&view.slot, epoch, block_slot, parent_slot, input.shuffling);
-        proposer_reward +=
-            attestations.process_body(view, section, proposer_index, &mut out.votes, scratch)?;
+            BlockAttestations::new(view, epoch, block_slot, parent_slot, input.shuffling);
+        proposer_reward += attestations.process_body(
+            view,
+            section,
+            proposer_index,
+            &mut out.votes,
+            active,
+            stark.as_deref_mut(),
+        )?;
+    }
+    if let Some(claims) = stark {
+        let proof = offsets.proof();
+        if claims.statement_count() > block_statements {
+            claims.push_proof(block_statements, proof);
+        } else if !proof.is_empty() {
+            return Err(input.invalid(BlockError::ProofWithoutAttestations));
+        }
     }
 
     if let Some(section) = offsets.voluntary_exits() {
@@ -674,6 +694,8 @@ fn collect_sigs_block_body(
 }
 
 /// XMSS has no aggregation to batch into, so each signature verifies on its
+/// own. Attestation and attester-slashing signatures are proved by STARKs
+/// instead, collected as [`StarkClaims`] while the block applies.
 #[timed]
 fn verify_xmss_signatures_pq(
     rv: &StateView,

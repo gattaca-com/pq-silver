@@ -3,6 +3,7 @@
 pub use cl_measurement::*;
 pub use cluster_admin::*;
 use flux::{communication::ShmemData, spine::SpineQueue, spine_derive::from_spine, tile::TileInfo};
+pub use leanvm::{LeanVmReq, LeanVmResp, RefusalCode};
 pub use messages::*;
 pub use pq_events::*;
 pub use pq_measurement::*;
@@ -16,6 +17,7 @@ use crate::cell_store::{CellStoreEvent, RetentionEvent};
 
 mod cl_measurement;
 mod cluster_admin;
+pub mod leanvm;
 mod messages;
 mod pq_events;
 mod pq_measurement;
@@ -82,6 +84,12 @@ pub struct SilverSpine {
     #[queue(size(2usize.pow(8)))]
     pub engine_health: SpineQueue<EngineHealthEvent>,
 
+    #[queue(size(2usize.pow(8)))]
+    pub leanvm_reqs: SpineQueue<LeanVmReq>,
+    #[queue(size(2usize.pow(8)))]
+    pub leanvm_resps: SpineQueue<LeanVmResp>,
+    #[queue(size(2usize.pow(8)))]
+    pub leanvm_ready: SpineQueue<LeanVmReady>,
     /// Sized for a mainnet slot's votes, read every 100 ms by surfer.
     #[queue(size(2usize.pow(16)))]
     pub pq_events: SpineQueue<PqEvent>,

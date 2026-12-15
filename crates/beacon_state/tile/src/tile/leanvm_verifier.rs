@@ -1,0 +1,108 @@
+use flux_profiler::timed;
+use shimvm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_beacon_state_data::xmss::SignatureCheck;
+use silver_beacon_state_data::{ValidatorsView, pq::xmss_pubkey};
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_common::ssz_view::XMSS_SIGNATURE_SIZE;
+#[cfg(any(test, feature = "ef_tests"))]
+use silver_crypto_simd::xmss::leaf_index;
+
+use crate::{
+    stf::StarkClaims,
+    tile::pq_aggregation::{Claim, claim},
+};
+
+/// Verifies leanVM proofs on the tile's thread, so a verify blocks the loop
+/// for its duration.
+pub enum LeanVmVerifier {
+    /// Holds the claims of the proof being verified, sorted.
+    LeanVm(Vec<Claim>),
+    /// Tests carry no real proofs.
+    #[cfg(any(test, feature = "ef_tests"))]
+    Fixed(bool),
+    /// The spec vectors' stand-in proof: the XMSS signature of each claim, in
+    /// claim order.
+    #[cfg(any(test, feature = "ef_tests"))]
+    Concatenated,
+}
+
+impl Default for LeanVmVerifier {
+    fn default() -> Self {
+        Self::LeanVm(Vec::new())
+    }
+}
+
+impl LeanVmVerifier {
+    /// How many proofs `stark` collected from `data`, or `None` at the first
+    /// invalid one.
+    pub fn stark_proofs_valid(
+        &mut self,
+        stark: &StarkClaims,
+        data: &[u8],
+        validators: &ValidatorsView,
+    ) -> Option<usize> {
+        let mut proofs = 0;
+        for (signed, proof) in stark.proofs(data) {
+            let claims = signed.map(|(signer, message)| {
+                claim(xmss_pubkey(validators.pubkey(signer as usize)), message)
+            });
+            if !self.verify(claims, proof) {
+                return None;
+            }
+            proofs += 1;
+        }
+        Some(proofs)
+    }
+
+    /// Whether `proof` proves exactly the set of `claims`.
+    #[timed]
+    pub fn verify(&mut self, claims: impl IntoIterator<Item = Claim>, proof: &[u8]) -> bool {
+        let sorted = match self {
+            Self::LeanVm(sorted) => sorted,
+            #[cfg(any(test, feature = "ef_tests"))]
+            Self::Fixed(valid) => return *valid,
+            #[cfg(any(test, feature = "ef_tests"))]
+            Self::Concatenated => return verify_concatenated(claims, proof),
+        };
+        sorted.clear();
+        sorted.extend(claims);
+        sorted.sort_unstable();
+        sorted.dedup();
+        debug_assert!(!sorted.is_empty(), "leanVM has nothing to check against");
+        // A key's bytes order as the key does, so the claims stay sorted.
+        let lean_xmss = sorted.iter().map(|claim| {
+            let (pubkey, message) = claim.split_first_chunk::<32>().expect("64-byte claim");
+            (LeanXmssPublicKey::from_bytes(pubkey), message.try_into().expect("64-byte claim"))
+        });
+        let claims = AggregateClaims {
+            lean_xmss: lean_xmss.collect(),
+            lean_sphincs: vec![],
+            da_commitment: None,
+        };
+        let valid = AggregateProof::from_bytes(proof).is_some_and(|proof| proof.verify(&claims));
+        silver_log::debug!(valid, "leanvm proof verdict");
+        valid
+    }
+}
+
+/// Each signature is checked at the leaf it carries, since a leanVM claim binds
+/// no leaf index either.
+#[cfg(any(test, feature = "ef_tests"))]
+fn verify_concatenated(claims: impl IntoIterator<Item = Claim>, proof: &[u8]) -> bool {
+    let (signatures, rest) = proof.as_chunks::<XMSS_SIGNATURE_SIZE>();
+    let mut signatures = signatures.iter();
+    let all_valid = claims.into_iter().all(|claim| {
+        let (pubkey, message) = claim.split_first_chunk::<32>().expect("64-byte claim");
+        signatures.next().is_some_and(|signature| {
+            SignatureCheck {
+                public_key: pubkey,
+                leaf_index: u64::from(leaf_index(signature)),
+                signing_root: message.try_into().expect("64-byte claim"),
+                signature,
+            }
+            .verify()
+        })
+    });
+    all_valid && signatures.next().is_none() && rest.is_empty()
+}

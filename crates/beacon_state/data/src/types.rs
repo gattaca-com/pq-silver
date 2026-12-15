@@ -17,6 +17,7 @@ use crate::{
     CurrentParticipationId, DecomposeError, EpochId, Eth1Id, ForkName, InactivityId, LongtailId,
     PayloadWithdrawals, PendingId, PreregistrationsId, PreviousParticipationId, RandaoMixesId,
     SlashingsId, SlotStateId, StateRootsId, ValidatorPqRegistrationsId, ValidatorsId,
+    X_COMMITTEE_COUNT_STAGE_EPOCHS,
     decompose::common::{b256, u32_le, u64_le},
     gloas::{
         BUILDER_PENDING_PAYMENTS_LEN, BuilderPendingPayment, EXECUTION_PAYLOAD_AVAILABILITY_BYTES,
@@ -243,6 +244,7 @@ pub struct Immutable {
     pub pq_fork_version: Version,
     pub pq_fork_epoch: Epoch,
     pub x_max_committee_count_per_slot: usize,
+    pub x_committee_counts: Box<[u64]>,
 }
 
 impl Default for Immutable {
@@ -260,6 +262,7 @@ impl Default for Immutable {
             pq_fork_version: PQ_FORK_VERSION,
             pq_fork_epoch: FAR_FUTURE_EPOCH,
             x_max_committee_count_per_slot: MAX_COMMITTEES_PER_SLOT_PQ,
+            x_committee_counts: Box::default(),
         }
     }
 }
@@ -294,7 +297,12 @@ impl Immutable {
         if epoch < self.pq_fork_epoch {
             return CommitteeCount::Capped(MAX_COMMITTEES_PER_SLOT as u64);
         }
-        CommitteeCount::Capped(self.x_max_committee_count_per_slot as u64)
+        let stages = &self.x_committee_counts;
+        if stages.is_empty() {
+            return CommitteeCount::Capped(self.x_max_committee_count_per_slot as u64);
+        }
+        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
+        CommitteeCount::Exact(stages[stage as usize])
     }
 }
 

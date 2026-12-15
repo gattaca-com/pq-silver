@@ -12,18 +12,19 @@ use silver_common::{
     AGENT_VERSION, PayloadFrame, PreparedPayloadAttributes,
     ssz_hash_pq::ExecutionRequestsPqView,
     ssz_view::{
-        AttestationView, BEACON_BLOCK_FIXED, BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB,
+        AttestationPqView, BEACON_BLOCK_FIXED, BEACON_BLOCK_HEADER_SIZE, BYTES_PER_BLOB,
         BYTES_PER_KZG_COMMITMENT, BYTES_PER_KZG_PROOF, BeaconBlockBodyPqView,
         BeaconBlockHeaderView, BuilderDepositRequestView, BuilderExitRequestView,
         BuilderPreregistrationRequestView, ConsolidationRequestView, DEPOSIT_SIZE, DepositDataView,
         DepositRequestView, DepositView, ETH1_DATA_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN,
         Eth1DataView, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
-        IndexedAttestationView, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE,
-        PayloadAttestationDataView, ProposerPreferencesView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
-        SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
-        SignedExecutionPayloadEnvelopePqView, SignedProposerPreferencesPqView,
-        SingleAttestationPqView, ValidatorPreregistrationRequestView, VoluntaryExitRequestView,
-        WITHDRAWAL_SIZE, WithdrawalRequestView, WithdrawalView, XMSSSignature, variable_list_items,
+        IndexedAttestationPqView, PAYLOAD_ATTESTATION_DATA_SIZE, PROPOSER_SLASHING_PQ_SIZE,
+        PayloadAttestationDataView, ProposerPreferencesView, ProvedAttestationView,
+        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedBeaconBlockPqView,
+        SignedExecutionPayloadBidPqView, SignedExecutionPayloadEnvelopePqView,
+        SignedProposerPreferencesPqView, SingleAttestationPqView,
+        ValidatorPreregistrationRequestView, VoluntaryExitRequestView, WITHDRAWAL_SIZE,
+        WithdrawalRequestView, WithdrawalView, XMSSSignature, variable_list_items,
     },
 };
 
@@ -452,42 +453,16 @@ impl Json<'_> {
         self.end_object();
     }
 
-    pub(crate) fn attestation(&mut self, ssz: &[u8]) {
+    /// `ssz` is a `ProvedAttestationView`.
+    pub(crate) fn proved_attestation(&mut self, ssz: &[u8]) {
         self.begin_object();
-        self.key("aggregation_bits");
-        self.hex(AttestationView::aggregation_bits(ssz));
-        self.key("data");
-        self.attestation_data(&AttestationView::data(ssz).into());
-        self.key("signature");
-        self.hex(AttestationView::signature(ssz));
-        self.key("committee_bits");
-        self.hex(AttestationView::committee_bits(ssz));
-        self.end_object();
-    }
-    pub(crate) fn attester_slashing(&mut self, ssz: &[u8]) {
-        let second = u32::from_le_bytes(ssz[4..8].try_into().unwrap()) as usize;
-        self.begin_object();
-        self.key("attestation_1");
-        self.indexed_attestation(&ssz[8..second]);
-        self.key("attestation_2");
-        self.indexed_attestation(&ssz[second..]);
+        self.key("aggregate");
+        self.attestation_pq(ProvedAttestationView::attestation(ssz));
+        self.key("proof");
+        self.hex(ProvedAttestationView::proof(ssz));
         self.end_object();
     }
 
-    fn indexed_attestation(&mut self, ssz: &[u8]) {
-        self.begin_object();
-        self.key("attesting_indices");
-        self.begin_array();
-        for index in IndexedAttestationView::attesting_indices(ssz).as_chunks::<8>().0 {
-            self.quoted_u64(u64::from_le_bytes(*index));
-        }
-        self.end_array();
-        self.key("data");
-        self.attestation_data(&IndexedAttestationView::data(ssz).into());
-        self.key("signature");
-        self.hex(IndexedAttestationView::signature(ssz));
-        self.end_object();
-    }
     pub(crate) fn syncing(&mut self, syncing: &SyncingData) {
         self.begin_object();
         self.key("head_slot");
@@ -707,6 +682,28 @@ impl Json<'_> {
         self.end_object();
     }
 
+    /// `ssz` came out of the slashing pool, so its framing holds.
+    pub(crate) fn attester_slashing(&mut self, ssz: &[u8]) {
+        let second = u32::from_le_bytes(ssz[4..8].try_into().unwrap()) as usize;
+        self.begin_object();
+        self.key("attestation_1");
+        self.indexed_attestation(&ssz[8..second]);
+        self.key("attestation_2");
+        self.indexed_attestation(&ssz[second..]);
+        self.end_object();
+    }
+
+    pub(crate) fn attestation_pq(&mut self, ssz: &[u8]) {
+        self.begin_object();
+        self.key("aggregation_bits");
+        self.hex(AttestationPqView::aggregation_bits(ssz));
+        self.key("data");
+        self.attestation_data(&AttestationPqView::data(ssz).into());
+        self.key("committee_bits");
+        self.hex(AttestationPqView::committee_bits(ssz));
+        self.end_object();
+    }
+
     /// A produced block's body: its version and values, and `data`.
     pub(crate) fn produced_block(
         &mut self,
@@ -868,9 +865,15 @@ impl Json<'_> {
         self.end_array();
         self.key("attester_slashings");
         self.begin_array();
+        for slashing in variable_list_items(BeaconBlockBodyPqView::attester_slashings(body)) {
+            self.attester_slashing(slashing);
+        }
         self.end_array();
         self.key("attestations");
         self.begin_array();
+        for attestation in variable_list_items(BeaconBlockBodyPqView::attestations(body)) {
+            self.attestation_pq(attestation);
+        }
         self.end_array();
         self.key("deposits");
         self.begin_array();
@@ -1108,6 +1111,21 @@ impl Json<'_> {
             self.hex(element);
         }
         self.end_array();
+    }
+
+    fn indexed_attestation(&mut self, ssz: &[u8]) {
+        self.begin_object();
+        self.key("attesting_indices");
+        self.begin_array();
+        for index in IndexedAttestationPqView::attesting_indices(ssz).as_chunks().0 {
+            self.quoted_u64(u64::from_le_bytes(*index));
+        }
+        self.end_array();
+        self.key("data");
+        self.attestation_data(&IndexedAttestationPqView::data(ssz).into());
+        self.key("proof");
+        self.hex(IndexedAttestationPqView::proof(ssz));
+        self.end_object();
     }
 
     pub(crate) fn single_attestation_event(&mut self, ssz: &[u8; SINGLE_ATT_PQ_SIZE]) {

@@ -1,16 +1,6 @@
 use flux::{timing::Nanos, type_hash_derive::TypeHash};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
-#[repr(u8)]
-pub enum RefusalCode {
-    InvalidInput,
-    InvalidSignature,
-    InvalidChild,
-    ProvingFailed,
-    Malformed,
-}
-
-use crate::ssz_view::MAX_VALIDATORS_PER_COMMITTEE;
+use crate::{RefusalCode, ssz_view::MAX_VALIDATORS_PER_COMMITTEE};
 
 /// What the PQ aggregator saw and did, for surfer's Attestations tab. Each
 /// event's time is its publish time. `data` is the first four bytes of an

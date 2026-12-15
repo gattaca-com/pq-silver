@@ -2,7 +2,9 @@
 
 mod ef_common;
 
-use ef_common::{LoadedState, compare_states, iter_test_cases, loader_for, preset_tests_dir};
+use ef_common::{
+    LoadedState, compare_states, iter_test_cases, loader_for, pq_config, preset_tests_dir,
+};
 use silver_beacon_state::stf::{self, HISTORICAL_SUMMARY_PERIOD};
 use silver_beacon_state_data::EPOCHS_PER_SYNC_COMMITTEE_PERIOD;
 /// Gloas EF config: mainnet preset with Gloas active from genesis, so the
@@ -25,6 +27,7 @@ fn fork_cfg(fork: &str) -> silver_beacon_state_data::SpecConfig {
         "fulu" => silver_beacon_state_data::SpecConfig::reference(),
         "gloas" => gloas_cfg(),
         "heze" => heze_cfg(),
+        "pq" => pq_config(),
         _ => panic!("no config for {fork}"),
     }
 }
@@ -83,6 +86,11 @@ fn heze_justification_and_finalization() {
     justification_and_finalization("heze");
 }
 
+#[test]
+fn pq_justification_and_finalization() {
+    justification_and_finalization("pq");
+}
+
 fn justification_and_finalization(fork: &str) {
     epoch_handler_fork(fork, "justification_and_finalization", |s| {
         let sid = s.state_id;
@@ -102,6 +110,11 @@ fn fulu_inactivity_updates() {
 #[test]
 fn heze_inactivity_updates() {
     inactivity_updates("heze");
+}
+
+#[test]
+fn pq_inactivity_updates() {
+    inactivity_updates("pq");
 }
 
 fn inactivity_updates(fork: &str) {
@@ -124,6 +137,11 @@ fn heze_rewards_and_penalties() {
     rewards_and_penalties("heze");
 }
 
+#[test]
+fn pq_rewards_and_penalties() {
+    rewards_and_penalties("pq");
+}
+
 fn rewards_and_penalties(fork: &str) {
     let cfg = fork_cfg(fork);
     epoch_handler_fork(fork, "rewards_and_penalties", move |s| {
@@ -144,6 +162,11 @@ fn heze_registry_updates() {
     registry_updates("heze");
 }
 
+#[test]
+fn pq_registry_updates() {
+    registry_updates("pq");
+}
+
 fn registry_updates(fork: &str) {
     let cfg = fork_cfg(fork);
     epoch_handler_fork(fork, "registry_updates", move |s| {
@@ -162,6 +185,11 @@ fn fulu_slashings() {
 #[test]
 fn heze_slashings() {
     slashings("heze");
+}
+
+#[test]
+fn pq_slashings() {
+    slashings("pq");
 }
 
 fn slashings(fork: &str) {
@@ -206,6 +234,11 @@ fn heze_pending_consolidations() {
     pending_consolidations("heze");
 }
 
+#[test]
+fn pq_pending_consolidations() {
+    pending_consolidations("pq");
+}
+
 fn pending_consolidations(fork: &str) {
     epoch_handler_fork(fork, "pending_consolidations", |s| {
         s.with_view(|view| stf::process_pending_consolidations(view));
@@ -220,6 +253,11 @@ fn fulu_effective_balance_updates() {
 #[test]
 fn heze_effective_balance_updates() {
     effective_balance_updates("heze");
+}
+
+#[test]
+fn pq_effective_balance_updates() {
+    effective_balance_updates("pq");
 }
 
 fn effective_balance_updates(fork: &str) {
@@ -238,6 +276,11 @@ fn heze_slashings_reset() {
     slashings_reset("heze");
 }
 
+#[test]
+fn pq_slashings_reset() {
+    slashings_reset("pq");
+}
+
 fn slashings_reset(fork: &str) {
     epoch_handler_fork(fork, "slashings_reset", |s| {
         s.with_view(|view| stf::process_slashings_reset(view));
@@ -252,6 +295,11 @@ fn fulu_randao_mixes_reset() {
 #[test]
 fn heze_randao_mixes_reset() {
     randao_mixes_reset("heze");
+}
+
+#[test]
+fn pq_randao_mixes_reset() {
+    randao_mixes_reset("pq");
 }
 
 fn randao_mixes_reset(fork: &str) {
@@ -271,6 +319,11 @@ fn fulu_historical_summaries_update() {
 #[test]
 fn heze_historical_summaries_update() {
     historical_summaries_update("heze");
+}
+
+#[test]
+fn pq_historical_summaries_update() {
+    historical_summaries_update("pq");
 }
 
 fn historical_summaries_update(fork: &str) {
@@ -296,6 +349,11 @@ fn fulu_participation_flag_updates() {
 #[test]
 fn heze_participation_flag_updates() {
     participation_flag_updates("heze");
+}
+
+#[test]
+fn pq_participation_flag_updates() {
+    participation_flag_updates("pq");
 }
 
 fn participation_flag_updates(fork: &str) {
@@ -388,6 +446,18 @@ fn heze_pending_deposits_churn() {
 }
 
 #[test]
+fn pq_pending_deposits() {
+    let cfg = pq_config();
+    epoch_handler_fork("pq", "pending_deposits", move |s| run_pending_deposits(&cfg, s));
+}
+
+#[test]
+fn pq_pending_deposits_churn() {
+    let cfg = pq_config();
+    epoch_handler_fork("pq", "pending_deposits_churn", move |s| run_pending_deposits(&cfg, s));
+}
+
+#[test]
 fn gloas_builder_pending_payments() {
     builder_pending_payments("gloas");
 }
@@ -395,6 +465,11 @@ fn gloas_builder_pending_payments() {
 #[test]
 fn heze_builder_pending_payments() {
     builder_pending_payments("heze");
+}
+
+#[test]
+fn pq_builder_pending_payments() {
+    builder_pending_payments("pq");
 }
 
 fn builder_pending_payments(fork: &str) {
@@ -417,6 +492,11 @@ fn heze_proposer_lookahead() {
 }
 
 #[test]
+fn pq_proposer_lookahead() {
+    proposer_lookahead("pq");
+}
+
+#[test]
 fn gloas_ptc_window() {
     ptc_window("gloas");
 }
@@ -424,6 +504,11 @@ fn gloas_ptc_window() {
 #[test]
 fn heze_ptc_window() {
     ptc_window("heze");
+}
+
+#[test]
+fn pq_ptc_window() {
+    ptc_window("pq");
 }
 
 fn ptc_window(fork: &str) {
@@ -436,5 +521,26 @@ fn ptc_window(fork: &str) {
         let lookahead = stf::EpochShuffling::lookahead(&view, current_epoch, &mut buf);
         stf::process_ptc_window(&view, &mut epoch_w, current_epoch, &lookahead);
         s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
+    });
+}
+
+#[test]
+fn pq_aggregation_committee_window() {
+    epoch_handler_fork("pq", "aggregation_committee_window", |s| {
+        let sid = s.state_id;
+        let (view, epoch, _) = s.view();
+        let current_epoch = view.slot.reader().current_epoch();
+        let mut epoch_w = epoch.roll_inheriting(sid.epoch_idx);
+        let mut buf = Vec::new();
+        let lookahead = stf::EpochShuffling::lookahead(&view, current_epoch, &mut buf);
+        stf::process_aggregation_committee_window(&view, &mut epoch_w, current_epoch, &lookahead);
+        s.state_id = view.commit(Some(epoch_w.commit()), sid.longtail_idx);
+    });
+}
+
+#[test]
+fn pq_preregistration_expiry() {
+    epoch_handler_fork("pq", "preregistration_expiry", |s| {
+        s.with_view(|view| stf::process_preregistration_expiry(view));
     });
 }

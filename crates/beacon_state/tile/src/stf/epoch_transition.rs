@@ -17,7 +17,7 @@ use crate::stf::{
         process_randao_mixes_reset, process_slashings, process_slashings_reset,
         process_sync_committee_updates, reseed_epoch_balances, sweep_validators,
     },
-    process_builder_pending_payments, process_ptc_window,
+    process_aggregation_committee_window, process_builder_pending_payments, process_ptc_window,
 };
 
 #[derive(Clone, Copy)]
@@ -95,6 +95,12 @@ impl EpochTransition {
                         EpochShuffling::lookahead(view, current_epoch, &mut scratch.active);
                     process_ptc_window(view, epoch, current_epoch, &lookahead);
                     if epoch.reader().is_pq(view.imm) {
+                        process_aggregation_committee_window(
+                            view,
+                            epoch,
+                            current_epoch,
+                            &lookahead,
+                        );
                         process_preregistration_expiry(view);
                     }
                 }

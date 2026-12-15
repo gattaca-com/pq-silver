@@ -1,8 +1,11 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use silver_common::{
-    json_fields::{bytes, each_array_entry, uint64},
-    ssz_view::{ATTESTATION_DATA_SIZE, PAYLOAD_ATTESTATION_DATA_SIZE, XMSSPubkey},
+    json_fields::{BoundedHex, HexBytes, bytes, each_array_entry, uint64},
+    ssz_view::{
+        ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, COMMITTEE_BITS_SIZE_PQ, MAX_STARK_PROOF_SIZE,
+        MAX_VALIDATORS_PER_COMMITTEE, PAYLOAD_ATTESTATION_DATA_SIZE, XMSSPubkey,
+    },
 };
 
 use crate::beacon_link::{
@@ -22,6 +25,10 @@ pub enum BeaconEvent<'a> {
     AttestationData {
         id: RequestId,
         data: AttestationData<'a>,
+    },
+    AggregateAttestation {
+        id: RequestId,
+        aggregate: Aggregate<'a>,
     },
     ProposerDuties {
         id: RequestId,
@@ -67,6 +74,8 @@ pub struct ValidatorIndices<'a>(pub(crate) &'a [u8]);
 pub struct AttesterDuties<'a>(pub(crate) &'a [u8]);
 
 pub struct AttestationData<'a>(pub(crate) &'a [u8]);
+
+pub struct Aggregate<'a>(pub(crate) &'a [u8]);
 
 pub struct SlotDuties<'a>(pub(crate) &'a [u8]);
 
@@ -133,6 +142,29 @@ pub struct AttesterDuty {
     pub committees_at_slot: u64,
     #[serde(deserialize_with = "uint64")]
     pub slot: u64,
+    #[serde(default)]
+    is_aggregator: Option<bool>,
+    /// Present only for a member of its committee's aggregation committee.
+    #[serde(default, deserialize_with = "optional_uint64")]
+    aggregator_position: Option<u64>,
+}
+
+impl AttesterDuty {
+    /// Its place in the order its committee's aggregators broadcast in. A
+    /// node that flags an aggregator without a position puts it first.
+    pub fn aggregator_position(&self) -> Option<u64> {
+        match (self.aggregator_position, self.is_aggregator) {
+            (Some(position), _) => Some(position),
+            (None, Some(true)) => Some(0),
+            (None, _) => None,
+        }
+    }
+}
+
+fn optional_uint64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    uint64(deserializer).map(Some)
 }
 
 impl AttesterDuties<'_> {
@@ -250,6 +282,51 @@ impl<'a> AttestationData<'a> {
     }
 }
 
+#[derive(Deserialize)]
+struct ProvedJson<'a> {
+    aggregate: AggregateJson,
+    #[serde(borrow)]
+    proof: HexBytes<'a, MAX_STARK_PROOF_SIZE>,
+}
+
+#[derive(Deserialize)]
+struct AggregateJson {
+    aggregation_bits: BoundedHex<{ MAX_VALIDATORS_PER_COMMITTEE / 8 + 1 }>,
+    data: AttestationDataJson,
+    #[serde(deserialize_with = "bytes")]
+    committee_bits: [u8; COMMITTEE_BITS_SIZE_PQ],
+}
+
+impl<'a> Aggregate<'a> {
+    /// Writes the aggregate's PQ `Attestation` SSZ and its proof's bytes, and
+    /// returns the served `{"aggregate", "proof"}` JSON.
+    pub fn parse(
+        &self,
+        attestation: &mut Vec<u8>,
+        proof_bytes: &mut Vec<u8>,
+    ) -> Result<&'a str, &'static str> {
+        let DataBody { data } =
+            serde_json::from_slice(self.0).map_err(|_| "aggregate answer lacks data")?;
+        let ProvedJson { aggregate, proof } =
+            serde_json::from_str(data.get()).map_err(|_| "aggregate answer is malformed")?;
+
+        let bits = aggregate.aggregation_bits.as_bytes();
+        attestation.clear();
+        attestation.resize(ATTESTATION_PQ_FIXED + bits.len(), 0);
+        attestation[..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        let data_ssz = (&mut attestation[4..4 + ATTESTATION_DATA_SIZE]).try_into().expect("sized");
+        aggregate.data.write_ssz(data_ssz);
+        attestation[4 + ATTESTATION_DATA_SIZE..ATTESTATION_PQ_FIXED]
+            .copy_from_slice(&aggregate.committee_bits);
+        attestation[ATTESTATION_PQ_FIXED..].copy_from_slice(bits);
+
+        proof_bytes.clear();
+        proof_bytes.resize(proof.byte_len(), 0);
+        proof.decode_into(proof_bytes);
+        Ok(data.get())
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use serde_json::json;
@@ -329,11 +406,34 @@ pub mod tests {
             committee_index,
             committees_at_slot: 64,
             slot,
+            is_aggregator: None,
+            aggregator_position: None,
         };
         assert_eq!(seen, [duty(PUBKEY_A, 7, 3, 65), duty(PUBKEY_B, 9, 0, 70)]);
+        assert_eq!(seen[0].aggregator_position(), None);
 
         assert!(AttesterDuties(json.as_bytes()).for_each(1, |_| {}).is_err());
         assert!(AttesterDuties(br#"{"data":[]}"#).for_each(1, |_| {}).is_err());
+    }
+
+    #[test]
+    fn an_aggregator_is_named_by_its_position() {
+        let duty = |extra: &str| {
+            let json = format!(
+                r#"{{"pubkey":"0x{}","validator_index":"7","committee_index":"3","committees_at_slot":"1","slot":"65"{extra}}}"#,
+                hex::encode(PUBKEY_A)
+            );
+            serde_json::from_str::<AttesterDuty>(&json).unwrap().aggregator_position()
+        };
+        assert_eq!(duty(""), None);
+        assert_eq!(duty(r#","is_aggregator":false"#), None);
+        assert_eq!(duty(r#","aggregator_position":"2""#), Some(2), "as lighthouse serves");
+        assert_eq!(
+            duty(r#","is_aggregator":true,"aggregator_position":"3""#),
+            Some(3),
+            "as silver serves"
+        );
+        assert_eq!(duty(r#","is_aggregator":true"#), Some(0), "no position");
     }
 
     #[test]
@@ -346,5 +446,31 @@ pub mod tests {
             attestation_data_json()
         );
         assert!(AttestationData(br#"{"data":{"slot":"1"}}"#).parse().is_err());
+    }
+
+    #[test]
+    fn proved_aggregate_answer_yields_its_json_and_ssz() {
+        let proved = json!({
+            "aggregate": {
+                "aggregation_bits": "0x0b",
+                "data": attestation_data_json(),
+                "committee_bits": "0x0800",
+            },
+            "proof": "0xc0ffee",
+        });
+        let body = json!({"version": "pq", "data": proved}).to_string();
+        let (mut attestation, mut proof) = (vec![0xff; 1000], Vec::new());
+        let json = Aggregate(body.as_bytes()).parse(&mut attestation, &mut proof).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(json).unwrap(), proved);
+        let expected = [
+            &(ATTESTATION_PQ_FIXED as u32).to_le_bytes()[..],
+            &attestation_data_ssz(),
+            &[0x08, 0x00],
+            &[0x0b],
+        ]
+        .concat();
+        assert_eq!(attestation, expected);
+        assert_eq!(proof, [0xc0, 0xff, 0xee]);
+        assert!(Aggregate(b"{}").parse(&mut attestation, &mut proof).is_err());
     }
 }

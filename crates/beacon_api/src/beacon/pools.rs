@@ -92,10 +92,11 @@ mod tests {
     }
 
     fn indexed_attestation(indices: &[u64]) -> Vec<u8> {
-        let mut ssz = 228u32.to_le_bytes().to_vec();
+        let mut ssz = 136u32.to_le_bytes().to_vec();
         ssz.extend_from_slice(&[0u8; 128]);
-        ssz.extend_from_slice(&[0x44; 96]);
+        ssz.extend_from_slice(&(136 + 8 * indices.len() as u32).to_le_bytes());
         ssz.extend(indices.iter().flat_map(|index| index.to_le_bytes()));
+        ssz.extend_from_slice(&[0x44; 3]);
         ssz
     }
 
@@ -156,7 +157,7 @@ mod tests {
             body["data"][1]["attestation_2"]["attesting_indices"],
             serde_json::json!(["2", "7"])
         );
-        assert_eq!(body["data"][1]["attestation_2"]["signature"], format!("0x{}", "44".repeat(96)));
+        assert_eq!(body["data"][1]["attestation_2"]["proof"], "0x444444");
 
         ctx.pools.apply(PoolChange::AttesterSlashingRemoved { id: 1 }, |_| None);
         ctx.pools.apply(PoolChange::ProposerSlashingRemoved { id: 3 }, |_| None);

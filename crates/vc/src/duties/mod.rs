@@ -1,9 +1,12 @@
+mod aggregations;
 mod proposer;
 mod round;
 mod schedule;
 mod validators;
 
-use silver_beacon_state_data::bls::{DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER};
+use silver_beacon_state_data::bls::{
+    DOMAIN_AGGREGATE_AND_PROOF, DOMAIN_BEACON_ATTESTER, DOMAIN_PTC_ATTESTER,
+};
 use silver_common::{
     SLOTS_PER_EPOCH,
     ssz_hash::hash_attestation_data,
@@ -16,6 +19,7 @@ use silver_common::{
 };
 
 use self::{
+    aggregations::Aggregations,
     proposer::Proposer,
     round::{DataRound, RoundSigned},
     schedule::DutySchedule,
@@ -23,8 +27,8 @@ use self::{
 };
 use crate::{
     beacon_link::{
-        AttestationData, BeaconEvent, BeaconRequest, BeaconRequests, PayloadAttestationData,
-        RequestId,
+        Aggregate, AttestationData, BeaconEvent, BeaconRequest, BeaconRequests,
+        PayloadAttestationData, RequestId,
     },
     clock::{DutyClock, DutyPhase, Tick},
     config::Config,
@@ -38,6 +42,7 @@ pub struct Duties {
     validators: Validators,
     schedule: DutySchedule,
     attestations: DataRound,
+    aggregations: Aggregations,
     payload_attestations: DataRound,
     proposer: Option<Proposer>,
     slot_report: Option<SlotReport>,
@@ -53,6 +58,7 @@ impl Duties {
             validators: Validators::new(pubkeys),
             schedule: DutySchedule::new(config.proposals.is_some()),
             attestations: DataRound::new("attestations"),
+            aggregations: Aggregations::new(),
             payload_attestations: DataRound::new("payload attestations"),
             proposer: config.proposals.map(Proposer::new),
             slot_report: None,
@@ -75,6 +81,9 @@ impl Duties {
                 self.schedule.on_duties(id, &duties, &self.validators, slot)
             }
             BeaconEvent::AttestationData { id, data } => self.sign_attestations(id, &data, signs),
+            BeaconEvent::AggregateAttestation { id, aggregate } => {
+                self.sign_aggregate(id, &aggregate, signs)
+            }
             BeaconEvent::ProposerDuties { id, duties } => {
                 self.schedule.on_proposer_duties(id, &duties, &self.validators, slot)
             }
@@ -146,7 +155,13 @@ impl Duties {
                     );
                 }
             }
-            SignPurpose::Aggregate { .. } => {}
+            SignPurpose::Aggregate { validator_index, served } => {
+                if let (Some(signature), Some(proved)) =
+                    (signature, self.aggregations.served(slot, served))
+                {
+                    requests.publish_aggregate(slot, validator_index, proved, signature);
+                }
+            }
             SignPurpose::PayloadAttestation { validator_index } => {
                 if let (Some(signature), Some(data)) =
                     (signature, self.payload_attestations.signed_json(slot))
@@ -197,6 +212,7 @@ impl Duties {
     fn completed(&self, report: SlotReport) -> SlotReport {
         let slot = report.slot;
         let attesters = self.schedule.attesters_at(slot);
+        let aggregators = attesters.iter().filter(|duty| duty.aggregator_position.is_some());
         let mut proposers = 0;
         let mut next_proposals = NextProposals::default();
         for (duty, _) in self.schedule.proposals() {
@@ -214,7 +230,7 @@ impl Duties {
             indices_known: self.validators.known() as u32,
             duties: SlotDuties {
                 attesters: attesters.len() as u32,
-                aggregators: 0,
+                aggregators: aggregators.count() as u32,
                 ptc: ptc.len() as u32,
                 proposers,
             },
@@ -286,6 +302,7 @@ impl Duties {
                 return ended;
             }
             DutyPhase::AttestationDue => self.attestations.due(slot),
+            DutyPhase::AggregateDue { position } => self.fetch_aggregates(slot, position, requests),
             DutyPhase::PayloadAttestationDue => self.payload_attestations.due(slot),
         }
         None
@@ -353,6 +370,7 @@ impl Duties {
             BeaconRequest::CommitteeSubscriptions => self.schedule.on_subscription_failed(id, slot),
             BeaconRequest::AttestationData => self.attestations.on_fetch_failed(id),
             BeaconRequest::PayloadAttestationData => self.payload_attestations.on_fetch_failed(id),
+            BeaconRequest::AggregateAttestation => {}
             BeaconRequest::PrepareProposers => {
                 if let Some(proposer) = &mut self.proposer {
                     proposer.on_prepare_failed(id, slot);
@@ -431,6 +449,38 @@ impl Duties {
             })
         });
     }
+
+    /// Fetches the aggregate of what this slot attested, once per aggregator
+    /// at `position`, which the node proved for that position's cutoff.
+    fn fetch_aggregates(&mut self, slot: u64, position: u8, requests: &mut BeaconRequests) {
+        let Some(data_root) = self.attestations.signed_root(slot) else { return };
+        let fetches = self.schedule.aggregators_at(slot, position).map(|duty| {
+            let id =
+                requests.aggregate_attestation(slot, duty.committee_index, position, data_root);
+            (id, *duty)
+        });
+        self.aggregations.fetching(slot, fetches);
+    }
+
+    fn sign_aggregate(
+        &mut self,
+        id: RequestId,
+        aggregate: &Aggregate<'_>,
+        signs: &mut SignRequests,
+    ) {
+        let Some((aggregator, root, served)) = self.aggregations.on_aggregate(id, aggregate) else {
+            return;
+        };
+        let slot = aggregator.slot;
+        let Some(leaf) = SlotDuty::AggregateAndProof.leaf(slot) else {
+            silver_log::error!(slot, "no XMSS leaf for aggregates");
+            return;
+        };
+        let signing_root = self.domains.signing_root(DOMAIN_AGGREGATE_AND_PROOF, slot, &root);
+        let purpose =
+            SignPurpose::Aggregate { validator_index: aggregator.validator_index, served };
+        signs.sign(slot, purpose, self.validators.pubkey(aggregator.key), leaf, signing_root);
+    }
 }
 
 #[cfg(test)]
@@ -441,9 +491,10 @@ mod tests {
     use silver_common::{
         block_root_pq,
         ssz_hash::{compute_domain, compute_signing_root},
+        ssz_hash_pq::hash_tree_root_aggregate_and_proof,
         ssz_view::{
-            ATTESTATION_DATA_SIZE, ExecutionPayloadEnvelopeView, PAYLOAD_ATTESTATION_DATA_SIZE,
-            VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
+            ATTESTATION_DATA_SIZE, ATTESTATION_PQ_FIXED, ExecutionPayloadEnvelopeView,
+            PAYLOAD_ATTESTATION_DATA_SIZE, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
         },
         test_util::{SynthBid, SynthBlock, empty_signed_envelope_pq},
         vc_spine::{KeyWork, ProposalOutcome, ProposalStage, SignKind, VoteOutcome},
@@ -490,7 +541,7 @@ mod tests {
 
     impl Harness {
         /// Two keys, indices 7 and 9, attesting in committees 3 and 4 at
-        /// `SLOT`.
+        /// `SLOT`. Index 7 is the first of its committee's aggregators.
         fn attesters() -> Self {
             let config = Config {
                 spec: SpecConfig::mainnet(),
@@ -532,9 +583,12 @@ mod tests {
                     "slot": SLOT.to_string(),
                 })
             };
+            let mut aggregator = duty(PUBKEY_A, "7", "3");
+            aggregator["is_aggregator"] = true.into();
+            aggregator["aggregator_position"] = "1".into();
             let answer = json!({
                 "dependent_root": hex32(0xd0),
-                "data": [duty(PUBKEY_A, "7", "3"), duty(PUBKEY_B, "9", "4")],
+                "data": [aggregator, duty(PUBKEY_B, "9", "4")],
             });
             let id = this.fetched("/eth/v1/validator/duties/attester/2");
             this.event(BeaconEvent::AttesterDuties { id, duties: AttesterDuties(leaked(answer)) });
@@ -730,7 +784,7 @@ mod tests {
 
         let report = harness.start(SLOT + 1).expect("SLOT ended");
         assert_eq!(report.slot, SLOT);
-        assert_eq!((report.keys, report.duties.attesters, report.duties.aggregators), (2, 2, 0));
+        assert_eq!((report.keys, report.duties.attesters, report.duties.aggregators), (2, 2, 1));
         assert_eq!(report.attestation.outcome, VoteOutcome::Voted);
         assert_eq!(report.attestation.block_root, [0x11; 32]);
         assert_eq!(report.payload_attestation.outcome, VoteOutcome::NoDuty, "no PTC duty");
@@ -788,6 +842,76 @@ mod tests {
         let mut harness = Harness::attesters();
         harness.duties.attestations.due(SLOT + 1);
         harness.duties.fetch_due_data(SLOT + 1, &mut harness.requests);
+        assert!(harness.sent().is_empty());
+    }
+
+    #[test]
+    fn an_aggregator_subscribes_then_signs_the_proved_aggregate() {
+        let mut harness = Harness::attesters();
+        harness.duties.schedule.subscriptions_due(SLOT, &mut harness.requests);
+        let subscription = harness.sent_json();
+        assert_eq!(subscription[0].1, "/eth/v1/validator/beacon_committee_subscriptions");
+        let flags =
+            subscription[0].2.as_array().unwrap().iter().map(|s| s["is_aggregator"].clone());
+        assert!(flags.eq([Value::Bool(true), Value::Bool(false)]));
+
+        for request in &harness.attest(data_json(SLOT, EPOCH)) {
+            harness.sign(request, 0xc1);
+        }
+        harness.sent();
+
+        harness.duties.fetch_aggregates(SLOT, 0, &mut harness.requests);
+        assert!(harness.sent().is_empty(), "not its position");
+        harness.duties.fetch_aggregates(SLOT, 1, &mut harness.requests);
+        let fetch = harness.sent();
+        let data = AttestationData(leaked(json!({"data": data_json(SLOT, EPOCH)})));
+        let (data, _) = data.parse().unwrap();
+        assert_eq!(fetch.len(), 1);
+        assert_eq!(
+            fetch[0].1,
+            format!(
+                "/eth/v2/validator/aggregate_attestation?attestation_data_root=0x{}&slot=65&committee_index=3&aggregator_position=1",
+                hex::encode(hash_attestation_data(&data))
+            )
+        );
+
+        let aggregate = json!({
+            "aggregation_bits": "0x0b",
+            "data": data_json(SLOT, EPOCH),
+            "committee_bits": "0x0800",
+        });
+        let proved = json!({"aggregate": aggregate, "proof": "0xc0ffee"});
+        let answer = Aggregate(leaked(json!({"version": "pq", "data": proved})));
+        harness.event(BeaconEvent::AggregateAttestation { id: fetch[0].0, aggregate: answer });
+        let signing = harness.signing();
+        assert_eq!(signing.len(), 1);
+        assert_eq!(signing[0].pubkey, PUBKEY_A);
+        let attestation =
+            [&(ATTESTATION_PQ_FIXED as u32).to_le_bytes()[..], &data, &[0x08, 0x00], &[0x0b]]
+                .concat();
+        let root = hash_tree_root_aggregate_and_proof(7, &attestation, &[0xc0, 0xff, 0xee]);
+        assert_eq!(signing[0].work, KeyWork::Sign {
+            leaf_index: SlotDuty::AggregateAndProof.leaf(SLOT).unwrap(),
+            signing_root: signing_root(DOMAIN_AGGREGATE_AND_PROOF, &root),
+        });
+
+        harness.sign(&signing[0], 0xe1);
+        let publish = harness.sent_json();
+        assert_eq!(publish.len(), 1);
+        assert_eq!(publish[0].1, "/eth/v2/validator/aggregate_and_proofs");
+        assert_eq!(
+            publish[0].2,
+            json!([{
+                "message": {"aggregator_index": "7", "aggregate": aggregate, "proof": "0xc0ffee"},
+                "signature": signature_hex(0xe1),
+            }])
+        );
+    }
+
+    #[test]
+    fn slot_without_own_attestation_aggregates_nothing() {
+        let mut harness = Harness::attesters();
+        harness.duties.fetch_aggregates(SLOT, 1, &mut harness.requests);
         assert!(harness.sent().is_empty());
     }
 

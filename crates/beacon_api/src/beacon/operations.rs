@@ -2,9 +2,10 @@ use serde::Deserialize;
 use silver_beacon_state_data::{SLOTS_PER_EPOCH, bls};
 use silver_common::{
     ForkName, GossipTopic, compute_subnet_for_attestation,
-    json_fields::{bytes, uint64},
+    json_fields::{HexBytes, bytes, uint64},
     ssz_view::{
-        ATTESTATION_DATA_SIZE, MAX_ATTESTING_INDICES, PROPOSER_SLASHING_PQ_SIZE,
+        ATTESTATION_DATA_SIZE, INDEXED_ATTESTATION_PQ_FIXED, MAX_ATTESTING_INDICES,
+        MAX_ATTESTING_INDICES_PQ, MAX_STARK_PROOF_SIZE, PROPOSER_SLASHING_PQ_SIZE,
         SINGLE_ATT_PQ_SIZE, XMSSSignature,
     },
     xmss::attestation_leaf,
@@ -98,7 +99,7 @@ pub(crate) fn post_attester_slashing(req: &Request<'_>, ctx: &ApiCtx, resp: &mut
         resp.error(400, "Eth-Consensus-Version must name pq");
         return;
     }
-    resp.error(400, "PQ attester slashings unavailable");
+    post_single_submission::<SubmittedAttesterSlashing>(req, ctx, resp);
 }
 
 #[derive(Deserialize)]
@@ -156,6 +157,70 @@ impl SubmittedEntry for SubmittedProposerSlashing {
         let (first, second) = ssz.split_at_mut(SubmittedSignedHeader::SIZE);
         self.signed_header_1.encode(first);
         self.signed_header_2.encode(second);
+    }
+}
+
+#[derive(Deserialize)]
+struct SubmittedAttesterSlashing<'a> {
+    #[serde(borrow)]
+    attestation_1: IndexedAttestation<'a>,
+    #[serde(borrow)]
+    attestation_2: IndexedAttestation<'a>,
+}
+
+#[derive(Deserialize)]
+struct IndexedAttestation<'a> {
+    #[serde(deserialize_with = "uint64_list")]
+    attesting_indices: Vec<u64>,
+    data: AttestationData,
+    #[serde(borrow)]
+    proof: HexBytes<'a, MAX_STARK_PROOF_SIZE>,
+}
+
+impl IndexedAttestation<'_> {
+    fn proof_at(&self) -> usize {
+        INDEXED_ATTESTATION_PQ_FIXED + 8 * self.attesting_indices.len()
+    }
+
+    fn ssz_len(&self) -> usize {
+        self.proof_at() + self.proof.byte_len()
+    }
+
+    fn encode(&self, ssz: &mut [u8]) {
+        let proof_at = self.proof_at();
+        ssz[0..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        let data = &mut ssz[4..4 + ATTESTATION_DATA_SIZE];
+        self.data.encode(data.try_into().expect("ATTESTATION_DATA_SIZE bytes"));
+        ssz[4 + ATTESTATION_DATA_SIZE..INDEXED_ATTESTATION_PQ_FIXED]
+            .copy_from_slice(&(proof_at as u32).to_le_bytes());
+        let indices = ssz[INDEXED_ATTESTATION_PQ_FIXED..proof_at].as_chunks_mut().0;
+        for (chunk, index) in indices.iter_mut().zip(&self.attesting_indices) {
+            *chunk = index.to_le_bytes();
+        }
+        self.proof.decode_into(&mut ssz[proof_at..]);
+    }
+}
+
+impl SubmittedEntry for SubmittedAttesterSlashing<'_> {
+    fn accept(&self, _: &ApiCtx) -> Result<impl IntoIterator<Item = GossipTopic>, &'static str> {
+        let attestations = [&self.attestation_1, &self.attestation_2];
+        if attestations.iter().any(|a| a.attesting_indices.len() > MAX_ATTESTING_INDICES_PQ) {
+            return Err("attesting_indices exceeds MAX_ATTESTING_INDICES_PQ");
+        }
+        Ok([GossipTopic::AttesterSlashing])
+    }
+
+    fn ssz_len(&self) -> usize {
+        8 + self.attestation_1.ssz_len() + self.attestation_2.ssz_len()
+    }
+
+    fn encode(&self, ssz: &mut [u8]) {
+        debug_assert_eq!(ssz.len(), self.ssz_len());
+        let second_at = 8 + self.attestation_1.ssz_len();
+        ssz[0..4].copy_from_slice(&8u32.to_le_bytes());
+        ssz[4..8].copy_from_slice(&(second_at as u32).to_le_bytes());
+        self.attestation_1.encode(&mut ssz[8..second_at]);
+        self.attestation_2.encode(&mut ssz[second_at..]);
     }
 }
 
@@ -225,8 +290,8 @@ pub(crate) mod tests {
         TCacheProducer,
         ssz_hash::hash_attestation_data,
         ssz_view::{
-            BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView, ProposerSlashingPqView,
-            SingleAttestationPqView,
+            AttesterSlashingPqView, BEACON_BLOCK_HEADER_SIZE, BeaconBlockHeaderView,
+            IndexedAttestationPqView, ProposerSlashingPqView, SingleAttestationPqView,
         },
     };
     use silver_httpcore::ParsedRequest;
@@ -509,6 +574,37 @@ pub(crate) mod tests {
         {
             assert_eq!(signature, &[0x44; size_of::<XMSSSignature>()]);
         }
+    }
+
+    #[test]
+    fn accepted_attester_slashing_encodes_both_variable_attestations() {
+        let ctx = ctx();
+        let mut submissions = submissions();
+        let body = attester_slashing();
+        let posted = versioned(ATTESTER_SLASHINGS, &body, Some("pq"));
+        let Outcome::AwaitingVerdicts(submission) =
+            dispatch_into(&ctx, &posted, &mut submissions).0
+        else {
+            panic!("the slashing defers")
+        };
+        let [slashing] = submission.accepted.as_slice() else { panic!("one accepted") };
+        assert_eq!((slashing.body_index, slashing.topic), (0, GossipTopic::AttesterSlashing));
+
+        let ssz = submissions.read_buffer(slashing.ssz).unwrap();
+        assert!(AttesterSlashingPqView::check_size(ssz), "gossip framing accepts it");
+        let indices = |bytes: &[u8]| -> Vec<u64> {
+            bytes.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let (first, second) = (
+            AttesterSlashingPqView::attestation_1(ssz),
+            AttesterSlashingPqView::attestation_2(ssz),
+        );
+        assert_eq!(indices(IndexedAttestationPqView::attesting_indices(first)), [1, 4, 9]);
+        assert_eq!(indices(IndexedAttestationPqView::attesting_indices(second)), [4]);
+        assert_eq!(IndexedAttestationPqView::data(first).target_root(), &[0x33; 32]);
+        assert_eq!(IndexedAttestationPqView::data(second).slot(), SLOT);
+        assert_eq!(IndexedAttestationPqView::proof(first), &[0x44; 3]);
+        assert_eq!(IndexedAttestationPqView::proof(second), &[0x44; 1]);
     }
 
     #[test]

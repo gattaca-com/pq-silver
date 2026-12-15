@@ -22,10 +22,10 @@ use silver_common::{
     ssz_view::{
         ExecutionPayloadEnvelopeView, ExecutionPayloadView, METADATA_SIZE,
         PayloadAttestationDataView, PayloadAttestationMessagePqView, PayloadAttestationMessageView,
-        ProposerPreferencesView, STATUS_V2_SIZE, SignedAggregateAndProofView,
-        SignedExecutionPayloadEnvelopePqView, SignedExecutionPayloadEnvelopeView,
-        SignedProposerPreferencesPqView, SignedProposerPreferencesView,
-        SignedSyncCommitteeProofView, StatusView, SyncCommitteeView,
+        ProposerPreferencesView, STATUS_V2_SIZE, SignedAggregateAndProofPqView,
+        SignedAggregateAndProofView, SignedExecutionPayloadEnvelopePqView,
+        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesPqView,
+        SignedProposerPreferencesView, SignedSyncCommitteeProofView, StatusView, SyncCommitteeView,
     },
     ticker::SlotTicker,
     typed,
@@ -367,6 +367,9 @@ impl Controller {
                 let envelope = SignedExecutionPayloadEnvelopePqView::message(ssz);
                 let payload = ExecutionPayloadEnvelopeView::payload(envelope);
                 (None, ExecutionPayloadView::slot_number(payload))
+            }
+            GossipTopic::BeaconAggregateAndProof => {
+                (Some(ssz_read), SignedAggregateAndProofPqView::agg_data(ssz).slot())
             }
             GossipTopic::PayloadAttestationMessage => {
                 let message = ssz.try_into().expect("checked PQ payload attestation size");

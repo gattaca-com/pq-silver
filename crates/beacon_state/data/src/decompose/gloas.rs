@@ -5,8 +5,9 @@ use super::common::{
     Offsets, StateLayout, u32_le, validate_offsets,
 };
 use crate::{
-    BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    PqRegistrationsGroup, Preregistrations, SlotStateFinalized, SpecConfig,
+    AggregationCommitteeWindow, BeaconState, EpochStateFinalized, FinalizedBuilders,
+    PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE, PqRegistrationsGroup, Preregistrations, SlotStateFinalized,
+    SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -44,12 +45,12 @@ pub(crate) const GLOAS_FIXED_PART: usize =
     G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
 
 /// Heze (EIP-8483) appends the offsets of its two registration lists after
-/// `ptc_window` and PQ does the same.
+/// `ptc_window`; PQ appends three.
 pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
     match layout {
         StateLayout::Fulu | StateLayout::Gloas => layout.at(GLOAS_FIXED_PART),
         StateLayout::Heze => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
-        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
+        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 3 * OFFSET,
     }
 }
 
@@ -67,14 +68,25 @@ pub(crate) struct GloasOffsets {
     pub(crate) builder_pq_registrations: usize,
     pub(crate) validator_preregistrations: usize,
     builder_preregistrations: usize,
+    aggregation_committee_window: usize,
 }
 
 impl GloasOffsets {
     fn preregistrations(&self, ssz: &[u8]) -> Result<Preregistrations, DecomposeError> {
         Preregistrations::from_ssz(
             &ssz[self.validator_preregistrations..self.builder_preregistrations],
-            &ssz[self.builder_preregistrations..],
+            &ssz[self.builder_preregistrations..self.aggregation_committee_window],
         )
+    }
+
+    fn aggregation_committee_window(
+        &self,
+        ssz: &[u8],
+    ) -> Result<AggregationCommitteeWindow, DecomposeError> {
+        if self.shared.layout != StateLayout::Pq {
+            return Ok(AggregationCommitteeWindow::default());
+        }
+        AggregationCommitteeWindow::from_ssz(&ssz[self.aggregation_committee_window..])
     }
 }
 
@@ -92,7 +104,8 @@ pub(super) fn decompose(
         return Err(DecomposeError::TruncatedFixedPart { len: ssz.len(), need: fixed_part });
     }
     let off = read_offsets(ssz, layout)?;
-    let epoch = EpochStateFinalized::from_ssz_gloas(ssz, layout);
+    let epoch =
+        EpochStateFinalized::from_ssz_gloas(ssz, layout, off.aggregation_committee_window(ssz)?);
     let slot = SlotStateFinalized::from_ssz_gloas(ssz, &off)?;
     let builders = FinalizedBuilders::from_ssz(
         &ssz[off.builders..off.builder_pending_withdrawals],
@@ -145,13 +158,14 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         }
         StateLayout::Fulu | StateLayout::Gloas | StateLayout::Pq => (ssz.len(), ssz.len()),
     };
-    let [validator_preregistrations, builder_preregistrations] = match layout {
-        StateLayout::Pq => {
-            let at = layout.at(GLOAS_FIXED_PART);
-            [at, at + OFFSET].map(|at| u32_le(ssz, at) as usize)
-        }
-        StateLayout::Fulu | StateLayout::Gloas | StateLayout::Heze => [ssz.len(); 2],
-    };
+    let [validator_preregistrations, builder_preregistrations, aggregation_committee_window] =
+        match layout {
+            StateLayout::Pq => {
+                let at = layout.at(GLOAS_FIXED_PART);
+                [at, at + OFFSET, at + 2 * OFFSET].map(|at| u32_le(ssz, at) as usize)
+            }
+            StateLayout::Fulu | StateLayout::Gloas | StateLayout::Heze => [ssz.len(); 3],
+        };
 
     let in_order = [historical_roots].into_iter().chain(eth1_votes).chain([
         validators,
@@ -170,7 +184,9 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
     ]);
     let fork_tail: &[usize] = match layout {
         StateLayout::Heze => &[validator_pq_registrations, builder_pq_registrations],
-        StateLayout::Pq => &[validator_preregistrations, builder_preregistrations],
+        StateLayout::Pq => {
+            &[validator_preregistrations, builder_preregistrations, aggregation_committee_window]
+        }
         StateLayout::Fulu | StateLayout::Gloas => &[],
     };
     validate_offsets(in_order.chain(fork_tail.iter().copied()), fixed_part_len(layout), ssz.len())?;
@@ -202,5 +218,6 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
         builder_pq_registrations,
         validator_preregistrations,
         builder_preregistrations,
+        aggregation_committee_window,
     })
 }

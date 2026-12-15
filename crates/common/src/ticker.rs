@@ -39,6 +39,9 @@ pub const ATTESTATION_DUE_BPS_GLOAS: u64 = 2500;
 pub const AGGREGATE_DUE_BPS: u64 = 6667;
 pub const AGGREGATE_DUE_BPS_GLOAS: u64 = 5000;
 pub const PAYLOAD_ATTESTATION_DUE_BPS: u64 = 7500;
+pub const AGGREGATION_CUTOFF_BPS: u64 = 4000;
+pub const AGGREGATE_DUE_BPS_PQ: u64 = 6000;
+pub const AGGREGATOR_DELAY_BPS: u64 = 500;
 
 pub fn attestation_due_bps(is_gloas: bool) -> u64 {
     if is_gloas { ATTESTATION_DUE_BPS_GLOAS } else { ATTESTATION_DUE_BPS }
@@ -109,6 +112,7 @@ pub struct SlotTicker {
     anchor_genesis_ms: i64,
     frozen: bool,
     slot_ms: u64,
+    pq_aggregate_due_ms: u64,
     payload_off: u64,
     gloas_fork_slot: Slot,
     /// Last emitted: (slot, index into `PHASES`). None = nothing emitted yet.
@@ -141,6 +145,7 @@ impl SlotTicker {
             anchor: Instant::now(),
             anchor_genesis_ms,
             frozen: false,
+            pq_aggregate_due_ms: slot_ms * AGGREGATE_DUE_BPS_PQ / BASIS_POINTS,
             slot_ms,
             payload_off: slot_ms.saturating_sub(prepare_payload_lookahead.as_millis() as u64),
             gloas_fork_slot: spec.gloas_fork_slot(),
@@ -272,9 +277,21 @@ impl SlotTicker {
         Nanos::from_millis(slot * self.slot_ms)
     }
 
+    /// Spec PQ `get_aggregate_due_ms` for `slot`, since genesis.
+    pub fn pq_aggregate_due(&self, slot: Slot, position: u64) -> Nanos {
+        let delay_ms = position * (self.slot_ms * AGGREGATOR_DELAY_BPS / BASIS_POINTS);
+        self.slot_start(slot) + Nanos::from_millis(self.pq_aggregate_due_ms + delay_ms)
+    }
+
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_replay_clock(&mut self, clock: Arc<ReplayClock>) {
         self.replay = Some(clock);
+    }
+
+    /// Override the position-zero aggregate deadline for replay experiments.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_replay_aggregate_deadline_ms(&mut self, deadline_ms: u64) {
+        self.pq_aggregate_due_ms = deadline_ms;
     }
 
     /// Whether `slot` is current and its `StateAdvance` phase has not fired.
@@ -426,6 +443,16 @@ mod tests {
     }
 
     #[test]
+    fn replay_deadline_changes_the_aggregate_due_time() {
+        let mut ticker = SlotTicker::new(0, &SpecConfig::mainnet(), Duration::from_secs(4));
+        let start = ticker.slot_start(5);
+        assert_eq!(ticker.pq_aggregate_due(5, 0), start + Nanos::from_millis(7200));
+        ticker.set_replay_aggregate_deadline_ms(6431);
+        assert_eq!(ticker.pq_aggregate_due(5, 0), start + Nanos::from_millis(6431));
+        assert_eq!(ticker.pq_aggregate_due(5, 1), start + Nanos::from_millis(7031));
+    }
+
+    #[test]
     fn before_genesis_reads_as_the_start_of_slot_zero_and_emits_nothing() {
         let genesis = genesis_secs_ago(0) + 30;
         let mut t = SlotTicker::new(genesis, &SpecConfig::mainnet(), Duration::from_secs(4));
@@ -470,6 +497,19 @@ mod tests {
         ticker.set_since_genesis_ms(slot_start_ms + 11_800);
         while ticker.tick() != TickEvent::None {}
         assert_eq!(ticker.until_next_tick(), Duration::from_millis(200), "the next slot");
+    }
+
+    /// The table in the spec's "Construct aggregate", for a 12 s slot.
+    #[test]
+    fn aggregators_cut_off_and_broadcast_staggered_by_position() {
+        let ticker =
+            SlotTicker::new(genesis_secs_ago(20), &spec(12_000, 2), Duration::from_secs(4));
+        let slot = 7;
+        let into_slot = |at: Nanos| at.as_millis_u64() - slot * 12_000;
+        for (position, due_ms) in [(0, 7_200), (1, 7_800), (2, 8_400), (3, 9_000)] {
+            assert_eq!(into_slot(ticker.pq_aggregate_due(slot, position)), due_ms);
+        }
+        assert!(ticker.slot_start(slot + 1) > ticker.pq_aggregate_due(slot, 3));
     }
 
     #[test]

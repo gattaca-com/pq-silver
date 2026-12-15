@@ -27,6 +27,7 @@ members = [
   "crates/pbs",
   "crates/peer",
   "crates/preset",
+  "crates/leanvm",
   "crates/proto_gen",
   "crates/ssz",
   "crates/slashing",
@@ -109,6 +110,7 @@ silver_observe_wire = { path = "crates/observe_wire" }
 silver_pbs = { path = "crates/pbs" }
 silver_peer = {path = "crates/peer" }
 silver_preset = { path = "crates/preset" }
+silver_leanvm = { path = "crates/leanvm" }
 silver_storage = { path = "crates/storage" }
 silver_engine_api = { path = "crates/engine_api" }
 flux = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
@@ -188,6 +190,12 @@ serde = { version = "1.0.228", features = ["derive"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1.0.135"
 serde_yml = "0.0.12"
+# `scripts/build-prod.sh` builds the prover for each CPU tier. By default,
+# the prover selects the fastest tier the host supports.
+shimvm = { git = "https://github.com/gattaca-com/shimvm", tag = "v0.1.1" }
+# Only for the tier leanVM dispatched to. The source is `shimvm`'s own, so
+# both read one dispatch.
+experimental_dispatch = { git = "https://github.com/gattaca-com/leanVM", tag = "bindings-v0.19.2-gattaca.2" }
 simd-json = "0.17.0"
 toml = "0.8"
 webpki-roots = "1"

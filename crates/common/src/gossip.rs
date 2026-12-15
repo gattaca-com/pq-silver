@@ -11,24 +11,26 @@ use silver_beacon_state_data::{ForkName, SLOTS_PER_EPOCH};
 use crate::{
     Error, SlotSubnets,
     ssz_view::{
-        ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, AttesterSlashingView,
-        DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MAX, DataColumnSidecarFuluView,
-        LIGHT_CLIENT_FINALITY_UPDATE_MAX, LIGHT_CLIENT_FINALITY_UPDATE_MIN,
-        LIGHT_CLIENT_OPTIMISTIC_UPDATE_MAX, LIGHT_CLIENT_OPTIMISTIC_UPDATE_MIN,
-        LightClientFinalityUpdateView, LightClientOptimisticUpdateView, MAX_PAYLOAD_SIZE,
-        PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PAYLOAD_ATTESTATION_MESSAGE_SIZE,
-        PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE, PayloadAttestationMessageView,
-        ProposerSlashingView, SIGNED_AGG_PROOF_MAX, SIGNED_AGG_PROOF_MIN, SIGNED_BEACON_BLOCK_MIN,
-        SIGNED_BEACON_BLOCK_PQ_MIN, SIGNED_BLS_CHANGE_SIZE, SIGNED_CONTRIBUTION_AND_PROOF_SIZE,
-        SIGNED_EXECUTION_PAYLOAD_BID_MAX, SIGNED_EXECUTION_PAYLOAD_BID_MIN,
-        SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN,
-        SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN,
-        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SIGNED_PROPOSER_PREFERENCES_SIZE,
-        SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_PQ_SIZE, SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE,
-        SignedAggregateAndProofView, SignedBeaconBlockView, SignedBlsToExecutionChangeView,
-        SignedExecutionPayloadBidView, SignedExecutionPayloadEnvelopeView,
-        SignedProposerPreferencesView, SignedSyncCommitteeProofView, SignedVoluntaryExitView,
-        SingleAttestationView, SszView, SyncCommitteeView,
+        ATTESTER_SLASHING_MAX, ATTESTER_SLASHING_MIN, ATTESTER_SLASHING_PQ_MAX,
+        ATTESTER_SLASHING_PQ_MIN, AttesterSlashingView, DATA_COLUMN_SIDECAR_GLOAS_MIN,
+        DATA_COLUMN_SIDECAR_MAX, DataColumnSidecarFuluView, LIGHT_CLIENT_FINALITY_UPDATE_MAX,
+        LIGHT_CLIENT_FINALITY_UPDATE_MIN, LIGHT_CLIENT_OPTIMISTIC_UPDATE_MAX,
+        LIGHT_CLIENT_OPTIMISTIC_UPDATE_MIN, LightClientFinalityUpdateView,
+        LightClientOptimisticUpdateView, MAX_PAYLOAD_SIZE, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+        PAYLOAD_ATTESTATION_MESSAGE_SIZE, PROPOSER_SLASHING_PQ_SIZE, PROPOSER_SLASHING_SIZE,
+        PayloadAttestationMessageView, ProposerSlashingView, SIGNED_AGG_PROOF_MAX,
+        SIGNED_AGG_PROOF_MIN, SIGNED_AGG_PROOF_PQ_MAX, SIGNED_AGG_PROOF_PQ_MIN,
+        SIGNED_BEACON_BLOCK_MIN, SIGNED_BEACON_BLOCK_PQ_MIN, SIGNED_BLS_CHANGE_SIZE,
+        SIGNED_CONTRIBUTION_AND_PROOF_SIZE, SIGNED_EXECUTION_PAYLOAD_BID_MAX,
+        SIGNED_EXECUTION_PAYLOAD_BID_MIN, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX,
+        SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN, SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN,
+        SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+        SIGNED_PROPOSER_PREFERENCES_SIZE, SIGNED_VOLUNTARY_EXIT_SIZE, SINGLE_ATT_PQ_SIZE,
+        SINGLE_ATT_SIZE, SYNC_COMMITTEE_MSG_SIZE, SignedAggregateAndProofView,
+        SignedBeaconBlockView, SignedBlsToExecutionChangeView, SignedExecutionPayloadBidView,
+        SignedExecutionPayloadEnvelopeView, SignedProposerPreferencesView,
+        SignedSyncCommitteeProofView, SignedVoluntaryExitView, SingleAttestationView, SszView,
+        SyncCommitteeView,
     },
 };
 
@@ -342,8 +344,10 @@ impl GossipTopic {
     pub fn max_uncompressed_size(self, format: ForkName) -> usize {
         if format == ForkName::Pq {
             match self {
+                Self::BeaconAggregateAndProof => return SIGNED_AGG_PROOF_PQ_MAX,
                 Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
                 Self::ProposerSlashing => return PROPOSER_SLASHING_PQ_SIZE,
+                Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MAX,
                 Self::ExecutionPayloadBid => return SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX,
                 Self::PayloadAttestationMessage => return PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
                 Self::ProposerPreferences => return SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
@@ -374,8 +378,10 @@ impl GossipTopic {
             match self {
                 Self::BeaconBlock => return SIGNED_BEACON_BLOCK_PQ_MIN,
                 Self::ExecutionPayload => return SIGNED_EXECUTION_PAYLOAD_ENVELOPE_PQ_MIN,
+                Self::BeaconAggregateAndProof => return SIGNED_AGG_PROOF_PQ_MIN,
                 Self::BeaconAttestation(_) => return SINGLE_ATT_PQ_SIZE,
                 Self::ProposerSlashing => return PROPOSER_SLASHING_PQ_SIZE,
+                Self::AttesterSlashing => return ATTESTER_SLASHING_PQ_MIN,
                 Self::ExecutionPayloadBid => return SIGNED_EXECUTION_PAYLOAD_BID_PQ_MIN,
                 Self::PayloadAttestationMessage => return PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
                 Self::ProposerPreferences => return SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
@@ -669,6 +675,8 @@ mod tests {
         let max = |topic: GossipTopic| topic.max_uncompressed_size(ForkName::Pq);
         let min = |topic: GossipTopic| topic.min_uncompressed_size(ForkName::Pq);
         assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
+        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), 1_055_231);
+        assert_eq!(max(GossipTopic::AttesterSlashing), 2_621_720);
         assert_eq!(max(GossipTopic::ExecutionPayloadBid), 199_240);
         assert_eq!(max(GossipTopic::BeaconAttestation(0)), 2_548);
         assert_eq!(min(GossipTopic::BeaconAttestation(0)), 2_548);
@@ -676,5 +684,7 @@ mod tests {
         assert_eq!(max(GossipTopic::PayloadAttestationMessage), 2_454);
         assert_eq!(max(GossipTopic::ProposerPreferences), 2_480);
         assert_eq!(min(GossipTopic::BeaconBlock), 2_492);
+        assert_eq!(min(GossipTopic::BeaconAggregateAndProof), 2_559);
+        assert_eq!(min(GossipTopic::AttesterSlashing), 280);
     }
 }

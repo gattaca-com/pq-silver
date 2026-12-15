@@ -12,8 +12,9 @@ pub use decompose::{DecomposeError, pq_validator_keys};
 pub use delta_view::{StateView, StateWriterView};
 pub use encode::{FULU_CHECKPOINT_SECTIONS, PubkeysDecodeError, decode_checkpoint_pubkeys};
 pub use epoch::{
-    EffectiveIncrements, EpochGroup, EpochId, EpochReadView, EpochStateFinalized, EpochView,
-    EpochWriteView, PtcWindow,
+    AGGREGATION_COMMITTEE_WINDOW_LEN, AGGREGATORS_PER_COMMITTEE, AggregationCommittee,
+    AggregationCommitteeWindow, EffectiveIncrements, EpochGroup, EpochId, EpochReadView,
+    EpochStateFinalized, EpochView, EpochWriteView, PtcWindow,
 };
 pub use eth1::{Eth1Group, Eth1Id, Eth1View, Eth1Votes, Eth1WriteView};
 pub use fork_writer::ForkWriter;
@@ -39,7 +40,9 @@ pub use preregistrations::{
     PreregistrationsGroup, PreregistrationsId, PreregistrationsView, PreregistrationsWriteView,
     ValidatorPreregistration,
 };
-pub use silver_chain_spec::{BlobParameters, ForkName, ScheduledGasLimit, SpecConfig};
+pub use silver_chain_spec::{
+    BlobParameters, ForkName, ScheduledGasLimit, SpecConfig, X_COMMITTEE_COUNT_STAGE_EPOCHS,
+};
 pub use silver_ssz::body_offsets::{BlockBodyError, BodyFork, BodyOffsets, OperationKind, Payload};
 pub(crate) use silver_ssz::{merkle, progressive};
 pub use slot_state::{

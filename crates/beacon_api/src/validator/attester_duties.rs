@@ -82,6 +82,8 @@ pub(crate) struct AttesterDuty<'a> {
     pub(crate) committees_at_slot: u64,
     pub(crate) validator_committee_index: u64,
     pub(crate) slot: Slot,
+    /// Its place in the committee's aggregation committee, which staggers
+    /// when aggregators cut off and broadcast.
     pub(crate) aggregator_position: Option<u64>,
 }
 
@@ -101,6 +103,11 @@ impl<'a> AttesterDuty<'a> {
         let committee =
             committee_at_position(shuffling.shuffled_len(), committees_at_slot, position);
         let slot = epoch * SLOTS_PER_EPOCH + committee.slot_in_epoch;
+        let aggregator_position = view
+            .epoch
+            .aggregation_committee_window()
+            .committee(view.slot.current_epoch(), slot, committee.committee_index)
+            .and_then(|mut aggregators| aggregators.position(|member| member == validator_index));
         Some(Self {
             pubkey: view.validators.scheme().public_key(view.validators.pubkey(index)),
             validator_index,
@@ -109,7 +116,7 @@ impl<'a> AttesterDuty<'a> {
             committees_at_slot: committees_at_slot as u64,
             validator_committee_index: (position - committee.members.start) as u64,
             slot,
-            aggregator_position: None,
+            aggregator_position: aggregator_position.map(|position| position as u64),
         })
     }
 }
@@ -117,18 +124,22 @@ impl<'a> AttesterDuty<'a> {
 #[cfg(test)]
 mod tests {
     use silver_beacon_state_data::{
-        BeaconBlockHeader, BeaconState, BeaconStateOwner, EpochStateFinalized, SlotState,
-        SlotStateFinalized, SlotStateGroup, SpecConfig, StateId, ValSeed, committee_range,
-        committees_per_slot,
+        AggregationCommittee, BeaconBlockHeader, BeaconState, BeaconStateOwner,
+        EpochStateFinalized, SlotState, SlotStateFinalized, SlotStateGroup, SpecConfig, StateId,
+        ValSeed, committee_range, committees_per_slot,
     };
-    use silver_common::{SyncUpdate, ssz_view::MAX_COMMITTEES_PER_SLOT};
+    use silver_common::{
+        BeaconApiRequest, ForkName, SyncUpdate, TCacheProducer, compute_subnet_for_attestation,
+        ssz_view::MAX_COMMITTEES_PER_SLOT,
+    };
 
     use super::*;
     use crate::{
         ctx::test_ctx,
+        http::router::Outcome,
         testing::{
-            answer, block_roots_ring, field, indices_body, json, posting, pubkey, ring_root,
-            status_code,
+            answer, block_roots_ring, dispatch_into, field, indices_body, json, posting, pubkey,
+            ring_root, status_code, submissions,
         },
         validator::shufflings::PostedShufflings,
     };
@@ -184,6 +195,57 @@ mod tests {
 
     fn post(ctx: &ApiCtx, epoch: &str, body: &str) -> Vec<u8> {
         answer(ctx, &posting(&format!("/eth/v1/validator/duties/attester/{epoch}"), body))
+    }
+
+    #[test]
+    fn serving_pq_aggregator_duties_submits_its_subnet_and_position() {
+        let epoch = STATE_EPOCH + 1;
+        let spec = SpecConfig { pq_fork_epoch: epoch, ..SpecConfig::mainnet() };
+        let (mut ctx, mut owner, anchor) = ctx_with_owner(&spec);
+        let id = ctx.read_state(|view| ShufflingId::from_state(&view, epoch).unwrap());
+        let shuffling = ctx.shufflings.get(id).unwrap();
+        let per_slot = shuffling.committees_per_slot();
+        let slot = epoch * SLOTS_PER_EPOCH + 1;
+        let aggregator = u64::from(shuffling.committee(slot, 0)[1]);
+
+        let mut fork = owner.apply_block_view(anchor);
+        let mut window = fork.epoch.roll_fresh();
+        window.rotate_aggregation_committee_window(per_slot, |offset, index| {
+            let mut committee = AggregationCommittee::default();
+            for &member in &shuffling.committee(offset as Slot, index)[..2] {
+                committee.push(u64::from(member));
+            }
+            committee
+        });
+        fork.epoch_idx = Some(window.commit());
+        let head = fork.commit();
+        owner.publish_state_id(head);
+        ctx.node_status.wall_slot = slot - 1;
+
+        let path = format!("/eth/v1/validator/duties/attester/{epoch}");
+        let body = indices_body(std::iter::once(aggregator));
+        let mut cache = submissions();
+        let (outcome, response) = dispatch_into(&ctx, &posting(&path, &body), &mut cache);
+        let duty = &json(&response)["data"][0];
+        assert_eq!(field(duty, "validator_index"), aggregator);
+        assert_eq!(field(duty, "slot"), slot);
+        assert_eq!(duty["is_aggregator"], true);
+        assert_eq!(field(duty, "aggregator_position"), 1);
+
+        let Outcome::Response(Some(BeaconApiRequest::BeaconCommitteeSubscriptions {
+            subscriptions,
+        })) = outcome
+        else {
+            panic!("{outcome:?}");
+        };
+        let records = cache.read_buffer(subscriptions).unwrap();
+        let subnet = compute_subnet_for_attestation(ForkName::Pq, per_slot as u64, slot, 0);
+        assert!(SlotSubnets::decode_all(records).eq([SlotSubnets {
+            slot,
+            attesting: 1 << subnet,
+            aggregating: 1 << subnet,
+            aggregator_positions: 1 << (subnet * SlotSubnets::POSITIONS_PER_SUBNET + 1),
+        }]));
     }
 
     /// Every posted validator sits in exactly one committee of the epoch, at

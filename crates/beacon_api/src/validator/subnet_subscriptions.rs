@@ -52,8 +52,7 @@ pub(super) fn submit_committee_subscriptions(by_slot: &SubnetsBySlot, resp: &mut
 #[derive(Deserialize)]
 struct CommitteeSubscription {
     #[serde(deserialize_with = "uint64")]
-    #[serde(rename = "validator_index")]
-    _validator_index: u64,
+    validator_index: u64,
     #[serde(deserialize_with = "uint64")]
     committee_index: u64,
     #[serde(deserialize_with = "uint64")]
@@ -64,6 +63,18 @@ struct CommitteeSubscription {
 }
 
 impl CommitteeSubscription {
+    /// Its place in the committee's aggregation committee. The last place
+    /// when the head state does not show it, so its votes are cut off latest.
+    fn aggregator_position(&self, ctx: &ApiCtx) -> u64 {
+        let position = ctx.read_state(|view| {
+            let window = view.epoch.aggregation_committee_window();
+            let index = usize::try_from(self.committee_index).ok()?;
+            let mut aggregators = window.committee(view.slot.current_epoch(), self.slot, index)?;
+            aggregators.position(|member| member == self.validator_index)
+        });
+        position.map_or(SlotSubnets::POSITIONS_PER_SUBNET - 1, |position| position as u64)
+    }
+
     fn slot_subnets(&self, ctx: &ApiCtx) -> Option<SlotSubnets> {
         let format = ctx.spec.fork_at_slot(self.slot);
         let committees = self.committees_at_slot;
@@ -76,6 +87,14 @@ impl CommitteeSubscription {
                 }) as u64
         {
             return None;
+        }
+        if self.is_aggregator && format == ForkName::Pq {
+            return Some(SlotSubnets::pq_aggregator(
+                self.slot,
+                committees,
+                self.committee_index,
+                self.aggregator_position(ctx),
+            ));
         }
         let subnet = 1 <<
             compute_subnet_for_attestation(format, committees, self.slot, self.committee_index);
@@ -90,12 +109,12 @@ impl CommitteeSubscription {
 
 #[cfg(test)]
 mod tests {
-
+    use silver_beacon_state_data::{BeaconStateOwner, SpecConfig};
     use silver_common::TCacheProducer;
 
     use super::*;
     use crate::{
-        ctx::anchor_ctx,
+        ctx::{anchor_ctx, test_ctx},
         http::router::Outcome,
         testing::{dispatch, dispatch_into, posting, status_code, submissions},
     };
@@ -147,6 +166,28 @@ mod tests {
             },
             SlotSubnets { slot: 33, attesting: 1 << 5, ..SlotSubnets::default() },
         ]));
+    }
+
+    #[test]
+    fn a_pq_aggregator_the_state_does_not_place_takes_the_last_position() {
+        let spec = SpecConfig { pq_fork_epoch: 0, ..SpecConfig::mainnet() };
+        let ctx = test_ctx(&spec, BeaconStateOwner::published_empty_test(0).reader());
+        let body = format!("[{},{}]", entry(2, 4, 1, true), entry(3, 4, 1, false));
+        let mut submissions = submissions();
+        let (outcome, _) = dispatch_into(&ctx, &posting(PATH, &body), &mut submissions);
+        let Outcome::Response(Some(BeaconApiRequest::BeaconCommitteeSubscriptions {
+            subscriptions,
+        })) = outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        let written = submissions.read_buffer(subscriptions).unwrap();
+        let [held] = SlotSubnets::decode_all(written).collect::<Vec<_>>()[..] else {
+            panic!("one slot")
+        };
+        let subnet = u64::from(held.aggregating.trailing_zeros());
+        assert_eq!(held.aggregating.count_ones(), 1);
+        assert_eq!(held.aggregator_positions, SlotSubnets::position_bit(subnet, 3));
     }
 
     #[test]

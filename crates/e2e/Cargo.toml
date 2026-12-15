@@ -7,10 +7,12 @@ version.workspace = true
 
 [dependencies]
 buffa.workspace = true
+clap = { workspace = true, optional = true }
 flux.workspace = true
 hdrhistogram.workspace = true
 mimalloc.workspace = true
 hex.workspace = true
+lean_xmss.workspace = true
 quinn-proto.workspace = true
 rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -23,8 +25,10 @@ silver_config.workspace = true
 silver_log.workspace = true
 silver_metrics.workspace = true
 silver_control.workspace = true
+silver_crypto_simd.workspace = true
 silver_discovery.workspace = true
 silver_gossip.workspace = true
+silver_leanvm.workspace = true
 silver_network.workspace = true
 silver_peer.workspace = true
 snap.workspace = true
@@ -44,14 +48,28 @@ libp2p = { version = "0.56", default-features = false, features = [
 ], optional = true }
 async-trait = { version = "0.1", optional = true }
 tokio = { version = "1", features = ["rt", "time", "macros"], optional = true }
+experimental_dispatch = { workspace = true }
 
 [features]
 default = []
 lh-client = ["dep:futures", "dep:libp2p", "dep:tokio", "dep:async-trait"]
 alloc-profile = ["silver_common/alloc-profile"]
+# `pq_replay` as the node runs: SIMD XMSS verify and parked tiles.
+pq-replay = [
+    "dep:clap",
+    "silver_config/clap",
+    "silver_beacon_state/crypto_simd",
+    "silver_common/thread_park",
+]
+# leanVM's prover per CPU tier; build as `scripts/build-prod.sh` does.
+leanvm_cpu_tiers = ["silver_leanvm/cpu_tiers"]
 # Adds a hardware-counter column (LLC-miss/call, IPC) to the perf call tree
 # via #[timed]'s rdpmc dimension. Needs kernel.perf_event_paranoid <= 2.
 perf-counters = ["silver_metrics/perf"]
+
+[[bin]]
+name = "pq_replay"
+required-features = ["pq-replay"]
 
 [[example]]
 name = "gossip_oneway"

@@ -5,20 +5,21 @@ use std::{fs, path::Path};
 mod ef_common;
 
 use ef_common::{
-    LoadedState, compare_states, iter_test_cases, load_state, loader_for, preset_tests_dir,
-    snappy_decode,
+    LoadedState, compare_states, iter_test_cases, load_state, loader_for, pq_config,
+    preset_tests_dir, snappy_decode,
 };
 use silver_beacon_state::{
     error::ExecutionPayloadBidError,
     ssz_hash::PayloadRoots,
     stf::{self, ShufflingRef},
+    tile::leanvm_verifier::LeanVmVerifier,
 };
 use silver_beacon_state_data::{
     BeaconBlockHeader, BodyFork, BodyOffsets, Payload, SLOTS_PER_EPOCH, SpecConfig, bls::SigBatch,
     hash_tree_root_block_header,
 };
 use silver_common::ssz_view::{
-    BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, PTC_AGGREGATION_BITS_SIZE,
+    AttestationPqView, BEACON_BLOCK_BODY_FIXED, BeaconBlockBodyFuluView, PTC_AGGREGATION_BITS_SIZE,
     SignedExecutionPayloadBidView,
 };
 
@@ -46,6 +47,7 @@ fn fork_cfg(fork: &str) -> SpecConfig {
     match fork {
         "fulu" => {}
         "gloas" => cfg.gloas_fork_epoch = 0,
+        "pq" => return pq_config(),
         "heze" => {
             cfg.gloas_fork_epoch = 0;
             cfg.heze_fork_epoch = 0;
@@ -59,6 +61,7 @@ fn body_fork(fork: &str) -> BodyFork {
     match fork {
         "gloas" => BodyFork::Gloas,
         "heze" => BodyFork::Heze,
+        "pq" => BodyFork::Pq,
         _ => panic!("no body layout for {fork}"),
     }
 }
@@ -238,15 +241,25 @@ fn attester_slashing(fork: &str) {
             return false;
         }
         s.with_view_and_epoch(|view, e| {
-            stf::process_attester_slashings(view, *e, &cfg, &list, &mut Vec::new()).is_ok()
+            stf::process_attester_slashings(view, *e, &cfg, &list, &mut Vec::new(), None).is_ok()
         })
     });
 }
 
 fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
+    process_attestation(s, op, true)
+}
+
+/// A single operation SSZ wrapped as a one-element list.
+fn as_list(op: &[u8]) -> Vec<u8> {
     let mut list = Vec::with_capacity(4 + op.len());
     list.extend_from_slice(&4u32.to_le_bytes());
     list.extend_from_slice(op);
+    list
+}
+
+fn process_attestation(s: &mut LoadedState, op: &[u8], checks_bls: bool) -> bool {
+    let list = as_list(op);
     let block_slot = s.slot();
     let curr_epoch = block_slot / SLOTS_PER_EPOCH;
 
@@ -265,7 +278,7 @@ fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
     let mut scratch = stf::StfScratch::new(0);
     let mut batch = SigBatch::new();
     let sid = s.state_id;
-    {
+    if checks_bls {
         let (p, eg, _) = s.view();
         let ev = eg.view_opt(sid.epoch_idx);
         if stf::collect_sigs_attestations(
@@ -277,21 +290,38 @@ fn run_attestation(s: &mut LoadedState, op: &[u8]) -> bool {
             &sref,
             &mut batch,
         )
-        .is_err()
+        .is_err() ||
+            !batch.verify_all()
         {
             return false;
         }
     }
-    if !batch.verify_all() {
-        return false;
-    }
-    s.with_view_and_epoch(|view, e| {
+    // A PQ attestation proves one statement per committee it names.
+    let mut stark = (!checks_bls).then(|| {
+        let mut claims = stf::StarkClaims::default();
+        claims.begin(&list);
+        claims
+    });
+    let processed = s.with_view_and_epoch(|view, e| {
         let parent_slot =
             e.since_gloas(view.imm).then(|| view.slot.state().latest_block_header.slot);
-        stf::BlockAttestations::new(&view.slot, *e, block_slot, parent_slot, &sref)
-            .process_body(view, &list, proposer_index, &mut votes_sink, &mut scratch)
+        stf::BlockAttestations::new(view, *e, block_slot, parent_slot, &sref)
+            .process_body(
+                view,
+                &list,
+                proposer_index,
+                &mut votes_sink,
+                &mut scratch.active,
+                stark.as_mut(),
+            )
             .is_ok()
-    })
+    });
+    if let Some(claims) = stark.filter(|_| processed) {
+        let committees: u32 =
+            AttestationPqView::committee_bits(op).iter().map(|byte| byte.count_ones()).sum();
+        assert_eq!(claims.statement_count(), committees as usize, "one statement per committee");
+    }
+    processed
 }
 
 #[test]
@@ -745,7 +775,13 @@ fn parent_execution_payload(fork: &str) {
         if body_off > op.len() {
             return false;
         }
-        let Ok(body) = BodyOffsets::new(&op[body_off..], body_fork(fork)) else {
+        let bytes = &op[body_off..];
+        let layout = body_fork(fork);
+        let body = match layout {
+            BodyFork::Pq => BodyOffsets::validated(bytes, layout),
+            _ => BodyOffsets::new(bytes, layout),
+        };
+        let Ok(body) = body else {
             return false;
         };
         s.with_view_and_epoch(|view, e| {
@@ -855,4 +891,180 @@ fn block_header(fork: &str, body_fork: BodyFork) {
             stf::process_block_header(view, e, &header, block_root).is_ok()
         })
     });
+}
+
+fn pq_handler(
+    handler_name: &str,
+    operation_file: &str,
+    detects_reject: bool,
+    run: impl Fn(&mut LoadedState, &[u8]) -> bool,
+) {
+    operations_handler_fork("pq", handler_name, operation_file, detects_reject, run);
+}
+
+#[test]
+fn pq_attestation() {
+    pq_handler("attestation", "attestation", true, |s, op| process_attestation(s, op, false));
+}
+
+#[test]
+fn pq_attester_slashing() {
+    let cfg = pq_config();
+    pq_handler("attester_slashing", "attester_slashing", true, move |s, op| {
+        let list = as_list(op);
+        // The claims are collected on a view that is never committed, since
+        // the spec checks the proofs before it slashes.
+        let sid = s.state_id;
+        let mut claims = stf::StarkClaims::default();
+        claims.begin(&list);
+        {
+            let (mut view, eg, _) = s.view();
+            let epoch = eg.view_opt(sid.epoch_idx);
+            let processed = stf::process_attester_slashings(
+                &mut view,
+                epoch,
+                &cfg,
+                &list,
+                &mut Vec::new(),
+                Some(&mut claims),
+            );
+            if processed.is_err() {
+                return false;
+            }
+            assert_eq!(claims.statement_count(), 2, "one statement per slashed attestation");
+            let validators = view.validators.reader();
+            let proofs =
+                LeanVmVerifier::Concatenated.stark_proofs_valid(&claims, &list, &validators);
+            if proofs != Some(2) {
+                return false;
+            }
+        }
+        s.with_view_and_epoch(|view, e| {
+            stf::process_attester_slashings(view, *e, &cfg, &list, &mut Vec::new(), None).is_ok()
+        })
+    });
+}
+
+#[test]
+fn pq_block_header() {
+    block_header("pq", BodyFork::Pq);
+}
+
+#[test]
+fn pq_builder_deposit_request() {
+    builder_deposit_request("pq");
+}
+
+#[test]
+fn pq_builder_exit_request() {
+    builder_exit_request("pq");
+}
+
+#[test]
+fn pq_consolidation_request() {
+    let cfg = pq_config();
+    pq_handler("consolidation_request", "consolidation_request", false, move |s, op| {
+        s.with_view(|view| stf::process_consolidation_requests(view, &cfg, op));
+        true
+    });
+}
+
+#[test]
+fn pq_deposit_request() {
+    pq_handler("deposit_request", "deposit_request", false, |s, op| {
+        s.with_view(|view| stf::process_deposit_requests(view, op));
+        true
+    });
+}
+
+#[test]
+fn pq_execution_payload_bid() {
+    let cfg = pq_config();
+    pq_handler("execution_payload_bid", "execution_payload_bid", true, move |s, op| {
+        s.with_view_and_epoch(|view, e| {
+            stf::process_execution_payload_bid(view, e, &cfg, op).is_ok()
+        })
+    });
+}
+
+#[test]
+fn pq_parent_execution_payload() {
+    parent_execution_payload("pq");
+}
+
+#[test]
+fn pq_proposer_slashing() {
+    let cfg = pq_config();
+    pq_handler("proposer_slashing", "proposer_slashing", true, move |s, op| {
+        let sid = s.state_id;
+        {
+            let (p, eg, _) = s.view();
+            let ev = eg.view_opt(sid.epoch_idx);
+            let validators = p.validators.reader();
+            if stf::verify_proposer_slashing_signatures_pq(p.imm, &ev, &validators, op).is_err() {
+                return false;
+            }
+        }
+        s.with_view_and_epoch(|view, e| stf::process_proposer_slashings(view, *e, &cfg, op).is_ok())
+    });
+}
+
+#[test]
+fn pq_randao() {
+    pq_handler("randao", "body", true, |s, body| {
+        let slot = s.slot();
+        s.with_view_and_epoch(|view, e| {
+            let proposer_index = e.proposer_at((slot % SLOTS_PER_EPOCH) as usize).unwrap() as u32;
+            stf::process_randao_pq(view, body, proposer_index, slot).is_ok()
+        })
+    });
+}
+
+#[test]
+fn pq_validator_preregistration_request() {
+    pq_handler(
+        "validator_preregistration_request",
+        "validator_preregistration_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_validator_preregistration_requests(view, op));
+            true
+        },
+    );
+}
+
+#[test]
+fn pq_builder_preregistration_request() {
+    pq_handler(
+        "builder_preregistration_request",
+        "builder_preregistration_request",
+        false,
+        |s, op| {
+            s.with_view(|view| stf::process_builder_preregistration_requests(view, op));
+            true
+        },
+    );
+}
+
+#[test]
+fn pq_voluntary_exit_request() {
+    let cfg = pq_config();
+    pq_handler("voluntary_exit_request", "voluntary_exit_request", false, move |s, op| {
+        s.with_view(|view| stf::process_voluntary_exit_requests(view, &cfg, op));
+        true
+    });
+}
+
+#[test]
+fn pq_withdrawal_request() {
+    let cfg = pq_config();
+    pq_handler("withdrawal_request", "withdrawal_request", false, move |s, op| {
+        s.with_view(|view| stf::process_withdrawal_requests(view, &cfg, op));
+        true
+    });
+}
+
+#[test]
+fn pq_withdrawals() {
+    withdrawals("pq");
 }

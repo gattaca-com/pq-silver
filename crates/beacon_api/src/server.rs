@@ -1708,10 +1708,10 @@ mod tests {
         ServedBlock, SszCache, StreamProtocol, TCache, TCacheId, TCacheProducer, TProducer,
         TReadMode, TileId, block_root_pq,
         ssz_view::{
-            BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyPqView,
+            ATTESTATION_PQ_FIXED, BYTES_PER_BLOB, BYTES_PER_KZG_COMMITMENT, BeaconBlockBodyPqView,
             DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN, ExecutionPayloadEnvelopeView,
-            SIGNED_PQ_FIXED, SINGLE_ATT_PQ_SIZE, STATUS_V2_SIZE, SignedBeaconBlockPqView,
-            VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
+            ProvedAttestationView, SIGNED_PQ_FIXED, SINGLE_ATT_PQ_SIZE, STATUS_V2_SIZE,
+            SignedBeaconBlockPqView, VRF_PROOF_SIZE, XMSS_SIGNATURE_SIZE,
         },
         test_util::{SynthBid, SynthBlock, TestReader, empty_signed_envelope_pq},
     };
@@ -4276,6 +4276,19 @@ mod tests {
 
     /// A PQ `Attestation` over one committee beside its proof, as the
     /// aggregator serves it.
+    fn aggregate_bytes(slot: u64) -> Vec<u8> {
+        let attestation_len = ATTESTATION_PQ_FIXED + 1;
+        let mut aggregate = vec![0u8; ProvedAttestationView::FIXED + attestation_len];
+        ProvedAttestationView::write_offsets(&mut aggregate, attestation_len);
+        let attestation = &mut aggregate[ProvedAttestationView::FIXED..];
+        attestation[0..4].copy_from_slice(&(ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        attestation[4..12].copy_from_slice(&slot.to_le_bytes());
+        attestation[132] = 0b0000_0100;
+        attestation[ATTESTATION_PQ_FIXED] = 0b0001_1010;
+        aggregate.extend_from_slice(&[0x55; 3]);
+        aggregate
+    }
+
     fn get_aggregate(server: &mut Server, client: &TcpStream) -> u64 {
         server.api.ctx = submission::ctx();
         get(
@@ -4296,6 +4309,30 @@ mod tests {
         request_id
     }
 
+    #[test]
+    fn aggregate_waits_for_the_state_tile_then_answers_versioned_json() {
+        let mut server = server_with(64, LONG_TIMEOUT);
+        let client = connect(tcp_addr(&server));
+        let request_id = get_aggregate(&mut server, &client);
+        server.api.ctx.spec = SpecConfig { pq_fork_epoch: 0, ..SpecConfig::mainnet() };
+
+        let ssz = server.state_bytes(&aggregate_bytes(submission::SLOT));
+        server.answer(BeaconApiResponse::AggregateAttestation { request_id, ssz: Some(ssz) });
+        let reader = std::thread::spawn(move || read_to_eof(client));
+        let response = serve(&mut server, reader, "aggregate response");
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    Eth-Consensus-Version: pq\r\n";
+        assert!(response.starts_with(head.as_bytes()), "{}", String::from_utf8_lossy(&response));
+        let parsed: serde_json::Value = serde_json::from_slice(body(&response)).unwrap();
+        assert_eq!(parsed["version"], "pq");
+        let aggregate = &parsed["data"]["aggregate"];
+        assert_eq!(aggregate["aggregation_bits"], "0x1a");
+        assert_eq!(aggregate["committee_bits"], "0x0400");
+        assert_eq!(aggregate["data"]["slot"], submission::SLOT.to_string());
+        assert_eq!(parsed["data"]["proof"], "0x555555");
+    }
+
+    /// A PQ produceBlockV4 request, deferred to the state tile.
     fn request_produced_block(server: &mut Server, include_payload: bool) -> (TcpStream, u64) {
         server.api.ctx = submission::pq_ctx();
         let mut client = connect(tcp_addr(server));

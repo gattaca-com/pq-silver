@@ -4,8 +4,9 @@ use super::GossipTopic;
 use crate::{
     ForkName,
     ssz_view::{
-        BeaconBlockBodyPqView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_SLASHING_PQ_SIZE,
-        PayloadAttestationMessagePqView, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE,
+        AttesterSlashingPqView, BeaconBlockBodyPqView, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
+        PROPOSER_SLASHING_PQ_SIZE, PayloadAttestationMessagePqView,
+        SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView,
         SignedBeaconBlockPqView, SignedExecutionPayloadBidPqView,
         SignedExecutionPayloadEnvelopePqView,
     },
@@ -31,8 +32,8 @@ impl GossipTopic {
                     .map_err(|_| "PQ block operation count exceeds limit");
             }
             Self::BeaconAttestation(_) => bytes.len() == SINGLE_ATT_PQ_SIZE,
-            Self::BeaconAggregateAndProof => false,
-            Self::AttesterSlashing => false,
+            Self::BeaconAggregateAndProof => SignedAggregateAndProofPqView::check_size(bytes),
+            Self::AttesterSlashing => AttesterSlashingPqView::check_size(bytes),
             Self::ProposerSlashing => bytes.len() == PROPOSER_SLASHING_PQ_SIZE,
             Self::ExecutionPayloadBid => SignedExecutionPayloadBidPqView::check_canonical(bytes),
             Self::ExecutionPayload => SignedExecutionPayloadEnvelopePqView::check_canonical(bytes),

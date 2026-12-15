@@ -74,6 +74,25 @@ impl SyncCommitteeSubnets {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+pub enum PqAggregatorStrategy {
+    /// Let the first batch grow while there is still time to prove it
+    /// and add as many votes again before the deadline.
+    #[default]
+    PredictMergeTime,
+    /// Predict when more votes will arrive. Before each merge, decide
+    /// whether proving now or waiting will cover more votes by the deadline.
+    PredictDistribution,
+    /// Start proving with the first vote. When the prover is free,
+    /// merge waiting votes into the proof if time allows.
+    Greedy,
+    /// Collect votes for one proof. Start it as late as the estimated
+    /// proving time allows. Votes arriving after it starts are left out.
+    OneShot,
+}
+
 fn default_beacon_api_bind() -> Vec<String> {
     vec!["127.0.0.1:5051".into()]
 }
@@ -313,6 +332,16 @@ pub struct Config {
     suggested_fee_recipient: Option<[u8; 20]>,
     #[serde(default)]
     pbs: Option<PbsConfig>,
+    /// Merge strategy used by the beacon node for PQ aggregation.
+    #[serde(default)]
+    pub pq_aggregator_strategy: PqAggregatorStrategy,
+    /// How many cores the leanVM prover uses: the first physical cores after
+    /// `tile_cores`. Unset: all of them. 0: no prover.
+    #[serde(default)]
+    leanvm_cores: Option<usize>,
+    /// The prover defines which settings `[prover]` accepts.
+    #[serde(default)]
+    prover: toml::Table,
     #[serde(default)]
     tile_cores: Option<Vec<usize>>,
     #[serde(default)]
@@ -337,6 +366,9 @@ impl Config {
                 None => self.pbs = Some(PbsConfig::new(endpoint)),
             }
         }
+        if let Some(count) = overrides.leanvm_cores {
+            self.leanvm_cores = Some(count);
+        }
         if let Some(events) = overrides.telemetry_events {
             self.telemetry.events = events;
         }
@@ -357,6 +389,7 @@ pub struct Overrides {
     pub jwt_secret: Option<String>,
     pub unsafe_no_el: bool,
     pub pbs_endpoint: Option<String>,
+    pub leanvm_cores: Option<usize>,
     pub telemetry_events: Option<Vec<TelemetryEvents>>,
     pub telemetry_endpoint: Option<String>,
     pub beacon_api_bind: Option<Vec<String>>,
@@ -468,6 +501,17 @@ impl Config {
 
     pub fn pbs(&self) -> Option<&PbsConfig> {
         self.pbs.as_ref()
+    }
+
+    /// `None` when unset, for all of them.
+    pub fn leanvm_cores(&self) -> Option<usize> {
+        self.leanvm_cores
+    }
+
+    /// Take the table before logging the config to keep prover settings
+    /// out of the startup log.
+    pub fn take_prover(&mut self) -> toml::Table {
+        std::mem::take(&mut self.prover)
     }
 
     pub fn custody_group_count(&self) -> u64 {
@@ -873,12 +917,42 @@ mod tests {
     }
 
     #[test]
+    fn pq_aggregator_strategy_defaults_to_predict_merge_time_and_accepts_replay_names() {
+        use PqAggregatorStrategy::*;
+        let parse = |text: &str| {
+            Config::from_toml(text, Overrides::default()).map(|c| c.pq_aggregator_strategy)
+        };
+        assert_eq!(parse("").unwrap(), PredictMergeTime);
+        for (name, expected) in [
+            ("predict-merge-time", PredictMergeTime),
+            ("predict-distribution", PredictDistribution),
+            ("greedy", Greedy),
+            ("one-shot", OneShot),
+        ] {
+            assert_eq!(parse(&format!("pq_aggregator_strategy = '{name}'")).unwrap(), expected);
+        }
+        assert!(parse("pq_aggregator_strategy = 'unknown'").is_err());
+    }
+
+    #[test]
     fn retention_defaults_to_the_chain_minimums() {
         let default = Config::from_toml("", Overrides::default()).unwrap().retention();
         assert_eq!(default, RetentionConfig::default());
         let toml = "[retention]\nblock_epochs = 64";
         let short = Config::from_toml(toml, Overrides::default()).unwrap().retention();
         assert_eq!(short, RetentionConfig { block_epochs: Some(64), column_epochs: None });
+    }
+
+    #[test]
+    fn leanvm_cores_come_from_the_file_or_the_flag() {
+        assert!(Config::from_toml("", Overrides::default()).unwrap().leanvm_cores().is_none());
+        let none = Config::from_toml("leanvm_cores = 0", Overrides::default()).unwrap();
+        assert_eq!(none.leanvm_cores(), Some(0));
+        let toml = "leanvm_cores = 4";
+        let cfg = Config::from_toml(toml, Overrides::default()).unwrap();
+        assert_eq!(cfg.leanvm_cores(), Some(4));
+        let flag = Overrides { leanvm_cores: Some(2), ..Overrides::default() };
+        assert_eq!(Config::from_toml(toml, flag).unwrap().leanvm_cores(), Some(2));
     }
 
     #[test]
@@ -894,6 +968,16 @@ mod tests {
         assert_eq!(selected("pq,cl"), Ok(vec![TelemetryEvents::Pq, TelemetryEvents::Cl]));
         assert!(selected("pq,el").is_err_and(|error: String| error.contains("el")));
         assert!(selected("").is_err());
+    }
+
+    #[test]
+    fn prover_table_passes_through_unread() {
+        assert!(Config::from_toml("", Overrides::default()).unwrap().take_prover().is_empty());
+        let toml = "[prover]\nallowed_rates = [1, 1]\nunknown = \"kept\"";
+        let mut cfg = Config::from_toml(toml, Overrides::default()).unwrap();
+        let fixture: toml::Table = toml.parse().unwrap();
+        assert_eq!(&cfg.take_prover(), fixture["prover"].as_table().unwrap());
+        assert!(cfg.take_prover().is_empty());
     }
 
     #[test]
@@ -1083,6 +1167,47 @@ mod tests {
                 assert!(format!("{err}").contains("X_MAX_COMMITTEE_COUNT_PER_SLOT"));
             }
         }
+    }
+
+    #[test]
+    fn committee_counts_must_be_distinct_powers_of_two_within_the_cap() {
+        let mut chain = Config::mainnet().unwrap().chain().unwrap();
+        chain.spec.x_max_committee_count_per_slot = 8;
+        for (configured, accepted) in [
+            (&[][..], true),
+            (&[8, 4, 2, 1], true),
+            (&[1], true),
+            (&[2, 8], true),
+            (&[0], false),
+            (&[3], false),
+            (&[16], false),
+            (&[4, 2, 4], false),
+        ] {
+            chain.spec.x_committee_counts = configured.to_vec();
+            let checked = chain.require_committee_counts_valid();
+            assert_eq!(checked.is_ok(), accepted, "{configured:?}");
+            if let Err(err) = checked {
+                assert!(format!("{err}").contains("X_COMMITTEE_COUNTS"));
+            }
+        }
+    }
+
+    #[test]
+    fn committee_counts_are_read_in_order_and_a_bad_entry_is_refused() {
+        let load = |counts: &str| {
+            let dir = TempDir::new().unwrap();
+            write_file(dir.path(), "config.yaml", &format!("X_COMMITTEE_COUNTS: {counts}\n"));
+            let mut genesis = vec![0u8; 8];
+            genesis.extend_from_slice(&[0xab; 32]);
+            std::fs::write(dir.path().join("genesis.ssz"), genesis).unwrap();
+            let devnet = Network::Devnet(dir.path().to_owned());
+            Config::load(None, Overrides { network: Some(devnet), ..Overrides::default() })
+                .and_then(|cfg| cfg.chain())
+        };
+        assert_eq!(load("[16, 8, 4, 2, 1]").unwrap().spec.x_committee_counts, [16, 8, 4, 2, 1]);
+        assert_eq!(load("[]").unwrap().spec.x_committee_counts, [0; 0]);
+        assert!(load("[16, eight]").is_err());
+        assert!(load("16").is_err());
     }
 
     #[test]

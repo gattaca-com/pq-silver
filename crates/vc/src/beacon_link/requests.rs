@@ -19,8 +19,8 @@ use crate::{
     beacon_link::{
         endpoint::{JSON, SSZ},
         events::{
-            AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData, ProducedBlock,
-            SlotDuties, ValidatorIndices,
+            Aggregate, AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData,
+            ProducedBlock, SlotDuties, ValidatorIndices,
         },
     },
     block_contents::BlockContents,
@@ -35,6 +35,7 @@ pub enum BeaconRequest {
     AttesterDuties,
     AttestationData,
     CommitteeSubscriptions,
+    AggregateAttestation,
     ProposerDuties,
     PrepareProposers,
     ProduceBlock,
@@ -59,6 +60,7 @@ pub struct Batch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Published {
     Attestations,
+    Aggregates,
     PayloadAttestations,
     ProposerPreferences,
 }
@@ -67,6 +69,7 @@ impl Published {
     fn path(self) -> &'static str {
         match self {
             Self::Attestations => "/eth/v2/beacon/pool/attestations",
+            Self::Aggregates => "/eth/v2/validator/aggregate_and_proofs",
             Self::PayloadAttestations => "/eth/v1/beacon/pool/payload_attestations",
             Self::ProposerPreferences => "/eth/v1/validator/proposer_preferences",
         }
@@ -76,7 +79,10 @@ impl Published {
 impl BeaconRequest {
     pub fn method(self) -> &'static str {
         match self {
-            Self::AttestationData | Self::ProposerDuties | Self::PayloadAttestationData => "GET",
+            Self::AttestationData |
+            Self::AggregateAttestation |
+            Self::ProposerDuties |
+            Self::PayloadAttestationData => "GET",
             Self::ValidatorIndices |
             Self::AttesterDuties |
             Self::CommitteeSubscriptions |
@@ -99,6 +105,7 @@ impl BeaconRequest {
             Self::AttesterDuties |
             Self::AttestationData |
             Self::CommitteeSubscriptions |
+            Self::AggregateAttestation |
             Self::ProposerDuties |
             Self::PrepareProposers |
             Self::PtcDuties |
@@ -112,6 +119,7 @@ impl BeaconRequest {
             Self::AttesterDuties => BeaconCall::AttesterDuties,
             Self::AttestationData => BeaconCall::AttestationData,
             Self::CommitteeSubscriptions => BeaconCall::Subscriptions,
+            Self::AggregateAttestation => BeaconCall::AggregateAttestation,
             Self::ProposerDuties => BeaconCall::ProposerDuties,
             Self::PrepareProposers => BeaconCall::PrepareProposers,
             Self::ProduceBlock => BeaconCall::ProduceBlock,
@@ -121,6 +129,7 @@ impl BeaconRequest {
             Self::PublishEnvelope { .. } => BeaconCall::PublishEnvelope,
             Self::Publish(Batch { kind, .. }) => match kind {
                 Published::Attestations => BeaconCall::PublishAttestations,
+                Published::Aggregates => BeaconCall::PublishAggregates,
                 Published::PayloadAttestations => BeaconCall::PublishPayloadAttestations,
                 Published::ProposerPreferences => BeaconCall::PublishPreferences,
             },
@@ -158,6 +167,9 @@ impl BeaconRequest {
             }
             Self::AttestationData => {
                 BeaconEvent::AttestationData { id, data: AttestationData(body) }
+            }
+            Self::AggregateAttestation => {
+                BeaconEvent::AggregateAttestation { id, aggregate: Aggregate(body) }
             }
             Self::ProposerDuties => BeaconEvent::ProposerDuties { id, duties: SlotDuties(body) },
             Self::PtcDuties => BeaconEvent::PtcDuties { id, duties: SlotDuties(body) },
@@ -268,6 +280,42 @@ impl BeaconRequests {
             .expect("writes to a Vec");
         });
         self.push(BeaconRequest::CommitteeSubscriptions, path, start)
+    }
+
+    pub fn aggregate_attestation(
+        &mut self,
+        slot: u64,
+        committee_index: u64,
+        aggregator_position: u8,
+        attestation_data_root: &[u8; 32],
+    ) -> RequestId {
+        let root = Hex(attestation_data_root);
+        let path = self.path(format_args!(
+            "/eth/v2/validator/aggregate_attestation?attestation_data_root=0x{root}&slot={slot}&committee_index={committee_index}&aggregator_position={aggregator_position}"
+        ));
+        let start = self.bodies.len();
+        self.push(BeaconRequest::AggregateAttestation, path, start)
+    }
+
+    /// `proved` is the served `{"aggregate": …, "proof": …}` object, passed on
+    /// untouched.
+    pub fn publish_aggregate(
+        &mut self,
+        slot: u64,
+        aggregator_index: u64,
+        proved: &str,
+        signature: &XMSSSignature,
+    ) {
+        let fields = proved.strip_prefix('{').expect("served as a JSON object");
+        self.append(Published::Aggregates, slot, |this| {
+            write!(
+                this.bodies,
+                "{{\"message\":{{\"aggregator_index\":\"{aggregator_index}\",{fields},\"signature\":"
+            )
+            .expect("writes to a Vec");
+            this.push_hex(signature);
+            this.bodies.push(b'}');
+        });
     }
 
     pub fn proposer_duties(&mut self, epoch: u64) -> RequestId {
@@ -653,6 +701,53 @@ pub mod tests {
             sent.push((path.to_owned(), body))
         });
         sent
+    }
+
+    #[test]
+    fn subscriptions_and_aggregate_fetch_follow_the_beacon_api() {
+        let mut requests = BeaconRequests::default();
+        requests.committee_subscriptions([CommitteeSubscription {
+            validator_index: 7,
+            committee_index: 3,
+            committees_at_slot: 8,
+            slot: 65,
+            is_aggregator: true,
+        }]);
+        requests.aggregate_attestation(65, 3, 2, &[0xab; 32]);
+        assert_eq!(bodies(&mut requests), [
+            (
+                "/eth/v1/validator/beacon_committee_subscriptions".to_owned(),
+                json!([{"validator_index": "7", "committee_index": "3", "committees_at_slot": "8", "slot": "65", "is_aggregator": true}])
+            ),
+            (
+                format!(
+                    "/eth/v2/validator/aggregate_attestation?attestation_data_root=0x{}&slot=65&committee_index=3&aggregator_position=2",
+                    "ab".repeat(32)
+                ),
+                Value::Null
+            ),
+        ]);
+    }
+
+    #[test]
+    fn published_aggregates_carry_the_served_object_and_signature() {
+        let mut requests = BeaconRequests::default();
+        let proved = r#"{"aggregate":{"aggregation_bits":"0x03"},"proof":"0xc0ffee"}"#;
+        let signature = [0xc2; XMSS_SIGNATURE_SIZE];
+        requests.publish_aggregate(65, 7, proved, &signature);
+        let sent = published(&mut requests);
+        assert_eq!(sent[0].1, "/eth/v2/validator/aggregate_and_proofs");
+        assert_eq!(
+            sent[0].2,
+            json!([{
+                "message": {
+                    "aggregator_index": "7",
+                    "aggregate": {"aggregation_bits": "0x03"},
+                    "proof": "0xc0ffee",
+                },
+                "signature": format!("0x{}", "c2".repeat(XMSS_SIGNATURE_SIZE)),
+            }])
+        );
     }
 
     #[test]

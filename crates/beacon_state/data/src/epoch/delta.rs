@@ -1,7 +1,10 @@
 use std::ops::Deref;
 
 use super::{
-    EpochGroup, EpochId, effective_increments::EffectiveIncrements, finalized::EpochStateFinalized,
+    EpochGroup, EpochId,
+    aggregation_committee_window::{AggregationCommittee, AggregationCommitteeWindow},
+    effective_increments::EffectiveIncrements,
+    finalized::EpochStateFinalized,
     ptc_window::PtcWindow,
 };
 use crate::{
@@ -18,6 +21,8 @@ pub(crate) struct EpochStateDelta {
     // [New in Gloas]
     pub(super) ptc_window: PtcWindow,
     pub(super) increments: EffectiveIncrements,
+    // [New in PQ]
+    pub(super) aggregation_committee_window: AggregationCommitteeWindow,
 }
 
 impl Reset for EpochStateDelta {
@@ -32,6 +37,7 @@ impl Reset for EpochStateDelta {
         self.state = other.state;
         self.ptc_window.clone_from(&other.ptc_window);
         self.increments.clone_from(&other.increments);
+        self.aggregation_committee_window.clone_from(&other.aggregation_committee_window);
     }
 }
 
@@ -78,6 +84,12 @@ impl<'a> EpochReadView<'a> {
     #[inline]
     pub fn ptc_window(&self) -> &'a PtcWindow {
         self.delta.map_or(&self.base.ptc_window, |d| &d.ptc_window)
+    }
+
+    #[inline]
+    pub fn aggregation_committee_window(&self) -> &'a AggregationCommitteeWindow {
+        self.delta
+            .map_or(&self.base.aggregation_committee_window, |d| &d.aggregation_committee_window)
     }
 
     /// Expected proposer at `lookahead_idx` (slots since the lookahead's
@@ -152,6 +164,7 @@ impl<'a> EpochWriteView<'a> {
         fork.state = base.state;
         fork.ptc_window.clone_from(&base.ptc_window);
         fork.increments.clone_from(&base.increments);
+        fork.aggregation_committee_window.clone_from(&base.aggregation_committee_window);
         Self { base, fork }
     }
 
@@ -188,5 +201,13 @@ impl<'a> EpochWriteView<'a> {
     #[inline]
     pub fn rotate_ptc_window(&mut self, new_last_epoch: &[PtcCommittee]) {
         self.fork.ptc_window.rotate(new_last_epoch);
+    }
+
+    pub fn rotate_aggregation_committee_window(
+        &mut self,
+        committees_per_slot: usize,
+        committee: impl FnMut(usize, usize) -> AggregationCommittee,
+    ) {
+        self.fork.aggregation_committee_window.rotate(committees_per_slot, committee);
     }
 }

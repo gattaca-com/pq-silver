@@ -20,6 +20,7 @@ caches!(
     BeaconStateHandoff,
     ProposedColumns,
     RpcColumns,
+    LeanVmProcessing,
 );
 
 cache_set!(PayloadCaches = ControlProcessing | NetworkProcessing);
@@ -36,11 +37,16 @@ cache_set!(ValidatedCaches = ColumnCaches | ControlSlot);
 cache_set!(StoredColumns = ValidatedCaches | ProposedColumns);
 
 reader!(BeaconState as BeaconState {
+    LeanVmProcessing, Sliding, "bs_leanvm_processing", [];
     ControlProcessing, Sliding, forward, [];
     NetworkProcessing, Sliding, forward, [];
     BoundaryProcessing, Sliding, forward, [Control];
     StorageDelivery, Sliding, "bs_storage_delivery", [];
     ControlSlot, Strict, "bs_control_slot", [];
+});
+
+reader!(LeanVm {
+    BeaconStateHandoff, Sliding, "leanvm_beacon_state_handoff", [];
 });
 
 reader!(Columns as Columns {

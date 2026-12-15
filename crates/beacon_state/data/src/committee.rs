@@ -68,6 +68,8 @@ pub enum CommitteeCount {
     /// As many as the active set fills to `TARGET_COMMITTEE_SIZE`, at most
     /// this.
     Capped(u64),
+    /// A stage of `X_COMMITTEE_COUNTS`, whatever the active set.
+    Exact(u64),
 }
 
 impl Default for CommitteeCount {
@@ -80,6 +82,7 @@ impl CommitteeCount {
     pub fn per_slot(self, active_validator_count: usize) -> usize {
         match self {
             Self::Capped(max) => committees_per_slot(active_validator_count, max as usize),
+            Self::Exact(count) => count as usize,
         }
     }
 }
@@ -118,6 +121,7 @@ pub fn committee_at_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Immutable;
 
     /// The table under the spec's `X_MAX_COMMITTEE_COUNT_PER_SLOT`.
     #[test]
@@ -134,5 +138,22 @@ mod tests {
             assert_eq!(committee_range(active, per_slot, 0, 0).len(), committee_len);
         }
         assert_eq!(committees_per_slot(0, 16), 1, "never none");
+    }
+
+    /// Each stage holds `X_COMMITTEE_COUNT_STAGE_EPOCHS` epochs and the list
+    /// wraps. A stage is taken as it is, where the cap follows the active set.
+    #[test]
+    fn committee_count_follows_the_rotation_stage_of_the_epoch() {
+        let mut imm = Immutable { pq_fork_epoch: 0, ..Default::default() };
+        let cap = imm.x_max_committee_count_per_slot as u64;
+        assert_eq!(imm.committee_count(8), CommitteeCount::Capped(cap));
+
+        imm.x_committee_counts = [4, 1, 2].into();
+        for (epoch, count) in [(0, 4), (7, 4), (8, 1), (15, 1), (16, 2), (23, 2), (24, 4), (32, 1)]
+        {
+            assert_eq!(imm.committee_count(epoch), CommitteeCount::Exact(count), "epoch {epoch}");
+        }
+        assert_eq!(CommitteeCount::Exact(4).per_slot(0), 4);
+        assert_eq!(CommitteeCount::Capped(4).per_slot(0), 1);
     }
 }

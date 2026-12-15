@@ -25,8 +25,8 @@ use self::{beacon_node::BeaconNode, chain::ExpectedGenesis};
 pub use self::{
     event_stream::Head,
     events::{
-        AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData, ProducedBlock,
-        SlotDuties, ValidatorIndices,
+        Aggregate, AttestationData, AttesterDuties, BeaconEvent, PayloadAttestationData,
+        ProducedBlock, SlotDuties, ValidatorIndices,
     },
     requests::{BeaconRequest, BeaconRequests, CommitteeSubscription, RequestId},
 };

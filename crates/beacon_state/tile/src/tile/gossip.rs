@@ -4,7 +4,7 @@ use std::{
     mem,
 };
 
-use flux::spine::SpineProducers;
+use flux::{spine::SpineProducers, timing::Instant};
 use silver_beacon_state_data::{
     B256, BidBuilderError, Builder, BuilderRegistry, Epoch, ExecutionPayloadBid, ForkName,
     MIN_SEED_LOOKAHEAD, ParsedAggregateAndProof, SLOTS_PER_EPOCH, SYNC_SUBCOMMITTEE_MASK_WORDS,
@@ -17,8 +17,9 @@ use silver_beacon_state_data::{
 use silver_common::{
     BeaconStateEvent, BlockSource, BroadcastValidation, ClAttempt, ClObject, ClObjectKind,
     ClOutcome, EngineNewPayloadEnvelopeReq, EngineReq, ExecutionBlockHeader, GossipTopic,
-    IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, NewGossipMsg,
-    PayloadValidationStatus, PeerEvent, Pending, PqMeasurement, SignedBlockLayout, SyncNeed,
+    IngestionTime, LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MAX_BLOBS_PER_BLOCK, Nanos,
+    NewGossipMsg, PayloadValidationStatus, PeerEvent, Pending, PqAggregateSample,
+    PqAggregateVerdict, PqAggregateVote, PqMeasurement, PqPooled, SignedBlockLayout, SyncNeed,
     TCacheRead, compute_subnet_for_attestation, hex32,
     metrics::timed,
     routes::{BeaconState, BlockPin, ControlSlot, EnvelopePin, PayloadCaches, PersistCaches},
@@ -39,8 +40,9 @@ use silver_common::{
 };
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::{
-    PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedExecutionPayloadBidPqView,
-    SignedExecutionPayloadBidView, SingleAttestationPqView, XMSSPubkey,
+    PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedAggregateAndProofPqView,
+    SignedExecutionPayloadBidPqView, SignedExecutionPayloadBidView, SingleAttestationPqView,
+    XMSSPubkey, bitvector_word,
 };
 
 use super::{
@@ -52,6 +54,7 @@ use super::{
     payload_execution_requests::requests_layout_at,
     pending_blocks::{BlockArrival, BlockBlocker},
     pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
+    pq_aggregation::{VerifiedVote, claim},
     seen_aggregates::Coverage,
     seen_proposer_preferences::ProposerPreferences,
     shuffling_cache::ShufflingRequest,
@@ -166,6 +169,7 @@ pub(crate) struct PreparedPqPtc {
 struct CheckedAttestation {
     committee_position: usize,
     committee_len: usize,
+    committees_per_slot: usize,
     attester: u32,
     target: stf::VoteTarget,
     attested: AttestedBlock,
@@ -180,6 +184,21 @@ pub(crate) struct PreparedPqAttestation {
     data_root: B256,
     subnet: u64,
     checked: CheckedAttestation,
+}
+
+impl PreparedPqAttestation {
+    fn verified_vote(&self) -> VerifiedVote<'_> {
+        VerifiedVote {
+            single: &self.buf,
+            data_root: self.data_root,
+            message: self.signing_root,
+            pubkey: self.pubkey,
+            validator: self.checked.attester,
+            committee_position: self.checked.committee_position,
+            committee_len: self.checked.committee_len,
+            committees_per_slot: self.checked.committees_per_slot,
+        }
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -336,6 +355,13 @@ pub(super) enum EnvelopeCheck {
 pub(super) struct BatchedVote {
     pub vote: NewGossipMsg,
     pub pin: Pin<PersistCaches, BeaconState>,
+}
+
+struct PqAggregateVotes {
+    target: stf::VoteTarget,
+    committee_index: u64,
+    data_root: B256,
+    aggregator_index: usize,
 }
 
 impl BeaconStateTile {
@@ -512,6 +538,7 @@ impl BeaconStateTile {
         Ok(CheckedAttestation {
             committee_position,
             committee_len,
+            committees_per_slot: shuffling.committees_per_slot,
             attester: attester_index as u32,
             target: stf::VoteTarget {
                 block_root,
@@ -832,17 +859,25 @@ impl BeaconStateTile {
     }
 
     /// A vote waiting for its block or payload is buffered until it arrives.
+    /// A local aggregator on the vote's subnet also proves it, and so may a
+    /// local block that wants its slot. No subnet is joined for the block.
     fn commit_pq_attestation(
         &mut self,
         p: PreparedPqAttestation,
-        _producers: &mut Producers,
+        producers: &mut Producers,
     ) -> Feedback {
         let checked = p.checked;
         let target = checked.target;
         self.arrival_timers.attestation(target.attestation_slot, &self.ticker);
+        self.pq_aggregator.note_vote(&p.verified_vote(), producers);
         self.seen_attesters.mark(target.target_epoch, checked.attester as usize);
+        let proves = self.aggregator_subnets.aggregates(target.attestation_slot, p.subnet) ||
+            self.pq_aggregator.block_wants_votes(target.attestation_slot);
         if checked.attested.is_ready() {
             self.record_votes(target, std::slice::from_ref(&checked.attester));
+            if proves {
+                self.aggregate_pq_vote(&p, producers);
+            }
             return Feedback::Accept;
         }
 
@@ -853,7 +888,7 @@ impl BeaconStateTile {
             data_root,
             checked.shuffling,
             checked.attester,
-            None,
+            proves.then_some(p),
         );
         self.buffered_vote_feedback(
             new_data,
@@ -861,6 +896,14 @@ impl BeaconStateTile {
             &target.block_root,
             target.attestation_slot,
         )
+    }
+
+    fn aggregate_pq_vote(&mut self, p: &PreparedPqAttestation, producers: &mut Producers) {
+        let slot = p.checked.target.attestation_slot;
+        let position = self.aggregator_subnets.last_position(slot, p.subnet);
+        if position.is_some() || self.pq_aggregator.block_wants_votes(slot) {
+            self.pq_aggregator.add_vote(&p.verified_vote(), position, &self.ticker, producers);
+        }
     }
 
     fn record_votes(&mut self, target: stf::VoteTarget, attesters: &[u32]) {
@@ -903,6 +946,9 @@ impl BeaconStateTile {
                 Ok(target) => {
                     BeaconStateCounters::UnknownRootVotesPromoted.add(count);
                     self.record_votes(target, &votes.attesters);
+                    for vote in &votes.aggregated {
+                        self.aggregate_pq_vote(vote, producers);
+                    }
                 }
                 Err(_) => BeaconStateCounters::UnknownRootVotesDropped.add(count),
             }
@@ -1664,7 +1710,8 @@ impl BeaconStateTile {
                 return Feedback::Ignore;
             }
             let shuffling = self.shuffling_cache.get(request);
-            if stf::AttestedCommittees::new(att, &shuffling)
+            let is_pq = self.spec.is_pq_at_slot(data.slot());
+            if stf::AttestedCommittees::new(att, is_pq, &shuffling)
                 .and_then(|c| c.attesters_into(n, &mut self.stf_scratch.active))
                 .is_err()
             {
@@ -1730,7 +1777,7 @@ impl BeaconStateTile {
         let view = state.read_view(checked.state_id);
         let shuffling =
             shuffling_cache.find(checked.shuffling_id).expect("resolved by check_aggregate");
-        let committees = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
+        let committees = stf::AttestedCommittees::new(parsed.aggregate_bytes, false, &shuffling)
             .expect("checked by check_aggregate");
         let data_root = checked.data_root;
         let fork_version = spec.fork_version_at(parsed.agg_data.target_epoch());
@@ -1945,7 +1992,8 @@ impl BeaconStateTile {
             return Err(attested.committee_reject("aggregation bits length is not committee size"));
         }
 
-        let Ok(committees) = stf::AttestedCommittees::new(parsed.aggregate_bytes, &shuffling)
+        let Ok(committees) =
+            stf::AttestedCommittees::new(parsed.aggregate_bytes, false, &shuffling)
         else {
             return Err(attested.committee_reject("aggregate committees invalid"));
         };
@@ -2810,7 +2858,7 @@ impl BeaconStateTile {
     fn precheck_pq_gossip(&self, topic: GossipTopic, bytes: &[u8]) -> Result<(), Feedback> {
         use silver_common::ssz_view::{
             BeaconBlockHeaderView as Header, ProposerSlashingPqView as Slashing,
-            SingleAttestationPqView as Attestation,
+            SignedAggregateAndProofPqView as Aggregate, SingleAttestationPqView as Attestation,
         };
 
         if let Err(reason) = topic.check_pq_signed_message(bytes) {
@@ -2822,6 +2870,14 @@ impl BeaconStateTile {
                 let data = Attestation::data(attestation);
                 if data.index() > 1 {
                     return Err(Feedback::reject("attestation data index"));
+                }
+            }
+            GossipTopic::BeaconAggregateAndProof => {
+                if Aggregate::agg_data(bytes).index() > 1 {
+                    return Err(Feedback::reject("aggregate data index"));
+                }
+                if bitvector_word(Aggregate::agg_committee_bits(bytes)).count_ones() != 1 {
+                    return Err(Feedback::reject("aggregate committee bits"));
                 }
             }
             GossipTopic::ProposerSlashing => {
@@ -2853,6 +2909,9 @@ impl BeaconStateTile {
         data: &[u8],
         producers: &mut Producers,
     ) -> Feedback {
+        if m.topic == GossipTopic::BeaconAggregateAndProof {
+            return self.handle_pq_aggregate_gossip(m, data, producers);
+        }
         if let Err(feedback) = self.precheck_pq_gossip(m.topic, data) {
             return feedback;
         }
@@ -2877,8 +2936,357 @@ impl BeaconStateTile {
                 ),
                 Err(_) => Feedback::Ignore,
             },
+            GossipTopic::AttesterSlashing => self.handle_pq_attester_slashing(data),
             _ => Feedback::Ignore,
         }
+    }
+
+    fn aggregate_state(&mut self, slot: Slot) -> StateId {
+        let head = self.canonical_state_id();
+        let head_epoch = self.slot_state_at(head).slot / SLOTS_PER_EPOCH;
+        if head_epoch + MIN_SEED_LOOKAHEAD < slot / SLOTS_PER_EPOCH {
+            self.epoch_start_state(head, slot)
+        } else {
+            head
+        }
+    }
+
+    /// Whether a block on the chain of `state_id` packs a vote for `data`: its
+    /// target is on that chain and its source is the justified checkpoint. A
+    /// state before the target epoch cannot tell the source, so only the
+    /// target is checked.
+    fn packs_on_chain(&self, state_id: StateId, data: AttestationDataView) -> bool {
+        let view = self.state.read_view(state_id);
+        let slot_state = view.slot.state();
+        let target_slot = data.target_epoch() * SLOTS_PER_EPOCH;
+        let chain_root = if target_slot < slot_state.slot {
+            view.block_roots.at_slot(target_slot)
+        } else {
+            slot_state.latest_block_root
+        };
+        if *data.target_root() != chain_root {
+            return false;
+        }
+        let epoch = view.epoch.state();
+        let justified = match (slot_state.slot / SLOTS_PER_EPOCH).checked_sub(data.target_epoch()) {
+            Some(0) => epoch.current_justified_checkpoint,
+            Some(1) => epoch.previous_justified_checkpoint,
+            Some(_) => return false,
+            None => return true,
+        };
+        data.source_epoch() == justified.epoch && *data.source_root() == justified.root
+    }
+
+    /// Validates an aggregate and publishes the measurement of it.
+    fn handle_pq_aggregate_gossip(
+        &mut self,
+        m: &NewGossipMsg,
+        signed: &[u8],
+        producers: &mut Producers,
+    ) -> Feedback {
+        let now = IngestionTime::now();
+        let mut sample = PqAggregateSample {
+            message: m.msg_hash,
+            fork_digest: m.domain.digest(),
+            local: m.stream_id == LOCAL_GOSSIP_STREAM_ID,
+            verdict: PqAggregateVerdict::Rejected,
+            ssz_len: signed.len() as u32,
+            started: None,
+            finished: now,
+            closed: now,
+            proof_verify: None,
+            pooled: PqPooled::NotReached,
+            vote: None,
+        };
+        // The precheck does not tell a layout failure from its other rejects.
+        if m.topic.check_pq_signed_message(signed).is_ok() {
+            sample.vote = self.pq_aggregate_vote(signed);
+        }
+        let feedback = match self.precheck_pq_gossip(m.topic, signed) {
+            Ok(()) => self.handle_pq_aggregate(signed, &mut sample, producers),
+            Err(feedback) => feedback,
+        };
+        sample.verdict = match feedback {
+            Feedback::Accept => PqAggregateVerdict::Accepted,
+            Feedback::Reject { .. } => PqAggregateVerdict::Rejected,
+            Feedback::AlreadySeen => PqAggregateVerdict::AlreadySeen,
+            Feedback::Future => PqAggregateVerdict::Future,
+            Feedback::TooOld => PqAggregateVerdict::TooOld,
+            _ => PqAggregateVerdict::Ignored,
+        };
+        // An accepted aggregate finished before its pool insertion.
+        sample.closed = IngestionTime::now();
+        if feedback != Feedback::Accept {
+            sample.finished = sample.closed;
+        }
+        producers.produce(PqMeasurement::Aggregate(sample));
+        feedback
+    }
+
+    fn pq_aggregate_vote(&mut self, signed: &[u8]) -> Option<PqAggregateVote> {
+        let data = SignedAggregateAndProofPqView::agg_data(signed);
+        let mut vote = PqAggregateVote::new(
+            data.slot(),
+            self.attestation_root_memo.data_root(data.as_bytes()),
+            SignedAggregateAndProofPqView::proof(signed).len(),
+            SignedAggregateAndProofPqView::agg_aggregation_bits(signed),
+        )?;
+        let committee_bits =
+            bitvector_word(SignedAggregateAndProofPqView::agg_committee_bits(signed));
+        vote.committee =
+            (committee_bits.count_ones() == 1).then(|| committee_bits.trailing_zeros() as u16);
+        Some(vote)
+    }
+
+    fn handle_pq_aggregate(
+        &mut self,
+        signed: &[u8],
+        sample: &mut PqAggregateSample,
+        producers: &mut Producers,
+    ) -> Feedback {
+        sample.started = Some(IngestionTime::now());
+        let (state_id, votes, coverage) = match self.check_pq_aggregate(signed) {
+            Ok(checked) => checked,
+            Err(feedback) => return feedback,
+        };
+        // The check matched the bitlist to the committee it read.
+        if let Some(vote) = &mut sample.vote {
+            vote.committee_len = Some(vote.bit_len as u16);
+        }
+        let position = match self.verify_pq_aggregator(signed, state_id, &votes) {
+            Ok(position) => position,
+            Err(feedback) => return feedback,
+        };
+        self.arrival_timers.aggregate(votes.target.attestation_slot, &self.ticker);
+
+        let merges = self.has_local_proposers();
+
+        let data = SignedAggregateAndProofPqView::agg_data(signed);
+        // One proof covers a block's attestations, so a vote the block may
+        // not pack would cost it all of them.
+        let merges = merges && self.packs_on_chain(state_id, data);
+        let view = self.state.read_view(state_id);
+        let domain = Self::attester_domain(&self.spec, &mut self.fork_data_roots, &view, data);
+        let (_, message) = self.attestation_root_memo.roots(data.as_bytes(), &domain);
+        let attesters = &self.stf_scratch.active;
+        let claims = attesters.iter().map(|&attester| {
+            claim(xmss_pubkey(view.validators.pubkey(attester as usize)), &message)
+        });
+        if merges && let Some(out) = self.pq_claims.get_mut(..attesters.len()) {
+            out.iter_mut().zip(claims.clone()).for_each(|(out, claim)| *out = claim);
+        }
+        let verify_start = Instant::now();
+        let valid =
+            self.leanvm_verifier.verify(claims, SignedAggregateAndProofPqView::proof(signed));
+        sample.finished = IngestionTime::now();
+        sample.proof_verify =
+            Some(Nanos::from(sample.finished.internal().elapsed_since(verify_start)));
+        if !valid {
+            return Feedback::reject("STARK proof invalid");
+        }
+        sample.pooled =
+            self.commit_pq_aggregate(signed, votes, position, coverage, merges, producers);
+        Feedback::Accept
+    }
+
+    fn check_pq_aggregate(
+        &mut self,
+        signed: &[u8],
+    ) -> Result<(StateId, PqAggregateVotes, Coverage), Feedback> {
+        let data = SignedAggregateAndProofPqView::agg_data(signed);
+        let slot = data.slot();
+        let target_epoch = data.target_epoch();
+        if !self.spec.is_pq_at_slot(slot) {
+            return Err(Feedback::reject("XMSS aggregate before the PQ fork"));
+        }
+        if target_epoch != slot / SLOTS_PER_EPOCH {
+            return Err(Feedback::reject("aggregate target epoch mismatch"));
+        }
+        if !self.attestation_slot_is_open(slot) {
+            return Err(self.slot_window_miss(slot));
+        }
+
+        let committee_bits =
+            bitvector_word(SignedAggregateAndProofPqView::agg_committee_bits(signed));
+        let committee_index = committee_bits.trailing_zeros() as usize;
+        let bits = SignedAggregateAndProofPqView::agg_aggregation_bits(signed);
+        let data_root = self.attestation_root_memo.data_root(data.as_bytes());
+        let aggregator_index = SignedAggregateAndProofPqView::aggregator_index(signed) as usize;
+        let coverage = self.unseen_aggregate_coverage(
+            slot,
+            target_epoch,
+            committee_index as u64,
+            aggregator_index,
+            data_root,
+            bits,
+        )?;
+
+        let state_id = self.aggregate_state(slot);
+        let view = self.state.read_view(state_id);
+        let count = view.validators.count();
+        if aggregator_index >= count {
+            return Err(Feedback::reject("aggregator index out of range"));
+        }
+        let Some(request) = ShufflingRequest::new(&view, target_epoch) else {
+            return Err(Feedback::Ignore);
+        };
+        let AttestedBlock::Ready { payload_present } =
+            self.check_attested_block(data, request.id())?
+        else {
+            return Err(Feedback::Ignore);
+        };
+
+        let shuffling = self.shuffling_cache.get(request);
+        if committee_index >= shuffling.committees_per_slot {
+            return Err(Feedback::reject("aggregate committee index out of range"));
+        }
+        if merkle::bitlist_len(bits) != shuffling.committee(slot, committee_index).len() {
+            return Err(Feedback::reject("aggregate bits do not match committee size"));
+        }
+        let attesters = &mut self.stf_scratch.active;
+        let aggregate = SignedAggregateAndProofPqView::aggregate(signed);
+        if stf::AttestedCommittees::new(aggregate, true, &shuffling)
+            .and_then(|committees| committees.attesters_into(count, attesters))
+            .is_err() ||
+            attesters.is_empty()
+        {
+            return Err(Feedback::reject("aggregate has no attesters"));
+        }
+
+        let votes = PqAggregateVotes {
+            target: stf::VoteTarget {
+                block_root: *data.beacon_block_root(),
+                target_epoch,
+                attestation_slot: slot,
+                payload_present,
+            },
+            committee_index: committee_index as u64,
+            data_root,
+            aggregator_index,
+        };
+        Ok((state_id, votes, coverage))
+    }
+
+    fn verify_pq_aggregator(
+        &mut self,
+        signed: &[u8],
+        state_id: StateId,
+        aggregate: &PqAggregateVotes,
+    ) -> Result<u8, Feedback> {
+        let target = aggregate.target;
+        let view = self.state.read_view(state_id);
+        let committee_index = aggregate.committee_index as usize;
+        let Some(mut aggregators) = view.aggregators(target.attestation_slot, committee_index)
+        else {
+            return Err(Feedback::Ignore);
+        };
+        let aggregator = aggregate.aggregator_index as u64;
+        let Some(position) = aggregators.position(|selected| selected == aggregator) else {
+            return Err(Feedback::reject("aggregator not selected"));
+        };
+        let Some(pubkey) = view.validator_xmss_pubkey(aggregate.aggregator_index) else {
+            return Err(Feedback::Ignore);
+        };
+        let domain = bls::domain_from_fork_data(
+            bls::DOMAIN_AGGREGATE_AND_PROOF,
+            &self.fork_data_roots.root(
+                self.spec.fork_version_at(target.target_epoch),
+                &view.imm.genesis_validators_root,
+            ),
+        );
+        if !SignatureCheck::aggregate_and_proof(signed, pubkey, &domain).verify() {
+            return Err(Feedback::reject("aggregate bad signature"));
+        }
+        Ok(position as u8)
+    }
+
+    fn handle_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
+        let view = self.state.read_view(self.canonical_state_id());
+        if !view.is_pq() {
+            return Feedback::Ignore;
+        }
+        let seen = |vi| self.seen_attester_slashed.contains(vi);
+        let claims = &mut self.stf_scratch.stark;
+        match stf::validate_pq_attester_slashing_for_gossip(&view, slashing, seen, claims) {
+            Ok(true) => {}
+            Ok(false) => return Feedback::Ignore,
+            Err(e) => {
+                silver_log::debug!(error = %e, "attester_slashing gossip rejected");
+                return Feedback::reject("attester slashing invalid");
+            }
+        }
+        let verifier = &mut self.leanvm_verifier;
+        match verifier.stark_proofs_valid(&self.stf_scratch.stark, slashing, &view.validators) {
+            Some(0) => Feedback::reject("attester slashing without a proof"),
+            Some(_) => self.commit_pq_attester_slashing(slashing),
+            None => Feedback::reject("STARK proof invalid"),
+        }
+    }
+
+    fn commit_pq_aggregate(
+        &mut self,
+        signed: &[u8],
+        aggregate: PqAggregateVotes,
+        position: u8,
+        coverage: Coverage,
+        merges: bool,
+        producers: &mut Producers,
+    ) -> PqPooled {
+        let target = aggregate.target;
+        let (slot, committee_index) = (target.attestation_slot, aggregate.committee_index);
+        let bits = SignedAggregateAndProofPqView::agg_aggregation_bits(signed);
+        self.seen_aggregates.record(slot, committee_index, aggregate.data_root, bits);
+        self.seen_aggregators.mark(target.target_epoch, aggregate.aggregator_index);
+
+        if coverage != Coverage::ByUnion {
+            self.fork_choice.record_or_defer_votes(
+                target,
+                &self.stf_scratch.active,
+                self.head_validator_count(),
+                self.ticker.current_slot(),
+            );
+        }
+        let attesters = &self.stf_scratch.active;
+        let attestation = SignedAggregateAndProofPqView::aggregate(signed);
+        let arrival = merges
+            .then(|| {
+                self.pq_aggregator.add_aggregate(
+                    attestation,
+                    attesters,
+                    self.pq_claims.get(..attesters.len()).unwrap_or_default(),
+                    SignedAggregateAndProofPqView::proof(signed),
+                    &self.ticker,
+                )
+            })
+            .flatten();
+        let pooled = match (merges, arrival) {
+            (false, _) => PqPooled::Unwanted,
+            (true, None) => PqPooled::Refused,
+            (true, Some(_)) => PqPooled::Stored,
+        };
+        let aggregator = aggregate.aggregator_index as u32;
+        self.pq_aggregator.note_aggregate(
+            attestation,
+            aggregator,
+            position,
+            attesters.len(),
+            arrival,
+            producers,
+        );
+        pooled
+    }
+
+    fn commit_pq_attester_slashing(&mut self, slashing: &[u8]) -> Feedback {
+        let validator_count = self.head_validator_count();
+        let equivocators = &mut self.stf_scratch.active;
+        if stf::attester_slashing_equivocators(slashing, validator_count, equivocators).is_err() {
+            return Feedback::Ignore;
+        }
+        for &index in equivocators.iter() {
+            self.fork_choice.mark_equivocating(index as usize);
+            self.seen_attester_slashed.mark(index as usize);
+        }
+        Feedback::Accept
     }
 
     fn handle_pq_proposer_slashing(

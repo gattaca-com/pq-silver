@@ -134,6 +134,8 @@ pub enum DecomposeError {
     GloasOffset { field: &'static str, off: usize, fixed: usize },
     #[error("too many gloas {field}: {n} > {max}")]
     GloasTooMany { field: &'static str, n: usize, max: usize },
+    #[error("aggregation_committee_window malformed: {0}")]
+    AggregationCommitteeWindow(&'static str),
     #[error("{field} {index} out of range: count {count}")]
     IndexOutOfRange { field: &'static str, index: u64, count: usize },
 }
@@ -371,6 +373,7 @@ impl Immutable {
         self.pq_fork_version = cfg.pq_fork_version;
         self.pq_fork_epoch = cfg.pq_fork_epoch;
         self.x_max_committee_count_per_slot = cfg.x_max_committee_count_per_slot as usize;
+        self.x_committee_counts = cfg.x_committee_counts.as_slice().into();
     }
 
     #[timed]

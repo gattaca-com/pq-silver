@@ -2,18 +2,17 @@
 A PQ BeaconState from the consensus-specs pyspec, until consensus-spec-tests ship PQ.
 
 Writes `state.ssz_snappy` (raw snappy) beside this file and prints the state root.
-Every type comes from the `pq` pyspec build. Set up the venv as the docstring of
-`crates/ssz/tests/fixtures/pq/gen_reference_vectors.py` describes, then from the repo root:
+Use the environment from `crates/ssz/tests/fixtures/pq/gen_reference_vectors.py`.
+Run this command from the repo root.
 
-    PYTHONPATH=crates/ssz/tests/fixtures/pq venv/bin/python \
+    venv/bin/python \
         crates/beacon_state/tile/tests/fixtures/pq/gen_reference_state.py
 """
 
 import os
 
 import cramjam
-from eth_consensus_specs.pq import mainnet as spec
-from gen_reference_vectors import b, execution_payload_bid, rng
+from gen_reference_vectors import b, execution_payload_bid, rng, spec
 
 N_VALIDATORS = 50
 N_BUILDERS = 3
@@ -49,7 +48,7 @@ def builder_pending_withdrawal():
 def validator():
     return spec.Validator(
         pubkey=b(spec.XMSSPubkey),
-        vrf_root=b(spec.Root),
+        vrf_root=b(spec.VRFRoot),
         withdrawal_credentials=b(spec.Bytes32),
         effective_balance=small(),
         slashed=spec.Boolean(rng.getrandbits(1)),
@@ -138,7 +137,7 @@ def state():
         pending_deposits=spec.PendingDeposits(
             data=[
                 spec.PendingDeposit(
-                    pubkey=spec.Bytes48(bytes(16) + b(spec.XMSSPubkey)),
+                    pubkey=spec.Bytes48(bytes(48 - spec.XMSSPubkey.LENGTH) + b(spec.XMSSPubkey)),
                     withdrawal_credentials=b(spec.Bytes32),
                     amount=small(),
                     signature=spec.Bytes96(),
@@ -202,7 +201,7 @@ def state():
                 spec.ValidatorPreregistration(
                     pubkey=b(spec.XMSSPubkey),
                     withdrawal_credentials=b(spec.Bytes32),
-                    vrf_root=b(spec.Root),
+                    vrf_root=b(spec.VRFRoot),
                     expiry_epoch=small(),
                 )
                 for _ in range(3)
@@ -226,7 +225,11 @@ def state():
 
 if __name__ == "__main__":
     value = state()
+    encoded = value.encode_bytes()
+    decoded = spec.BeaconState.decode_bytes(encoded)
+    assert decoded.encode_bytes() == encoded
+    assert decoded.hash_tree_root() == value.hash_tree_root()
     out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.ssz_snappy")
     with open(out, "wb") as f:
-        f.write(bytes(cramjam.snappy.compress_raw(value.encode_bytes())))
+        f.write(bytes(cramjam.snappy.compress_raw(encoded)))
     print(value.hash_tree_root().hex())

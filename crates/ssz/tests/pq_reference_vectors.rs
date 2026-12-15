@@ -1,4 +1,5 @@
 use silver_ssz::{
+    block_body::BeaconBlockBodyPq,
     body_offsets::{BodyFork, BodyOffsets},
     merkle::FixedContainer,
     ssz_hash::{BlockFork, HashedBody},
@@ -44,6 +45,20 @@ fn indexed_attestation() {
     for (ssz, root) in vectors("IndexedAttestation") {
         assert!(IndexedAttestationPqView::check_size(&ssz));
         assert_eq!(IndexedAttestationPqView::hash_tree_root(&ssz), root);
+        let indices = IndexedAttestationPqView::attesting_indices(&ssz)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_le_bytes);
+        let mut encoded = vec![0; ssz.len()];
+        IndexedAttestationPqView::write(
+            &mut encoded,
+            IndexedAttestationPqView::data(&ssz),
+            indices,
+            IndexedAttestationPqView::proof(&ssz),
+        );
+        assert_eq!(encoded, ssz);
     }
 }
 
@@ -132,6 +147,19 @@ fn beacon_block_body() {
         assert_eq!(offsets.voluntary_exits(), None);
         assert_eq!(offsets.bls_changes(), None);
         assert_eq!(offsets.payload_attestations(), None);
+        let body = BeaconBlockBodyPq {
+            randao_reveal: BeaconBlockBodyPqView::randao_reveal(&ssz),
+            graffiti: BeaconBlockBodyPqView::graffiti(&ssz),
+            proposer_slashings: offsets.proposer_slashings().unwrap(),
+            attester_slashings: offsets.attester_slashings().unwrap(),
+            attestations: offsets.attestations().unwrap(),
+            signed_execution_payload_bid: offsets.signed_bid().unwrap(),
+            parent_execution_requests: offsets.parent_execution_requests(),
+            tail: BeaconBlockBodyPqView::proof(&ssz),
+        };
+        let mut encoded = vec![0; body.ssz_len()];
+        body.encode(&mut encoded);
+        assert_eq!(encoded, ssz);
     }
 }
 

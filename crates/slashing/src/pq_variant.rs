@@ -51,16 +51,12 @@ impl IndexedVote<'_> {
     }
 
     fn encode(&self, out: &mut [u8]) {
-        let proof_at = INDEXED_ATTESTATION_PQ_FIXED + 8 * self.signers.len();
-        out[..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
-        out[4..INDEXED_ATTESTATION_PQ_FIXED - 4].copy_from_slice(self.data.as_bytes());
-        out[INDEXED_ATTESTATION_PQ_FIXED - 4..INDEXED_ATTESTATION_PQ_FIXED]
-            .copy_from_slice(&(proof_at as u32).to_le_bytes());
-        let indices = out[INDEXED_ATTESTATION_PQ_FIXED..proof_at].as_chunks_mut::<8>().0;
-        for (index, &signer) in indices.iter_mut().zip(self.signers) {
-            *index = u64::from(signer).to_le_bytes();
-        }
-        out[proof_at..].copy_from_slice(self.evidence);
+        IndexedAttestationPqView::write(
+            out,
+            self.data,
+            self.signers.iter().copied().map(u64::from),
+            self.evidence,
+        );
     }
 
     pub fn attester_slashing(&self, other: &Self, offence: Offence) -> Option<Vec<u8>> {

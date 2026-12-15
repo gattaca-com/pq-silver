@@ -15,6 +15,11 @@ use crate::{
         variable_field,
     },
 };
+#[inline]
+fn offset(buf: &[u8], at: usize) -> usize {
+    u32::from_le_bytes(*buf[at..].first_chunk().expect("checked SSZ offset")) as usize
+}
+
 // -- Attestation (block-body element, aggregate) -----------------------
 //
 // Variable, fixed part 134B on mainnet. `signature` is gone.
@@ -45,8 +50,7 @@ impl AttestationPqView {
 
     pub fn check_canonical(buf: &[u8]) -> bool {
         buf.len() >= ATTESTATION_PQ_FIXED &&
-            u32::from_le_bytes(*buf[0..].first_chunk().expect("checked SSZ field")) as usize ==
-                ATTESTATION_PQ_FIXED &&
+            offset(buf, 0) == ATTESTATION_PQ_FIXED &&
             bitvector_ok(Self::committee_bits(buf), MAX_COMMITTEES_PER_SLOT_PQ) &&
             bitlist_ok(&buf[ATTESTATION_PQ_FIXED..], MAX_ATTESTING_INDICES_PQ)
     }
@@ -188,13 +192,12 @@ impl ProvedAttestationView {
 
     #[inline]
     pub fn attestation(buf: &[u8]) -> &[u8] {
-        &buf[Self::FIXED..
-            u32::from_le_bytes(*buf[4..].first_chunk().expect("checked SSZ field")) as usize]
+        &buf[Self::FIXED..offset(buf, 4)]
     }
 
     #[inline]
     pub fn proof(buf: &[u8]) -> &[u8] {
-        &buf[u32::from_le_bytes(*buf[4..].first_chunk().expect("checked SSZ field")) as usize..]
+        &buf[offset(buf, 4)..]
     }
 }
 
@@ -215,6 +218,26 @@ pub const INDEXED_ATTESTATION_PQ_MAX: usize =
 pub struct IndexedAttestationPqView;
 
 impl IndexedAttestationPqView {
+    /// Encode both variable fields around the fixed attestation data.
+    pub fn write(
+        out: &mut [u8],
+        data: AttestationDataView,
+        signers: impl ExactSizeIterator<Item = u64>,
+        proof: &[u8],
+    ) {
+        let proof_at = INDEXED_ATTESTATION_PQ_FIXED + 8 * signers.len();
+        debug_assert_eq!(out.len(), proof_at + proof.len());
+        out[..4].copy_from_slice(&(INDEXED_ATTESTATION_PQ_FIXED as u32).to_le_bytes());
+        out[4..INDEXED_ATTESTATION_PQ_FIXED - 4].copy_from_slice(data.as_bytes());
+        out[INDEXED_ATTESTATION_PQ_FIXED - 4..INDEXED_ATTESTATION_PQ_FIXED]
+            .copy_from_slice(&(proof_at as u32).to_le_bytes());
+        let indices = out[INDEXED_ATTESTATION_PQ_FIXED..proof_at].as_chunks_mut::<8>().0;
+        for (index, signer) in indices.iter_mut().zip(signers) {
+            *index = signer.to_le_bytes();
+        }
+        out[proof_at..].copy_from_slice(proof);
+    }
+
     const VARIABLE_OFFSETS: [usize; 2] = [0, 132];
 
     #[inline]
@@ -342,10 +365,7 @@ impl SignedAggregateAndProofPqView {
 
     #[inline]
     fn proof_start(buf: &[u8]) -> usize {
-        SIGNED_PQ_FIXED +
-            u32::from_le_bytes(
-                *buf[SIGNED_PQ_FIXED + 12..].first_chunk().expect("checked SSZ field"),
-            ) as usize
+        SIGNED_PQ_FIXED + offset(buf, SIGNED_PQ_FIXED + 12)
     }
 
     /// Pins every offset the accessors hardcode and checks the aggregate is
@@ -353,12 +373,8 @@ impl SignedAggregateAndProofPqView {
     pub fn check_size(buf: &[u8]) -> bool {
         if buf.len() < SIGNED_AGG_PROOF_PQ_MIN ||
             buf.len() > SIGNED_AGG_PROOF_PQ_MAX ||
-            u32::from_le_bytes(*buf[0..].first_chunk().expect("checked SSZ field")) as usize !=
-                SIGNED_PQ_FIXED ||
-            u32::from_le_bytes(
-                *buf[SIGNED_PQ_FIXED + 8..].first_chunk().expect("checked SSZ field"),
-            ) as usize !=
-                AGGREGATE_AND_PROOF_PQ_FIXED
+            offset(buf, 0) != SIGNED_PQ_FIXED ||
+            offset(buf, SIGNED_PQ_FIXED + 8) != AGGREGATE_AND_PROOF_PQ_FIXED
         {
             return false;
         }
@@ -417,12 +433,8 @@ impl SignedAggregateHeaderPqView {
     pub fn check_size(buf: &[u8]) -> bool {
         buf.len() >= SIGNED_AGG_HEADER_PQ_MIN &&
             buf.len() <= SIGNED_AGG_HEADER_PQ_MAX &&
-            u32::from_le_bytes(*buf[0..].first_chunk().expect("checked SSZ field")) as usize ==
-                SIGNED_PQ_FIXED &&
-            u32::from_le_bytes(
-                *buf[SIGNED_PQ_FIXED + 8..].first_chunk().expect("checked SSZ field"),
-            ) as usize ==
-                AGGREGATE_HEADER_PQ_FIXED &&
+            offset(buf, 0) == SIGNED_PQ_FIXED &&
+            offset(buf, SIGNED_PQ_FIXED + 8) == AGGREGATE_HEADER_PQ_FIXED &&
             AttestationPqView::check_canonical(&buf[HEADER_AGGREGATE_PQ_START..])
     }
 }

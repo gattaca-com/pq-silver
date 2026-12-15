@@ -2,21 +2,32 @@
 PQ reference vectors from the consensus-specs pyspec, until consensus-spec-tests ship PQ.
 
 One `<type> <serialized_hex> <root_hex>` line per case. Every type comes from the `pq`
-pyspec build. Regenerate against a consensus-specs checkout of the `pq` branch at `$SPECS`:
+pyspec build. Regenerate against a consensus-specs checkout at `pq` commit `4aa9b2e5d` in `$SPECS`.
 
     python3 -m venv venv
     venv/bin/pip install -e "$SPECS[test]" cramjam
     (venv=$PWD/venv; cd "$SPECS" && "$venv/bin/python" -m pysetup.generate_specs --all-forks)
+    generated=$(mktemp -d)
+    export PYTHONPATH="$PWD:$generated"
+    venv/bin/python pre_s4.py > "$generated/pq_pre_s4.py"
+    export SILVER_PRE_S4=1
     venv/bin/python gen_reference_vectors.py 1 > reference_vectors.txt
+
+Unset `SILVER_PRE_S4` to generate the native leanVM 0.24 vectors instead.
+Use the same environment for `gen_reference_state.py`.
 
 `generate_specs` writes the git-ignored `tests/core/pyspec/eth_consensus_specs/<fork>/`.
 """
 
 import hashlib
+import os
 import random
 import sys
 
-from eth_consensus_specs.pq import mainnet as spec
+if os.environ.get("SILVER_PRE_S4") == "1":
+    import pq_pre_s4 as spec
+else:
+    from eth_consensus_specs.pq import mainnet as spec
 
 rng = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 0)
 
@@ -82,7 +93,7 @@ def attester_slashing():
 
 
 def vrf_proof():
-    return spec.VRFProof(data=[b(spec.Bytes32) for _ in range(spec.VRFProof.LENGTH)])
+    return spec.VRFProof(data=[b(spec.VRFProof.ELEMENT_TYPE) for _ in range(spec.VRFProof.LENGTH)])
 
 
 def aggregate_and_proof():
@@ -192,7 +203,7 @@ def execution_requests():
             lambda: spec.ValidatorPreregistrationRequest(
                 pubkey=b(spec.XMSSPubkey),
                 withdrawal_credentials=b(spec.Bytes32),
-                vrf_root=b(spec.Root),
+                vrf_root=b(spec.VRFRoot),
             ),
         ),
         builder_preregistrations=up_to(
@@ -238,7 +249,11 @@ if __name__ == "__main__":
     for name, gen in GENERATORS.items():
         for _ in range(4):
             value = gen()
-            print(name, value.encode_bytes().hex(), value.hash_tree_root().hex())
+            encoded = value.encode_bytes()
+            decoded = type(value).decode_bytes(encoded)
+            assert decoded.encode_bytes() == encoded
+            assert decoded.hash_tree_root() == value.hash_tree_root()
+            print(name, encoded.hex(), value.hash_tree_root().hex())
             if name == "AggregateAndProof":
                 version = bytes.fromhex("e0000000")
                 genesis_validators_root = bytes(range(32))

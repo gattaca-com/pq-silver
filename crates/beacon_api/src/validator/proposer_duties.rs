@@ -161,7 +161,7 @@ mod tests {
     }
 
     fn expected(dependent_root: B256, epoch: u64) -> String {
-        let duties: Vec<_> = (epoch * SLOTS_PER_EPOCH..(epoch + 1) * SLOTS_PER_EPOCH)
+        let duties: Vec<_> = ((epoch * SLOTS_PER_EPOCH).max(1)..(epoch + 1) * SLOTS_PER_EPOCH)
             .map(|slot| {
                 format!(
                     "{{\"pubkey\":\"{}\",\"validator_index\":\"{}\",\"slot\":\"{slot}\"}}",
@@ -175,6 +175,15 @@ mod tests {
             hex(&dependent_root),
             duties.join(",")
         )
+    }
+
+    #[test]
+    fn genesis_has_no_proposal_duty() {
+        let ctx = ctx_at(0, 0);
+        for version in ["v1", "v2"] {
+            let path = format!("/eth/{version}/validator/duties/proposer/0");
+            assert_eq!(body(&get_from(&ctx, &path)), expected(HEAD_ROOT, 0));
+        }
     }
 
     /// Body shape: `apis/validator/duties/proposer.yaml`. Both covered epochs

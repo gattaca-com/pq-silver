@@ -1147,7 +1147,7 @@ impl Json<'_> {
     /// `GetProposerDutiesResponse` (`apis/validator/duties/proposer.yaml`).
     pub(crate) fn proposer_duties(&mut self, duties: &ProposerDuties, execution_optimistic: bool) {
         self.duties_envelope(Some(duties.dependent_root), execution_optimistic, |json| {
-            for duty in &duties.duties {
+            for duty in duties.duties.iter().filter(|duty| duty.slot != 0) {
                 let pubkey = duties.scheme.public_key(&duty.pubkey);
                 json.duty(pubkey, duty.validator_index, |json| {
                     json.key("slot");

@@ -399,6 +399,11 @@ impl PqAggregator {
             TargetKey::AggregateProof(key) => {
                 if let Some(target) = self.storage.aggregate_proof(&key) {
                     let (due, last_position) = (target.due, target.last_position);
+                    // An earlier aggregator can miss while the shared proof is pending.
+                    // Moving the deadline to that read cancels every later position.
+                    if target.proof.id.is_none() && last_position > 0 && at < due {
+                        return;
+                    }
                     self.stats.aggregate_proof_read(key.slot, due, last_position, at, ticker);
                 }
             }

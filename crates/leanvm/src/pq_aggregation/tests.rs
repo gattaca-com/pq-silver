@@ -572,6 +572,19 @@ fn an_early_read_ends_the_aggregate_proof_at_once() {
 }
 
 #[test]
+fn an_empty_first_read_leaves_time_for_later_aggregators() {
+    let mut rig = Rig::new();
+    rig.ready();
+    rig.store_vote(SLOT, DATA_ROOT, 1, Some(3));
+    rig.at(rig.ticker.pq_aggregate_due(SLOT, 0));
+    assert!(rig.served().is_none());
+    rig.pass();
+    assert_eq!(rig.tags(), [1]);
+    rig.at(rig.ticker.pq_aggregate_due(SLOT, 3));
+    assert!(rig.served().is_some());
+}
+
+#[test]
 fn a_read_of_a_key_with_no_aggregate_proof_teaches_nothing() {
     let mut rig = Rig::new();
     rig.ready();

@@ -50,8 +50,8 @@ impl ServedProofs {
         self.0.insert(target, ServedProof { pin, claims: proof.claims });
     }
 
-    /// Every read, at `at` since genesis, trains the aggregator's deadlines;
-    /// a served proof also counts as read. The served record's read, if any.
+    /// Reports each read to the aggregator for deadline tracking.
+    /// Only a served proof counts as read in telemetry.
     pub(in crate::tile) fn read(
         &self,
         target: TargetKey,

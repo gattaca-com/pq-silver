@@ -1,15 +1,18 @@
+mod attestation;
+mod views;
+use attestation::attestation_proof_root;
+pub use attestation::{hash_tree_root_aggregate_and_proof, hash_tree_root_aggregate_header};
 pub use silver_preset::MAX_COMMITTEES_PER_SLOT_PQ;
+pub use views::*;
 
 use crate::{
     block_body::BeaconBlockBodyPq,
     body_offsets::{VariableField, field},
     merkle::{B256, hash_variable_list},
     progressive::{ProgressiveContainer, ProgressiveHasher},
-    ssz_hash_pq::attestation::attestation_proof_root,
     ssz_view::{
-        AttestationPqView, AttesterSlashingPqView, BeaconBlockBodyPqView,
-        MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_VALIDATORS_PER_COMMITTEE, VRF_PROOF_SIZE,
-        variable_list_ok,
+        BeaconBlockBodyPqView, MAX_ATTESTER_SLASHINGS_ELECTRA, MAX_VALIDATORS_PER_COMMITTEE,
+        VRF_PROOF_SIZE, variable_list_ok,
     },
 };
 

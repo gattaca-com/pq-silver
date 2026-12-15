@@ -446,6 +446,7 @@ impl Requests {
             // The answer, not the exhaustion, is what ends the connection.
             while let Ok(space) = self.http.read_space() {
                 match stream.read(space) {
+                    Ok(0) if !self.http.has_buffered_input() => return Ok(true),
                     Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                     Ok(n) => {
                         self.last_activity = now;

@@ -234,6 +234,10 @@ impl ServerConnection {
         self.read_end += n;
     }
 
+    pub fn has_buffered_input(&self) -> bool {
+        self.read_pos != self.read_end
+    }
+
     /// Framing is lost — either never established, or declared past what the
     /// read buffer holds so the body bytes are unreadable — and there is
     /// nothing left to resynchronise on: answer, drop the whole buffer and
@@ -1005,16 +1009,19 @@ mod tests {
     #[test]
     fn pipelined_requests_split_across_feeds_respond_in_order() {
         let mut conn = ServerConnection::new();
+        assert!(!conn.has_buffered_input());
 
         feed(&mut conn, b"GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /sec");
         assert!(conn.dispatch(&mut echo_path));
         assert_eq!(drain(&mut conn), b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n/first");
         assert_eq!(conn.after_response(&mut echo_path), AfterResponse::AwaitRequest);
+        assert!(conn.has_buffered_input());
 
         feed(&mut conn, b"ond HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(conn.dispatch(&mut echo_path));
         assert_eq!(drain(&mut conn), b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n/second");
         assert_eq!(conn.after_response(&mut echo_path), AfterResponse::AwaitRequest);
+        assert!(!conn.has_buffered_input());
     }
 
     #[test]

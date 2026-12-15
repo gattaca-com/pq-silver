@@ -338,6 +338,7 @@ pub(super) struct SlashingProtectionHandler {
     pending_blocks: FxHashMap<ProposalId, PendingBlock>,
     wall_slot: u64,
     clock: Option<SlotTicker>,
+    synced_before_genesis: bool,
     duty_timers: DutyTimers,
     loop_gap: LoopGap,
     last_sample: Instant,
@@ -368,6 +369,7 @@ impl SlashingProtectionHandler {
             pending_blocks: FxHashMap::default(),
             wall_slot: 0,
             clock: None,
+            synced_before_genesis: false,
             duty_timers: DutyTimers::new(),
             loop_gap: LoopGap::default(),
             last_sample: now,
@@ -387,6 +389,12 @@ impl SlashingProtectionHandler {
         self.clock.as_ref().map_or(self.wall_slot, SlotTicker::current_slot)
     }
 
+    /// The first Status after reaching Following can arrive at genesis.
+    /// Only a node already synced before then can safely start at slot zero.
+    pub(super) fn on_synced(&mut self) {
+        self.synced_before_genesis |= self.clock.as_ref().is_some_and(SlotTicker::before_genesis);
+    }
+
     /// `synced` latches the startup floor. It comes from peer-relative sync
     /// state, so a missed slot cannot keep it from latching.
     pub(super) fn on_status(&mut self, wall_slot: u64, synced: bool) {
@@ -397,17 +405,29 @@ impl SlashingProtectionHandler {
         if self.cluster.is_none() {
             self.local_locks.advance_minimum_slot(SlashingAdmission::age_floor(wall_slot));
         }
-        if !synced || !self.admission.set_startup_wall_slot(wall_slot) {
+        if !synced {
+            return;
+        }
+        if wall_slot == 0 && self.clock.as_ref().is_some_and(SlotTicker::before_genesis) {
+            self.synced_before_genesis = true;
+            return;
+        }
+        let minimum = if wall_slot == 0 && self.synced_before_genesis {
+            0
+        } else {
+            wall_slot.saturating_add(1)
+        };
+        if !self.admission.set_startup_floor(minimum) {
             return;
         }
 
         if let Some(cluster) = self.cluster.as_mut() {
-            let initialized = cluster.set_startup_wall_slot(wall_slot);
+            let initialized = cluster.set_startup_floor(minimum);
             debug_assert!(initialized, "handler and cluster startup floors latch together");
         }
         ClusterCounters::FloorLatched.set(1);
-        ClusterCounters::StartupFloorSlot.set(wall_slot.saturating_add(1));
-        silver_log::info!(wall_slot, "local slashing protection startup floor latched");
+        ClusterCounters::StartupFloorSlot.set(minimum);
+        silver_log::info!(wall_slot, minimum, "local slashing protection startup floor latched");
     }
 
     fn expire_answered(&mut self, wall_slot: u64) {
@@ -1736,6 +1756,47 @@ mod tests {
         standalone.submit(6, 11, 7, 2, now);
         assert_eq!(standalone.harness.responses(), [(6, Err(LocalGossipFailure::TooOld))]);
         assert!(standalone.harness.gossip.pop_event().is_none());
+    }
+
+    #[test]
+    fn synced_before_genesis_locks_the_first_vote_at_genesis() {
+        let now = Instant::now();
+        let mut node = Standalone::new(now);
+        let genesis =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() +
+                120;
+        let mut ticker =
+            SlotTicker::new(genesis, &SpecConfig::mainnet(), std::time::Duration::from_secs(4));
+        node.handler.set_clock(ticker.clone());
+        node.handler.on_synced();
+        assert_eq!(node.handler.admission.validate(0, 0), Err(AdmissionError::StartupFloorUnset));
+
+        ticker.set_current_slot(0);
+        node.handler.set_clock(ticker);
+        node.handler.on_status(0, true);
+        node.submit(1, 0, 7, 1, now);
+        node.harness.pop_gossip();
+        node.submit(2, 0, 7, 2, now);
+        assert_eq!(node.harness.responses(), [(
+            2,
+            Err(LocalGossipFailure::ConflictingAttestation)
+        )]);
+    }
+
+    #[test]
+    fn syncing_during_slot_zero_still_refuses_slot_zero() {
+        let mut node = handler(Instant::now());
+        let mut ticker =
+            SlotTicker::new(0, &SpecConfig::mainnet(), std::time::Duration::from_secs(4));
+        ticker.set_current_slot(0);
+        node.set_clock(ticker);
+        node.on_synced();
+        node.on_status(0, true);
+        assert_eq!(
+            node.admission.validate(0, 0),
+            Err(AdmissionError::BeforeStartupFloor { slot: 0, minimum: 1 })
+        );
+        assert_eq!(node.admission.validate(1, 1), Ok(()));
     }
 
     #[test]

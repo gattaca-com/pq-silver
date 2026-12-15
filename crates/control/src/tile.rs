@@ -1157,6 +1157,7 @@ impl Tile<SilverSpine> for Controller {
         // while syncing start gossiping to us. Subsequent Status fan-outs
         // run on the periodic 300s heartbeat.
         if self.sync_engine.take_just_synced() {
+            self.slashing_protection.on_synced();
             self.last_status = now;
             self.peer_manager.schedule_status();
             self.peer_manager.fan_out_subscriptions();

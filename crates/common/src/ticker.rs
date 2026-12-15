@@ -196,6 +196,10 @@ impl SlotTicker {
         }
     }
 
+    pub fn before_genesis(&self) -> bool {
+        self.duration_since_genesis(self.elapsed()).is_none()
+    }
+
     /// Zero before genesis: every query then answers as at the start of slot 0.
     pub fn millis_since_genesis(&self) -> u64 {
         self.duration_since_genesis(self.elapsed()).map_or(0, |since| since.as_millis() as u64)

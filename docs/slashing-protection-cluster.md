@@ -14,6 +14,8 @@ and one block per proposer and slot, before anything is published.
 
 Without a `cluster` config, a node locks in memory only. A restart forgets the
 locks, so the startup floor refuses every slot up to the moment it synced.
+If the node synced before genesis, it can lock slot-zero duties once genesis arrives.
+A node first synced during slot zero must wait for slot one.
 Older conflicting votes are then caught only by the validator client.
 
 ## Bootstrap and the journal

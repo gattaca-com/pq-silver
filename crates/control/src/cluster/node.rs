@@ -474,6 +474,10 @@ impl SlashingProtectionCluster {
         self.admission.set_startup_wall_slot(startup_wall_slot)
     }
 
+    pub(crate) fn set_startup_floor(&mut self, minimum: u64) -> bool {
+        self.admission.set_startup_floor(minimum)
+    }
+
     pub fn leader_id(&self) -> Option<u64> {
         let leader_id = self.node.raft.leader_id;
         (!self.failed && leader_id != 0).then_some(leader_id)

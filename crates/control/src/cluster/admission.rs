@@ -51,10 +51,14 @@ impl SlashingAdmission {
     /// Set the immutable startup floor to the slot after `startup_wall_slot`.
     /// Returns `true` only for the first call.
     pub(crate) fn set_startup_wall_slot(&mut self, startup_wall_slot: u64) -> bool {
+        self.set_startup_floor(startup_wall_slot.saturating_add(1))
+    }
+
+    pub(crate) fn set_startup_floor(&mut self, minimum: u64) -> bool {
         if self.startup_floor.is_some() {
             return false;
         }
-        self.startup_floor = Some(startup_wall_slot.saturating_add(1));
+        self.startup_floor = Some(minimum);
         true
     }
 

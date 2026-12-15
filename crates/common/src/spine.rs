@@ -18,9 +18,7 @@ pub use crate::pq_variant::{SlotSubnets, pq_events::*, pq_measurement::*};
 
 mod cl_measurement;
 mod cluster_admin;
-pub mod leanvm;
-mod pq_aggregation;
-pub use pq_aggregation::*;
+pub use crate::pq_variant::{leanvm, pq_aggregation::*};
 mod messages;
 
 mod stream_id;

@@ -6,11 +6,11 @@ use flux::{
 };
 use silver_beacon_state_data::{B256, Slot, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ};
 
-use super::{
-    PqAggregateSample, PqEvent, PqTarget, TCacheRead, WoofAggregateInput, leanvm::MAX_GROUPS,
-};
 use crate::{
     ChainCheckpoints, declare_counters,
+    spine::{
+        PqAggregateSample, PqEvent, PqTarget, TCacheRead, WoofAggregateInput, leanvm::MAX_GROUPS,
+    },
     ssz_view::{MAX_COMMITTEES_PER_SLOT_PQ, MAX_VALIDATORS_PER_COMMITTEE},
 };
 

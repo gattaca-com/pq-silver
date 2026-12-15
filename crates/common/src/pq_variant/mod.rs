@@ -1,3 +1,5 @@
+pub mod leanvm;
+pub(crate) mod pq_aggregation;
 pub(crate) mod pq_events;
 pub(crate) mod pq_measurement;
 

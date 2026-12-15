@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
-use silver_preset::pq_variant::{
-    ATTESTATION_SUBNETS_PQ, MAX_COMMITTEES_PER_SLOT_PQ, PQ_FORK_VERSION,
+use silver_preset::{
+    SLOTS_PER_EPOCH, TARGET_COMMITTEE_SIZE,
+    pq_variant::{ATTESTATION_SUBNETS_PQ, MAX_COMMITTEES_PER_SLOT_PQ, PQ_FORK_VERSION},
 };
+use silver_ssz::ssz_view::MAX_VALIDATORS_PER_COMMITTEE;
+
+use crate::SpecConfig;
 
 pub(crate) const fn fork_version() -> [u8; 4] {
     PQ_FORK_VERSION
@@ -25,11 +29,8 @@ impl Default for PqConfig {
     }
 }
 
-use silver_preset::{SLOTS_PER_EPOCH, TARGET_COMMITTEE_SIZE};
-use silver_ssz::ssz_view::MAX_VALIDATORS_PER_COMMITTEE;
-
-use crate::SpecConfig;
 pub const X_COMMITTEE_COUNT_STAGE_EPOCHS: u64 = 8;
+
 impl SpecConfig {
     /// The first `X_COMMITTEE_COUNTS` entry that is not a power of two, is
     /// above the cap, or repeats an earlier one.
@@ -57,6 +58,18 @@ impl SpecConfig {
         self.pq.x_committee_counts.iter().copied().find(|&count| !fits(count))
     }
 }
+impl PqConfig {
+    /// An empty schedule leaves the number of committees capped by the preset.
+    pub fn committee_limit(&self, epoch: u64) -> u64 {
+        let stages = &self.x_committee_counts;
+        if stages.is_empty() {
+            return self.x_max_committee_count_per_slot;
+        }
+        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
+        stages[stage as usize]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,17 +91,5 @@ mod tests {
             spec.pq.x_committee_counts = counts.to_vec();
             assert_eq!(spec.unfit_committee_count(active_validators), unfit, "{counts:?}");
         }
-    }
-}
-
-impl PqConfig {
-    /// An empty schedule leaves the number of committees capped by the preset.
-    pub fn committee_limit(&self, epoch: u64) -> u64 {
-        let stages = &self.x_committee_counts;
-        if stages.is_empty() {
-            return self.x_max_committee_count_per_slot;
-        }
-        let stage = epoch / X_COMMITTEE_COUNT_STAGE_EPOCHS % stages.len() as u64;
-        stages[stage as usize]
     }
 }

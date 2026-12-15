@@ -2,16 +2,19 @@ pub(crate) mod aggregate_attestation;
 pub(crate) mod aggregate_submission;
 use serde::Deserialize;
 use silver_beacon_state_data::{
-    Slot, SpecConfig, StateReadView, pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
+    AGGREGATORS_PER_COMMITTEE, Slot, SpecConfig, StateReadView,
+    pq::MIN_ATTESTATION_INCLUSION_DELAY_PQ,
 };
 use silver_common::{
     GossipTopic, SlotSubnets, SubnetsBySlot,
     json_fields::HexBytes,
     ssz_view::{
-        ATTESTATION_DATA_SIZE, BeaconBlockBodyPqView, INDEXED_ATTESTATION_PQ_FIXED,
-        MAX_ATTESTATIONS_PQ, MAX_ATTESTING_INDICES_PQ, MAX_COMMITTEES_PER_SLOT_PQ,
-        MAX_STARK_PROOF_SIZE, variable_list_items,
+        ATTESTATION_DATA_SIZE, ATTESTER_SLASHING_PQ_MAX, BeaconBlockBodyPqView,
+        INDEXED_ATTESTATION_PQ_FIXED, MAX_ATTESTATIONS_PQ, MAX_ATTESTING_INDICES_PQ,
+        MAX_COMMITTEES_PER_SLOT_PQ, MAX_STARK_PROOF_SIZE, SIGNED_AGG_PROOF_PQ_MAX,
+        variable_list_items,
     },
+    ticker::{AGGREGATE_DUE_BPS_PQ, AGGREGATION_CUTOFF_BPS, AGGREGATOR_DELAY_BPS},
 };
 
 use crate::{
@@ -21,8 +24,15 @@ use crate::{
     validator::{attestation_data::AttestationData, attester_duties::AttesterDuty},
 };
 
-pub(crate) fn configured(spec: &SpecConfig) -> [(&'static str, u64); 5] {
+pub(crate) fn configured(spec: &SpecConfig) -> [(&'static str, u64); 12] {
     [
+        ("MAX_STARK_PROOF_SIZE", MAX_STARK_PROOF_SIZE as u64),
+        ("MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE_PQ", SIGNED_AGG_PROOF_PQ_MAX as u64),
+        ("MAX_ATTESTER_SLASHING_SIZE_PQ", ATTESTER_SLASHING_PQ_MAX as u64),
+        ("AGGREGATORS_PER_COMMITTEE", AGGREGATORS_PER_COMMITTEE as u64),
+        ("AGGREGATION_CUTOFF_BPS", AGGREGATION_CUTOFF_BPS),
+        ("AGGREGATE_DUE_BPS_PQ", AGGREGATE_DUE_BPS_PQ),
+        ("AGGREGATOR_DELAY_BPS", AGGREGATOR_DELAY_BPS),
         ("MAX_COMMITTEES_PER_SLOT_PQ", MAX_COMMITTEES_PER_SLOT_PQ as u64),
         ("MIN_ATTESTATION_INCLUSION_DELAY_PQ", MIN_ATTESTATION_INCLUSION_DELAY_PQ),
         ("MAX_ATTESTATIONS_PQ", MAX_ATTESTATIONS_PQ as u64),
@@ -134,6 +144,15 @@ impl DutyFields {
     }
 }
 impl Json<'_> {
+    pub(crate) fn committee_counts(&mut self, spec: &SpecConfig) {
+        self.key("X_COMMITTEE_COUNTS");
+        self.begin_array();
+        for count in &spec.pq.x_committee_counts {
+            self.quoted_u64(*count);
+        }
+        self.end_array();
+    }
+
     pub(crate) fn pq_attestations(&mut self, body: &[u8]) {
         self.key("attester_slashings");
         self.begin_array();

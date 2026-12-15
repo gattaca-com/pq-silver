@@ -7,7 +7,7 @@ mod tests {
         use crate::ssz_view::{XMSS_PUBKEY_SIZE, XMSSPubkey, XMSSSignature};
 
         let vector: serde_json::Value =
-            serde_json::from_str(include_str!("../../tests/fixtures/xmss_kat.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/xmss_kat.json")).unwrap();
         let decode = |name: &str| hex::decode(vector[name].as_str().unwrap()).unwrap();
         let pk: XMSSPubkey = decode("pubkey").try_into().unwrap();
         let mut message: [u8; 32] = decode("message").try_into().unwrap();

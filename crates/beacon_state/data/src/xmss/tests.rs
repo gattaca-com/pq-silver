@@ -8,8 +8,8 @@ use silver_ssz::{
 
 use super::SignatureCheck;
 use crate::{
-    pq_variant::test_signing::{BottomTree, SecretKey},
     types::B256,
+    xmss::test_signing::{BottomTree, SecretKey},
 };
 
 const DOMAIN: B256 = [3; 32];

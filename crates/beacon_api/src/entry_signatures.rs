@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use silver_beacon_state_data::{B256, StateReadView, bls::PublicKey, pq_variant::LANES, xmss};
+use silver_beacon_state_data::{B256, StateReadView, bls::PublicKey, xmss, xmss::LANES};
 use silver_common::ssz_view::{XMSSPubkey, XMSSSignature};
 
 pub(crate) struct SignatureCheck {
@@ -95,7 +95,7 @@ impl EntrySignatures {
 
 #[cfg(test)]
 mod tests {
-    use silver_beacon_state_data::pq_variant::test_signing::{BottomTree, SecretKey};
+    use silver_beacon_state_data::xmss::test_signing::{BottomTree, SecretKey};
 
     use super::*;
 

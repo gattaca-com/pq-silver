@@ -1,6 +1,7 @@
 use silver_beacon_state_data::{
     BUILDER_INDEX_SELF_BUILD, EpochState, FinalizedValidators, Fork, HashFormat, ValidatorsGroup,
-    pq::PQ_FORK_VERSION, pq_variant::test_signing::SecretKey, xmss::SignatureCheck,
+    pq::PQ_FORK_VERSION,
+    xmss::{SignatureCheck, test_signing::SecretKey},
 };
 use silver_common::{
     ClObjectKind, ForkName, GossipDomain, compute_subnet_for_attestation,

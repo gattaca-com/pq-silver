@@ -3,8 +3,6 @@ use silver_common::{
     json_fields::{bytes, uint64},
     ssz_view::XMSSPubkey,
 };
-pub(crate) mod keys;
-pub(crate) mod signer;
 
 use crate::beacon_link::CommitteeSubscription;
 

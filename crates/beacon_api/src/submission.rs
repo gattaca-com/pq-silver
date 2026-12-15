@@ -362,7 +362,7 @@ pub(crate) mod tests {
             test_keys::{privkey, sign},
         },
         pq::PQ_FORK_VERSION,
-        pq_variant::test_signing::{BottomTree, SecretKey},
+        xmss::test_signing::{BottomTree, SecretKey},
     };
     use silver_common::{SyncUpdate, ssz_view::XMSSSignature};
 

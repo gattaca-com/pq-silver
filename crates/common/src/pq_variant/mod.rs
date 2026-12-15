@@ -1,7 +1,5 @@
 pub(crate) mod pq_events;
 pub(crate) mod pq_measurement;
-#[cfg(test)]
-mod xmss;
 
 use crate::{
     ForkName, GossipTopic, compute_subnet_for_attestation, ssz_view::AttesterSlashingPqView,

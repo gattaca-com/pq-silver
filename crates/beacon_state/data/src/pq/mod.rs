@@ -1,3 +1,4 @@
+use silver_crypto_simd::xmss::keccak::keccak256;
 use silver_ssz::ssz_view::{
     VRF_NODE_SIZE, VRFNode, VRFProof, XMSS_DEPOSIT_PREFIX, XMSS_DEPOSIT_PREFIX_LEN, XMSSPubkey,
 };
@@ -5,7 +6,6 @@ use silver_ssz::ssz_view::{
 pub use crate::pq_variant::{MIN_ATTESTATION_INCLUSION_DELAY_PQ, PQ_FORK_VERSION};
 use crate::{
     merkle::hash_fixed_bytes,
-    pq_variant::legacy_hash,
     types::{B256, BLSPubkey},
 };
 
@@ -62,6 +62,13 @@ impl KeyScheme {
 
 const LEGACY_XMSS_PUBKEY_DOMAIN: u8 = 0x00;
 const LEGACY_VRF_ROOT_DOMAIN: u8 = 0x01;
+
+fn legacy_hash(pubkey: &BLSPubkey, domain: u8) -> XMSSPubkey {
+    let mut preimage = [0; 48 + 1];
+    preimage[..48].copy_from_slice(pubkey);
+    preimage[48] = domain;
+    keccak256(&preimage)
+}
 
 pub fn deposit_vrf_root(pubkey: &BLSPubkey, signature: &[u8; 96]) -> VRFNode {
     if KeyScheme::Xmss.is_legacy(pubkey) {

@@ -1,7 +1,10 @@
 use silver_ssz::ssz_view::{VRF_PROOF_SIZE, VRF_TREE_DEPTH, XMSS_PUBKEY_SIZE};
 
 use super::*;
-use crate::{pq_variant::test_signing::keccak256, types::Slot, xmss::SignatureCheck};
+use crate::{
+    types::Slot,
+    xmss::{SignatureCheck, test_signing::keccak256},
+};
 
 /// A BLS key's first byte has its compression flag set.
 fn legacy_key() -> BLSPubkey {

@@ -80,6 +80,8 @@ pub mod vc_spine;
 mod waiting;
 mod wheel;
 mod wither;
+#[cfg(test)]
+mod xmss;
 
 pub use enr::{
     BALANCE_PER_ADDITIONAL_CUSTODY_GROUP, EPOCHS_PER_SUBNET_SUBSCRIPTION, Enr,

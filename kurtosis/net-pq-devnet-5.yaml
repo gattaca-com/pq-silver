@@ -1,0 +1,25 @@
+# Run with the package from kurtosis/pq-devnet-5/prepare.sh.
+# The v3 test keys are public. Keep each validator's leaf records across restarts.
+participants:
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-0
+    cl_type: silver
+    cl_image: silver:pq-devnet-5
+    cl_extra_env_vars:
+      RUST_LOG: info,silver_peer=debug,silver_peer::manager::rpc=trace,silver_network::p2p=debug,silver_gossip::handler::seacast=debug,woof=debug
+    vc_type: silver
+    vc_image: silver:pq-devnet-5
+    vc_log_level: debug
+    supernode: true
+    validator_count: 64
+    count: 3
+
+network_params:
+  preset: mainnet
+  gloas_fork_epoch: 0
+  heze_fork_epoch: 0
+  pq_fork_epoch: 0
+  x_committee_counts: [1]
+  genesis_delay: 120
+
+additional_services: []

@@ -1,0 +1,219 @@
+diff --git a/src/package_io/constants.star b/src/package_io/constants.star
+index f0c8ac5..2437897 100644
+--- a/src/package_io/constants.star
++++ b/src/package_io/constants.star
+@@ -136,7 +136,7 @@ TELEMETRY_RECEIVER = struct(weaver="weaver", xatu_sentry="xatu_sentry")
+ TELEMETRY_EVENTS_CL_TYPES = [CL_TYPE.lighthouse, CL_TYPE.prysm]
+ TELEMETRY_EVENTS_VC_TYPES = [VC_TYPE.lighthouse]
+ DEFAULT_ETHEREUM_GENESIS_GENERATOR_IMAGE = (
+-    "ghcr.io/ethpandaops/ethereum-genesis-generator:pq-orb"
++    "ethereum-genesis-generator:pq-024-local"
+ )
+ DEFAULT_YQ_IMAGE = "linuxserver/yq"
+ DEFAULT_FLASHBOTS_RELAY_IMAGE = "ethpandaops/mev-boost-relay:main"
+@@ -171,7 +171,7 @@ ELECTRA_FORK_VERSION = "0x60000038"
+ FULU_FORK_VERSION = "0x70000038"
+ GLOAS_FORK_VERSION = "0x80000038"
+ HEZE_FORK_VERSION = "0x90000038"
+-PQ_FORK_VERSION = "0xef000038"
++PQ_FORK_VERSION = "0xe0000038"
+
+ FAR_FUTURE_EPOCH = 18446744073709551615
+
+diff --git a/src/package_io/input_parser.star b/src/package_io/input_parser.star
+index 539dec4..babdc68 100644
+--- a/src/package_io/input_parser.star
++++ b/src/package_io/input_parser.star
+@@ -976,8 +976,10 @@ def input_parser(plan, input_args):
+             ],
+             vrf_state_url=result["network_params"]["vrf_state_url"],
+             xmss_cache_url=result["network_params"]["xmss_cache_url"],
+-            core_size=result["network_params"]["core_size"],
+-            orbit_size=result["network_params"]["orbit_size"],
++            aggregation_cutoff_bps=result["network_params"]["aggregation_cutoff_bps"],
++            aggregate_due_bps_pq=result["network_params"]["aggregate_due_bps_pq"],
++            aggregator_delay_bps=result["network_params"]["aggregator_delay_bps"],
++            x_committee_counts=result["network_params"]["x_committee_counts"],
+             frames_enabled=result["network_params"]["frames_enabled"],
+             network=result["network_params"]["network"],
+             min_validator_withdrawability_delay=result["network_params"][
+@@ -1072,11 +1074,6 @@ def input_parser(plan, input_args):
+             withdrawal_type=result["network_params"]["withdrawal_type"],
+             withdrawal_address=result["network_params"]["withdrawal_address"],
+             validator_balance=result["network_params"]["validator_balance"],
+-            validator_balance_tiers=result["network_params"]["validator_balance_tiers"],
+-            validator_balance_tier_chunk=result["network_params"][
+-                "validator_balance_tier_chunk"
+-            ],
+-            validator_balance_seed=result["network_params"]["validator_balance_seed"],
+             min_epochs_for_data_column_sidecars_requests=result["network_params"][
+                 "min_epochs_for_data_column_sidecars_requests"
+             ],
+@@ -1774,6 +1771,18 @@ def parse_network_params(plan, input_args):
+                 )
+             )
+
++        committee_counts = result["network_params"]["x_committee_counts"]
++        for index, count in enumerate(committee_counts):
++            if type(count) != "int" or count < 1 or (count & (count - 1)) != 0:
++                fail(
++                    "x_committee_counts entries must be powers of two, got {0}".format(
++                        count
++                    )
++                )
++            if count in committee_counts[:index]:
++                fail("x_committee_counts entry {0} is repeated".format(count))
++    elif len(result["network_params"]["x_committee_counts"]) > 0:
++        fail("x_committee_counts needs pq_fork_epoch: 0")
+     if result["network_params"]["seconds_per_slot"] == 0:
+         fail("seconds_per_slot is 0 needs to be > 0 ")
+
+@@ -1972,9 +1981,11 @@ def default_network_params():
+         "heze_fork_epoch": constants.FAR_FUTURE_EPOCH,
+         "pq_fork_epoch": constants.FAR_FUTURE_EPOCH,
+         "xmss_pubkey_url": "",
+-        "attestation_subnet_count_pq": 1,
+-        "core_size": 7168,
+-        "orbit_size": 1024,
++        "attestation_subnet_count_pq": 16,
++        "aggregation_cutoff_bps": 4000,
++        "aggregate_due_bps_pq": 6000,
++        "aggregator_delay_bps": 500,
++        "x_committee_counts": [],
+         "vrf_state_url": "",
+         "xmss_cache_url": "",
+         "frames_enabled": False,
+@@ -2020,9 +2031,6 @@ def default_network_params():
+         "withdrawal_type": "0x02",
+         "withdrawal_address": "0x8943545177806ED17B9F23F0a21ee5948eCaa776",
+         "validator_balance": 32,
+-        "validator_balance_tiers": "",
+-        "validator_balance_tier_chunk": 0,
+-        "validator_balance_seed": "",
+         "min_epochs_for_data_column_sidecars_requests": 4096,
+         "builder_count": 0,
+         "builder_balance": 100,
+@@ -2070,9 +2078,11 @@ def default_minimal_network_params():
+         "heze_fork_epoch": constants.FAR_FUTURE_EPOCH,
+         "pq_fork_epoch": constants.FAR_FUTURE_EPOCH,
+         "xmss_pubkey_url": "",
+-        "attestation_subnet_count_pq": 1,
+-        "core_size": 7168,
+-        "orbit_size": 1024,
++        "attestation_subnet_count_pq": 16,
++        "aggregation_cutoff_bps": 4000,
++        "aggregate_due_bps_pq": 6000,
++        "aggregator_delay_bps": 500,
++        "x_committee_counts": [],
+         "vrf_state_url": "",
+         "xmss_cache_url": "",
+         "frames_enabled": False,
+@@ -2118,9 +2128,6 @@ def default_minimal_network_params():
+         "withdrawal_type": "0x02",
+         "withdrawal_address": "0x8943545177806ED17B9F23F0a21ee5948eCaa776",
+         "validator_balance": 32,
+-        "validator_balance_tiers": "",
+-        "validator_balance_tier_chunk": 0,
+-        "validator_balance_seed": "",
+         "min_epochs_for_data_column_sidecars_requests": 4096,
+         "builder_count": 0,
+         "builder_balance": 100,
+diff --git a/src/package_io/sanity_check.star b/src/package_io/sanity_check.star
+index f8396ef..23feb8d 100644
+--- a/src/package_io/sanity_check.star
++++ b/src/package_io/sanity_check.star
+@@ -258,8 +258,10 @@ SUBCATEGORY_PARAMS = {
+         "pq_fork_epoch",
+         "xmss_pubkey_url",
+         "attestation_subnet_count_pq",
+-        "core_size",
+-        "orbit_size",
++        "aggregation_cutoff_bps",
++        "aggregate_due_bps_pq",
++        "aggregator_delay_bps",
++        "x_committee_counts",
+         "vrf_state_url",
+         "xmss_cache_url",
+         "frames_enabled",
+@@ -305,9 +307,6 @@ SUBCATEGORY_PARAMS = {
+         "withdrawal_type",
+         "withdrawal_address",
+         "validator_balance",
+-        "validator_balance_tiers",
+-        "validator_balance_tier_chunk",
+-        "validator_balance_seed",
+         "min_epochs_for_data_column_sidecars_requests",
+         "builder_count",
+         "builder_balance",
+diff --git a/src/prelaunch_data_generator/el_cl_genesis/el_cl_genesis_generator.star b/src/prelaunch_data_generator/el_cl_genesis/el_cl_genesis_generator.star
+index 1967cbc..2191e44 100644
+--- a/src/prelaunch_data_generator/el_cl_genesis/el_cl_genesis_generator.star
++++ b/src/prelaunch_data_generator/el_cl_genesis/el_cl_genesis_generator.star
+@@ -173,8 +173,12 @@ def new_env_file_for_el_cl_genesis_data(
+         "XMSSLeaves": constants.DEFAULT_XMSS_LEAVES,
+         "VRFSlots": constants.DEFAULT_VRF_SLOTS,
+         "AttestationSubnetCountPQ": network_params.attestation_subnet_count_pq,
+-        "CoreSize": network_params.core_size,
+-        "OrbitSize": network_params.orbit_size,
++        "AggregationCutoffBps": network_params.aggregation_cutoff_bps,
++        "AggregateDueBpsPq": network_params.aggregate_due_bps_pq,
++        "AggregatorDelayBps": network_params.aggregator_delay_bps,
++        "XCommitteeCounts": ",".join(
++            [str(count) for count in network_params.x_committee_counts]
++        ),
+         "FramesEnabled": "true" if frames_enabled else "false",
+         "GenesisForkVersion": constants.GENESIS_FORK_VERSION,
+         "AltairForkVersion": constants.ALTAIR_FORK_VERSION,
+@@ -236,13 +240,6 @@ def new_env_file_for_el_cl_genesis_data(
+         "WithdrawalType": "{0}".format(network_params.withdrawal_type),
+         "WithdrawalAddress": network_params.withdrawal_address,
+         "ValidatorBalance": int(network_params.validator_balance * 1000000000),
+-        "ValidatorBalanceTiers": network_params.validator_balance_tiers,
+-        "ValidatorBalanceTierChunk": "{0}".format(
+-            network_params.validator_balance_tier_chunk
+-        )
+-        if network_params.validator_balance_tier_chunk > 0
+-        else "",
+-        "ValidatorBalanceSeed": network_params.validator_balance_seed,
+         "BuilderCount": network_params.builder_count,
+         "BuilderBalance": int(network_params.builder_balance * 1000000000)
+         if network_params.builder_balance > 0
+diff --git a/src/prelaunch_data_generator/validator_keystores/validator_keystore_generator.star b/src/prelaunch_data_generator/validator_keystores/validator_keystore_generator.star
+index c3c77fe..3680f86 100644
+--- a/src/prelaunch_data_generator/validator_keystores/validator_keystore_generator.star
++++ b/src/prelaunch_data_generator/validator_keystores/validator_keystore_generator.star
+@@ -11,7 +11,7 @@ PRYSM_PASSWORD_FILEPATH_ON_GENERATOR = "/tmp/prysm-password.txt"
+
+ KEYSTORES_GENERATION_TOOL_NAME = "/app/eth2-val-tools"
+
+-ETH_VAL_TOOLS_IMAGE = "ghcr.io/ethpandaops/eth2-val-tools:master"
++ETH_VAL_TOOLS_IMAGE = "ghcr.io/ethpandaops/eth2-val-tools@sha256:b6620b70ebe0cff189ba8e5a353dd9b553c7bb72102e32ee104d8ace9595bd54"
+
+ SUCCESSFUL_EXEC_CMD_EXIT_CODE = 0
+
+diff --git a/static_files/genesis-generation-config/el-cl/values.env.tmpl b/static_files/genesis-generation-config/el-cl/values.env.tmpl
+index 2578994..1d27010 100644
+--- a/static_files/genesis-generation-config/el-cl/values.env.tmpl
++++ b/static_files/genesis-generation-config/el-cl/values.env.tmpl
+@@ -29,17 +29,16 @@ export XMSS_PUBKEY_URL="{{ .XMSSPubkeyURL }}"
+ export XMSS_LEAVES="{{ .XMSSLeaves }}"
+ export VRF_SLOTS="{{ .VRFSlots }}"
+ export ATTESTATION_SUBNET_COUNT_PQ={{ .AttestationSubnetCountPQ }}
+-export CORE_SIZE={{ .CoreSize }}
+-export ORBIT_SIZE={{ .OrbitSize }}
++export AGGREGATION_CUTOFF_BPS={{ .AggregationCutoffBps }}
++export AGGREGATE_DUE_BPS_PQ={{ .AggregateDueBpsPq }}
++export AGGREGATOR_DELAY_BPS={{ .AggregatorDelayBps }}
++export X_COMMITTEE_COUNTS="{{ .XCommitteeCounts }}"
+ # Temporary hack while FOCIL is kept separate from frames: auto-enabled when
+ # any participant image contains "frame" or "bogota"
+ export FRAMES_ENABLED="{{ .FramesEnabled }}"
+ export WITHDRAWAL_TYPE="{{ .WithdrawalType }}"
+ export WITHDRAWAL_ADDRESS="{{ .WithdrawalAddress }}"
+ export VALIDATOR_BALANCE="{{ .ValidatorBalance }}"
+-export VALIDATOR_BALANCE_TIERS="{{ .ValidatorBalanceTiers }}"
+-export VALIDATOR_BALANCE_TIER_CHUNK="{{ .ValidatorBalanceTierChunk }}"
+-export VALIDATOR_BALANCE_SEED="{{ .ValidatorBalanceSeed }}"
+ export SHUFFLE_VALIDATORS="{{ .ShuffleValidators }}"
+ export GENESIS_TIMESTAMP={{ .UnixTimestamp }}
+ export GENESIS_DELAY={{ .GenesisDelay }}

@@ -126,6 +126,7 @@ impl EpochDuties {
 
 pub struct DutySchedule {
     proposes: bool,
+    head_epoch: Option<u64>,
     epochs: [EpochDuties; 2],
 }
 
@@ -138,7 +139,7 @@ impl DutySchedule {
             ptc: Fetched::new(),
             subscription: Fetch::Done,
         };
-        Self { proposes, epochs: [empty(), empty()] }
+        Self { proposes, head_epoch: None, epochs: [empty(), empty()] }
     }
 
     pub fn roll(&mut self, current_epoch: u64) {
@@ -173,6 +174,15 @@ impl DutySchedule {
         }
         for entry in &mut self.epochs {
             let Some(epoch) = entry.epoch else { continue };
+            // The previous head cannot serve next epoch's duties. Wait for the
+            // boundary head, or try next slot if the head event never arrives.
+            let current = slot / SLOTS_PER_EPOCH;
+            if epoch > current &&
+                slot.is_multiple_of(SLOTS_PER_EPOCH) &&
+                self.head_epoch.is_some_and(|head| head < current)
+            {
+                continue;
+            }
             if entry.attesters.is_due(slot) {
                 let id = requests.attester_duties(epoch, validators.known_indices());
                 entry.attesters.fetch = Fetch::InFlight(id);
@@ -284,6 +294,7 @@ impl DutySchedule {
     /// E + 1's.
     pub fn on_head(&mut self, head: &Head) {
         let head_epoch = head.slot / SLOTS_PER_EPOCH;
+        self.head_epoch = Some(head_epoch);
         let expected = [
             (head_epoch, head.previous_duty_dependent_root),
             (head_epoch + 1, head.current_duty_dependent_root),
@@ -511,6 +522,30 @@ mod tests {
             previous_duty_dependent_root: [previous; 32],
             current_duty_dependent_root: [current; 32],
             ..Head::default()
+        }
+    }
+
+    #[test]
+    fn next_epoch_fetch_waits_for_the_boundary_head_or_one_slot() {
+        let validators = validators();
+        for head_arrives in [true, false] {
+            let mut schedule = DutySchedule::new(true);
+            let mut requests = BeaconRequests::default();
+            schedule.on_head(&head(63, 1, 2));
+            schedule.roll(2);
+            schedule.request_due(64, &validators, &mut requests);
+            let current = sent(&mut requests);
+            assert_eq!(current.len(), 3);
+            assert!(current.iter().all(|(_, path)| path.ends_with("/2")));
+
+            if head_arrives {
+                schedule.on_head(&head(64, 2, 3));
+            }
+            let slot = if head_arrives { 64 } else { 65 };
+            schedule.request_due(slot, &validators, &mut requests);
+            let next = sent(&mut requests);
+            assert_eq!(next.len(), 3);
+            assert!(next.iter().all(|(_, path)| path.ends_with("/3")));
         }
     }
 

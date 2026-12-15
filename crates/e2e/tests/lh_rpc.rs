@@ -14,15 +14,21 @@ use lh_common::{
     libp2p_to_silver_peer_id, wait_for_silver_connect,
 };
 use silver_common::{
-    PeerConnectionId, RpcRequest,
-    ssz_view::{METADATA_SIZE, STATUS_V2_SIZE},
-    test_util::ShmemDir,
+    P2pSend, PeerConnectionId, RpcInbound, RpcOutbound, RpcRequest, RpcResponse,
+    RpcResponseOutbound, TCacheProducer,
+    ssz_view::{METADATA_SIZE, METADATA_V4_SIZE, STATUS_V2_SIZE},
+    test_util::{ShmemDir, SynthBid, SynthBlock, empty_signed_envelope_pq},
+    typed,
 };
-use silver_e2e::{LhClient, lh_client};
+use silver_e2e::{
+    LhClient,
+    lh_client::{self, BLOCKS_BY_RANGE_PROTOCOL, ENVELOPES_BY_RANGE_PROTOCOL, RANGE_DIGEST},
+};
 use tracing_subscriber::filter::LevelFilter;
 
 const PING_PROTOCOL: &str = lh_client::PING_PROTOCOL;
 const STATUS_V2_PROTOCOL: &str = lh_client::STATUS_V2_PROTOCOL;
+const METADATA_V4_PROTOCOL: &str = lh_client::METADATA_V4_PROTOCOL;
 const METADATA_V3_PROTOCOL: &str = lh_client::METADATA_V3_PROTOCOL;
 
 // ─── silver-as-server tests ────────────────────────────────────────────
@@ -90,14 +96,26 @@ fn silver_responds_to_status_v2() {
 
 #[test]
 fn silver_responds_to_metadata() {
+    metadata_response(22, METADATA_V3_PROTOCOL);
+}
+
+#[test]
+fn silver_responds_to_metadata_v4_without_syncnets() {
+    metadata_response(23, METADATA_V4_PROTOCOL);
+}
+
+fn metadata_response(seed: u8, protocol: &str) {
     tracing_subscriber::fmt().with_max_level(LevelFilter::INFO).try_init().ok();
 
-    let (mut silver, _td) = build_silver_listener(22);
+    let (mut silver, _td) = build_silver_listener(seed);
     let mut canned = DUMMY_METADATA;
     canned[0] = 0x77;
+    canned[8] = 0xab;
+    canned[16] = 0x0f;
+    canned[17] = 0x20;
     silver.controller.set_metadata(canned);
 
-    let mut client = LhClient::new_dialer_for(METADATA_V3_PROTOCOL);
+    let mut client = LhClient::new_dialer_for(protocol);
     client.dial(silver.addr).expect("dial");
 
     drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
@@ -105,7 +123,7 @@ fn silver_responds_to_metadata() {
     });
     let peer = client.connected_peer().expect("connected");
 
-    let req_id = client.send_metadata(peer);
+    let req_id = client.send_request(peer, protocol, Vec::new());
 
     let mut response = None;
     drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
@@ -114,8 +132,13 @@ fn silver_responds_to_metadata() {
     });
     let (result, body) = response.expect("no MetaData response");
     assert_eq!(result, 0);
-    assert_eq!(body.len(), METADATA_SIZE);
-    assert_eq!(&body[..], &canned[..]);
+    if protocol == METADATA_V4_PROTOCOL {
+        assert_eq!(body.len(), METADATA_V4_SIZE);
+        assert_eq!(&body[..16], &canned[..16]);
+        assert_eq!(&body[16..], &canned[17..]);
+    } else {
+        assert_eq!(&body[..], &canned[..]);
+    }
 }
 
 // ─── silver-as-client tests ────────────────────────────────────────────
@@ -135,6 +158,7 @@ fn drive_silver_dialer(
     client.set_auto_response(STATUS_V2_PROTOCOL, vec![0u8; STATUS_V2_SIZE]);
     client.set_auto_response(METADATA_V3_PROTOCOL, vec![0u8; METADATA_SIZE]);
 
+    client.set_auto_response(METADATA_V4_PROTOCOL, vec![0u8; METADATA_V4_SIZE]);
     let lh_addr = client.listen_addr().expect("lh listening");
     let lh_silver_pid = libp2p_to_silver_peer_id(client.local_peer_id());
     silver.network.p2p_mut().connect(lh_silver_pid, lh_addr, Instant::now()).expect("connect");
@@ -200,20 +224,131 @@ fn silver_sends_status_to_libp2p() {
 
 #[test]
 fn silver_sends_metadata_to_libp2p() {
+    metadata_request(32, METADATA_V3_PROTOCOL, RpcRequest::MetaData);
+}
+
+#[test]
+fn silver_sends_metadata_v4_to_libp2p() {
+    metadata_request(33, METADATA_V4_PROTOCOL, RpcRequest::MetaDataV4);
+}
+
+fn metadata_request(seed: u8, protocol: &str, request: RpcRequest) {
     tracing_subscriber::fmt().with_max_level(LevelFilter::INFO).try_init().ok();
 
-    let (mut silver, mut client, peer, _td) = drive_silver_dialer(32);
-    inject_silver_rpc_request(&mut silver, peer, /* application_id */ 3, RpcRequest::MetaData);
+    let (mut silver, mut client, peer, _td) = drive_silver_dialer(seed);
+    inject_silver_rpc_request(&mut silver, peer, /* application_id */ 3, request);
 
     let received = drive_until(&mut silver, &mut client, Duration::from_secs(5), |_, c| {
-        c.received_requests().iter().any(|r| r.protocol.as_ref() == METADATA_V3_PROTOCOL)
+        c.received_requests().iter().any(|r| r.protocol.as_ref() == protocol)
     });
     assert!(received, "libp2p never observed MetaData request");
 
     let req = client
         .received_requests()
         .iter()
-        .find(|r| r.protocol.as_ref() == METADATA_V3_PROTOCOL)
+        .find(|r| r.protocol.as_ref() == protocol)
         .expect("metadata req");
     assert!(req.body.is_empty(), "MetaData body should be empty, got {} bytes", req.body.len());
+}
+
+#[test]
+fn pq_ranges_round_trip_in_both_directions() {
+    const SLOT: u64 = 100;
+    for (seed, request, bytes) in [
+        (
+            34,
+            RpcRequest::blocks_by_range(SLOT, 1),
+            SynthBlock::pq(SLOT, SynthBid::new(&[])).into_bytes(),
+        ),
+        (35, RpcRequest::envelopes_by_range(SLOT, 1), empty_signed_envelope_pq(SLOT, [42; 32])),
+    ] {
+        let (protocol, body) = match request {
+            RpcRequest::BlocksByRange(body) => (BLOCKS_BY_RANGE_PROTOCOL, body.to_vec()),
+            RpcRequest::ExecutionPayloadEnvelopesByRange(body) => {
+                (ENVELOPES_BY_RANGE_PROTOCOL, body.to_vec())
+            }
+            _ => unreachable!(),
+        };
+        let (mut silver, _td) = build_silver_listener(seed);
+        let mut client = LhClient::new_dialer_for(protocol);
+        client.set_auto_response(protocol, bytes.clone());
+        client.dial(silver.addr).unwrap();
+        let timeout = Duration::from_secs(5);
+        let peer = wait_for_silver_connect(&mut silver, &mut client, timeout).unwrap();
+        assert!(drive_until(&mut silver, &mut client, timeout, |_, c| c
+            .connected_peer()
+            .is_some()));
+        let id = client.send_request(client.connected_peer().unwrap(), protocol, body.clone());
+        let mut stream = None;
+        assert!(drive_until(&mut silver, &mut client, timeout, |s, _| {
+            s.injector_adapter.consume::<RpcInbound, _>(|event, _| {
+                if let RpcInbound::Request(req) = event &&
+                    req.stream_id.protocol() == request.protocol()
+                {
+                    match req.request {
+                        RpcRequest::BlocksByRange(ssz) => assert_eq!(ssz.as_slice(), body),
+                        RpcRequest::ExecutionPayloadEnvelopesByRange(ssz) => {
+                            assert_eq!(ssz.as_slice(), body)
+                        }
+                        _ => unreachable!(),
+                    }
+                    stream = Some(req.stream_id);
+                }
+            });
+            stream.is_some()
+        }));
+        let stream_id = stream.unwrap();
+        let mut reservation = silver.rpc_out_producer.reserve(bytes.len(), true).unwrap();
+        reservation.buffer().unwrap().copy_from_slice(&bytes);
+        reservation.increment_offset(bytes.len());
+        let ssz = typed::Read::produced(reservation.read());
+        let chunk = if protocol == BLOCKS_BY_RANGE_PROTOCOL {
+            RpcResponse::BeaconBlock { fork_digest: RANGE_DIGEST, ssz }
+        } else {
+            RpcResponse::ExecutionPayloadEnvelope { fork_digest: RANGE_DIGEST, ssz }
+        };
+        for response in [chunk, RpcResponse::Complete] {
+            silver.injector_adapter.produce(P2pSend::Rpc(RpcOutbound::Response(
+                RpcResponseOutbound { stream_id, response },
+            )));
+        }
+        assert!(drive_until(&mut silver, &mut client, timeout, |_, c| {
+            let Some((result, chunk)) = c.take_response(id) else { return false };
+            assert_eq!(result, 0);
+            assert_eq!(chunk, bytes);
+            true
+        }));
+
+        inject_silver_rpc_request(&mut silver, peer, 42, request);
+        let mut received = None;
+        let mut complete = false;
+        assert!(drive_until(&mut silver, &mut client, timeout, |s, _| {
+            s.injector_adapter.consume::<RpcInbound, _>(|event, _| {
+                if let RpcInbound::Response(resp) = event &&
+                    resp.stream_id.protocol() == request.protocol()
+                {
+                    match resp.response {
+                        RpcResponse::BeaconBlock { fork_digest, ssz } |
+                        RpcResponse::ExecutionPayloadEnvelope { fork_digest, ssz } => {
+                            assert_eq!(fork_digest, RANGE_DIGEST);
+                            received = Some(ssz);
+                        }
+                        RpcResponse::Complete => complete = true,
+                        _ => unreachable!(),
+                    }
+                }
+            });
+            received.is_some() && complete
+        }));
+        assert!(
+            client
+                .received_requests()
+                .iter()
+                .any(|req| req.protocol.as_ref() == protocol && req.body == body)
+        );
+        let chunk = silver.rpc_in_ra.acquire(received.unwrap());
+        assert_eq!(chunk.buffer().unwrap().0, bytes);
+        drop(chunk);
+        silver.rpc_in_ra.free();
+    }
 }

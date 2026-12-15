@@ -7,27 +7,19 @@ pyspec build. Regenerate against a consensus-specs checkout at `pq` commit `4aa9
     python3 -m venv venv
     venv/bin/pip install -e "$SPECS[test]" cramjam
     (venv=$PWD/venv; cd "$SPECS" && "$venv/bin/python" -m pysetup.generate_specs --all-forks)
-    generated=$(mktemp -d)
-    export PYTHONPATH="$PWD:$generated"
-    venv/bin/python pre_s4.py > "$generated/pq_pre_s4.py"
-    export SILVER_PRE_S4=1
+    export PYTHONPATH="$PWD"
     venv/bin/python gen_reference_vectors.py 1 > reference_vectors.txt
 
-Unset `SILVER_PRE_S4` to generate the native leanVM 0.24 vectors instead.
 Use the same environment for `gen_reference_state.py`.
 
 `generate_specs` writes the git-ignored `tests/core/pyspec/eth_consensus_specs/<fork>/`.
 """
 
 import hashlib
-import os
 import random
 import sys
 
-if os.environ.get("SILVER_PRE_S4") == "1":
-    import pq_pre_s4 as spec
-else:
-    from eth_consensus_specs.pq import mainnet as spec
+from eth_consensus_specs.pq import mainnet as spec
 
 rng = random.Random(int(sys.argv[1]) if len(sys.argv) > 1 else 0)
 

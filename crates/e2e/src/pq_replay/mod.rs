@@ -3,11 +3,10 @@
 
 mod api_stand_in;
 mod arrivals;
-mod fixture;
+pub mod fixture;
 mod gossip_writer;
-mod pq_state_ssz;
 mod report;
-mod synth;
+pub mod synth;
 mod tile;
 mod vote_builder;
 

@@ -2,7 +2,11 @@ use std::mem;
 
 use rustc_hash::FxHashMap;
 use silver_beacon_state_data::B256;
-use silver_common::{Nanos, TRead, ticker::SlotTicker};
+use silver_common::{
+    Nanos, TRead,
+    ssz_view::{SigningRoot, XMSSPubkey},
+    ticker::SlotTicker,
+};
 
 use super::{
     claims::{Committee, VerifiedVote},
@@ -50,8 +54,8 @@ impl AttestationRoot {
 struct WaitingVote {
     /// The single attestation in `PqInput`.
     pin: TRead,
-    message: B256,
-    pubkey: B256,
+    message: SigningRoot,
+    pubkey: XMSSPubkey,
     validator: u32,
     committee_position: usize,
 }

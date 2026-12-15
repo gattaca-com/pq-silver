@@ -341,8 +341,8 @@ pub mod tests {
     use super::*;
     use crate::beacon_link::requests::tests::{attestation_data_json, attestation_data_ssz};
 
-    pub const PUBKEY_A: XMSSPubkey = [0xaa; 32];
-    pub const PUBKEY_B: XMSSPubkey = [0xbb; 32];
+    pub const PUBKEY_A: XMSSPubkey = [0xaa; size_of::<XMSSPubkey>()];
+    pub const PUBKEY_B: XMSSPubkey = [0xbb; size_of::<XMSSPubkey>()];
 
     pub fn validators_json(entries: &[(XMSSPubkey, u64)]) -> String {
         let data = entries

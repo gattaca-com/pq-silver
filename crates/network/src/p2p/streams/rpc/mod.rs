@@ -23,7 +23,7 @@ use silver_common::{
     ssz_view::{
         BLOCKS_BY_RANGE_REQ_SIZE, BeaconBlocksByRangeRequestView, DC_BY_RANGE_REQ_MAX,
         EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE, ExecutionPayloadEnvelopesByRangeRequestView,
-        GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
+        GOODBYE_SIZE, METADATA_SIZE, METADATA_V4_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
     },
     typed::{Pin, Reader},
 };
@@ -125,6 +125,7 @@ pub(crate) enum AcquiredRpcResponse {
     StatusV2([u8; STATUS_V2_SIZE]),
     Ping([u8; PING_SIZE]),
     MetaData([u8; METADATA_SIZE]),
+    MetaDataV4([u8; METADATA_V4_SIZE]),
     BeaconBlock { fork_digest: [u8; 4], ssz: Pin<StorageDelivery, Network> },
     DataColumnSidecar { fork_digest: [u8; 4], ssz: Pin<StorageDelivery, Network> },
     ExecutionPayloadEnvelope { fork_digest: [u8; 4], ssz: Pin<StorageDelivery, Network> },
@@ -147,6 +148,7 @@ impl From<(OutboundResponse, &mut Reader<Network>)> for AcquiredRpcResponse {
             RpcResponse::StatusV2(b) => Self::StatusV2(b),
             RpcResponse::Ping(b) => Self::Ping(b),
             RpcResponse::MetaData(b) => Self::MetaData(b),
+            RpcResponse::MetaDataV4(b) => Self::MetaDataV4(b),
             RpcResponse::BeaconBlock { fork_digest, ssz } => {
                 let acquired = consumer.acquire(ssz);
                 Self::BeaconBlock { fork_digest, ssz: acquired }
@@ -172,6 +174,7 @@ impl From<AcquiredRpcResponse> for OutboundResponse {
             AcquiredRpcResponse::StatusV2(b) => Self::StatusV2(b),
             AcquiredRpcResponse::Ping(b) => Self::Ping(b),
             AcquiredRpcResponse::MetaData(b) => Self::MetaData(b),
+            AcquiredRpcResponse::MetaDataV4(b) => Self::MetaDataV4(b),
             AcquiredRpcResponse::BeaconBlock { fork_digest, ssz } => {
                 Self::BeaconBlock { fork_digest, ssz: ssz.original() }
             }
@@ -195,6 +198,7 @@ pub(crate) enum AcquiredRpcRequest {
     Ping([u8; PING_SIZE]),
     Goodbye([u8; GOODBYE_SIZE]),
     MetaData,
+    MetaDataV4,
     BlocksByRange([u8; BLOCKS_BY_RANGE_REQ_SIZE]),
     BlockByRoot(Pin<ControlRpc, Network>),
     DataColumnsByRange { ssz: [u8; DC_BY_RANGE_REQ_MAX], len: usize },
@@ -211,6 +215,7 @@ impl AcquiredRpcRequest {
             AcquiredRpcRequest::Ping(_) => StreamProtocol::Ping,
             AcquiredRpcRequest::Goodbye(_) => StreamProtocol::Goodbye,
             AcquiredRpcRequest::MetaData => StreamProtocol::Metadata,
+            AcquiredRpcRequest::MetaDataV4 => StreamProtocol::MetadataV4,
             AcquiredRpcRequest::BlocksByRange(_) => StreamProtocol::BeaconBlocksByRange,
             AcquiredRpcRequest::BlockByRoot { .. } => StreamProtocol::BeaconBlocksByRoot,
             AcquiredRpcRequest::DataColumnsByRange { .. } => {
@@ -238,7 +243,8 @@ impl AcquiredRpcRequest {
             Self::StatusV2(_) |
             Self::Ping(_) |
             Self::Goodbye(_) |
-            Self::MetaData => 1,
+            Self::MetaData |
+            Self::MetaDataV4 => 1,
             Self::BlocksByRange(ssz) => BeaconBlocksByRangeRequestView::count(ssz),
             Self::ExecutionPayloadEnvelopesByRange(ssz) => {
                 ExecutionPayloadEnvelopesByRangeRequestView::count(ssz)
@@ -263,6 +269,7 @@ impl From<(RpcRequest, &mut Reader<Network>)> for AcquiredRpcRequest {
             RpcRequest::Ping(b) => Self::Ping(b),
             RpcRequest::Goodbye(b) => Self::Goodbye(b),
             RpcRequest::MetaData => Self::MetaData,
+            RpcRequest::MetaDataV4 => Self::MetaDataV4,
             RpcRequest::BlocksByRange(b) => Self::BlocksByRange(b),
             RpcRequest::BlockByRoot(tcache_read) => {
                 let acquired = consumer.acquire(tcache_read);
@@ -292,6 +299,7 @@ impl From<AcquiredRpcRequest> for RpcRequest {
             AcquiredRpcRequest::Ping(b) => Self::Ping(b),
             AcquiredRpcRequest::Goodbye(b) => Self::Goodbye(b),
             AcquiredRpcRequest::MetaData => Self::MetaData,
+            AcquiredRpcRequest::MetaDataV4 => Self::MetaDataV4,
             AcquiredRpcRequest::BlocksByRange(b) => Self::BlocksByRange(b),
             AcquiredRpcRequest::BlockByRoot(read) => Self::BlockByRoot(read.original()),
             AcquiredRpcRequest::DataColumnsByRange { ssz, len } => {

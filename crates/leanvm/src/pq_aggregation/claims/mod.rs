@@ -4,7 +4,8 @@ use silver_common::{
     LeafKey, PqVote, TRead,
     leanvm::MAX_PROOF_CLAIMS,
     ssz_view::{
-        ATTESTATION_DATA_SIZE, AttestationDataView, SINGLE_ATT_PQ_SIZE, SingleAttestationPqView,
+        ATTESTATION_DATA_SIZE, AttestationDataView, SINGLE_ATT_PQ_SIZE, SigningRoot,
+        SingleAttestationPqView, XMSSPubkey,
     },
 };
 
@@ -45,8 +46,8 @@ pub struct VerifiedVote<'a> {
     pub pin: &'a TRead,
     pub single: &'a [u8; SINGLE_ATT_PQ_SIZE],
     pub data_root: B256,
-    pub message: [u8; 32],
-    pub pubkey: [u8; 32],
+    pub message: SigningRoot,
+    pub pubkey: XMSSPubkey,
     pub validator: u32,
     /// Index in the committee, which has `committee_len` members.
     pub committee_position: usize,

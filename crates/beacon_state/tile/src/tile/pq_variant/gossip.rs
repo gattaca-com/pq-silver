@@ -12,7 +12,7 @@ use silver_common::{
     ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
         AttestationDataView, BeaconBlockHeaderView, PROPOSER_SLASHING_PQ_SIZE,
-        ProposerSlashingPqView,
+        ProposerSlashingPqView, padded_signing_root,
     },
 };
 use silver_ssz::ssz_view::{
@@ -34,7 +34,7 @@ use crate::{
 /// What the PQ aggregator needs beside the aggregate's gossip bytes.
 struct PqAggregateForward {
     shuffling: u64,
-    message: B256,
+    signing_root: B256,
 }
 
 struct PqAggregateVotes {
@@ -285,9 +285,15 @@ impl BeaconStateTile {
             sample.finished = sample.closed;
         }
         match forward {
-            Some(PqAggregateForward { shuffling, message }) => {
+            Some(PqAggregateForward { shuffling, signing_root }) => {
                 let (read, woof) = (pin.to_read().into_untyped(), m.woof_aggregate);
-                producers.produce(PqInput::Aggregate { read, shuffling, message, woof, sample });
+                producers.produce(PqInput::Aggregate {
+                    read,
+                    shuffling,
+                    signing_root,
+                    woof,
+                    sample,
+                });
             }
             // A reassembled WOOF delivery has a synthetic local stream, but
             // its decoded sample cannot belong to an origin publication.
@@ -354,7 +360,8 @@ impl BeaconStateTile {
         let (_, attestation_root) = self.attestation_root_memo.roots(data.as_bytes(), &domain);
         let attesters = &self.stf_scratch.active;
         let pubkey = |attester: u32| xmss_pubkey(view.validators.pubkey(attester as usize));
-        let claims = attesters.iter().map(|&attester| claim(pubkey(attester), &attestation_root));
+        let signing_root = padded_signing_root(&attestation_root);
+        let claims = attesters.iter().map(|&attester| claim(pubkey(attester), &signing_root));
         let verify_start = Instant::now();
         let valid = self.leanvm_verifier.verify(claims, message.proof);
         sample.finished = IngestionTime::now();
@@ -366,7 +373,7 @@ impl BeaconStateTile {
         }
         *forward = merges.then_some(PqAggregateForward {
             shuffling: votes.shuffling,
-            message: attestation_root,
+            signing_root: attestation_root,
         });
         sample.pooled = if merges { PqPooled::NotReached } else { PqPooled::Unwanted };
         let arrival = forward.is_some().then(|| pin.seq());

@@ -9,16 +9,14 @@ use std::{
 use flux::{spine::SpineAdapter, tile::Tile};
 use shimvm::{
     AggregateClaims, AggregateProof, Limits, ProveError,
-    lean_sphincs::LeanSphincsPublicKey,
-    lean_xmss::{self, LeanXmssPublicKey, LeanXmssSignature},
+    lean_sphincs::{self, LeanSphincsPublicKey},
+    lean_xmss::{self, LeanXmssPublicKey},
 };
 use silver_beacon_state_data::{Slot, SpecConfig};
 use silver_common::{
     Nanos, PqInput, PqProof, RefusalCode, SilverSpine, TCache, TCacheId, TCacheProducer,
     TCacheTable, TProducer, TReadMode, TargetKey,
-    leanvm::{
-        Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE, claim,
-    },
+    leanvm::{Claim, MAX_PROOF_CLAIMS, MAX_PROOFS, MAX_STARK_PROOF_SIZE, SignedClaim, claim},
     ssz_view::ProvedAttestationView,
     test_util::{ShmemDir, TestReader},
     ticker::SlotTicker,
@@ -138,18 +136,16 @@ fn without_a_prover_a_bare_block_proof_is_seeded_and_published() {
     assert_eq!(ProvedAttestationView::proof(record), b"child");
 }
 
-fn signature_bytes(signature: &LeanXmssSignature) -> [u8; XMSS_SIGNATURE_SIZE] {
-    signature.to_bytes().try_into().unwrap()
-}
-
 #[test]
 fn signatures_of_a_merge_reach_lean_vm_unchanged() {
-    let (secret, key) = lean_xmss::key_gen(&[7; lean_xmss::SECRET_KEY_LEN]);
+    let secret =
+        lean_xmss::LeanXmssExpandedSecretKey::pruned(&[7; lean_xmss::SECRET_KEY_LEN], 7..=7)
+            .unwrap();
+    let key = secret.public_key();
     let message = [8; lean_xmss::MESSAGE_LEN];
-    secret.prepare(7);
     let signature = lean_xmss::sign(&secret, &message, 7);
     let claim = claim(&key.to_bytes(), &message);
-    let bytes = signature_bytes(&signature);
+    let bytes = signature.to_bytes();
     let inputs =
         MergeInputs { signatures: vec![(&claim, &bytes)], children: Vec::new(), log_inv_rate: 2 };
     let Ok(decoded) = Aggregation::decode(inputs, 1) else { panic!("decodes") };
@@ -173,7 +169,7 @@ fn a_merge_proves_at_its_own_rate() {
 
 #[test]
 fn a_child_that_is_no_proof_is_refused() {
-    let claims = [[7; 64]];
+    let claims = [[7; size_of::<Claim>()]];
     let inputs = MergeInputs {
         signatures: Vec::new(),
         children: vec![(&claims[..], &b"p"[..])],
@@ -190,8 +186,8 @@ fn a_proof_carries_its_claims_in_the_aggregators_encoding() {
         ..AggregateClaims::default()
     };
     let proof = merge_proof(7, &claims, b"proof".to_vec()).unwrap();
-    let mut claim = [1; 64];
-    claim[32..].fill(2);
+    let mut claim = [1; size_of::<Claim>()];
+    claim[lean_xmss::PUB_KEY_SIZE..].fill(2);
     assert_eq!(proof.claims, [claim]);
     assert_eq!(proof.proof, b"proof");
 }
@@ -202,12 +198,15 @@ fn output_the_aggregator_cannot_hold_is_refused() {
     let refused = |proved: Result<_, _>| assert!(matches!(proved, Err(RefusalCode::ProvingFailed)));
     refused(merge_proof(7, &claims, b"proof".to_vec()));
     claims.da_commitment = None;
-    claims.lean_sphincs.push((LeanSphincsPublicKey::from_bytes(&[1; 32]), [2; 32]));
+    claims.lean_sphincs.push((
+        LeanSphincsPublicKey::from_bytes(&[1; lean_sphincs::PUB_KEY_SIZE]),
+        [2; lean_sphincs::MESSAGE_LEN],
+    ));
     refused(merge_proof(7, &claims, b"proof".to_vec()));
     claims.lean_sphincs.clear();
 
     let key = LeanXmssPublicKey::from_bytes(&[1; lean_xmss::PUB_KEY_SIZE]);
-    claims.lean_xmss = vec![(key, [2; 32]); MAX_PROOF_CLAIMS + 1];
+    claims.lean_xmss = vec![(key, [2; lean_xmss::MESSAGE_LEN]); MAX_PROOF_CLAIMS + 1];
     refused(merge_proof(7, &claims, b"proof".to_vec()));
     claims.lean_xmss.truncate(1);
     refused(merge_proof(7, &claims, vec![0; MAX_STARK_PROOF_SIZE + 1]));
@@ -276,10 +275,14 @@ fn the_prover_proves_and_merges() {
     let message = [7; lean_xmss::MESSAGE_LEN];
     let signed: Vec<_> = (0..4u8)
         .map(|k| {
-            let (secret_key, public_key) = lean_xmss::key_gen(&[k; lean_xmss::SECRET_KEY_LEN]);
-            secret_key.prepare(7);
+            let secret_key = lean_xmss::LeanXmssExpandedSecretKey::pruned(
+                &[k; lean_xmss::SECRET_KEY_LEN],
+                7..=7,
+            )
+            .unwrap();
+            let public_key = secret_key.public_key();
             let signature = lean_xmss::sign(&secret_key, &message, 7);
-            (claim(&public_key.to_bytes(), &message), signature_bytes(&signature))
+            (claim(&public_key.to_bytes(), &message), signature.to_bytes())
         })
         .collect();
     let signatures = |range: std::ops::Range<usize>| {
@@ -300,10 +303,38 @@ fn the_prover_proves_and_merges() {
     eprintln!("leaf proof {} bytes, merge proof {} bytes", first.proof.len(), merged.proof.len());
     for proved in [first, merged] {
         let proof = AggregateProof::from_bytes(&proved.proof).expect("a proof");
-        let claims = aggregate_claims(&proved.claims);
+        let mut claims = aggregate_claims(&proved.claims);
         assert!(proof.verify(&claims));
+        claims.lean_xmss[0].1[0] ^= 1;
+        assert!(!proof.verify(&claims), "changed message");
+        claims.lean_xmss[0].1[0] ^= 1;
         let mut fewer = claims;
         fewer.lean_xmss.pop();
         assert!(!proof.verify(&fewer), "a claim short");
     }
+}
+
+#[test]
+#[ignore = "run from gen_proved_block.py with LEANVM_TEST_CORES"]
+fn generate_block_proof() {
+    use std::{env, fs, path::PathBuf};
+
+    let dir = PathBuf::from(env::var_os("LEANVM_FIXTURE_DIR").unwrap());
+    let bytes = fs::read(dir.join("signatures")).unwrap();
+    let (records, []) = bytes.as_chunks::<{ size_of::<SignedClaim>() }>() else {
+        panic!("partial signed claim")
+    };
+    let signatures = records
+        .iter()
+        .map(|record| {
+            let (claim, signature) = record.split_first_chunk().unwrap();
+            (claim, signature.as_array().unwrap())
+        })
+        .collect();
+    let inputs = MergeInputs { signatures, children: Vec::new(), log_inv_rate: LOG_INV_RATE as u8 };
+    let mut prover = start_prover(ProverConfig::default(), &test_cores());
+    let proved = prove(&mut prover, 1, inputs).unwrap();
+    let proof = AggregateProof::from_bytes(&proved.proof).unwrap();
+    assert!(proof.verify(&aggregate_claims(&proved.claims)));
+    fs::write(dir.join("proof"), proved.proof).unwrap();
 }

@@ -80,7 +80,7 @@ pub(crate) fn compute_score(
     ip_colocation_peers: usize,
     now: Instant,
 ) -> f64 {
-    score_breakdown(state, params, ip_colocation_peers, now).total
+    score_breakdown(state, params, ip_colocation_peers, now, false).total
 }
 
 /// Score for per-topic mesh decisions (opportunistic grafting, capped-prune
@@ -149,11 +149,15 @@ pub(crate) fn score_breakdown(
     params: &ScoreParams,
     ip_colocation_peers: usize,
     now: Instant,
+    is_pq: bool,
 ) -> ScoreBreakdown {
     let mut b = ScoreBreakdown::default();
     let activation = params.mesh_message_deliveries_activation_s;
 
     for (topic, t) in state.topic_stats.iter_mut() {
+        if is_pq && topic.is_sync_committee() {
+            continue;
+        }
         let tp = topic_params(topic);
         // P1 — time in mesh (linear, capped).
         if let Some(since) = t.meshed_since {
@@ -279,6 +283,19 @@ mod tests {
         let now = Instant::now();
         let mut state = mk_state(now);
         assert_eq!(compute_score(&mut state, &params, 1, now), 0.0);
+    }
+
+    #[test]
+    fn pq_ignores_accumulated_sync_committee_scores() {
+        let params = ScoreParams::default();
+        let now = Instant::now();
+        let mut state = mk_state(now);
+        for topic in [GossipTopic::SyncCommittee(1), GossipTopic::SyncCommitteeContributionAndProof]
+        {
+            state.topic_stats.entry(topic).or_default().invalid_deliveries = 1.0;
+        }
+        assert!(score_breakdown(&mut state, &params, 1, now, false).total < 0.0);
+        assert_eq!(score_breakdown(&mut state, &params, 1, now, true).total, 0.0);
     }
 
     #[test]
@@ -415,7 +432,7 @@ mod tests {
         t.mesh_deliveries = 1.0;
         state.topic_stats.insert(GossipTopic::BeaconBlock, t);
 
-        let b = score_breakdown(&mut state, &params, 5, now);
+        let b = score_breakdown(&mut state, &params, 5, now, false);
         let s = compute_score(&mut state, &params, 5, now);
         assert!((b.total - s).abs() < 1e-9, "breakdown {} vs compute {}", b.total, s);
     }

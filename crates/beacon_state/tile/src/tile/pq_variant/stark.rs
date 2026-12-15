@@ -1,7 +1,7 @@
 use std::ops::Range;
 
-use silver_beacon_state_data::{B256, EpochReadView, Immutable};
-use silver_common::ssz_view::AttestationDataView;
+use silver_beacon_state_data::{EpochReadView, Immutable};
+use silver_common::ssz_view::{AttestationDataView, SigningRoot, padded_signing_root};
 
 use crate::stf::attester_signing_root;
 
@@ -9,7 +9,7 @@ use crate::stf::attester_signing_root;
 /// into [`StarkClaims::signers`]. A leanVM claim carries no leaf index, so
 /// none is kept.
 struct Statement {
-    message: B256,
+    message: SigningRoot,
     signers: Range<usize>,
 }
 
@@ -53,7 +53,10 @@ impl StarkClaims {
         epoch: &EpochReadView,
         data: AttestationDataView,
     ) -> AttestationStatements<'_> {
-        AttestationStatements { message: attester_signing_root(imm, epoch, data), claims: self }
+        AttestationStatements {
+            message: padded_signing_root(&attester_signing_root(imm, epoch, data)),
+            claims: self,
+        }
     }
 
     /// Claims `proof`, a slice of the body, proves the statements pushed
@@ -68,7 +71,7 @@ impl StarkClaims {
     pub fn proofs<'a>(
         &'a self,
         block: &'a [u8],
-    ) -> impl Iterator<Item = (impl Iterator<Item = (u32, &'a B256)>, &'a [u8])> {
+    ) -> impl Iterator<Item = (impl Iterator<Item = (u32, &'a SigningRoot)>, &'a [u8])> {
         let start = block.as_ptr() as usize;
         assert!(
             start <= self.body.start && self.body.end <= start + block.len(),
@@ -101,7 +104,7 @@ impl StarkClaims {
 
 pub(crate) struct AttestationStatements<'a> {
     claims: &'a mut StarkClaims,
-    message: B256,
+    message: SigningRoot,
 }
 
 impl AttestationStatements<'_> {
@@ -117,7 +120,7 @@ impl AttestationStatements<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttestationStatements, StarkClaims};
+    use super::{AttestationStatements, SigningRoot, StarkClaims};
 
     #[test]
     fn each_proof_comes_with_its_statements_signers() {
@@ -125,9 +128,11 @@ mod tests {
         let body = &block[1..];
         let mut claims = StarkClaims::default();
         claims.begin(body);
-        AttestationStatements { claims: &mut claims, message: [1; 32] }.push([4, 5]);
+        AttestationStatements { claims: &mut claims, message: [1; size_of::<SigningRoot>()] }
+            .push([4, 5]);
         claims.push_proof(0, &body[..2]);
-        AttestationStatements { claims: &mut claims, message: [2; 32] }.push([6]);
+        AttestationStatements { claims: &mut claims, message: [2; size_of::<SigningRoot>()] }
+            .push([6]);
         claims.push_proof(1, &body[2..]);
 
         let proofs: Vec<_> = claims
@@ -136,8 +141,13 @@ mod tests {
                 (signed.map(|(signer, message)| (signer, *message)).collect(), proof)
             })
             .collect::<Vec<(Vec<_>, _)>>();
-        let expected =
-            [(vec![(4, [1; 32]), (5, [1; 32])], &[1, 2][..]), (vec![(6, [2; 32])], &[3][..])];
+        let expected = [
+            (
+                vec![(4, [1; size_of::<SigningRoot>()]), (5, [1; size_of::<SigningRoot>()])],
+                &[1, 2][..],
+            ),
+            (vec![(6, [2; size_of::<SigningRoot>()])], &[3][..]),
+        ];
         assert_eq!(proofs, expected);
     }
 }

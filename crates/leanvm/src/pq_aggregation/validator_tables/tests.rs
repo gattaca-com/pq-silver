@@ -7,8 +7,8 @@ fn at(slot: Slot, committee: u16) -> CommitteeKey {
     CommitteeKey { slot, shuffling: SHUFFLING, committee }
 }
 
-fn key(validator: u32) -> B256 {
-    [validator as u8; 32]
+fn key(validator: u32) -> XMSSPubkey {
+    [validator as u8; size_of::<XMSSPubkey>()]
 }
 
 /// Committee 3 of `SLOT`: validator `100 + i` at position `i`, with keys.
@@ -25,7 +25,7 @@ fn tables() -> ValidatorTables {
 #[test]
 fn positions_resolve_into_validators_and_claims() {
     let tables = tables();
-    let message = [9; 32];
+    let message = [9; size_of::<SigningRoot>()];
 
     let validators = tables.validators(at(SLOT, 3), [1, 7].into_iter()).unwrap();
 
@@ -45,7 +45,7 @@ fn a_hole_in_a_committee_or_a_key_resolves_nothing() {
     assert_eq!(tables.validators(at(SLOT, 3), [0, 2].into_iter()), None, "a gap");
     assert_eq!(tables.validators(at(SLOT, 3), [5].into_iter()), None, "past the committee");
     assert_eq!(tables.validators(at(SLOT, 2), [0].into_iter()), None, "another committee");
-    assert_eq!(tables.claims(&[100, 101], &[0; 32]), None, "a key not sent");
+    assert_eq!(tables.claims(&[100, 101], &[0; size_of::<SigningRoot>()]), None, "a key not sent");
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn a_resend_fills_a_hole() {
     tables.add_keys(100, &[key(100)]);
 
     assert_eq!(tables.validators(at(SLOT, 3), [0, 2].into_iter()), Some(vec![100, 102]));
-    assert!(tables.claims(&[100], &[0; 32]).is_some());
+    assert!(tables.claims(&[100], &[0; size_of::<SigningRoot>()]).is_some());
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn committees_below_the_floor_are_dropped() {
     assert_eq!(tables.validators(at(SLOT + 1, 0), [0].into_iter()), Some(vec![7]));
     tables.add_committee(at(SLOT, 3), 0, &[100]);
     assert_eq!(tables.validators(at(SLOT, 3), [0].into_iter()), None, "a late range is refused");
-    assert!(tables.claims(&[100], &[0; 32]).is_some(), "keys stay");
+    assert!(tables.claims(&[100], &[0; size_of::<SigningRoot>()]).is_some(), "keys stay");
 }
 
 #[test]

@@ -82,7 +82,7 @@ fn cpus(list: &[usize]) -> String {
     }
 }
 
-/// leanVM's tier names, `crates/experimental_tiers` at `bindings-v0.19.2`.
+/// Tier names come from leanVM's `experimental_dispatch/src/tiers.rs`.
 fn instruction_sets(tier: &str) -> &'static str {
     match tier {
         "x86v4gfni" => "AVX-512, GFNI, VPCLMULQDQ",

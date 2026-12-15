@@ -23,7 +23,6 @@ pub struct SignerTile {
     state: State,
 }
 
-#[expect(clippy::large_enum_variant, reason = "one per signer tile")]
 enum State {
     Loading(SignerConfig),
     Signing(Signer),
@@ -76,12 +75,11 @@ impl Tile<VcSpine> for SignerTile {
                     producers.produce(SignerEvent::Signed { request, answer });
                 }
             }
-            SignerRequest::PrepareFor { slot } => {
+            SignerRequest::SlotStarted { slot } => {
                 if let Some(report) = signer.slot_started(slot) {
                     let report = SigningReport { signer: shard.index as u32, ..report };
                     producers.produce(VcStat::Signing(report));
                 }
-                signer.prepare_for(slot);
             }
         });
         if signer.work(|request, answer| {
@@ -99,40 +97,28 @@ impl Tile<VcSpine> for SignerTile {
 fn load(config: &SignerConfig, shard: Shard) -> Result<Signer, Error> {
     let keys = load_keys(config, shard)?;
     // The network's own genesis authenticates both published artifacts.
-    let registry = config.genesis_state.as_deref().and_then(|path| {
-        genesis_registry(path)
-            .inspect_err(|error| silver_log::warn!(error, "no genesis registry"))
-            .ok()
-    });
+    let registry = config
+        .genesis_state
+        .as_deref()
+        .map(genesis_registry)
+        .transpose()
+        .map_err(Error::ConfigError)?;
     let registry = registry.as_deref();
-    let remote = with_registry("expanded keys", config.xmss_cache_url.as_deref(), registry)
-        .and_then(|(url, registry)| {
+    let remote = config
+        .xmss_cache_url
+        .as_deref()
+        .map(|url| {
+            let registry = registry.ok_or("XMSS cache requires genesis.ssz")?;
             RemoteCache::with_registry(url, registry.iter().map(|(pubkey, _)| *pubkey))
-                .inspect_err(|error| silver_log::warn!(url, error, "remote expanded keys"))
-                .ok()
-        });
-    // A cached VRF tree needs only the genesis roots; the published state
-    // is fetched only if a tree must be built.
-    let vrf = registry.map(|registry| VrfSource::new(registry, config.vrf_state_url.clone()));
+        })
+        .transpose()
+        .map_err(Error::ConfigError)?;
+    let vrf = registry
+        .map(|registry| VrfSource::new(registry, config.vrf_state_url.clone()))
+        .transpose()
+        .map_err(Error::ConfigError)?;
     if config.vrf_state_url.is_some() && vrf.is_none() {
         silver_log::warn!("VRF states unusable without the network's genesis.ssz");
     }
     Signer::load(&keys, &config.data_dir, remote.as_ref(), vrf, config.init_leaf_records)
-}
-
-/// A published artifact's URL, if given, with the registry that authenticates
-/// it.
-fn with_registry<'a, T>(
-    artifact: &str,
-    url: Option<&'a str>,
-    registry: Option<&'a T>,
-) -> Option<(&'a str, &'a T)>
-where
-    T: ?Sized,
-{
-    let url = url?;
-    if registry.is_none() {
-        silver_log::warn!(url, artifact, "unusable without the network's genesis.ssz");
-    }
-    Some((url, registry?))
 }

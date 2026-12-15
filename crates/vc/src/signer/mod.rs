@@ -15,7 +15,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use lean_xmss::{PUB_KEY_SIZE, SIG_SIZE};
+use lean_vrf::VrfKey;
+use lean_xmss::{PUB_KEY_SIZE, SIG_SIZE, sign};
 use silver_common::{
     Error,
     ssz_view::{XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey, padded_signing_root},
@@ -24,17 +25,12 @@ use silver_common::{
 
 pub use self::tile::SignerTile;
 use self::{
-    leaf_guard::LeafGuard,
-    load::{CacheFile, LoadedKey},
-    remote_cache::RemoteCache,
-    times::SigningTimes,
-    vrf::{VrfKey, VrfSource},
+    leaf_guard::LeafGuard, load::LoadedKey, remote_cache::RemoteCache, times::SigningTimes,
+    vrf::VrfSource,
 };
 use crate::keys::ValidatorKey;
 
 const _: () = assert!(PUB_KEY_SIZE == XMSS_PUBKEY_SIZE && SIG_SIZE == XMSS_SIGNATURE_SIZE);
-
-const TREE_LEAVES_LOG2: u32 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Submitted {
@@ -47,21 +43,14 @@ pub enum Submitted {
 struct SigningKey {
     loaded: LoadedKey,
     guard: LeafGuard,
-    cache: CacheFile,
-    vrf: VrfKey,
+    vrf: Option<VrfKey>,
 }
 
-/// Signs with leanXMSS, one job per call. Signatures and RANDAO reveals go
-/// before bottom trees, which cost about as much as 18 signatures each.
-/// Each key signs at most one root per leaf (`LeafGuard`).
 pub struct Signer {
     /// Sorted by pubkey.
     keys: Box<[SigningKey]>,
-    vrf_source: Option<VrfSource>,
     /// Each with when it was queued.
     signs: VecDeque<(usize, SignRequest, Option<u32>, Instant)>,
-    trees: VecDeque<(usize, u32)>,
-    prepared_trees: Vec<Option<u32>>,
     times: SigningTimes,
 }
 
@@ -79,36 +68,30 @@ impl Signer {
     ) -> Result<Self, Error> {
         // It holds the leaf records, so only its owner may write to it.
         fs::DirBuilder::new().recursive(true).mode(0o700).create(data_dir)?;
-        let mut loaded = load::load(keys, data_dir, remote)?;
+        let mut loaded = keys
+            .iter()
+            .map(|key| LoadedKey::load(key, data_dir, remote).map(|loaded| (loaded, key)))
+            .collect::<Result<Vec<_>, _>>()?;
         loaded.sort_unstable_by_key(|(key, _)| key.pubkey);
         if let Some(twice) = loaded.windows(2).find(|pair| pair[0].0.pubkey == pair[1].0.pubkey) {
             let pubkey = hex::encode(twice[0].0.pubkey);
             return Err(Error::ConfigError(format!("key 0x{pubkey} listed twice")));
         }
-        let vrf_source = vrf_source.map(|source| {
-            source.for_keys(|pubkey| {
-                loaded.binary_search_by_key(pubkey, |(key, _)| key.pubkey).is_ok()
-            })
-        });
         let keys: Box<[SigningKey]> = loaded
             .into_iter()
-            .map(|(loaded, cache)| {
+            .map(|(loaded, key)| {
                 let path = data_dir.join(format!("0x{}.leaves", hex::encode(loaded.pubkey)));
-                let guard = LeafGuard::open(&path, init_leaf_records).map_err(|error| {
+                let guard = LeafGuard::open(&path, init_leaf_records, loaded.xmss.leaf_indices())
+                    .map_err(|error| {
                     Error::ConfigError(format!("leaf record {}: {error}", path.display()))
                 })?;
-                let vrf = VrfKey::new(&loaded.pubkey, vrf_source.as_ref(), data_dir);
-                Ok::<_, Error>(SigningKey { loaded, guard, cache, vrf })
+                let vrf = vrf_source
+                    .as_ref()
+                    .and_then(|source| source.load(&loaded.pubkey, &key.vrf_seed, data_dir));
+                Ok::<_, Error>(SigningKey { loaded, guard, vrf })
             })
             .collect::<Result<_, _>>()?;
-        Ok(Self {
-            prepared_trees: vec![None; keys.len()],
-            keys,
-            vrf_source,
-            signs: VecDeque::new(),
-            trees: VecDeque::new(),
-            times: SigningTimes::default(),
-        })
+        Ok(Self { keys, signs: VecDeque::new(), times: SigningTimes::default() })
     }
 
     /// Sorted.
@@ -137,30 +120,12 @@ impl Signer {
         Submitted::Queued
     }
 
-    pub fn prepare_for(&mut self, _slot: u64) {
-        for (index, key) in self.keys.iter().enumerate() {
-            let Some(leaf) = key.guard.next() else { continue };
-            let tree = leaf >> TREE_LEAVES_LOG2;
-            if self.prepared_trees[index] == Some(tree) {
-                continue;
-            }
-            self.prepared_trees[index] = Some(tree);
-            silver_log::info!(index, tree, "preparing bottom trees");
-            self.trees.push_back((index, leaf));
-            if let Some(next) = leaf.checked_add(1 << TREE_LEAVES_LOG2) {
-                self.trees.push_back((index, next));
-            }
-        }
-    }
-
     /// What it did in the slot that ended, once the wall clock reaches `slot`.
     pub fn slot_started(&mut self, slot: u64) -> Option<SigningReport> {
         let report = self.times.slot_started(slot)?;
         Some(SigningReport { keys: self.keys.len() as u32, ..report })
     }
 
-    /// Does the next job, a signature or proof before a bottom tree, and
-    /// hands over its answer. False with nothing to do.
     pub fn work(&mut self, answered: impl FnOnce(&SignRequest, SignAnswer)) -> bool {
         if let Some((key, request, leaf, queued)) = self.signs.pop_front() {
             let started = Instant::now();
@@ -170,16 +135,7 @@ impl Signer {
             answered(&request, answer);
             return true;
         }
-        let Some((key, leaf)) = self.trees.pop_front() else { return false };
-        let SigningKey { loaded, cache, .. } = &mut self.keys[key];
-        let started = Instant::now();
-        let prepared = survive_panic(leaf, || loaded.xmss.prepare(leaf)).is_some();
-        if prepared {
-            cache.persist(loaded);
-        }
-        self.times.prepared(prepared, started.elapsed());
-        silver_log::info!(key, tree = leaf >> TREE_LEAVES_LOG2, "bottom tree prepared");
-        true
+        false
     }
 
     fn sign(&mut self, key: usize, request: &SignRequest, leaf: Option<u32>) -> SignAnswer {
@@ -188,8 +144,7 @@ impl Signer {
             KeyWork::Sign { signing_root } => {
                 let leaf_index = leaf.expect("signing requests reserve a leaf");
                 let Some(signature) = survive_panic(leaf_index, || {
-                    lean_xmss::sign(&loaded.xmss, &padded_signing_root(&signing_root), leaf_index)
-                        .to_bytes()
+                    sign(&loaded.xmss, &padded_signing_root(&signing_root), leaf_index).to_bytes()
                 }) else {
                     return SignAnswer::Refused;
                 };
@@ -203,10 +158,10 @@ impl Signer {
             }
             KeyWork::VrfProof => {
                 let slot = request.slot;
-                match vrf.proof(&loaded.vrf_seed, slot, self.vrf_source.as_mut()) {
-                    Ok(proof) => SignAnswer::VrfProof(proof),
-                    Err(reason) => {
-                        silver_log::warn!(slot, reason, "no RANDAO reveal");
+                match vrf.as_ref().and_then(|tree| vrf::proof(tree, slot)) {
+                    Some(proof) => SignAnswer::VrfProof(proof),
+                    None => {
+                        silver_log::warn!(slot, "no RANDAO reveal");
                         SignAnswer::Refused
                     }
                 }
@@ -215,9 +170,6 @@ impl Signer {
     }
 }
 
-/// leanVM panics only on a poisoned cache lock or an inadmissible encoding.
-/// Either costs that one call, never the worker, so every request is still
-/// answered. Under `panic = "abort"` the process stops instead.
 fn survive_panic<T>(leaf: u32, call: impl FnOnce() -> T) -> Option<T> {
     let caught = panic::catch_unwind(AssertUnwindSafe(call));
     caught.inspect_err(|_| silver_log::error!(leaf, "leanVM panicked")).ok()
@@ -227,6 +179,8 @@ fn survive_panic<T>(leaf: u32, call: impl FnOnce() -> T) -> Option<T> {
 mod tests {
     use std::{os::unix::fs::PermissionsExt, path::PathBuf};
 
+    use lean_xmss::LeanXmssExpandedSecretKey;
+    use silver_beacon_state_data::xmss::SignatureCheck;
     use silver_common::vc_spine::SignPurpose;
 
     use super::*;
@@ -277,13 +231,32 @@ mod tests {
         for (request, answer) in answers(&mut signer, 2) {
             let KeyWork::Sign { signing_root } = request.work else { unreachable!() };
             let SignAnswer::Signature(signature) = answer else { panic!("signed") };
-            assert!(silver_crypto_simd::xmss::verify(
-                &request.pubkey,
-                0,
-                &signing_root,
-                &signature
-            ));
+            assert!(
+                SignatureCheck { public_key: &request.pubkey, signing_root, signature: &signature }
+                    .verify()
+            );
         }
+    }
+
+    fn sign_block(signer: &mut Signer, pubkey: XMSSPubkey) -> u32 {
+        use silver_common::{
+            ssz_view::{BeaconBlockBodyPqView, SIGNED_PQ_FIXED},
+            test_util::{SynthBid, SynthBlock},
+        };
+        let block = SynthBlock::pq(SLOT, SynthBid::new(&[]));
+        let body_root = BeaconBlockBodyPqView::hash_tree_root(block.body());
+        let domain = [9; 32];
+        let mut bytes = block.into_bytes();
+        let signing_root =
+            SignatureCheck::block(&bytes, &pubkey, &body_root, &domain).unwrap().signing_root;
+        let request = SignRequest { purpose: SignPurpose::Block, ..request(pubkey, signing_root) };
+        assert_eq!(signer.submit(&request), Submitted::Queued);
+        let SignAnswer::Signature(signature) = answers(signer, 1)[0].1 else {
+            panic!("block signature")
+        };
+        bytes[4..SIGNED_PQ_FIXED].copy_from_slice(&signature);
+        assert!(SignatureCheck::block(&bytes, &pubkey, &body_root, &domain).unwrap().verify());
+        u32::from_le_bytes(signature[..4].try_into().unwrap())
     }
 
     #[test]
@@ -328,40 +301,96 @@ mod tests {
         let (_, SignAnswer::Signature(signature)) = answers(&mut signer, 1).remove(0) else {
             panic!("header signed");
         };
-        assert!(silver_crypto_simd::xmss::verify(&pubkey, 0, &header, &signature));
+        assert!(
+            SignatureCheck { public_key: &pubkey, signing_root: header, signature: &signature }
+                .verify()
+        );
     }
 
     #[test]
-    fn signatures_overtake_bottom_trees() {
+    fn pr4_validator_signs_across_a_restart() {
+        use crate::{
+            config::SignerConfig,
+            keys::{Shard, load_keys},
+        };
         let dir = tempfile::tempdir().unwrap();
-        let mut signer = signer(&[1, 2], dir.path());
-        signer.prepare_for(SLOT);
-        let pubkey = *signer.pubkeys().nth(1).unwrap();
-        assert_eq!(signer.submit(&request(pubkey, [1; 32])), Submitted::Queued);
-        let mut answered = None;
-        assert!(signer.work(|request, _| answered = Some(*request)));
-        assert_eq!(answered.map(|request| request.pubkey), Some(pubkey));
-        while signer.work(|_, _| unreachable!("only trees left")) {}
-        assert!(signer.trees.is_empty());
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pr4");
+        let stem = fixture.join("7f975911eaca7091-1-validator");
+        let metadata = fs::read(stem.with_extension("bin")).unwrap();
+        let (pubkey, rest) = metadata.split_first_chunk::<XMSS_PUBKEY_SIZE>().unwrap();
+        let registry = [(*pubkey, rest.try_into().unwrap())];
+        let id = format!("0x{}", hex::encode(pubkey));
+        let key_dir = dir.path().join("keys");
+        fs::create_dir_all(key_dir.join(&id)).unwrap();
+        fs::copy(
+            fixture.join("voting-keystore.json"),
+            key_dir.join(&id).join("voting-keystore.json"),
+        )
+        .unwrap();
+        let secret = dir.path().join(&id);
+        fs::write(&secret, "G1jbh8dgE0NXOccGsmjNSSL2bcjPJyCtr9o3QmzBspI=").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let keys = load_keys(
+            &SignerConfig {
+                deposit_chain_id: 1,
+                keystores_dir: Some(key_dir),
+                secrets_dir: Some(dir.path().into()),
+                ..Default::default()
+            },
+            Shard::WHOLE,
+        )
+        .unwrap();
+        let remote = RemoteCache::with_registry(
+            stem.with_extension("xmss").to_str().unwrap(),
+            [*pubkey].into_iter(),
+        )
+        .unwrap();
+        let source =
+            VrfSource::new(&registry, Some(stem.with_extension("vrf").display().to_string()))
+                .unwrap();
+        let mut signer =
+            Signer::load(&keys, dir.path(), Some(&remote), Some(source), true).unwrap();
+        assert!(signer.keys[0].vrf.is_some());
+        assert_eq!(sign_block(&mut signer, *pubkey), 32257);
+        assert_eq!(signer.submit(&request(*pubkey, [3; 32])), Submitted::Queued);
+        signer.keys[0].guard.sync().unwrap();
+        drop(signer);
+        let mut signer = Signer::load(&keys, dir.path(), Some(&remote), None, false).unwrap();
+        assert_eq!(sign_block(&mut signer, *pubkey), 32259);
+    }
+
+    #[test]
+    fn block_signatures_verify_after_other_duties() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut signer = signer(&[7], dir.path());
+        let pubkey = *signer.pubkeys().next().unwrap();
+        for _ in 0..17 {
+            assert_eq!(signer.submit(&request(pubkey, [1; 32])), Submitted::Queued);
+        }
+        answers(&mut signer, 17);
+        assert_eq!(sign_block(&mut signer, pubkey), 18);
     }
 
     #[test]
     fn a_reveal_verifies_under_the_spec_rule() {
-        use crate::signer::vrf::tests::is_valid_vrf_proof;
-
         let dir = tempfile::tempdir().unwrap();
         let keys = [key(7)];
-        let pubkey = lean_xmss::key_gen(&keys[0].privkey).1.to_bytes();
-        let tree = vrf::VrfTree::build(&keys[0].vrf_seed, vrf::tests::upper());
-        let proof = tree.proof(&keys[0].vrf_seed, 0).unwrap();
-        let mut record = tree.root().to_vec();
-        record.extend([0; 4]);
-        record.extend(&proof[32..]);
+        let pubkey = LeanXmssExpandedSecretKey::pruned(&keys[0].privkey, 0..=1023)
+            .unwrap()
+            .public_key()
+            .to_bytes();
+        let tree = VrfKey::pruned(*keys[0].vrf_seed, 0..=1023).unwrap();
         let states_path = dir.path().join("keys.vrf");
-        std::fs::write(&states_path, record).unwrap();
+        fs::write(&states_path, [tree.root().as_slice(), &tree.cache_to_bytes()].concat()).unwrap();
+        fs::write(
+            states_path.with_extension("json"),
+            r#"{"leanvm":"0.24","xmss_leaves":"0:1023","vrf_slots":"0:1023"}"#,
+        )
+        .unwrap();
+        fs::write(states_path.with_extension("bin"), [pubkey, tree.root()].concat()).unwrap();
         let registry = [(pubkey, tree.root())];
-        let source = VrfSource::new(&registry, Some(states_path.to_str().unwrap().to_owned()));
-
+        let source =
+            VrfSource::new(&registry, Some(states_path.to_str().unwrap().to_owned())).unwrap();
         let mut signer = Signer::load(&keys, dir.path(), None, Some(source), true).unwrap();
         let reveal = SignRequest {
             slot: SLOT,
@@ -371,19 +400,20 @@ mod tests {
         };
         assert_eq!(signer.submit(&reveal), Submitted::Queued);
         let SignAnswer::VrfProof(proof) = answers(&mut signer, 1)[0].1 else { panic!("a proof") };
-        assert!(is_valid_vrf_proof(&proof, SLOT, &tree.root()));
+        assert!(SignatureCheck::is_valid_vrf_proof(&proof, SLOT, &tree.root()));
+        assert!(!SignatureCheck::is_valid_vrf_proof(&proof, SLOT + 1, &tree.root()));
         assert!(dir.path().join(format!("0x{}.vrf", hex::encode(pubkey))).exists(), "cached");
         drop(signer);
 
         // A restart without the published state proves from the cache.
-        std::fs::remove_file(&states_path).unwrap();
-        let source = VrfSource::new(&registry, None);
+        fs::remove_file(&states_path).unwrap();
+        let source = VrfSource::new(&registry, None).unwrap();
         let mut signer = Signer::load(&keys, dir.path(), None, Some(source), false).unwrap();
         assert_eq!(signer.submit(&SignRequest { slot: SLOT + 1, ..reveal }), Submitted::Queued);
         let SignAnswer::VrfProof(proof) = answers(&mut signer, 1)[0].1 else {
             panic!("a proof from the cache")
         };
-        assert!(is_valid_vrf_proof(&proof, SLOT + 1, &tree.root()));
+        assert!(SignatureCheck::is_valid_vrf_proof(&proof, SLOT + 1, &tree.root()));
     }
 
     #[test]
@@ -394,7 +424,7 @@ mod tests {
 
         assert_eq!(signer.submit(&request(pubkey, [1; 32])), Submitted::Queued);
         assert_eq!(signer.submit(&request(pubkey, [2; 32])), Submitted::Refused, "another root");
-        assert_eq!(signer.submit(&request([0xee; 32], [1; 32])), Submitted::NotOurs);
+        assert_eq!(signer.submit(&request([0xee; XMSS_PUBKEY_SIZE], [1; 32])), Submitted::NotOurs);
         let reveal = SignRequest { work: KeyWork::VrfProof, ..request(pubkey, [1; 32]) };
         assert_eq!(
             signer.submit(&reveal),

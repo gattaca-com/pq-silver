@@ -221,6 +221,8 @@ fn initiate_builder_exit(view: &mut StateWriterView, cfg: &SpecConfig, builder_i
         builder_index,
         current_epoch + cfg.min_builder_withdrawability_delay,
     );
-    let pubkey = view.builders.reader().get(builder_index).unwrap().pubkey;
-    view.pq_registrations.builders.remove(&pubkey);
+    if !cfg.is_pq_at(current_epoch) {
+        let pubkey = view.builders.reader().get(builder_index).unwrap().pubkey;
+        view.pq_registrations.builders.remove(&pubkey);
+    }
 }

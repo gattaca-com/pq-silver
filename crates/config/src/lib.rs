@@ -90,6 +90,7 @@ fn default_supported_protocols() -> Vec<String> {
         StreamProtocol::Ping.multiselect_string(),
         StreamProtocol::Goodbye.multiselect_string(),
         StreamProtocol::Metadata.multiselect_string(),
+        StreamProtocol::MetadataV4.multiselect_string(),
         StreamProtocol::BeaconBlocksByRange.multiselect_string(),
         StreamProtocol::DataColumnSidecarsByRange.multiselect_string(),
         StreamProtocol::BeaconBlocksByRoot.multiselect_string(),
@@ -775,9 +776,12 @@ mod tests {
         // The lists fall back to their defaults (else a file config silently
         // advertises zero protocols/topics).
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
-        assert_eq!(cfg.supported_protocols().unwrap().len(), 13);
-        assert!(cfg.supported_protocols().unwrap().contains(&StreamProtocol::Waggle));
-        assert!(cfg.supported_protocols().unwrap().contains(&StreamProtocol::GossipSubV13));
+        let protocols = cfg.supported_protocols().unwrap();
+        assert_eq!(protocols.len(), 14);
+        assert!(protocols.contains(&StreamProtocol::Waggle));
+        assert!(protocols.contains(&StreamProtocol::Metadata));
+        assert!(protocols.contains(&StreamProtocol::MetadataV4));
+        assert!(protocols.contains(&StreamProtocol::GossipSubV13));
         assert_eq!(cfg.gossip_topics().unwrap().len(), 7);
         assert!(!cfg.metrics.enabled);
         assert_eq!(cfg.metrics.bind.to_string(), "127.0.0.1:5054");

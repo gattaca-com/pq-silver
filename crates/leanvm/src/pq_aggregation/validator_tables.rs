@@ -1,6 +1,9 @@
 use rustc_hash::FxHashMap;
-use silver_beacon_state_data::{B256, Slot};
-use silver_common::{PqAggregationCounters, ssz_view::MAX_VALIDATORS_PER_COMMITTEE};
+use silver_beacon_state_data::Slot;
+use silver_common::{
+    PqAggregationCounters,
+    ssz_view::{MAX_VALIDATORS_PER_COMMITTEE, SigningRoot, XMSSPubkey},
+};
 
 use super::{
     claims::{Claim, claim},
@@ -23,7 +26,7 @@ pub(super) struct CommitteeKey {
 #[derive(Default)]
 pub(super) struct ValidatorTables {
     committees: FxHashMap<CommitteeKey, Vec<u32>>,
-    keys: Vec<Option<B256>>,
+    keys: Vec<Option<XMSSPubkey>>,
     floor: Slot,
 }
 
@@ -44,7 +47,7 @@ impl ValidatorTables {
         members[offset..end].copy_from_slice(validators);
     }
 
-    pub(super) fn add_keys(&mut self, first: u32, keys: &[B256]) {
+    pub(super) fn add_keys(&mut self, first: u32, keys: &[XMSSPubkey]) {
         let (first, end) = (first as usize, first as usize + keys.len());
         if end > VALIDATOR_INDEX_CAP {
             silver_log::error!(first, end, "PQ validator keys above the index cap");
@@ -85,7 +88,7 @@ impl ValidatorTables {
 
     /// The claims of `validators` on `message`. `None`, and counted, at a
     /// key hole.
-    pub(super) fn claims(&self, validators: &[u32], message: &B256) -> Option<Vec<Claim>> {
+    pub(super) fn claims(&self, validators: &[u32], message: &SigningRoot) -> Option<Vec<Claim>> {
         let keyed = |&validator: &u32| {
             let key = self.keys.get(validator as usize).copied()??;
             Some(claim(&key, message))

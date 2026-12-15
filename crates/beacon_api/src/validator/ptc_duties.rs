@@ -1,9 +1,7 @@
 use std::iter;
 
 use rustc_hash::FxHashSet;
-use silver_beacon_state_data::{
-    Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateReadView, gloas::PtcCommittee,
-};
+use silver_beacon_state_data::{Epoch, SLOTS_PER_EPOCH, ShufflingId, Slot, StateReadView};
 
 use crate::{
     ctx::ApiCtx,
@@ -78,11 +76,11 @@ impl<'a> PtcDuty<'a> {
     /// `indices` is sorted.
     fn read_epoch(
         view: &'a StateReadView<'_>,
-        committees: &'a [PtcCommittee],
+        committees: impl Iterator<Item = &'a [u64]> + 'a,
         epoch: Epoch,
         indices: &'a [u64],
     ) -> impl Iterator<Item = Self> + 'a {
-        committees.iter().enumerate().flat_map(move |(slot_in_epoch, committee)| {
+        committees.enumerate().flat_map(move |(slot_in_epoch, committee)| {
             let slot = epoch * SLOTS_PER_EPOCH + slot_in_epoch as u64;
 
             // The committee may contain duplicates (a/c the spec) so we need top remove

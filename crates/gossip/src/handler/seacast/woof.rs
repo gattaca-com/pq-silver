@@ -375,13 +375,11 @@ mod tests {
         ChunkTree::of(&std::array::from_fn(|i| sha256(plain_chunk(proof, i))))
     }
 
-    /// The EIP's sizes: an id of 48 bytes, a chunk of at most 16 384, a piece
-    /// of at most 23 276.
     #[test]
-    fn the_sizes_are_the_eips() {
+    fn plain_piece_includes_the_signed_header_and_branch() {
         assert_eq!(ID_BYTES, 48);
         assert_eq!(Chunking::Plain.max_chunk(), 16_384);
-        assert_eq!(Chunking::Plain.max_piece(), 23_276);
+        assert_eq!(Chunking::Plain.max_piece(), 23_136);
         assert_eq!((Chunking::Plain.k(), Chunking::Coded.k()), (64, 32));
     }
 

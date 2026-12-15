@@ -1,7 +1,7 @@
 use std::{sync::Arc, time::Instant};
 
 use fxhash::FxHashMap;
-use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
     DataKind, PREFILL_SLOTS, PeerConnectionId, PeerEvent, Prefill, RpcOffence, RpcSeverity,
     SignedBlockLayout, SyncNeed, TRead, merkle::B256, ssz_view::MAX_PAYLOAD_SIZE,
@@ -280,6 +280,7 @@ impl History {
     pub(super) fn backfill_envelope(
         &mut self,
         signed: TRead,
+        state: &BeaconStateReader,
         finalized: &Finalized,
         write_queue: &mut WriteQueue,
         emit: &mut impl FnMut(IoEvent),
@@ -297,8 +298,7 @@ impl History {
             emit(IoEvent::Need(finalized.persisted(DataKind::Envelope, slot, None)));
             return;
         }
-        let layout = SignedBlockLayout::at_slot(&self.spec, slot);
-        if self.pending.add_envelope(buffer, slot, layout) {
+        if self.pending.add_envelope(buffer, slot, &self.spec, state) {
             write_queue.push_back(PendingWrite::BackfillEnvelope { slot, ssz: signed });
         }
     }

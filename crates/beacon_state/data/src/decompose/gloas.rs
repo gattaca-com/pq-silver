@@ -6,7 +6,7 @@ use super::common::{
 };
 use crate::{
     BeaconState, EpochStateFinalized, FinalizedBuilders, PROPOSER_LOOKAHEAD_SIZE, PTC_SIZE,
-    PqRegistrationsGroup, Preregistrations, SlotStateFinalized, SpecConfig,
+    PTC_SIZE_PQ, PqRegistrationsGroup, Preregistrations, SlotStateFinalized, SpecConfig,
     gloas::{
         BUILDER_PENDING_PAYMENT_SSZ, BUILDER_PENDING_PAYMENTS_LEN,
         EXECUTION_PAYLOAD_AVAILABILITY_BYTES, PTC_WINDOW_LEN,
@@ -31,26 +31,34 @@ const G_PENDING_DEPOSITS_OFF: usize = G_EARLIEST_CONSOLIDATION_EPOCH + 8;
 const G_PENDING_PARTIAL_OFF: usize = G_PENDING_DEPOSITS_OFF + OFFSET;
 const G_PENDING_CONSOLIDATIONS_OFF: usize = G_PENDING_PARTIAL_OFF + OFFSET;
 pub(crate) const G_PROPOSER_LOOKAHEAD: usize = G_PENDING_CONSOLIDATIONS_OFF + OFFSET;
-const G_BUILDERS_OFF: usize = G_PROPOSER_LOOKAHEAD + PROPOSER_LOOKAHEAD_SIZE * size_of::<u64>();
+pub(super) const G_BUILDERS_OFF: usize =
+    G_PROPOSER_LOOKAHEAD + PROPOSER_LOOKAHEAD_SIZE * size_of::<u64>();
 pub(crate) const G_NEXT_WITHDRAWAL_BUILDER_INDEX: usize = G_BUILDERS_OFF + OFFSET;
 pub(crate) const G_EXECUTION_PAYLOAD_AVAILABILITY: usize = G_NEXT_WITHDRAWAL_BUILDER_INDEX + 8;
 pub(crate) const G_BUILDER_PENDING_PAYMENTS: usize =
     G_EXECUTION_PAYLOAD_AVAILABILITY + EXECUTION_PAYLOAD_AVAILABILITY_BYTES;
-const G_BUILDER_PENDING_WITHDRAWALS_OFF: usize =
+pub(super) const G_BUILDER_PENDING_WITHDRAWALS_OFF: usize =
     G_BUILDER_PENDING_PAYMENTS + BUILDER_PENDING_PAYMENTS_LEN * BUILDER_PENDING_PAYMENT_SSZ;
 const G_LATEST_EXECUTION_PAYLOAD_BID_OFF: usize = G_BUILDER_PENDING_WITHDRAWALS_OFF + OFFSET;
 const G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF: usize = G_LATEST_EXECUTION_PAYLOAD_BID_OFF + OFFSET;
 pub(crate) const G_PTC_WINDOW: usize = G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF + OFFSET;
-pub(crate) const GLOAS_FIXED_PART: usize =
-    G_PTC_WINDOW + PTC_WINDOW_LEN * PTC_SIZE * size_of::<u64>();
+impl StateLayout {
+    pub(crate) const fn ptc_size(self) -> usize {
+        if matches!(self, Self::Pq) { PTC_SIZE_PQ } else { PTC_SIZE }
+    }
+
+    const fn ptc_end(self) -> usize {
+        self.at(G_PTC_WINDOW) + PTC_WINDOW_LEN * self.ptc_size() * size_of::<u64>()
+    }
+}
 
 /// Heze (EIP-8483) appends the offsets of its two registration lists after
 /// `ptc_window` and PQ does the same.
 pub(crate) const fn fixed_part_len(layout: StateLayout) -> usize {
     match layout {
-        StateLayout::Fulu | StateLayout::Gloas => layout.at(GLOAS_FIXED_PART),
-        StateLayout::Heze => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET,
-        StateLayout::Pq => layout.at(GLOAS_FIXED_PART) + 2 * OFFSET + StateTail::FIXED_SIZE,
+        StateLayout::Fulu | StateLayout::Gloas => layout.ptc_end(),
+        StateLayout::Heze => layout.ptc_end() + 2 * OFFSET,
+        StateLayout::Pq => layout.ptc_end() + 2 * OFFSET + StateTail::FIXED_SIZE,
     }
 }
 
@@ -145,14 +153,14 @@ fn read_offsets(ssz: &[u8], layout: StateLayout) -> Result<GloasOffsets, Decompo
     let payload_expected_withdrawals = offset(G_PAYLOAD_EXPECTED_WITHDRAWALS_OFF);
     let (validator_pq_registrations, builder_pq_registrations) = match layout {
         StateLayout::Heze => {
-            let at = layout.at(GLOAS_FIXED_PART);
+            let at = layout.ptc_end();
             (u32_le(ssz, at) as usize, u32_le(ssz, at + OFFSET) as usize)
         }
         StateLayout::Fulu | StateLayout::Gloas | StateLayout::Pq => (ssz.len(), ssz.len()),
     };
     let [validator_preregistrations, builder_preregistrations] = match layout {
         StateLayout::Pq => {
-            let at = layout.at(GLOAS_FIXED_PART);
+            let at = layout.ptc_end();
             [at, at + OFFSET].map(|at| u32_le(ssz, at) as usize)
         }
         StateLayout::Fulu | StateLayout::Gloas | StateLayout::Heze => [ssz.len(); 2],

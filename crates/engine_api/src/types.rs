@@ -1512,7 +1512,7 @@ mod tests {
     fn write_new_payload_params_pq_request_types() {
         let payload = make_gloas_payload(&[], &[], 1);
         let requests: [&[u8]; 10] =
-            [&[0x11], &[], &[], &[], &[0x55], &[0x66], &[0x88], &[0x77], &[], &[0x99]];
+            [&[0x11], &[], &[], &[], &[0x55], &[0x66], &[0x88], &[0x77], &[0xaa], &[0x99]];
         let envelope = signed_envelope(XMSS_SIGNATURE_SIZE, &payload, &requests);
 
         let mut out = Vec::new();
@@ -1527,6 +1527,7 @@ mod tests {
             Some("0x0566"),
             Some("0x0688"),
             Some("0x0777"),
+            Some("0x08aa"),
             Some("0x0999")
         ]);
     }
@@ -1810,13 +1811,14 @@ mod tests {
             payload_frame_for_fork(&mut simd_json::to_vec(&root).unwrap(), ForkName::Pq)
         };
 
-        let bytes =
-            pq_requests(simd_json::json!(["0x0011", "0x0555", "0x0666", "0x0722", "0x0933"]))
-                .unwrap();
+        let bytes = pq_requests(simd_json::json!([
+            "0x0011", "0x0555", "0x0666", "0x0722", "0x0844", "0x0933"
+        ]))
+        .unwrap();
         let frame = PayloadFrame::parse(&bytes).unwrap();
-        let offsets = [40u32, 41, 41, 41, 41, 41, 42, 43, 44, 44];
+        let offsets = [40u32, 41, 41, 41, 41, 41, 42, 43, 44, 45];
         let mut expected: Vec<u8> = offsets.into_iter().flat_map(u32::to_le_bytes).collect();
-        expected.extend([0x11, 0x55, 0x66, 0x22, 0x33]);
+        expected.extend([0x11, 0x55, 0x66, 0x22, 0x44, 0x33]);
         assert_eq!(frame.execution_requests, expected);
     }
 

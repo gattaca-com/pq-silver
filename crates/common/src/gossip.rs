@@ -191,13 +191,16 @@ impl GossipTopic {
         )
     }
 
+    pub const fn is_sync_committee(self) -> bool {
+        matches!(self, Self::SyncCommitteeContributionAndProof | Self::SyncCommittee(_))
+    }
+
     pub const fn is_removed_in_pq(self) -> bool {
         self.removed_by_variant() ||
+            self.is_sync_committee() ||
             matches!(
                 self,
                 Self::VoluntaryExit |
-                    Self::SyncCommitteeContributionAndProof |
-                    Self::SyncCommittee(_) |
                     Self::LightClientFinalityUpdate |
                     Self::LightClientOptimisticUpdate |
                     Self::BlsToExecutionChange
@@ -731,9 +734,9 @@ mod tests {
         let max = |topic: GossipTopic| topic.max_uncompressed_size(ForkName::Pq);
         let min = |topic: GossipTopic| topic.min_uncompressed_size(ForkName::Pq);
         assert_eq!(max(GossipTopic::BeaconBlock), 10_485_760);
-        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), 1_055_231);
+        assert_eq!(max(GossipTopic::BeaconAggregateAndProof), 1_055_091);
         assert_eq!(max(GossipTopic::AttesterSlashing), 2_621_720);
-        assert_eq!(min(GossipTopic::BeaconAggregateAndProof), 2_559);
+        assert_eq!(min(GossipTopic::BeaconAggregateAndProof), 2_419);
         assert_eq!(min(GossipTopic::AttesterSlashing), 280);
         assert_eq!(max(GossipTopic::ExecutionPayloadBid), SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX);
         assert_eq!(max(GossipTopic::BeaconAttestation(0)), SINGLE_ATT_PQ_SIZE);

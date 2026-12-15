@@ -8,7 +8,7 @@ use silver_common::{
     TCacheTable, TProducer, TReadMode, TargetKey,
     ssz_view::{
         AttestationPqView, MAX_COMMITTEES_PER_SLOT_PQ, ProvedAttestationView, SINGLE_ATT_PQ_SIZE,
-        bitvector_word,
+        XMSS_PUBKEY_SIZE, bitvector_word, padded_signing_root,
     },
     test_util::{ShmemDir, TestReader},
     ticker::{MAXIMUM_GOSSIP_CLOCK_DISPARITY, SlotTicker},
@@ -27,12 +27,12 @@ const COMMITTEE_LEN: usize = 8;
 /// Apart from the committees the test aggregates name.
 const ON_CHAIN_COMMITTEE: u16 = MAX_COMMITTEES_PER_SLOT_PQ as u16 - 1;
 /// Every voter signs it, so a claim is told apart by its key alone.
-const MESSAGE: B256 = [0xEE; 32];
+const SIGNING_ROOT: B256 = [0xEE; 32];
 const RING: usize = 1 << 22;
 
 /// The claim of the voter whose key repeats `tag`.
 fn tagged(tag: u8) -> Claim {
-    claim(&[tag; 32], &MESSAGE)
+    claim(&[tag; XMSS_PUBKEY_SIZE], &padded_signing_root(&SIGNING_ROOT))
 }
 
 fn key() -> LeafKey {
@@ -312,8 +312,8 @@ impl Rig {
             committees_per_slot: 1,
             last_position,
             data_root,
-            message: MESSAGE,
-            pubkey: [tag; 32],
+            message: padded_signing_root(&SIGNING_ROOT),
+            pubkey: [tag; XMSS_PUBKEY_SIZE],
         }));
     }
 
@@ -331,7 +331,7 @@ impl Rig {
 
     fn add_aggregate(&mut self, attestation: &[u8], attesters: &[u32], tags: &[u8], proof: &[u8]) {
         let inputs = &mut self.inputs;
-        let inputs = aggregate_inputs(inputs, attestation, attesters, tags, MESSAGE, proof);
+        let inputs = aggregate_inputs(inputs, attestation, attesters, tags, SIGNING_ROOT, proof);
         inputs.into_iter().for_each(|input| self.input(input));
     }
 
@@ -1177,8 +1177,9 @@ fn a_table_hole_drops_the_aggregate_until_a_resend_fills_it() {
         let tags: Vec<u8> = (1..=9).collect();
         let attestation = attestation_in(SLOT, 0, 0..9);
         let attesters: Vec<u32> = (0..9).collect();
-        let mut aggregate =
-            || aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"a");
+        let mut aggregate = || {
+            aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, SIGNING_ROOT, b"a")
+        };
         let (first, second) = (aggregate(), aggregate());
         let holes = PqAggregationCounters::PqTableHoles.get();
         first.iter().filter(|input| !lost(input)).for_each(|&input| rig.input(input));
@@ -1259,7 +1260,8 @@ fn a_late_aggregate_after_a_prune_still_resolves() {
     let tags: Vec<u8> = (1..=9).collect();
     let attestation = attestation_in(SLOT, 0, 0..9);
     let attesters: Vec<u32> = (0..9).collect();
-    let inputs = aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"a");
+    let inputs =
+        aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, SIGNING_ROOT, b"a");
     let (aggregate, tables) = inputs.split_last().unwrap();
     tables.iter().for_each(|&input| rig.input(input));
     rig.input(PqInput::PruneBefore { floor: SLOT + 1 });
@@ -1285,7 +1287,7 @@ fn an_aggregate_resolves_through_the_shuffling_that_verified_it() {
         let attestation = attestation_in(SLOT, 0, 0..9);
         let attesters: Vec<u32> = (0..9).collect();
         let mut inputs =
-            aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, MESSAGE, b"a");
+            aggregate_inputs(&mut rig.inputs, &attestation, &attesters, &tags, SIGNING_ROOT, b"a");
         let Some(PqInput::Aggregate { shuffling, .. }) = inputs.last_mut() else {
             unreachable!("the aggregate comes last")
         };
@@ -1294,7 +1296,7 @@ fn an_aggregate_resolves_through_the_shuffling_that_verified_it() {
         tables.iter().for_each(|&input| rig.input(input));
         let members: Vec<u32> = (20..29).collect();
         PqInput::committee_ranges(SLOT, reorged, 0, &members).for_each(|range| rig.input(range));
-        rig.input(PqInput::validator_keys(20, (21..=29).map(|tag| [tag; 32])));
+        rig.input(PqInput::validator_keys(20, (21..=29).map(|tag| [tag; XMSS_PUBKEY_SIZE])));
         let holes = PqAggregationCounters::PqTableHoles.get();
         rig.input(*aggregate);
         rig.pass();

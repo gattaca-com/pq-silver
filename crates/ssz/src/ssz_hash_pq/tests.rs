@@ -13,9 +13,10 @@ use crate::{
         BUILDER_PREREGISTRATION_REQUEST_SIZE, BeaconBlockBodyPqView, COMMITTEE_BITS_SIZE_PQ,
         EXECUTION_PAYLOAD_BID_MIN, ExecutionPayloadBidView, IndexedAttestationPqView,
         MAX_COMMITTEES_PER_SLOT_PQ, PROPOSER_SLASHING_PQ_SIZE, ProposerSlashingPqView,
-        SignedAggregateAndProofPqView, SignedExecutionPayloadBidPqView,
-        VALIDATOR_PREREGISTRATION_REQUEST_SIZE, VOLUNTARY_EXIT_REQUEST_SIZE, VRF_PROOF_SIZE,
-        VoluntaryExitRequestView, XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE,
+        SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, SignedAggregateAndProofPqView,
+        SignedExecutionPayloadBidPqView, VALIDATOR_PREREGISTRATION_REQUEST_SIZE,
+        VOLUNTARY_EXIT_REQUEST_SIZE, VRF_NODE_SIZE, VRF_PROOF_SIZE, VoluntaryExitRequestView,
+        XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE,
     },
 };
 
@@ -318,7 +319,7 @@ fn canonical_network_maxima() {
     ]);
     let mut signed =
         encode(&[Field::Variable(message), Field::Fixed(vec![0; XMSS_SIGNATURE_SIZE])]);
-    assert_eq!(signed.len(), 1_055_231);
+    assert_eq!(signed.len(), 1_055_091);
     assert!(SignedAggregateAndProofPqView::check_size(&signed));
     signed.push(0);
     assert!(!SignedAggregateAndProofPqView::check_size(&signed));
@@ -333,7 +334,7 @@ fn canonical_network_maxima() {
     assert!(!AttesterSlashingPqView::check_size(&slashing));
 
     let mut bid = signed_bid();
-    bid.resize(199_240, 0);
+    bid.resize(SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, 0);
     assert!(SignedExecutionPayloadBidPqView::check_canonical(&bid));
     bid.push(0);
     assert!(!SignedExecutionPayloadBidPqView::check_canonical(&bid));
@@ -409,8 +410,10 @@ fn block_body_reads_and_hashes_active_fields() {
         2,
     );
     let empty_list = mix_in_length(&ZERO_HASH, 0);
+    let nodes: Vec<_> =
+        pattern(VRF_PROOF_SIZE, 8).chunks_exact(VRF_NODE_SIZE).map(hash_fixed_bytes).collect();
     let expected = progressive_container_ref(14, &[0, 2, 3, 4, 5, 10, 12, 13], &[
-        hash_fixed_bytes(&pattern(VRF_PROOF_SIZE, 8)),
+        merkleize_padded(&nodes, nodes.len().next_power_of_two()),
         pattern(32, 10).try_into().unwrap(),
         mix_in_length(
             &merkleize_progressive_ref(
@@ -448,7 +451,7 @@ fn block_body_enforces_operation_limits() {
     ));
 
     let mut lists: [Vec<u8>; 10] = Default::default();
-    lists[9] = pattern(17 * 32, 20);
+    lists[9] = pattern(17 * VOLUNTARY_EXIT_REQUEST_SIZE, 20);
     let mut body = Body::new();
     body.requests = execution_requests(lists);
     assert!(matches!(

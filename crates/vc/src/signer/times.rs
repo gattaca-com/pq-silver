@@ -4,8 +4,6 @@ use silver_common::vc_spine::{
     DONE_BIN_MS, DONE_BINS, SignKind, SignRequest, SignStats, SigningReport,
 };
 
-/// A signature in a prepared tree takes ~18 ms on one core; one this slow
-/// most likely built its bottom tree first.
 const SLOW: Duration = Duration::from_millis(200);
 
 /// Each slot's signing work, by kind, logged and reported once the slot
@@ -18,14 +16,12 @@ pub struct SigningTimes {
     started: Option<Instant>,
     kinds: [SignStats; SignKind::COUNT],
     queued_max: u32,
-    prepares: SignStats,
     done_bins: [u16; DONE_BINS],
 }
 
 impl SigningTimes {
     pub fn answered(&mut self, request: &SignRequest, ok: bool, waited: Duration, took: Duration) {
         let kind = request.purpose.kind();
-        // A reveal's first proof builds its VRF tree, which logs on its own.
         let xmss = kind != SignKind::Randao;
         if xmss && took > SLOW {
             let ms = took.as_millis() as u64;
@@ -45,11 +41,6 @@ impl SigningTimes {
 
     pub fn queued(&mut self, waiting: usize) {
         self.queued_max = self.queued_max.max(waiting as u32);
-    }
-
-    pub fn prepared(&mut self, ok: bool, took: Duration) {
-        let done_ms = self.done_ms();
-        self.prepares.record(ok, 0, micros(took), done_ms);
     }
 
     /// The slot that ended, logged, once the wall clock reaches `slot`.
@@ -79,7 +70,7 @@ impl SigningTimes {
             slot: ended,
             queued_max: self.queued_max,
             kinds: self.kinds,
-            prepares: self.prepares,
+
             done_bins: self.done_bins,
             ..SigningReport::default()
         };

@@ -363,9 +363,12 @@ pub(crate) mod tests {
             test_keys::{privkey, sign},
         },
         pq::PQ_FORK_VERSION,
-        xmss::test_signing::{BottomTree, SecretKey},
+        xmss::test_signing::SecretKey,
     };
-    use silver_common::{SyncUpdate, ssz_view::XMSSSignature};
+    use silver_common::{
+        SyncUpdate,
+        ssz_view::{VRF_NODE_SIZE, XMSSSignature},
+    };
 
     use super::*;
     use crate::ctx::{ApiCtx, test_ctx};
@@ -417,13 +420,7 @@ pub(crate) mod tests {
         ctx
     }
 
-    /// The key every validator of [`pq_ctx`] signs with, and its first bottom
-    /// tree, which holds the attestation leaves of the first epochs.
-    static XMSS_KEY: LazyLock<(SecretKey, BottomTree)> = LazyLock::new(|| {
-        let key = SecretKey::new(&[7; 32]);
-        let bottom = key.bottom_tree(0);
-        (key, bottom)
-    });
+    static XMSS_KEY: LazyLock<SecretKey> = LazyLock::new(|| SecretKey::new(&[7; 32]));
 
     /// Enough that a body at the entry cap holds one attestation per validator.
     pub(crate) const PQ_ACTIVE: usize = MAX_SUBMISSION_ENTRIES;
@@ -443,8 +440,8 @@ pub(crate) mod tests {
         let seeds: Vec<_> =
             (0..PQ_ACTIVE).map(|_| ValSeed { activation_epoch: 0, ..ValSeed::default() }).collect();
         let mut state = BeaconState::for_test(epoch, &seeds, SLOT);
-        let mut record = XMSS_KEY.0.public_key().to_vec();
-        record.extend_from_slice(&[0; 32 + 32]);
+        let mut record = XMSS_KEY.public_key().to_vec();
+        record.extend_from_slice(&[0; VRF_NODE_SIZE + 32]);
         record.extend_from_slice(&32_000_000_000u64.to_le_bytes());
         record.push(0);
         for epoch in [0, 0, u64::MAX, u64::MAX] {
@@ -470,13 +467,7 @@ pub(crate) mod tests {
         let genesis_validators_root = Immutable::default().genesis_validators_root;
         let domain = bls::compute_domain(domain_type, PQ_FORK_VERSION, &genesis_validators_root);
         let signing_root = bls::compute_signing_root(object_root, &domain);
-        let (key, first_bottom) = &*XMSS_KEY;
-        let leaf = leaf as u32;
-        if leaf >> 16 == 0 {
-            key.sign(first_bottom, &signing_root, leaf)
-        } else {
-            key.sign(&key.bottom_tree(leaf >> 16), &signing_root, leaf)
-        }
+        XMSS_KEY.sign(&signing_root, leaf as u32)
     }
 
     /// How many committees the posted active set shuffles into, which bounds

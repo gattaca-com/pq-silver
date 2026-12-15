@@ -388,6 +388,7 @@ fn arm_tile_state(
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         seeds.len(),
+        tile.spec.pq_fork_epoch,
     );
 
     let view = tile.state.read_view(anchor);
@@ -1002,6 +1003,7 @@ impl HeadRig {
             AnchorPayload::PreGloas([0u8; 32]),
             anchor,
             8,
+            tile.spec.pq_fork_epoch,
         );
         let mut rig = Self { sink, adapter, tile, anchor, gossip, _rpc: rpc, _spine: spine };
         let _ = rig.crank();
@@ -2144,6 +2146,7 @@ fn an_anchor_whose_state_outran_the_ring_reports_no_head_metadata() {
             AnchorPayload::PreGloas([0u8; 32]),
             tile.last_applied,
             4,
+            tile.spec.pq_fork_epoch,
         );
         tile
     };
@@ -3856,6 +3859,7 @@ fn block_known_parent_bad_sig_rejected() {
         AnchorPayload::PreGloas([0u8; 32]),
         tile.last_applied,
         0,
+        tile.spec.pq_fork_epoch,
     );
 
     // Valid structure, zeroed BLS signature → precheck reaches and fails
@@ -3976,6 +3980,7 @@ fn anchor_at_header_root(tile: &mut BeaconStateTile) -> B256 {
         AnchorPayload::PreGloas([0u8; 32]),
         anchor,
         validators,
+        tile.spec.pq_fork_epoch,
     );
     root
 }
@@ -8888,9 +8893,33 @@ fn attached_validators_raise_custody_at_the_epoch_boundary() {
 #[cfg(feature = "ef_tests")]
 #[test]
 fn imports_a_block_with_a_real_leanvm_proof() {
+    let block = include_bytes!("../../tests/fixtures/pq/proved_block.ssz_snappy");
+    assert!(matches!(
+        import_proved_block(block, LeanVmVerifier::default()),
+        Feedback::BlockImported(_)
+    ));
+}
+
+#[cfg(feature = "ef_tests")]
+#[test]
+fn rejects_a_real_proof_over_a_changed_attestation_message() {
+    let block = include_bytes!("../../tests/fixtures/pq/changed_message_block.ssz_snappy");
+    // Bypass only the proof gate to rule out a bad block signature or state root.
+    assert!(matches!(
+        import_proved_block(block, LeanVmVerifier::Fixed(true)),
+        Feedback::BlockImported(_)
+    ));
+    assert!(matches!(import_proved_block(block, LeanVmVerifier::default()), Feedback::Reject {
+        reason: "block failed transition",
+        ..
+    }));
+}
+
+#[cfg(feature = "ef_tests")]
+fn import_proved_block(block: &[u8], verifier: LeanVmVerifier) -> Feedback {
     let decode = |bytes| snap::Decoder::new().decompress_vec(bytes).unwrap();
     let genesis = decode(include_bytes!("../../tests/fixtures/pq/genesis.ssz_snappy"));
-    let block = decode(include_bytes!("../../tests/fixtures/pq/proved_block.ssz_snappy"));
+    let block = decode(block);
     let spec = SpecConfig {
         gloas_fork_epoch: 0,
         heze_fork_epoch: 0,
@@ -8901,20 +8930,38 @@ fn imports_a_block_with_a_real_leanvm_proof() {
     let slot = SignedBlockLayout::Pq.slot(&block);
     let (mut tile, mut gossip, _rpc, mut spine, mut adapter) =
         tile_with_producers_on(slot + 1, state, spec);
+    tile.leanvm_verifier = verifier;
     let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
     sink.consume(|_: BeaconStateEvent, _| {});
     let (data, read) = publish_block_bytes(&mut gossip, &block);
     let pin = tile.reader.acquire_in::<routes::PersistCaches>(read);
     let feedback =
         tile.apply_block(&data, &pin, BlockSource::Rpc, false, &mut adapter.producers, |_, _| {});
-    let Feedback::BlockImported(root) = feedback else { panic!("{feedback:?}") };
-    assert_eq!(block_stages(&mut sink), [(root, BlockStage::Applied, Some(StfGate::Verify))]);
+    if let Feedback::BlockImported(root) = feedback {
+        assert_eq!(block_stages(&mut sink), [(root, BlockStage::Applied, Some(StfGate::Verify))]);
+    }
+    feedback
 }
 
 mod leanvm_verifier {
     use shimvm::{Config, Node, Prover, lean_xmss};
+    use silver_common::leanvm::claim;
 
     use crate::tile::leanvm_verifier::LeanVmVerifier;
+
+    #[test]
+    fn concatenated_signatures_bind_the_whole_message() {
+        let secret =
+            lean_xmss::LeanXmssExpandedSecretKey::pruned(&[7; lean_xmss::SECRET_KEY_LEN], 7..=7)
+                .unwrap();
+        let key = secret.public_key().to_bytes();
+        let mut message = [0; lean_xmss::MESSAGE_LEN];
+        let signature = lean_xmss::sign(&secret, &message, 7).to_bytes();
+        let mut verifier = LeanVmVerifier::Concatenated;
+        assert!(verifier.verify([claim(&key, &message)], &signature));
+        *message.last_mut().unwrap() = 1;
+        assert!(!verifier.verify([claim(&key, &message)], &signature));
+    }
 
     /// Claims in silver's form, `pubkey | message` in any order, judge a real
     /// proof as leanVM's own claims do.
@@ -8924,20 +8971,19 @@ mod leanvm_verifier {
         let message = [7; lean_xmss::MESSAGE_LEN];
         let signed: Vec<_> = (0..3u8)
             .map(|k| {
-                let (secret_key, public_key) = lean_xmss::key_gen(&[k; lean_xmss::SECRET_KEY_LEN]);
-                secret_key.prepare(7);
+                let secret_key = lean_xmss::LeanXmssExpandedSecretKey::pruned(
+                    &[k; lean_xmss::SECRET_KEY_LEN],
+                    7..=7,
+                )
+                .unwrap();
+                let public_key = secret_key.public_key();
                 (public_key, message, lean_xmss::sign(&secret_key, &message, 7))
             })
             .collect();
-        let claims: Vec<[u8; 64]> = signed
+        let claims: Vec<_> = signed
             .iter()
             .rev()
-            .map(|(public_key, message, _)| {
-                let mut claim = [0; 64];
-                claim[..32].copy_from_slice(&public_key.to_bytes());
-                claim[32..].copy_from_slice(message);
-                claim
-            })
+            .map(|(public_key, message, _)| claim(&public_key.to_bytes(), message))
             .collect();
         let cores = std::env::var("LEANVM_TEST_CORES").expect("LEANVM_TEST_CORES, e.g. 0,1,2,3");
         let cores: Vec<_> = cores.split(',').map(|core| core.trim().parse().unwrap()).collect();

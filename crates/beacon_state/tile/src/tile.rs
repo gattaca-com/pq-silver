@@ -639,6 +639,7 @@ impl BeaconStateTile {
             anchor_payload,
             anchor,
             validators_capacity,
+            self.spec.pq_fork_epoch,
         );
 
         self.state.publish_state_id(anchor);

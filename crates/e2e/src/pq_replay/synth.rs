@@ -1,10 +1,11 @@
 use std::{fs, ops::RangeInclusive, path::PathBuf, thread, time::Instant};
 
-use lean_xmss::{LeanXmssExpandedSecretKey, LeanXmssPublicKey, PUB_KEY_SIZE, SIG_SIZE};
 use silver_beacon_state::{ssz_hash::hash_tree_root_state, stf::EpochShuffling};
 use silver_beacon_state_data::{
     B256, BeaconState, BeaconStateOwner, Checkpoint, SLOTS_PER_EPOCH, Slot, SpecConfig,
-    bls::DOMAIN_BEACON_ATTESTER, hash_tree_root_block_header,
+    bls::DOMAIN_BEACON_ATTESTER,
+    hash_tree_root_block_header, pq_validator_keys,
+    xmss::{SignatureCheck, test_signing::SecretKey},
 };
 use silver_common::{
     ssz_hash::{
@@ -15,22 +16,11 @@ use silver_common::{
 };
 use silver_config::Network;
 
-use super::{
-    fixture::{PqFixture, SignedVote, SlotVotes},
-    pq_state_ssz::PqStateSsz,
-};
+use super::fixture::{PqFixture, SignedVote, SlotVotes};
 
-const _: () =
-    assert!(PUB_KEY_SIZE == size_of::<XMSSPubkey>() && SIG_SIZE == size_of::<XMSSSignature>());
-
-/// A synthetic fixture from a devnet's genesis: the registry repeated up to
-/// `validators`, one committee per slot, and a key of its own for every member
-/// of a replayed slot's committee. Other validators keep repeated genesis keys;
-/// their votes are never sent.
 pub struct SynthPlan {
     pub metadata: PathBuf,
     pub out: PathBuf,
-    pub validators: usize,
     pub slots: RangeInclusive<Slot>,
     pub threads: usize,
 }
@@ -51,27 +41,31 @@ impl SynthPlan {
         let config = self.one_committee_config()?;
         let spec = self.spec_of(&config)?;
         let genesis = fs::read(self.metadata.join("genesis.ssz")).map_err(|e| e.to_string())?;
-        let mut state = PqStateSsz::new(genesis);
-        state.grow(self.validators);
+        let mut state = genesis;
 
         // The anchor block covers the state root, so keys go in before signing.
-        let members: Vec<u32> = Anchor::of(state.bytes(), &spec, &self.slots)
-            .committees
-            .into_iter()
-            .flatten()
-            .collect();
+        let members: Vec<u32> =
+            Anchor::of(&state, &spec, &self.slots).committees.into_iter().flatten().collect();
         let started = Instant::now();
         let pubkeys =
-            parallel_map(&members, self.threads, |&validator| key(validator).1.to_bytes());
+            parallel_map(&members, self.threads, |&validator| key(validator).public_key());
+        let positions = pq_validator_keys(&state)
+            .map_err(|e| e.to_string())?
+            .map(|(key, _)| key.as_ptr() as usize - state.as_ptr() as usize)
+            .collect::<Vec<_>>();
         for (&validator, pubkey) in members.iter().zip(&pubkeys) {
-            state.set_pubkey(validator as usize, pubkey);
+            let at = positions[validator as usize];
+            state[at..at + pubkey.len()].copy_from_slice(pubkey);
         }
-        let anchor = Anchor::of(state.bytes(), &spec, &self.slots);
+        let anchor = Anchor::of(&state, &spec, &self.slots);
         let domain = domain_from_fork_data(
             DOMAIN_BEACON_ATTESTER,
             &hash_tree_root_fork_data(spec.fork_version_at(epoch), &anchor.genesis_validators_root),
         );
-        let leaf = u32::try_from(epoch).map_err(|_| "replay epoch exceeds the XMSS leaf range")?;
+        let leaf = u32::try_from(epoch)
+            .ok()
+            .filter(|&index| index < 1024)
+            .ok_or("epoch outside test key range")?;
         let datas: Vec<_> = self.slots.clone().map(|slot| anchor.attestation_data(slot)).collect();
         let signers: Vec<_> = (datas.iter().zip(&anchor.committees))
             .flat_map(|(data, committee)| {
@@ -94,7 +88,7 @@ impl SynthPlan {
                     .collect(),
             })
             .collect();
-        PqFixture::write(&self.out, &config, state.bytes(), &slots).map_err(|e| e.to_string())
+        PqFixture::write(&self.out, &config, &state, &slots).map_err(|e| e.to_string())
     }
 
     fn one_committee_config(&self) -> Result<String, String> {
@@ -112,17 +106,15 @@ impl SynthPlan {
     }
 }
 
-/// One key per validator, the same on every run: real key generation takes
-/// about 0.3 core-seconds, and its first signature 0.3 more.
-fn key(validator: u32) -> (LeanXmssExpandedSecretKey, LeanXmssPublicKey) {
-    let mut seed = [0x5a; lean_xmss::SECRET_KEY_LEN];
+pub fn key(validator: u32) -> SecretKey {
+    let mut seed = [0x5a; 32];
     seed[..4].copy_from_slice(&validator.to_le_bytes());
-    lean_xmss::key_gen(&seed)
+    SecretKey::new(&seed)
 }
 
 impl Signer {
     fn sign(&self) -> XMSSSignature {
-        lean_xmss::sign(&key(self.validator).0, &self.signing_root, self.leaf).to_bytes()
+        key(self.validator).sign(&self.signing_root, self.leaf)
     }
 }
 
@@ -214,8 +206,13 @@ impl Anchor {
             return Err(format!("{} distinct keys for {} voters", distinct.len(), members.len()));
         }
         for ((signer, signature), pubkey) in signers.iter().zip(signatures).zip(&self.pubkeys) {
-            let leaf = signer.leaf.into();
-            if !silver_crypto_simd::xmss::verify(pubkey, leaf, &signer.signing_root, signature) {
+            if !(SignatureCheck {
+                public_key: pubkey,
+                signing_root: signer.signing_root,
+                signature,
+            })
+            .verify()
+            {
                 return Err(format!("validator {} does not verify", signer.validator));
             }
         }

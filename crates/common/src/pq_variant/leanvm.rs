@@ -1,16 +1,19 @@
 use flux::type_hash_derive::TypeHash;
 
-use crate::ssz_view::{MAX_COMMITTEES_PER_SLOT_PQ, MAX_VALIDATORS_PER_COMMITTEE};
+use crate::ssz_view::{
+    MAX_COMMITTEES_PER_SLOT_PQ, MAX_VALIDATORS_PER_COMMITTEE, SigningRoot, XMSS_PUBKEY_SIZE,
+    XMSSPubkey,
+};
 pub use crate::ssz_view::{MAX_STARK_PROOF_SIZE, XMSS_SIGNATURE_SIZE};
 
 /// `pubkey | message`, in leanVM's claim order.
-pub type Claim = [u8; 64];
+pub type Claim = [u8; XMSS_PUBKEY_SIZE + size_of::<SigningRoot>()];
 pub type SignedClaim = [u8; SIGNED_CLAIM_SIZE];
 
-pub fn claim(pubkey: &[u8; 32], message: &[u8; 32]) -> Claim {
-    let mut claim = [0; 64];
-    claim[..32].copy_from_slice(pubkey);
-    claim[32..].copy_from_slice(message);
+pub fn claim(pubkey: &XMSSPubkey, message: &SigningRoot) -> Claim {
+    let mut claim = [0; size_of::<Claim>()];
+    claim[..XMSS_PUBKEY_SIZE].copy_from_slice(pubkey);
+    claim[XMSS_PUBKEY_SIZE..].copy_from_slice(message);
     claim
 }
 

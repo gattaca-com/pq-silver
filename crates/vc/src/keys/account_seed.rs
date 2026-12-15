@@ -263,25 +263,26 @@ mod tests {
         ]);
     }
 
-    /// The leanXMSS pubkeys of pq-devnet-2's check values and ERC-8519's
-    /// vector, as silver's leanXMSS builds them.
     #[test]
-    fn builds_the_published_leanxmss_pubkeys() {
+    fn builds_pruned_leanxmss_pubkeys() {
+        use lean_xmss::LeanXmssExpandedSecretKey;
         for (xmss_seed, pubkey) in [
             (
                 "b4d657dc50d99079133fae51fcc31fad26ec6b0c015fa5935996a3cebe3f92ce",
-                "7af1834ab2c0d654f5f7a262e1c7d1422a57718cb03a1a437072a22087d08da1",
+                "1ec756502fed1fa533081cddda5c931a5da8b22d64ac57c1f3abe6847911fc71ead5d05643e06a2c",
             ),
             (
                 "b6903608efa51df64db66792d6000d31fc2d5b95e1f7ed53a8dc203bc1838cb1",
-                "dbd6d5a5e0ac91de2d96f48d3b0a4811dc549e671386e6854f6d8ca73e912ba4",
+                "8f9e86e210eed161a14f69510a748089edadabed47b6db6cee0ad99f9f0b7f1ce73c74de85c6e86d",
             ),
             (
                 "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e",
-                "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+                "a3f79ec069c269776269be5e112b5683c2666bd07664afb9924d11ae0a785d1953583240bc028b12",
             ),
         ] {
-            let (_, built) = lean_xmss::key_gen(&hex32(xmss_seed));
+            let built = LeanXmssExpandedSecretKey::pruned(&hex32(xmss_seed), 0..=1023)
+                .unwrap()
+                .public_key();
             assert_eq!(hex::encode(built.to_bytes()), pubkey, "of {xmss_seed}");
         }
     }

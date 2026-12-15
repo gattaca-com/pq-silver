@@ -1,4 +1,6 @@
-use silver_beacon_state_data::{B256, Checkpoint, PTC_SIZE, Slot, StateId};
+use silver_beacon_state_data::{
+    B256, Checkpoint, Epoch, PTC_SIZE, PTC_SIZE_PQ, SLOTS_PER_EPOCH, Slot, StateId,
+};
 
 use super::{NULL, WeightDelta};
 
@@ -113,14 +115,28 @@ pub struct PayloadAxis {
     pub is_gloas: bool,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub(super) struct PtcVotes {
+    pub(super) len: usize,
     voted: [u64; PTC_MASK_WORDS],
     present: [u64; PTC_MASK_WORDS],
     da: [u64; PTC_MASK_WORDS],
 }
 
 impl PtcVotes {
+    pub(super) fn new(slot: Slot, pq_fork_epoch: Epoch) -> Self {
+        Self {
+            len: if slot / SLOTS_PER_EPOCH >= pq_fork_epoch { PTC_SIZE_PQ } else { PTC_SIZE },
+            voted: [0; PTC_MASK_WORDS],
+            present: [0; PTC_MASK_WORDS],
+            da: [0; PTC_MASK_WORDS],
+        }
+    }
+
+    pub(super) fn threshold(&self) -> usize {
+        self.len / 2
+    }
+
     #[inline]
     pub(super) fn record(&mut self, idx: usize, present: bool, da: bool) {
         self.record_word(idx / 64, 1u64 << (idx % 64), present, da);
@@ -133,8 +149,9 @@ impl PtcVotes {
         present: bool,
         da: bool,
     ) {
-        for (w, &positions) in positions.iter().enumerate() {
-            self.record_word(w, positions, present, da);
+        for (w, &positions) in positions[..self.len.div_ceil(64)].iter().enumerate() {
+            let valid = u64::MAX >> 64usize.saturating_sub(self.len - w * 64);
+            self.record_word(w, positions & valid, present, da);
         }
     }
 
@@ -170,19 +187,19 @@ impl PtcVotes {
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    pub(super) fn timeliness(&self) -> [Option<bool>; PTC_SIZE] {
+    pub(super) fn timeliness(&self) -> Vec<Option<bool>> {
         self.optional(&self.present)
     }
 
     /// Data-availability votes (see `timeliness`).
     #[cfg(any(test, feature = "ef_tests"))]
-    pub(super) fn availability(&self) -> [Option<bool>; PTC_SIZE] {
+    pub(super) fn availability(&self) -> Vec<Option<bool>> {
         self.optional(&self.da)
     }
 
     #[cfg(any(test, feature = "ef_tests"))]
-    fn optional(&self, value: &[u64; PTC_MASK_WORDS]) -> [Option<bool>; PTC_SIZE] {
-        let mut out = [None; PTC_SIZE];
+    fn optional(&self, value: &[u64; PTC_MASK_WORDS]) -> Vec<Option<bool>> {
+        let mut out = vec![None; self.len];
         for (i, slot) in out.iter_mut().enumerate() {
             let (w, b) = (i / 64, i % 64);
             if self.voted[w] & (1u64 << b) != 0 {

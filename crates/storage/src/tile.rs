@@ -448,9 +448,11 @@ impl Tile<SilverSpine> for StorageTile {
                         ssz,
                     } if id.is(DataKind::Envelope, Origin::Backfill) => {
                         let t_read = self.reader.acquire(ssz);
-                        self.store.backfill_envelope(t_read.into_inner(), &mut |io| {
-                            io.produce(producers)
-                        });
+                        self.store.backfill_envelope(
+                            t_read.into_inner(),
+                            &self.beacon_state,
+                            &mut |io| io.produce(producers),
+                        );
                     }
                     silver_common::RpcResponse::Error { error, msg, len }
                         if id.origin == Origin::Backfill =>

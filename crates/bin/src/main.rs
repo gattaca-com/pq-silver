@@ -21,9 +21,9 @@ use silver_columns::tile::DataColumnsTile;
 #[cfg(feature = "alloc-profile")]
 use silver_common::metrics::CountingAllocator;
 use silver_common::{
-    APP_NAME, ClientVersion, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK, MAX_CLUSTER_MESSAGE_BYTES,
-    PeerId, PersistedCustody, ProtoIdentify, RPC_COLUMNS_BYTES, SilverSpine, TCache, TCacheId,
-    TCacheProducer, TCacheTable,
+    APP_NAME, ClientVersion, ForkName, GossipTopic, Keypair, MAX_BLOBS_PER_BLOCK,
+    MAX_CLUSTER_MESSAGE_BYTES, PeerId, PersistedCustody, ProtoIdentify, RPC_COLUMNS_BYTES,
+    SilverSpine, TCache, TCacheId, TCacheProducer, TCacheTable,
     cell_store::{CellStoreConfig, GOSSIP_DELIVERY_RETENTION},
     column_util::data_column_sidecar_len,
     leanvm::MAX_STARK_PROOF_SIZE,
@@ -280,10 +280,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let long_lived_attnets = u64::from_le_bytes(subnets) | configured_attnets;
     let advertised = long_lived_attnets & silver_common::attestation_subnet_mask(boot_format);
     local_enr.set_attnets(advertised.to_le_bytes(), keypair.secret_key())?;
-    local_enr.set_syncnets(
-        if boot_format == silver_common::ForkName::Pq { 0 } else { long_lived_syncnets },
-        keypair.secret_key(),
-    )?;
+    if boot_format == ForkName::Pq {
+        long_lived_syncnets = 0;
+    } else {
+        local_enr.set_syncnets(long_lived_syncnets, keypair.secret_key())?;
+    }
     silver_log::info!(enr = local_enr.to_base64(), "local ENR on startup");
 
     // Cluster configuration

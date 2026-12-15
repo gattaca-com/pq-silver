@@ -342,7 +342,7 @@ impl PeerManager {
                         if !matches!(current_peer_metadata_seq, Some(seq) if seq == metadata_seq) &&
                             self.try_admit(
                                 stream_id.peer(),
-                                StreamProtocol::Metadata,
+                                self.metadata_request().protocol(),
                                 1,
                                 now,
                                 true,
@@ -352,7 +352,7 @@ impl PeerManager {
                                 RpcRequestOutbound {
                                     application_id: 0,
                                     peer: stream_id.peer(),
-                                    request: RpcRequest::MetaData,
+                                    request: self.metadata_request(),
                                 },
                             ))));
                         }
@@ -368,13 +368,14 @@ impl PeerManager {
                             emit,
                         )
                     }
-                    RpcRequest::MetaData => {
-                        let metadata = *self.metadata();
+                    RpcRequest::MetaData | RpcRequest::MetaDataV4 => {
+                        let response = if stream_id.protocol() == StreamProtocol::MetadataV4 {
+                            RpcResponse::MetaDataV4(MetadataView::to_v4(self.metadata()))
+                        } else {
+                            RpcResponse::MetaData(*self.metadata())
+                        };
                         emit(PeerControl::P2pSend(P2pSend::Rpc(RpcOutbound::Response(
-                            RpcResponseOutbound {
-                                stream_id,
-                                response: RpcResponse::MetaData(metadata),
-                            },
+                            RpcResponseOutbound { stream_id, response },
                         ))));
                     }
                     RpcRequest::BlocksByRange(_) |
@@ -429,7 +430,7 @@ impl PeerManager {
                         if !matches!(current_peer_metadata_seq, Some(seq) if seq == metadata_seq) &&
                             self.try_admit(
                                 stream_id.peer(),
-                                StreamProtocol::Metadata,
+                                self.metadata_request().protocol(),
                                 1,
                                 now,
                                 true,
@@ -439,11 +440,19 @@ impl PeerManager {
                                 RpcRequestOutbound {
                                     application_id: 0,
                                     peer: stream_id.peer(),
-                                    request: RpcRequest::MetaData,
+                                    request: self.metadata_request(),
                                 },
                             ))));
                         }
                     }
+                    RpcResponse::MetaDataV4(metadata) => self.handle_event(
+                        PeerEvent::P2pPeerMetadata {
+                            p2p_peer: stream_id.peer(),
+                            metadata_ssz: MetadataView::from_v4(&metadata),
+                        },
+                        now,
+                        emit,
+                    ),
                     RpcResponse::MetaData(metadata_ssz) => self.handle_event(
                         PeerEvent::P2pPeerMetadata { p2p_peer: stream_id.peer(), metadata_ssz },
                         now,

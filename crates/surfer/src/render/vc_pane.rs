@@ -235,7 +235,6 @@ fn draw_slots(f: &mut Frame, area: Rect, app: &mut App) {
             "wait ms",
             "done s",
             "queue",
-            "trees",
             "node",
         ]
         .map(|title| Cell::from(title).style(bold)),
@@ -286,7 +285,6 @@ fn draw_slots(f: &mut Frame, area: Rect, app: &mut App) {
                 timing(&signatures, u64::from(signatures.waited_max_us)),
                 done_window(&signatures),
                 count(stats.signing.queued_max),
-                count(stats.signing.prepares.count),
                 node,
             ])
             .style(style)
@@ -309,7 +307,6 @@ fn draw_slots(f: &mut Frame, area: Rect, app: &mut App) {
         Constraint::Length(7),
         Constraint::Length(8),
         Constraint::Length(10),
-        Constraint::Length(6),
         Constraint::Length(6),
         Constraint::Min(9),
     ];
@@ -455,7 +452,6 @@ fn draw_signing(f: &mut Frame, area: Rect, signing: &Signing, label: &str) {
     let rows: Vec<Row> = kinds
         .filter(|(_, stats)| stats.count > 0)
         .map(|(kind, stats)| sign_row(kind.name(), stats))
-        .chain((signing.prepares.count > 0).then(|| sign_row("bottom tree", &signing.prepares)))
         .collect();
     let widths = [
         Constraint::Min(20),

@@ -6,7 +6,7 @@ use silver_common::{
     WoofAggregateInput, routes,
     ssz_view::{
         AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SignedAggregateAndProofPqView,
-        SignedAggregateHeaderPqView, WoofAggregatePqView,
+        SignedAggregateHeaderPqView, SigningRoot, WoofAggregatePqView, padded_signing_root,
     },
     ticker::SlotTicker,
     typed,
@@ -97,12 +97,18 @@ impl PqAggregator {
                 self.add_vote(&vote, input.last_position, input.at, ticker, producers);
                 self.bound_pin_span(input.read.seq());
             }
-            PqInput::Aggregate { read, shuffling, message, woof, sample } => {
+            PqInput::Aggregate { read, shuffling, signing_root, woof, sample } => {
                 // A reassembled WOOF delivery's sample belongs to no origin
                 // publication.
                 let sample = (woof != WoofAggregateInput::Reassembled).then_some(sample);
                 let stored = acquire(reader, read).is_some_and(|pin| {
-                    let stored = self.store_aggregate(&pin, woof, shuffling, &message, ticker);
+                    let stored = self.store_aggregate(
+                        &pin,
+                        woof,
+                        shuffling,
+                        &padded_signing_root(&signing_root),
+                        ticker,
+                    );
                     if !stored {
                         silver_log::debug!(seq = pin.seq(), "PQ aggregate not stored");
                     }
@@ -284,7 +290,7 @@ impl PqAggregator {
         pin: &AcquiredRead,
         woof: WoofAggregateInput,
         shuffling: u64,
-        message: &B256,
+        message: &SigningRoot,
         ticker: &SlotTicker,
     ) -> bool {
         let read = move || {

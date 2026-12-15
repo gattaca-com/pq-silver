@@ -21,6 +21,7 @@ pub enum StreamProtocol {
     Ping,
     Goodbye,
     Metadata,
+    MetadataV4,
     BeaconBlocksByRange,
     BeaconBlocksByRoot,
     DataColumnSidecarsByRange,
@@ -78,6 +79,7 @@ pub const ALL_PROTOCOLS: &[StreamProtocol] = &[
     StreamProtocol::Ping,
     StreamProtocol::Goodbye,
     StreamProtocol::Metadata,
+    StreamProtocol::MetadataV4,
     StreamProtocol::BeaconBlocksByRange,
     StreamProtocol::BeaconBlocksByRoot,
     StreamProtocol::DataColumnSidecarsByRange,
@@ -94,6 +96,7 @@ pub const RPC_PROTOCOLS: &[StreamProtocol] = &[
     StreamProtocol::Ping,
     StreamProtocol::Goodbye,
     StreamProtocol::Metadata,
+    StreamProtocol::MetadataV4,
     StreamProtocol::BeaconBlocksByRange,
     StreamProtocol::BeaconBlocksByRoot,
     StreamProtocol::DataColumnSidecarsByRange,
@@ -107,6 +110,10 @@ impl StreamProtocol {
     /// attribution, and timeouts.
     pub const fn is_gossip(&self) -> bool {
         matches!(self, Self::GossipSub | Self::GossipSubV13)
+    }
+
+    pub const fn is_metadata(self) -> bool {
+        matches!(self, Self::Metadata | Self::MetadataV4)
     }
 
     pub const fn is_request_response(&self) -> bool {
@@ -145,7 +152,7 @@ impl StreamProtocol {
             Self::StatusV1 | Self::StatusV2 => Some(RpcQuota::n_every(5, 15)),
             Self::Ping => Some(RpcQuota::n_every(2, 10)),
             Self::Goodbye => Some(RpcQuota::one_every(10)),
-            Self::Metadata => Some(RpcQuota::n_every(2, 5)),
+            Self::Metadata | Self::MetadataV4 => Some(RpcQuota::n_every(2, 5)),
             Self::BeaconBlocksByRange |
             Self::BeaconBlocksByRoot |
             Self::ExecutionPayloadEnvelopesByRange |
@@ -173,7 +180,7 @@ impl StreamProtocol {
             Self::StatusV1 | Self::StatusV2 => Some(RpcQuota::n_every(5, 15)),
             Self::Ping => Some(RpcQuota::n_every(2, 10)),
             Self::Goodbye => Some(RpcQuota::one_every(10)),
-            Self::Metadata => Some(RpcQuota::n_every(2, 5)),
+            Self::Metadata | Self::MetadataV4 => Some(RpcQuota::n_every(2, 5)),
             Self::BeaconBlocksByRange |
             Self::BeaconBlocksByRoot |
             Self::ExecutionPayloadEnvelopesByRange |
@@ -207,6 +214,7 @@ impl StreamProtocol {
             StreamProtocol::Ping => b"\x29/eth2/beacon_chain/req/ping/1/ssz_snappy\n",
             StreamProtocol::Goodbye => b"\x2c/eth2/beacon_chain/req/goodbye/1/ssz_snappy\n",
             StreamProtocol::Metadata => b"\x2d/eth2/beacon_chain/req/metadata/3/ssz_snappy\n",
+            StreamProtocol::MetadataV4 => b"\x2d/eth2/beacon_chain/req/metadata/4/ssz_snappy\n",
             StreamProtocol::BeaconBlocksByRange => {
                 b"\x3b/eth2/beacon_chain/req/beacon_blocks_by_range/2/ssz_snappy\n"
             }

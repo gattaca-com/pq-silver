@@ -23,7 +23,8 @@ const MIN_KECCAK_LOG: i32 = 9;
 const MIN_MU: u8 = 16;
 
 const MERGE: [f64; COLUMNS] = [20_435.0, 6.0, 39.0, 2_822.0, 17_440.0, 103.0, 31.0, 20_514.0];
-// The guest hashes 64 bytes per declared claim in 136-byte Keccak blocks.
+// The 0.19 measurements below used 64 bytes per claim. Refit the table
+// coefficients together before changing the Keccak padding thresholds.
 const CLAIM_HASH_ROWS: f64 = 64.0 / 136.0;
 const SIGNATURE: [f64; COLUMNS] =
     [800.9, 186.0 + CLAIM_HASH_ROWS, 184.77, 170.29, 108.20, 110.19, 41.01, 1_330.7];

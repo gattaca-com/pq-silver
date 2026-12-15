@@ -8,8 +8,6 @@ use silver_common::{
         bitvector_word,
     },
 };
-#[cfg(test)]
-use silver_crypto_simd::xmss::leaf_index;
 
 use crate::{
     ctx::ApiCtx,
@@ -215,7 +213,7 @@ mod tests {
         assert_eq!(accepted.topic, GossipTopic::BeaconAggregateAndProof);
         let ssz = submissions.read_buffer(accepted.ssz).unwrap();
         assert!(SignedAggregateAndProofPqView::check_size(ssz));
-        assert_eq!(leaf_index(SignedAggregateAndProofPqView::signature(ssz)), LEAF);
+        assert_eq!(hex::encode(SignedAggregateAndProofPqView::signature(ssz)), signature(LEAF));
         assert_eq!(SignedAggregateAndProofPqView::aggregator_index(ssz), 7);
         let data = SignedAggregateAndProofPqView::agg_data(ssz);
         assert_eq!(data.slot(), SLOT);

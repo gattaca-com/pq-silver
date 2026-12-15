@@ -189,9 +189,9 @@ mod tests {
     use super::*;
     use crate::keys::Shard;
 
-    /// ERC-8519's PBKDF2 test vector: the account seed of ERC-8517's test
-    /// case 0. Its password, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, is `testpassword🔑` once
-    /// NFKD-normalised.
+    /// ERC-8519's PBKDF2 vector with a pruned public key for the account seed
+    /// of ERC-8517's test case 0. Its password, `𝔱𝔢𝔰𝔱𝔭𝔞𝔰𝔰𝔴𝔬𝔯𝔡🔑`, is
+    /// `testpassword🔑` once NFKD-normalised.
     const VECTOR: &str = r#"{
         "crypto": {
             "kdf": {"function": "pbkdf2", "params": {"dklen": 64, "c": 262144, "prf": "hmac-sha256",
@@ -203,14 +203,15 @@ mod tests {
         },
         "description": "This is a test keystore that uses PBKDF2 to secure the secret.",
         "scheme": "leanxmss",
-        "pubkey": "9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04",
+        "pubkey": "a3f79ec069c269776269be5e112b5683c2666bd07664afb9924d11ae0a785d1953583240bc028b12",
         "path": "m/5326/3600/1/0/0",
         "uuid": "3e1f7a92-6c4d-4b8e-b5a1-9d2c0f6e7b34",
         "version": 5
     }"#;
     const ACCOUNT_SEED: &str = "78897286a417216b2c8fed7023496767bff03e25ce194c3c8123ab1a93feaed1";
     const XMSS_SEED: &str = "aa81fb7ad2abaadad451a643181480e0c96b3edbfd71a09aea5fe5032072227e";
-    const PUBKEY: &str = "0x9023e9124c4c6a0af5f47af8c4d042dcb93c2341654d727c3d8ec48199d05b04";
+    const PUBKEY: &str =
+        "0xa3f79ec069c269776269be5e112b5683c2666bd07664afb9924d11ae0a785d1953583240bc028b12";
     const MAINNET: u64 = 1;
 
     #[test]

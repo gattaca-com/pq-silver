@@ -303,7 +303,7 @@ fn read_message_length(
 mod tests {
     use silver_common::{
         ForkName, PeerConnectionId, StreamProtocol, TCache, TCacheId, TReadMode, encode_varint,
-        publish_payload_len, test_util::TestReader,
+        publish_payload_len, ssz_view::SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX, test_util::TestReader,
     };
 
     use super::*;
@@ -464,9 +464,9 @@ mod tests {
     #[test]
     fn pq_variable_size_gossip_bounds_before_decompression() {
         for (topic, max) in [
-            (GossipTopic::BeaconAggregateAndProof, 1_055_231),
+            (GossipTopic::BeaconAggregateAndProof, 1_055_091),
             (GossipTopic::AttesterSlashing, 2_621_720),
-            (GossipTopic::ExecutionPayloadBid, 199_240),
+            (GossipTopic::ExecutionPayloadBid, SIGNED_EXECUTION_PAYLOAD_BID_PQ_MAX),
         ] {
             let read = |n| read_message_length(&snappy_length_prefix(n), &topic, ForkName::Pq);
             assert_eq!(read(max).unwrap(), max);

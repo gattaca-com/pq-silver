@@ -100,7 +100,7 @@ fn collect_sigs_payload_attestation(
     let Some(ptc) = get_ptc(epoch, gloas_fork_epoch, state_slot / SLOTS_PER_EPOCH, pa_slot) else {
         return Err(E::BadSlot { slot: pa_slot, state: state_slot });
     };
-    let pubkeys: Vec<&PublicKey> = (0..PTC_SIZE)
+    let pubkeys: Vec<&PublicKey> = (0..ptc.len())
         .filter(|&i| bit_set(bits, i))
         .map(|i| validators.pubkey_decompressed(ptc[i] as usize))
         .collect();

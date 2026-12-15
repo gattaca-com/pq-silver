@@ -6,8 +6,6 @@ use flux::{
 use crate::ssz_view::{VRFProof, XMSSPubkey, XMSSSignature};
 
 /// The VC's duty tile and its signer tiles, each owning a share of the keys.
-/// A signer loop can take ~0.3 s on a bottom tree, so each queue holds a few
-/// slots of every key's requests.
 #[from_spine("silver_vc")]
 #[derive(Debug)]
 pub struct VcSpine {
@@ -24,10 +22,7 @@ pub struct VcSpine {
 #[repr(C, u8)]
 pub enum SignerRequest {
     Sign(SignRequest),
-    /// The wall clock reached `slot`: the trees it signs in are prepared.
-    PrepareFor {
-        slot: u64,
-    },
+    SlotStarted { slot: u64 },
 }
 
 #[derive(Clone, Copy, Debug, TypeHash)]
@@ -434,8 +429,6 @@ pub struct SigningReport {
     pub queued_max: u32,
     /// By `SignKind`.
     pub kinds: [SignStats; SignKind::COUNT],
-    /// One per key per bottom tree.
-    pub prepares: SignStats,
     /// Signatures and proofs finished, by `DONE_BIN_MS` into the slot.
     pub done_bins: [u16; DONE_BINS],
 }

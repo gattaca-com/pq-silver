@@ -36,7 +36,7 @@ use silver_common::{
 use silver_slashing::Offence;
 use silver_ssz::ssz_view::{
     PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, SINGLE_ATT_PQ_SIZE, SignedExecutionPayloadBidPqView,
-    SignedExecutionPayloadBidView, SingleAttestationPqView, XMSSPubkey,
+    SignedExecutionPayloadBidView, SingleAttestationPqView, XMSSPubkey, padded_signing_root,
 };
 
 use super::{
@@ -203,7 +203,7 @@ impl PreparedPqAttestation {
             committees_per_slot: checked.committees_per_slot as u32,
             last_position,
             data_root: self.data_root,
-            message: self.signing_root,
+            message: padded_signing_root(&self.signing_root),
             pubkey: self.pubkey,
         })
     }

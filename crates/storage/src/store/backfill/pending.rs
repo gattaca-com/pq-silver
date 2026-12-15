@@ -4,18 +4,18 @@ use std::{
 };
 
 use fxhash::FxHashMap;
-use silver_beacon_state_data::{SLOTS_PER_EPOCH, SpecConfig};
+use silver_beacon_state_data::{BeaconStateReader, SLOTS_PER_EPOCH, SpecConfig};
 use silver_common::{
-    MAX_BLOBS_PER_BLOCK, PREFILL_SLOTS, PeerConnectionId, SignedBlockLayout, TRead,
+    PREFILL_SLOTS, PeerConnectionId, SignedBlockLayout, TRead,
     column_util::{self, KzgBatchEntry, KzgScratch},
     merkle::B256,
     ssz_view::{
-        BYTES_PER_KZG_COMMITMENT, DataColumnSidecarFuluView, DataColumnSidecarGloasView,
-        EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadBidView, ExecutionPayloadEnvelopeView,
-        ExecutionPayloadView, NUMBER_OF_COLUMNS, SidecarLayout,
+        DataColumnSidecarFuluView, DataColumnSidecarGloasView, ExecutionPayloadEnvelopeView,
+        NUMBER_OF_COLUMNS, SidecarLayout,
     },
 };
 
+use super::bid::Bid;
 use crate::StorageCounters;
 
 /// A custody set still incomplete this long after its first sidecar drops its
@@ -73,57 +73,6 @@ pub(in crate::store) fn envelope_block_root(buffer: &[u8]) -> Option<B256> {
         .into_iter()
         .find_map(|layout| layout.envelope_message(buffer))?;
     Some(*ExecutionPayloadEnvelopeView::beacon_block_root(envelope))
-}
-
-struct Commitments {
-    bytes: [u8; MAX_BLOBS_PER_BLOCK * BYTES_PER_KZG_COMMITMENT],
-    len: usize,
-}
-
-impl Commitments {
-    /// `None` for a list longer than any valid block carries.
-    fn new(commitments: &[u8]) -> Option<Self> {
-        let mut bytes = [0u8; MAX_BLOBS_PER_BLOCK * BYTES_PER_KZG_COMMITMENT];
-        bytes.get_mut(..commitments.len())?.copy_from_slice(commitments);
-        Some(Self { bytes, len: commitments.len() })
-    }
-
-    fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-}
-
-struct Bid {
-    builder_index: u64,
-    prev_randao: B256,
-    gas_limit: u64,
-    block_hash: B256,
-    commitments: Commitments,
-}
-
-impl Bid {
-    fn of(block: &[u8], layout: SignedBlockLayout) -> Option<Self> {
-        let bid = layout.bid(block)?;
-        Some(Self {
-            builder_index: ExecutionPayloadBidView::builder_index(bid),
-            prev_randao: *ExecutionPayloadBidView::prev_randao(bid),
-            gas_limit: ExecutionPayloadBidView::gas_limit(bid),
-            block_hash: *ExecutionPayloadBidView::block_hash(bid),
-            commitments: Commitments::new(ExecutionPayloadBidView::blob_kzg_commitments(bid))?,
-        })
-    }
-
-    fn matches_envelope(&self, signed: &[u8], layout: SignedBlockLayout) -> bool {
-        let Some(envelope) = layout.envelope_message(signed) else { return false };
-        let payload = ExecutionPayloadEnvelopeView::payload(envelope);
-        if payload.len() < EXECUTION_PAYLOAD_FIXED_GLOAS {
-            return false;
-        }
-        ExecutionPayloadEnvelopeView::builder_index(envelope) == self.builder_index &&
-            *ExecutionPayloadView::prev_randao(payload) == self.prev_randao &&
-            ExecutionPayloadView::gas_limit(payload) == self.gas_limit &&
-            *ExecutionPayloadView::block_hash(payload) == self.block_hash
-    }
 }
 
 struct PendingBlock {
@@ -346,11 +295,12 @@ impl Pending {
         &mut self,
         signed: &[u8],
         slot: u64,
-        layout: SignedBlockLayout,
+        spec: &SpecConfig,
+        state: &BeaconStateReader,
     ) -> bool {
         let Some(block) = self.blocks.get_mut(&slot) else { return false };
         let Some(bid) = block.bid.as_ref().filter(|_| block.envelope) else { return false };
-        if !bid.matches_envelope(signed, layout) {
+        if !bid.matches_envelope(signed, slot, spec, state) {
             silver_log::warn!(slot, "backfill envelope does not match its block's bid");
             return false;
         }
@@ -386,12 +336,16 @@ impl Pending {
 
 #[cfg(test)]
 mod tests {
-    use silver_common::{body_offsets::BodyFork, ssz_view::SignedBeaconBlockView};
+    use silver_beacon_state_data::BeaconStateOwner;
+    use silver_common::{
+        body_offsets::BodyFork,
+        ssz_view::{ExecutionPayloadBidView, SignedBeaconBlockView},
+    };
 
     use super::{
         super::fixtures::{
             BID_BLOCK_HASH, BID_BUILDER_INDEX, GLOAS_FORK_SLOT, KZG, Tc, block_bytes,
-            envelope_bytes, fulu_blob_block, gloas_block_bytes, pq_chain_block, spec, xmss_signed,
+            envelope_bytes, fulu_blob_block, gloas_block_bytes, spec, xmss_signed,
         },
         *,
     };
@@ -548,53 +502,6 @@ mod tests {
         assert!(pending.blocks.contains_key(&72), "inside it");
     }
 
-    /// The envelope carries no header, so its only tie to the block is the bid
-    /// the block committed to. Reproducing it is what makes the payload ours.
-    #[test]
-    fn envelope_binds_to_its_blocks_bid() {
-        const ROOT: B256 = [0x5A; 32];
-        let block = gloas_block_bytes(GLOAS_FORK_SLOT, &[]);
-        let mut pending = Pending::new();
-        pending.seed_block(GLOAS_FORK_SLOT, &block, SignedBlockLayout::Gloas, 0, true);
-        assert!(pending.blocks.contains_key(&GLOAS_FORK_SLOT), "a gloas block carries a bid");
-
-        let good = envelope_bytes(ROOT, BID_BUILDER_INDEX, BID_BLOCK_HASH);
-        let wrong_hash = envelope_bytes(ROOT, BID_BUILDER_INDEX, [0xFF; 32]);
-        let wrong_builder = envelope_bytes(ROOT, 0, BID_BLOCK_HASH);
-        let xmss_signed = xmss_signed(&good);
-        for (envelope, slot, why) in [
-            (&wrong_hash, GLOAS_FORK_SLOT, "payload block_hash the bid did not commit to"),
-            (&wrong_builder, GLOAS_FORK_SLOT, "another builder's payload"),
-            (&good, GLOAS_FORK_SLOT + 1, "an envelope for a block we were not asked about"),
-            (&xmss_signed, GLOAS_FORK_SLOT, "a signature scheme its fork does not use"),
-        ] {
-            assert!(
-                !pending.add_envelope(envelope, slot, SignedBlockLayout::Gloas),
-                "refuses {why}"
-            );
-        }
-        assert!(pending.blocks.contains_key(&GLOAS_FORK_SLOT), "a refusal leaves the block held");
-
-        assert!(pending.add_envelope(&good, GLOAS_FORK_SLOT, SignedBlockLayout::Gloas), "accepted");
-        assert!(!pending.blocks.contains_key(&GLOAS_FORK_SLOT), "acceptance retires the block");
-    }
-
-    #[test]
-    fn pq_envelope_binds_to_its_blocks_bid() {
-        const ROOT: B256 = [0x5A; 32];
-        let block = pq_chain_block(GLOAS_FORK_SLOT, [0; 32], &[]);
-        let mut pending = Pending::new();
-        pending.seed_block(GLOAS_FORK_SLOT, &block, SignedBlockLayout::Pq, 0, true);
-        assert!(pending.blocks.contains_key(&GLOAS_FORK_SLOT), "a PQ block carries a bid");
-
-        let bls_signed = envelope_bytes(ROOT, BID_BUILDER_INDEX, BID_BLOCK_HASH);
-        let refused = pending.add_envelope(&bls_signed, GLOAS_FORK_SLOT, SignedBlockLayout::Pq);
-        assert!(!refused, "refuses a BLS-signed envelope for a PQ block");
-        let accepted =
-            pending.add_envelope(&xmss_signed(&bls_signed), GLOAS_FORK_SLOT, SignedBlockLayout::Pq);
-        assert!(accepted, "accepts the XMSS-signed one");
-    }
-
     #[test]
     fn envelope_block_root_reads_either_signature_scheme() {
         const ROOT: B256 = [0x5A; 32];
@@ -613,7 +520,12 @@ mod tests {
             "held, since the caller said an envelope is missing"
         );
         assert!(
-            !pending.add_envelope(&envelope_bytes([0; 32], 0, [0; 32]), 1, SignedBlockLayout::Fulu),
+            !pending.add_envelope(
+                &envelope_bytes([0; 32], 0, [0; 32]),
+                1,
+                &spec(),
+                &BeaconStateOwner::empty_test(1).reader()
+            ),
             "but no bid can match"
         );
 

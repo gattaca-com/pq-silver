@@ -6,12 +6,44 @@ pub use aggregation_committee_window::{
     AggregationCommitteeWindow,
 };
 pub use silver_preset::pq_variant::PQ_FORK_VERSION;
+use silver_ssz::{
+    ssz_hash::compute_signing_root,
+    ssz_view::{SignedAggregateAndProofPqView, XMSSPubkey},
+};
 
 use crate::{
-    B256, DecomposeError, EpochReadView, EpochWriteView, MIN_SEED_LOOKAHEAD, SLOTS_PER_EPOCH,
-    StateReadView, decompose::common::u32_le, types::Slot,
+    B256, BLSPubkey, DecomposeError, EpochReadView, EpochWriteView, MIN_SEED_LOOKAHEAD,
+    SLOTS_PER_EPOCH, StateReadView, decompose::common::u32_le, pq::KeyScheme, types::Slot,
+    xmss::SignatureCheck,
 };
 pub const MIN_ATTESTATION_INCLUSION_DELAY_PQ: Slot = 2;
+
+/// Only a new request may be dropped. Queued deposits always have a registry
+/// key.
+pub fn validator_deposit_pubkey(
+    pubkey: &BLSPubkey,
+    _withdrawal_credentials: &B256,
+    _from_request: bool,
+) -> Option<BLSPubkey> {
+    Some(KeyScheme::Xmss.deposit_pubkey(pubkey))
+}
+
+impl<'a> SignatureCheck<'a> {
+    pub fn aggregate_and_proof(
+        signed: &'a [u8],
+        aggregator_pubkey: &'a XMSSPubkey,
+        domain: &B256,
+    ) -> Self {
+        Self {
+            public_key: aggregator_pubkey,
+            signing_root: compute_signing_root(
+                &SignedAggregateAndProofPqView::message_root(signed),
+                domain,
+            ),
+            signature: SignedAggregateAndProofPqView::signature(signed),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct StateTail {

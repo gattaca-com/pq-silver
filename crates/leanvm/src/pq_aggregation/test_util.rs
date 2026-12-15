@@ -8,7 +8,7 @@ use silver_common::{
     leanvm::MAX_SIGNATURES,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, MAX_VALIDATORS_PER_COMMITTEE, SIGNED_PQ_FIXED,
-        SINGLE_ATT_PQ_SIZE,
+        SINGLE_ATT_PQ_SIZE, XMSS_PUBKEY_SIZE,
     },
     test_util::TestReader,
     ticker::SlotTicker,
@@ -103,7 +103,7 @@ pub(super) fn group_of(data: u8, slot: Slot, index: usize, positions: &[usize]) 
     bytes[..8].copy_from_slice(&slot.to_le_bytes());
     let member = |&position: &usize| {
         let validator = (100 * index + position) as u32;
-        let mut claim = [slot as u8; 64];
+        let mut claim = [slot as u8; size_of::<Claim>()];
         claim[0] = validator as u8;
         Member { position, claim }
     };
@@ -189,7 +189,7 @@ pub(super) fn signature_batch(signatures: usize) -> MergeShape {
 /// The claim of position `position` of committee `index` voting `data`, the
 /// same for a vote and for an aggregate.
 pub(super) fn claim_of(index: usize, data: u8, position: usize) -> Claim {
-    let mut claim = [data; 64];
+    let mut claim = [data; size_of::<Claim>()];
     claim[..8].copy_from_slice(&(position as u64).to_le_bytes());
     claim[8] = index as u8;
     claim
@@ -289,8 +289,8 @@ impl Single {
             pin: &pin,
             single: &single,
             data_root: [low; 32],
-            message: claim[32..].try_into().unwrap(),
-            pubkey: claim[..32].try_into().unwrap(),
+            message: claim[XMSS_PUBKEY_SIZE..].try_into().unwrap(),
+            pubkey: claim[..XMSS_PUBKEY_SIZE].try_into().unwrap(),
             validator: self.position as u32,
             committee_position: self.position,
             committee_len: self.committee_len,
@@ -454,7 +454,7 @@ impl Lane {
                 members: held
                     .positions
                     .iter()
-                    .map(|position| Member { position, claim: [0; 64] })
+                    .map(|position| Member { position, claim: [0; size_of::<Claim>()] })
                     .collect(),
             })
             .collect();
@@ -575,14 +575,14 @@ pub(crate) const TEST_SHUFFLING: u64 = 1;
 
 /// A verified aggregate as the beacon state tile forwards it, after the
 /// table messages its members need: each member's committee place and key.
-/// Member `i` is validator `attesters[i]` with key `[tags[i]; 32]`, at the
+/// Member `i` is validator `attesters[i]` with key repeating `tags[i]`, at the
 /// `i`th set bit of `attestation`.
 pub(crate) fn aggregate_inputs(
     inputs: &mut TProducer,
     attestation: &[u8],
     attesters: &[u32],
     tags: &[u8],
-    message: B256,
+    signing_root: B256,
     proof: &[u8],
 ) -> Vec<PqInput> {
     // The aggregator index, then the offsets of the aggregate and the proof.
@@ -624,10 +624,11 @@ pub(crate) fn aggregate_inputs(
                 len: 1,
                 validators,
             });
-            table.push(PqInput::validator_keys(validator, [[tag; 32]]));
+            table.push(PqInput::validator_keys(validator, [[tag; XMSS_PUBKEY_SIZE]]));
         }
     }
     let woof = WoofAggregateInput::None;
-    let aggregate = PqInput::Aggregate { read, shuffling: TEST_SHUFFLING, message, woof, sample };
+    let aggregate =
+        PqInput::Aggregate { read, shuffling: TEST_SHUFFLING, signing_root, woof, sample };
     table.into_iter().chain([aggregate]).collect()
 }

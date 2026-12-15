@@ -25,7 +25,7 @@ use crate::{
     ssz_view::{
         BEACON_BLOCK_FIXED, BLOCKS_BY_RANGE_REQ_SIZE, DC_BY_RANGE_REQ_MAX,
         EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE,
-        GOODBYE_SIZE, METADATA_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
+        GOODBYE_SIZE, METADATA_SIZE, METADATA_V4_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
         SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, SszView, StatusView,
     },
     typed::{Accepts, Cache, Pin, Producer, Read, Reader},
@@ -488,6 +488,7 @@ pub enum RpcRequest<C: flux::type_hash::TypeHash = ControlRpc> {
     Ping([u8; PING_SIZE]),
     Goodbye([u8; GOODBYE_SIZE]),
     MetaData,
+    MetaDataV4,
     BlocksByRange([u8; BLOCKS_BY_RANGE_REQ_SIZE]),
     BlockByRoot(Read<C>),
     DataColumnsByRange { ssz: [u8; DC_BY_RANGE_REQ_MAX], len: usize },
@@ -504,6 +505,7 @@ impl<C: flux::type_hash::TypeHash + Cache> RpcRequest<C> {
             RpcRequest::Ping(_) => StreamProtocol::Ping,
             RpcRequest::Goodbye(_) => StreamProtocol::Goodbye,
             RpcRequest::MetaData => StreamProtocol::Metadata,
+            RpcRequest::MetaDataV4 => StreamProtocol::MetadataV4,
             RpcRequest::BlocksByRange(_) => StreamProtocol::BeaconBlocksByRange,
             RpcRequest::BlockByRoot { .. } => StreamProtocol::BeaconBlocksByRoot,
             RpcRequest::DataColumnsByRange { .. } => StreamProtocol::DataColumnSidecarsByRange,
@@ -606,6 +608,7 @@ pub enum RpcResponse<
     StatusV2([u8; STATUS_V2_SIZE]),
     Ping([u8; PING_SIZE]),
     MetaData([u8; METADATA_SIZE]),
+    MetaDataV4([u8; METADATA_V4_SIZE]),
     BeaconBlock {
         fork_digest: [u8; 4],
         ssz: Body,
@@ -1269,7 +1272,7 @@ pub enum PeerControl {
         attnets: [u8; 8],
     },
     UpdateEnrSyncnets {
-        syncnets: u8,
+        syncnets: Option<u8>,
     },
     UpdateEnrCgc {
         custody_group_count: u64,

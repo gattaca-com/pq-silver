@@ -1,7 +1,7 @@
 use flux_profiler::timed;
-use shimvm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
 #[cfg(any(test, feature = "ef_tests"))]
-use silver_beacon_state_data::xmss::SignatureCheck;
+use shimvm::lean_xmss::{LeanXmssSignature, verify};
+use shimvm::{AggregateClaims, AggregateProof, lean_xmss::LeanXmssPublicKey};
 use silver_beacon_state_data::{ValidatorsView, pq::xmss_pubkey};
 use silver_common::leanvm::{Claim, claim};
 #[cfg(any(test, feature = "ef_tests"))]
@@ -68,8 +68,8 @@ impl LeanVmVerifier {
         debug_assert!(!sorted.is_empty(), "leanVM has nothing to check against");
         // A key's bytes order as the key does, so the claims stay sorted.
         let lean_xmss = sorted.iter().map(|claim| {
-            let (pubkey, message) = claim.split_first_chunk::<32>().expect("64-byte claim");
-            (LeanXmssPublicKey::from_bytes(pubkey), message.try_into().expect("64-byte claim"))
+            let (pubkey, message) = claim.split_first_chunk().unwrap();
+            (LeanXmssPublicKey::from_bytes(pubkey), *message.as_array().unwrap())
         });
         let claims = AggregateClaims {
             lean_xmss: lean_xmss.collect(),
@@ -89,14 +89,13 @@ fn verify_concatenated(claims: impl IntoIterator<Item = Claim>, proof: &[u8]) ->
     let (signatures, rest) = proof.as_chunks::<XMSS_SIGNATURE_SIZE>();
     let mut signatures = signatures.iter();
     let all_valid = claims.into_iter().all(|claim| {
-        let (pubkey, message) = claim.split_first_chunk::<32>().expect("64-byte claim");
+        let (pubkey, message) = claim.split_first_chunk().unwrap();
         signatures.next().is_some_and(|signature| {
-            SignatureCheck {
-                public_key: pubkey,
-                signing_root: message.try_into().expect("64-byte claim"),
-                signature,
-            }
-            .verify()
+            verify(
+                &LeanXmssPublicKey::from_bytes(pubkey),
+                message.as_array().unwrap(),
+                &LeanXmssSignature::from_bytes(signature),
+            )
         })
     });
     all_valid && signatures.next().is_none() && rest.is_empty()

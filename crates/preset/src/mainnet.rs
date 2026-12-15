@@ -31,6 +31,7 @@ pub const MAX_PENDING_PARTIALS_PER_WITHDRAWALS_SWEEP: usize = 8;
 pub const MAX_SIGNED_AGGREGATE_AND_PROOF_SIZE: usize = 16_829;
 pub const MAX_ATTESTER_SLASHING_SIZE: usize = 2_097_616;
 pub const PTC_SIZE: usize = 512;
+pub const PTC_SIZE_PQ: usize = 32;
 pub const MAX_BUILDERS_PER_WITHDRAWALS_SWEEP: u64 = 16384;
 
 // eip8205

@@ -28,7 +28,7 @@ silver_beacon_state_data.workspace = true
 silver_chain_spec.workspace = true
 silver_common.workspace = true
 silver_config.workspace = true
-silver_crypto_simd.workspace = true
+lean_vrf.workspace = true
 silver_log.workspace = true
 unicode-normalization.workspace = true
 ureq = { workspace = true, features = ["tls"] }

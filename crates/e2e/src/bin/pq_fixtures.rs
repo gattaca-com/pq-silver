@@ -1,11 +1,11 @@
 //! Builds the `pq_replay` fixture from a PQ devnet's metadata directory.
 //!
 //! ```text
-//! pq_fixtures synth --metadata DIR --out DIR [--validators 50000]
+//! pq_fixtures synth --metadata DIR --out DIR
 //!                   [--slots 1..5] [--threads N]
 //! ```
 //!
-//! Committees hold `validators / 32` members: the fixture's spec forces one
+//! The genesis registry determines committee size. The fixture forces one
 //! committee per slot.
 
 use std::{env, path::PathBuf, process::ExitCode, thread};
@@ -17,14 +17,13 @@ fn plan() -> Result<SynthPlan, String> {
     let Some(("synth", flags)) =
         argv.split_first().map(|(command, flags)| (command.as_str(), flags))
     else {
-        return Err("usage: pq_fixtures synth --metadata DIR --out DIR [--validators N] \
+        return Err("usage: pq_fixtures synth --metadata DIR --out DIR \
                     [--slots A..B] [--threads N]"
             .into());
     };
     let mut plan = SynthPlan {
         metadata: PathBuf::new(),
         out: PathBuf::new(),
-        validators: 50_000,
         slots: 1..=5,
         threads: thread::available_parallelism().map_or(1, usize::from),
     };
@@ -36,7 +35,6 @@ fn plan() -> Result<SynthPlan, String> {
         match flag.as_str() {
             "--metadata" => plan.metadata = value.into(),
             "--out" => plan.out = value.into(),
-            "--validators" => plan.validators = number()?,
             "--threads" => plan.threads = number()?,
             "--slots" => {
                 let (first, last) =

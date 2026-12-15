@@ -13,7 +13,7 @@ use crate::{
     reanchor::reanchor_survivors,
     ring::{Id, Reset, Ring, RingGroup, Slot},
     tree::{TreeGroup, TreeSpec, TreeWriteView},
-    types::{B256, HashFormat, SLOTS_RING_N},
+    types::{B256, Epoch, HashFormat, SLOTS_RING_N},
 };
 
 pub struct PreregistrationRoots;
@@ -209,6 +209,11 @@ impl<'a> PreregistrationsWriteView<'a> {
             ),
             builders: ListView::new(&base.builders, &fork.builders, builder_roots.hashed_reader()),
         }
+    }
+
+    pub fn expire(&mut self, latest_payload_epoch: Epoch) {
+        self.validators().retain(|binding| latest_payload_epoch < binding.expiry_epoch);
+        self.builders().retain(|binding| latest_payload_epoch < binding.expiry_epoch);
     }
 
     #[inline]

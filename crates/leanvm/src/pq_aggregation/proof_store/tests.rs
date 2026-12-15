@@ -1,5 +1,7 @@
 use silver_common::{
-    TCache, TCacheId, TCacheProducer, TProducer, TReadMode, leanvm::ProofLen, test_util::TestReader,
+    TCache, TCacheId, TCacheProducer, TProducer, TReadMode,
+    leanvm::{Claim, ProofLen},
+    test_util::TestReader,
 };
 
 use super::{
@@ -62,7 +64,8 @@ fn a_made_proof_is_priced_by_its_plan_until_a_new_proof_replaces_it() {
     proofs.record_made(id, made);
     assert_eq!(proofs.child(id), made);
 
-    let next = proofs.replace_response(Some(id), &[[1; 64]], pinned_proof(b"next").1);
+    let next =
+        proofs.replace_response(Some(id), &[[1; size_of::<Claim>()]], pinned_proof(b"next").1);
     assert_eq!(next, id, "the buffer is reused");
     assert_eq!(proofs.child(next), ChildProof::of(proofs.len(next)));
 }

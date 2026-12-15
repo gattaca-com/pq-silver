@@ -1587,7 +1587,7 @@ mod tests {
     #[test]
     fn pq_block_and_envelope_carry_exactly_the_schema_fields() {
         use silver_common::{
-            ssz_view::SIGNED_PQ_FIXED,
+            ssz_view::{SIGNED_PQ_FIXED, VRF_TREE_DEPTH},
             test_util::{SynthBid, SynthBlock, empty_signed_envelope_pq},
         };
 
@@ -1662,7 +1662,10 @@ mod tests {
         );
         let bid = &data["block"]["body"]["signed_execution_payload_bid"]["message"];
         assert_eq!(bid["blob_kzg_commitments"][0], format!("0x{}", "33".repeat(48)));
-        assert_eq!(data["block"]["body"]["randao_reveal"].as_array().unwrap().len(), 32);
+        assert_eq!(
+            data["block"]["body"]["randao_reveal"].as_array().unwrap().len(),
+            VRF_TREE_DEPTH + 1
+        );
 
         let envelope = &data["execution_payload_envelope"];
         let payload = &envelope["payload"];

@@ -7,7 +7,7 @@ pub use silver_preset::{
     EPOCHS_PER_ETH1_VOTING_PERIOD, EPOCHS_PER_HISTORICAL_VECTOR, EPOCHS_PER_SLASHINGS_VECTOR,
     EPOCHS_PER_SYNC_COMMITTEE_PERIOD, MAX_WITHDRAWALS_PER_PAYLOAD, PENDING_CONSOLIDATIONS_LIMIT,
     PENDING_PARTIAL_WITHDRAWALS_LIMIT, PREREGISTRATION_EXPIRY_EPOCHS, PREREGISTRATIONS_LIMIT,
-    PTC_SIZE, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
+    PTC_SIZE, PTC_SIZE_PQ, SLOTS_PER_EPOCH, SLOTS_PER_HISTORICAL_ROOT, SYNC_COMMITTEE_SIZE,
     TARGET_COMMITTEE_SIZE,
 };
 use silver_ssz::ssz_view::MAX_COMMITTEES_PER_SLOT;
@@ -29,6 +29,7 @@ use crate::{
         merkleize, uint64_chunk,
     },
     pq::PQ_FORK_VERSION,
+    pq_variant::validator_deposit_pubkey,
 };
 
 const EPH_FIXED_PART: usize = 584;
@@ -474,6 +475,13 @@ pub struct PendingDeposit {
     pub amount: u64,
     pub signature: BLSSignature,
     pub slot: Slot,
+}
+
+impl PendingDeposit {
+    pub fn pq_pubkey(&self) -> BLSPubkey {
+        validator_deposit_pubkey(&self.pubkey, &self.withdrawal_credentials.0, false)
+            .expect("queued deposits always have a registry key")
+    }
 }
 
 #[derive(Clone, Copy, Default)]

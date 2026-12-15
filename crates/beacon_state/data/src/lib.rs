@@ -8,7 +8,7 @@ pub use committee::{
     CommitteeCount, CommitteeSlot, ShufflingId, committee_at_position, committee_range,
     committees_per_slot,
 };
-pub use decompose::{DecomposeError, pq_validator_keys};
+pub use decompose::{DecomposeError, pq_builder_keys, pq_validator_keys};
 pub use delta_view::{StateView, StateWriterView};
 pub use encode::{FULU_CHECKPOINT_SECTIONS, PubkeysDecodeError, decode_checkpoint_pubkeys};
 pub use epoch::{

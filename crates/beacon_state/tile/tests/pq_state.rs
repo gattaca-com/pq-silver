@@ -11,15 +11,15 @@ use silver_beacon_state::{ssz_hash::hash_tree_root_state, stf};
 use silver_beacon_state_data::{BeaconState, SpecConfig, pq::KeyScheme};
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pq/state.ssz_snappy");
-const ROOT: &str = "0de80afd6f7c7c3e6ec939feb443bf8c8dd0118a2e0ad095d94ddcf949f69ebc";
+const ROOT: &str = "5e17a76fb16875d7302f4e43314025f051d7fd9d3e3e4c5edea8432d8f753bf6";
 
 /// A 64-validator PQ genesis from the spec's helpers, and its roots after each
 /// of three epoch transitions (`fixtures/pq/gen_genesis_epochs.py`).
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pq/genesis.ssz_snappy");
 const EPOCH_ROOTS: [(u64, &str); 3] = [
-    (32, "73812dc3062d0ff5767cf606fd5b3da5f42bb4d05042bc403a1e9bc1bb82cc12"),
-    (64, "4997e9057a96ec275a1548ada1cf3c887f162f2caf498ea6128aa6b0346a45e1"),
-    (96, "b328c17828f0a959982baf7f82edfc9473e207310e403e3356e77ee7d0ccd712"),
+    (32, "290e232d816d3f30ae4d2b0291467bde27567afb7ba62e94c7ba25d22646dc52"),
+    (64, "499aa0d4f17dd56f580599b75daf18947d1f42e6c5332bce57c956989a0e8d2c"),
+    (96, "e2556c359b2540daf545b719e92dafecfec2c0bdaa08b91a9ef1414e751875c9"),
 ];
 
 #[test]
@@ -70,7 +70,7 @@ fn epoch_transitions_match_the_spec() {
 
 #[test]
 fn signed_genesis_matches_the_pinned_pyspec_bytes() {
-    // consensus-specs@2f2bf7128, create_signed_genesis_block(pq,
+    // consensus-specs@4aa9b2e5d, create_signed_genesis_block(pq,
     // genesis.ssz_snappy)
     let state = load_state(Path::new(GENESIS));
     let view = state.bs.read_view(state.state_id);

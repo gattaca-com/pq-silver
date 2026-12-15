@@ -31,13 +31,13 @@ fn ptc_window_seeds_overrides_and_folds() {
     let mut base = EpochStateFinalized::default();
     let mut base_win = zeroed_ptc_window();
     base_win[1][2] = 0xBEEF;
-    base.ptc_window = PtcWindow::new(base_win);
+    base.ptc_window = PtcWindow::new(base_win.as_flattened().into());
 
     let mut g = EpochGroup::new(base);
     let winner = {
         let mut wv = g.roll_fresh();
         // Fresh fork inherits the base window.
-        assert_eq!(wv.reader().ptc_window().committees()[1][2], 0xBEEF);
+        assert_eq!(wv.reader().ptc_window().committees().nth(1).unwrap()[2], 0xBEEF);
         // Override the whole window on the fork.
         let mut win = zeroed_ptc_window();
         win[3][4] = 0xCAFE;
@@ -47,15 +47,15 @@ fn ptc_window_seeds_overrides_and_folds() {
 
     // The committed fork's view shadows the base with its delta window.
     let view = g.view(winner);
-    assert_eq!(view.ptc_window().committees()[3][4], 0xCAFE);
-    assert_eq!(view.ptc_window().committees()[1][2], 0);
+    assert_eq!(view.ptc_window().committees().nth(3).unwrap()[4], 0xCAFE);
+    assert_eq!(view.ptc_window().committees().nth(1).unwrap()[2], 0);
     // A view with no delta still reads the base.
-    assert_eq!(g.finalized_view().ptc_window().committees()[1][2], 0xBEEF);
+    assert_eq!(g.finalized_view().ptc_window().committees().nth(1).unwrap()[2], 0xBEEF);
 
     // Finalization folds the winner's window into the base.
     g.finalize(winner, &[winner]);
-    assert_eq!(g.finalized().ptc_window.committees()[3][4], 0xCAFE);
-    assert_eq!(g.finalized().ptc_window.committees()[1][2], 0);
+    assert_eq!(g.finalized().ptc_window.committees().nth(3).unwrap()[4], 0xCAFE);
+    assert_eq!(g.finalized().ptc_window.committees().nth(1).unwrap()[2], 0);
 }
 
 /// `roll_from` clones the parent delta (`reset_from`), carrying its
@@ -71,15 +71,12 @@ fn ptc_window_carried_by_roll_from() {
         wv.commit()
     };
     let child = g.roll_from(parent).commit();
-    assert_eq!(g.view(child).ptc_window().committees()[0][0], 5);
+    assert_eq!(g.view(child).ptc_window().committees().next().unwrap()[0], 5);
 }
 
 /// Re-merkleize the window from its committees — what `hash_root` replaces.
 fn oracle_root(w: &PtcWindow) -> B256 {
-    hash_vector(
-        MerkleStack::new(PTC_WINDOW_LEN),
-        w.committees().iter().map(|c| hash_uint64_vector(c)),
-    )
+    hash_vector(MerkleStack::new(PTC_WINDOW_LEN), w.committees().map(hash_uint64_vector))
 }
 
 /// The cached committee roots track the zeroed window, a whole-window

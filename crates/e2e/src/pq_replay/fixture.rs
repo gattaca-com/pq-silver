@@ -37,7 +37,7 @@ impl PqFixture {
     pub fn load(dir: &Path) -> Result<Self, String> {
         let read = |name: &str| {
             let path = dir.join(name);
-            fs::read(&path).map_err(|e| format!("{}: {e}; run `pq_fixtures synth`", path.display()))
+            fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
         };
         let spec = Network::Devnet(PathBuf::from(dir)).spec().map_err(|e| e.to_string())?;
         Ok(Self { spec, state: read(STATE)?, slots: SlotVotes::decode_all(&read(VOTES)?)? })

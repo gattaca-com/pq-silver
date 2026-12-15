@@ -2,7 +2,7 @@ use silver_ssz::ssz_view::XMSS_PUBKEY_SIZE;
 
 use super::{
     BuilderPreregistration, ListView, ListWriter, Preregistration, Preregistrations,
-    PreregistrationsGroup, PreregistrationsId,
+    PreregistrationsGroup, PreregistrationsId, ValidatorPreregistration,
 };
 use crate::{merkle::hash_list, progressive::ProgressiveHasher};
 
@@ -136,6 +136,31 @@ fn admission_skips_a_bound_key() {
 
     assert_eq!(builders(&g, admitted), [builder(1), builder(2)]);
     assert_root_is_fresh(g.view(admitted).builders);
+}
+
+#[test]
+fn expiry_releases_each_key_at_its_own_payload_epoch() {
+    let mut g = PreregistrationsGroup::new(base());
+    let mut view = g.roll_fresh();
+    let validator = ValidatorPreregistration {
+        pubkey: builder(1).pubkey,
+        expiry_epoch: 2,
+        ..Default::default()
+    };
+    view.validators().admit(validator);
+    view.expire(1);
+    view.builders().admit(keyed(1, 3));
+    view.validators().admit(ValidatorPreregistration { expiry_epoch: 3, ..validator });
+    let first = view.commit();
+    assert_eq!(builders(&g, first), [keyed(1, 3)]);
+    assert!(g.view(first).validators.iter().eq([validator]));
+
+    let mut view = g.roll_from(first);
+    view.expire(2);
+    let second = view.commit();
+    assert!(g.view(second).validators.is_empty());
+    assert_eq!(builders(&g, second), [keyed(1, 3)]);
+    assert_root_is_fresh(g.view(second).builders);
 }
 
 #[test]

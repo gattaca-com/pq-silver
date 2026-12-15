@@ -13,7 +13,7 @@ use super::{
 const SLOT: Slot = 9;
 
 fn claims(tags: &[u8]) -> Vec<Claim> {
-    tags.iter().map(|&tag| [tag; 64]).collect()
+    tags.iter().map(|&tag| [tag; size_of::<Claim>()]).collect()
 }
 
 #[test]
@@ -31,7 +31,11 @@ fn an_aggregate_reads_its_group_from_its_attestation() {
     assert_eq!(group.committee.data, AttestationPqView::data(&ssz).as_bytes()[..]);
     assert_eq!(group.positions, [1, 5, 2047].into_iter().collect::<Bits>());
     let records: Vec<_> = group.records(&proofs, aggregate.proof).collect();
-    assert_eq!(records, [(1, 70, &[9; 64]), (5, 80, &[8; 64]), (2047, 90, &[7; 64])]);
+    assert_eq!(records, [
+        (1, 70, &[9; size_of::<Claim>()]),
+        (5, 80, &[8; size_of::<Claim>()]),
+        (2047, 90, &[7; size_of::<Claim>()])
+    ]);
     assert_eq!(group.committee_len, 2048);
 }
 

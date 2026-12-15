@@ -16,7 +16,7 @@ use silver_common::{
         EXECUTION_PAYLOAD_FIXED_GLOAS, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
         PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE, SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE,
         SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE,
-        XMSS_SIGNATURE_SIZE, XMSSPubkey,
+        XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
 };
 use silver_slashing::Selection;
@@ -198,15 +198,10 @@ fn preferences_are_accepted_only_with_valid_signatures() {
     let domain = domain(bls::DOMAIN_PROPOSER_PREFERENCES);
     let check = SignatureCheck::proposer_preferences(&signed, &pubkey, &domain);
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, accepted) in [(1, false), (9, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!accepted);
-        signed[PROPOSER_PREFERENCES_SIZE..].copy_from_slice(&key.sign(
-            &bottom,
-            &signing_root,
-            leaf as u32,
-        ));
+        signed[PROPOSER_PREFERENCES_SIZE..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let msg = pq_gossip_msg(&tile, &mut gossip, &signed, GossipTopic::ProposerPreferences);
         tile.handle_gossip(msg.ssz, msg, true, &mut adapter.producers);
 
@@ -236,8 +231,7 @@ fn signed_attestation(
         &hash_attestation_data(&buf[16..144]),
         &domain(bls::DOMAIN_BEACON_ATTESTER),
     );
-    let bottom = key.bottom_tree((leaf >> 16) as u32);
-    buf[144..].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+    buf[144..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
 
     let view = tile.state.read_view(tile.canonical_state_id());
     let mut indices = Vec::new();
@@ -351,11 +345,10 @@ fn payload_attestation_is_accepted_only_with_a_valid_signature() {
     let domain = domain(bls::DOMAIN_PTC_ATTESTER);
     let check = SignatureCheck::payload_attestation_message(&message, &pubkey, &domain);
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, accepted) in [(1, false), (9, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!accepted);
-        message[50..].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+        message[50..].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let msg =
             pq_gossip_msg(&tile, &mut gossip, &message, GossipTopic::PayloadAttestationMessage);
         tile.on_gossip(msg, &mut adapter.producers);
@@ -376,8 +369,7 @@ fn proposer_slashing_needs_both_signatures() {
     slashing[SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE + 16] = 1;
     let checks =
         SignatureCheck::proposer_slashing(&slashing, &pubkey, &domain(bls::DOMAIN_BEACON_PROPOSER));
-    let bottom = key.bottom_tree(0);
-    let [first, second] = [0, 1].map(|i| key.sign(&bottom, &checks[i].signing_root, i as u32));
+    let [first, second] = [0, 1].map(|i| key.sign(&checks[i].signing_root, i as u32));
 
     for (second, accepted) in [(first, false), (second, true)] {
         slashing[BEACON_BLOCK_HEADER_SIZE..][..XMSS_SIGNATURE_SIZE].copy_from_slice(&first);
@@ -410,7 +402,7 @@ fn pq_attester_slashing(target_epoch: u64, first: &[u64], second: &[u64]) -> Vec
 
 #[test]
 fn pq_attester_slashing_accepts_the_largest_target_epoch() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
     let slashing = pq_attester_slashing(u64::MAX, &[0], &[0]);
@@ -421,7 +413,7 @@ fn pq_attester_slashing_accepts_the_largest_target_epoch() {
 
 #[test]
 fn pq_attester_slashing_checks_unsorted_indices_of_unseen_offenders() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     let slashing = pq_attester_slashing(0, &[2, 0], &[0]);
     let msg = pq_gossip_msg(&tile, &mut gossip, &slashing, GossipTopic::AttesterSlashing);
@@ -434,7 +426,7 @@ fn pq_attester_slashing_checks_unsorted_indices_of_unseen_offenders() {
 
 #[test]
 fn pq_attester_slashing_is_pooled_after_proof_verification() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     adapter.consume(|_: BeaconStateEvent, _| {});
     tile.slashing_pool.with_producer(adapter.producers.beacon_events);
@@ -496,7 +488,7 @@ fn parked_validators(tile: &mut BeaconStateTile) -> Vec<u8> {
 
 #[test]
 fn a_full_slashing_queue_drops_from_the_peer_holding_the_most() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     let unsorted = pq_attester_slashing(0, &[2, 0], &[0]);
     let msg = pq_gossip_msg(&tile, &mut gossip, &unsorted, GossipTopic::AttesterSlashing);
@@ -518,7 +510,7 @@ fn a_full_slashing_queue_drops_from_the_peer_holding_the_most() {
 
 #[test]
 fn a_parked_slashing_is_verified_only_from_an_unmuted_peer() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     for (peer, vi) in [(1, 0), (2, 1), (1, 2)] {
         tile.on_gossip(slashing_from(&tile, &mut gossip, peer, vi), &mut adapter.producers);
@@ -552,7 +544,7 @@ fn read_later_gossip(tile: &mut BeaconStateTile, gossip: &mut TProducer, bytes: 
 
 #[test]
 fn a_parked_slashing_stays_readable_behind_later_gossip() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
     tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
@@ -564,7 +556,7 @@ fn a_parked_slashing_stays_readable_behind_later_gossip() {
 
 #[test]
 fn a_parked_slashing_dropped_by_lag_eviction_is_ignored() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
     tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
@@ -578,7 +570,7 @@ fn a_parked_slashing_dropped_by_lag_eviction_is_ignored() {
 
 #[test]
 fn a_parked_slashing_of_a_validator_slashed_meanwhile_is_ignored() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     adapter.consume(|_: PeerEvent, _| {});
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
     tile.on_gossip(slashing_from(&tile, &mut gossip, 1, 0), &mut adapter.producers);
@@ -590,7 +582,7 @@ fn a_parked_slashing_of_a_validator_slashed_meanwhile_is_ignored() {
 
 #[test]
 fn the_loop_verifies_parked_slashings_unmutes_at_slot_start_and_drops_them_on_sync() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     tile.sync_target = SyncUpdate::Following;
     adapter.consume(|_: PeerEvent, _| {});
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
@@ -616,7 +608,7 @@ fn the_loop_verifies_parked_slashings_unmutes_at_slot_start_and_drops_them_on_sy
 
 #[test]
 fn a_local_slashing_is_verified_at_once() {
-    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; 32], 0, 0);
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&[0; XMSS_PUBKEY_SIZE], 0, 0);
     tile.leanvm_verifier = LeanVmVerifier::Fixed(true);
     let mut msg = slashing_from(&tile, &mut gossip, 1, 0);
     msg.stream_id = LOCAL_GOSSIP_STREAM_ID;
@@ -764,6 +756,7 @@ impl PqAggregate {
             AnchorPayload::PreGloas([0; 32]),
             anchor,
             VALIDATORS,
+            tile.spec.pq_fork_epoch,
         );
         let aggregator = (0..VALIDATORS as u64)
             .find(|&validator| {
@@ -803,12 +796,7 @@ impl PqAggregate {
         let domain = domain(bls::DOMAIN_AGGREGATE_AND_PROOF);
         let signing_root =
             SignatureCheck::aggregate_and_proof(&self.signed, &pubkey, &domain).signing_root;
-        let bottom = key.bottom_tree((leaf >> 16) as u32);
-        self.signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(
-            &bottom,
-            &signing_root,
-            leaf as u32,
-        ));
+        self.signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, leaf as u32));
     }
 }
 
@@ -1008,8 +996,7 @@ fn woof_header_authenticates_the_chunks_before_the_proof_counts() {
     let root = hash_tree_root_aggregate_header(aggregator_index, attestation, &chunks_root);
     let signing_root = bls::compute_signing_root(&root, &domain(bls::DOMAIN_AGGREGATE_AND_PROOF));
     let leaf = 7u64;
-    let bottom = key.bottom_tree((leaf >> 16) as u32);
-    let signature = key.sign(&bottom, &signing_root, leaf as u32);
+    let signature = key.sign(&signing_root, leaf as u32);
     let mut header = Vec::new();
     header.extend_from_slice(&(SIGNED_PQ_FIXED as u32).to_le_bytes());
     header.extend_from_slice(&signature);
@@ -1175,11 +1162,10 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
     let check = SignatureCheck::execution_payload_envelope(&signed, &pubkey, &domain)
         .expect("a canonical PQ envelope");
     let signing_root = check.signing_root;
-    let bottom = key.bottom_tree(0);
     for (leaf, parked) in [(12, false), (13, true)] {
         let mut signing_root = signing_root;
         signing_root[0] ^= u8::from(!parked);
-        signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&bottom, &signing_root, leaf as u32));
+        signed[4..SIGNED_PQ_FIXED].copy_from_slice(&key.sign(&signing_root, leaf as u32));
         let read =
             tile.reader.acquire_in::<routes::PayloadCaches>(tcache_write(&mut gossip, &signed));
         let feedback = tile.handle_execution_payload_envelope(

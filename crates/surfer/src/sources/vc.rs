@@ -1,7 +1,7 @@
 //! The validator client's per-slot reports, read from its `vc_stats` spine
 //! queue with a broadcast consumer of surfer's own. The duty tile reports a
 //! slot's duties, publishes and beacon node calls; each signer tile reports
-//! its signatures and bottom trees. Rows merge them by slot.
+//! its signatures. Rows merge them by slot.
 
 use std::{collections::VecDeque, path::Path};
 
@@ -21,7 +21,6 @@ const SLOT_HISTORY_LEN: usize = 64;
 pub struct Signing {
     pub queued_max: u32,
     pub kinds: [SignStats; SignKind::COUNT],
-    pub prepares: SignStats,
     /// Signatures and proofs finished, by `DONE_BIN_MS` into their slot.
     pub done_bins: [u64; DONE_BINS],
 }
@@ -30,7 +29,6 @@ impl Signing {
     fn add(&mut self, report: &SigningReport) {
         self.queued_max = self.queued_max.max(report.queued_max);
         self.kinds.iter_mut().zip(&report.kinds).for_each(|(kind, other)| kind.add(other));
-        self.prepares.add(&report.prepares);
         let bins = self.done_bins.iter_mut().zip(&report.done_bins);
         bins.for_each(|(bin, other)| *bin += u64::from(*other));
     }

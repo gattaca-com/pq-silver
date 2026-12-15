@@ -38,7 +38,7 @@ pub const MAX_BLOB_COMMITMENTS_PER_BLOCK: usize = 4096;
 pub const EXECUTION_PAYLOAD_AVAILABILITY_BYTES: usize = SLOTS_PER_HISTORICAL_ROOT / 8;
 
 /// One PTC committee: `Vector[ValidatorIndex, PTC_SIZE]`.
-pub type PtcCommittee = [u64; PTC_SIZE];
+pub type PtcCommittee<const N: usize = PTC_SIZE> = [u64; N];
 
 /// All-zero `ptc_window`, allocated flat on the heap and reinterpreted. Both
 /// `Box::new([[..]; ..])` (393 KB stack temp) and `vec![[0u64; PTC_SIZE]; ..]`

@@ -304,12 +304,6 @@ impl AttesterSlashingPqView {
 //
 // AggregateAndProof gains a trailing variable `proof`, so the aggregate's
 // end is read from the proof offset.
-//   [0..4)       offset: message (== 2408)
-//   [4..2408)    signature
-//   [2408..2416) aggregator_index
-//   [2416..2420) offset: aggregate (relative to message, == 16)
-//   [2420..2424) offset: proof (relative to message)
-//   [2424..)     aggregate | proof
 
 const AGGREGATE_AND_PROOF_PQ_FIXED: usize = 8 + 4 + 4;
 const AGGREGATE_PQ_START: usize = SIGNED_PQ_FIXED + AGGREGATE_AND_PROOF_PQ_FIXED;
@@ -385,15 +379,6 @@ impl SignedAggregateAndProofPqView {
             AttestationPqView::check_canonical(&buf[AGGREGATE_PQ_START..proof_start])
     }
 }
-
-// -- SignedAggregateHeader (EIP-8529) --------------------------------
-//
-//   [0..4)       offset: message (== 2408)
-//   [4..2408)    signature
-//   [2408..2416) aggregator_index
-//   [2416..2420) offset: aggregate (== 44)
-//   [2420..2452) proof_chunks_root
-//   [2452..)     aggregate (Attestation)
 
 /// The fixed part of `AggregateHeader`: aggregator index, the offset of
 /// `aggregate`, `proof_chunks_root`.

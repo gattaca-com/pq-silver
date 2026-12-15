@@ -8,9 +8,10 @@ use crate::{
         common::{F17, F18, F19, F20, F29, F37, StateLayout, read_checkpoint, read_fork, u64_le},
         gloas::{G_DEPOSIT_BALANCE_TO_CONSUME, G_PROPOSER_LOOKAHEAD, G_PTC_WINDOW},
     },
-    gloas::zeroed_ptc_window,
+    gloas::PTC_WINDOW_LEN,
+    pq::PQ_FORK_VERSION,
     pq_variant::StateTail,
-    types::{EpochState, PTC_SIZE},
+    types::{EpochState, PTC_SIZE_PQ},
 };
 
 // size: ~680 B stack (Box headers + EpochState); the 393 KB PTC window and its
@@ -32,7 +33,17 @@ impl EpochStateFinalized {
 
     /// The published base is mutated only via [`promote`](Self::promote).
     pub fn from_state(state: EpochState) -> Self {
-        Self { state, ..Default::default() }
+        let ptc_window = if state.fork.current_version == PQ_FORK_VERSION {
+            PtcWindow::new(vec![0; PTC_WINDOW_LEN * PTC_SIZE_PQ].into_boxed_slice())
+        } else {
+            PtcWindow::default()
+        };
+        Self {
+            state,
+            ptc_window,
+            pq_tail: StateTail::default(),
+            increments: EffectiveIncrements::default(),
+        }
     }
 
     pub(crate) fn with_increments(mut self, effective_balances: impl Iterator<Item = u64>) -> Self {
@@ -55,12 +66,9 @@ impl EpochStateFinalized {
 
     pub(crate) fn from_ssz_gloas(ssz: &[u8], layout: StateLayout) -> Self {
         let ptc_window_at = layout.at(G_PTC_WINDOW);
-        let mut ptc_window = zeroed_ptc_window();
-        for (c, committee) in ptc_window.iter_mut().enumerate() {
-            for (j, v) in committee.iter_mut().enumerate() {
-                *v = u64_le(ssz, ptc_window_at + (c * PTC_SIZE + j) * 8);
-            }
-        }
+        let ptc_window = (0..PTC_WINDOW_LEN * layout.ptc_size())
+            .map(|i| u64_le(ssz, ptc_window_at + i * size_of::<u64>()))
+            .collect();
 
         Self {
             state: read_epoch_state(

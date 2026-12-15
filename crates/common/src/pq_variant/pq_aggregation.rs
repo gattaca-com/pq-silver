@@ -11,7 +11,10 @@ use crate::{
     spine::{
         PqAggregateSample, PqEvent, PqTarget, TCacheRead, WoofAggregateInput, leanvm::MAX_GROUPS,
     },
-    ssz_view::{MAX_COMMITTEES_PER_SLOT_PQ, MAX_VALIDATORS_PER_COMMITTEE},
+    ssz_view::{
+        MAX_COMMITTEES_PER_SLOT_PQ, MAX_VALIDATORS_PER_COMMITTEE, SigningRoot, XMSS_PUBKEY_SIZE,
+        XMSSPubkey,
+    },
 };
 
 /// Attestation slots a block proof may cover. A merge tells `MAX_GROUPS`
@@ -84,7 +87,7 @@ impl TargetKey {
 }
 
 pub const PQ_COMMITTEE_RANGE: usize = 118;
-pub const PQ_KEYS_PER_MESSAGE: usize = 13;
+pub const PQ_KEYS_PER_MESSAGE: usize = 12;
 const ON_CHAIN_BYTES: usize = MAX_VALIDATORS_PER_COMMITTEE / 8;
 
 /// Every `pq_inputs` slot is as large as the largest variant, so a larger
@@ -104,7 +107,7 @@ pub enum PqInput {
     Aggregate {
         read: TCacheRead,
         shuffling: u64,
-        message: B256,
+        signing_root: B256,
         woof: WoofAggregateInput,
         sample: PqAggregateSample,
     },
@@ -151,7 +154,7 @@ pub enum PqInput {
     ValidatorKeys {
         first: u32,
         len: u8,
-        keys: [B256; PQ_KEYS_PER_MESSAGE],
+        keys: [XMSSPubkey; PQ_KEYS_PER_MESSAGE],
     },
     PruneBefore {
         floor: Slot,
@@ -176,8 +179,8 @@ pub struct PqVote {
     /// The last place a local aggregator holds in the vote's committee.
     pub last_position: Option<u64>,
     pub data_root: B256,
-    pub message: B256,
-    pub pubkey: B256,
+    pub message: SigningRoot,
+    pub pubkey: XMSSPubkey,
 }
 
 impl PqInput {
@@ -210,9 +213,9 @@ impl PqInput {
         })
     }
 
-    pub fn validator_keys(first: u32, keys: impl IntoIterator<Item = B256>) -> Self {
+    pub fn validator_keys(first: u32, keys: impl IntoIterator<Item = XMSSPubkey>) -> Self {
         let mut keys = keys.into_iter();
-        let mut taken = [[0; 32]; PQ_KEYS_PER_MESSAGE];
+        let mut taken = [[0; XMSS_PUBKEY_SIZE]; PQ_KEYS_PER_MESSAGE];
         let len = taken.iter_mut().zip(keys.by_ref()).map(|(out, key)| *out = key).count();
         debug_assert!(keys.next().is_none(), "more than {PQ_KEYS_PER_MESSAGE} keys");
         Self::ValidatorKeys { first, len: len as u8, keys: taken }

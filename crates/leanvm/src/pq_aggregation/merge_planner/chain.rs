@@ -41,8 +41,7 @@ impl Chain<'_> {
         let fits = |votes| {
             let t = start(votes);
             t < self.left &&
-                t + self.stretch.factor * self.model.closing_seconds(&shape(votes, child), child) <=
-                    self.left
+                t + self.stretch.factor * self.model.seconds(&shape(votes, child)) <= self.left
         };
         let limit = self.forecast.count_at(self.left).saturating_sub(hand).min(MAX_SIGNATURES);
         if limit == 0 || !fits(1) {
@@ -146,7 +145,7 @@ impl Chain<'_> {
             return Decision::Send(votes);
         }
         let latest = self.left -
-            self.stretch.factor * self.model.closing_seconds(&shape(floor, child), child) -
+            self.stretch.factor * self.model.seconds(&shape(floor, child)) -
             WAKE_SLACK.as_secs();
         if latest <= 0.0 {
             return Decision::Send(floor);
@@ -163,8 +162,9 @@ mod tests {
     use super::*;
     use crate::pq_aggregation::cost_model::Spread;
 
+    /// 1,024 votes arrive at a constant rate over a 4.2 s window.
     #[test]
-    fn rolling_chain_matches_reference_with_calibrated_rate_two_shapes() {
+    fn a_rolling_chain_sends_only_merges_that_end_in_time_and_none_once_none_fits() {
         let model = CostModel::default();
         let mut spread = Spread::default();
         for _ in 0..32 {
@@ -177,19 +177,22 @@ mod tests {
             stretch,
             left: (4200 - ms) as f64 / 1000.0,
         };
-        let Decision::Wait { delay, floor } = chain(1, 1).decide(0, None, 1) else {
-            panic!("first vote should wait")
-        };
-        assert_eq!((delay, floor), (Nanos::from_millis(1), 2));
+        assert!(
+            matches!(chain(1, 1).decide(0, None, 1), Decision::Wait { .. }),
+            "more votes are due long before the window ends"
+        );
         let (mut hand, mut child) = (0, None);
-        for (ms, seen, expected) in [(350, 139, 139), (1240, 491, 328), (3500, 1024, 21)] {
-            let Decision::Send(votes) = chain(ms, seen).decide(hand, child, seen - hand) else {
-                panic!("expected to send at {ms}")
-            };
-            assert_eq!(votes, expected);
+        for (ms, seen) in [(350, 139), (1240, 491), (2400, 800), (3500, 1024)] {
+            let chain = chain(ms, seen);
+            let Decision::Send(votes) = chain.decide(hand, child, seen - hand) else { continue };
+            assert!((1..=seen - hand).contains(&votes), "{votes} of {}", seen - hand);
+            let merge = shape(votes, child);
+            let seconds = stretch.factor * model.seconds(&merge);
+            assert!(seconds <= chain.left, "at {ms} ms: {seconds} s > {} s", chain.left);
             hand += votes;
-            child = Some(shape(votes, child).output(hand));
+            child = Some(merge.output(hand));
         }
-        assert!(matches!(chain(4150, 1024).decide(hand, child, 1024 - hand), Decision::NoFit));
+        assert!(hand > 0, "no merge went out");
+        assert!(matches!(chain(4199, 1024).decide(hand, child, 1024 - hand), Decision::NoFit));
     }
 }

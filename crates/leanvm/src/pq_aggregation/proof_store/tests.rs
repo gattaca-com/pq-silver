@@ -60,7 +60,7 @@ fn a_made_proof_is_priced_by_its_plan_until_a_new_proof_replaces_it() {
     let len = ProofLen { claims: 5, proof: 230 * 1024 };
     let (id, _) = proofs.take(len, 0, pinned_proof(&vec![0; 230 * 1024]).1);
     assert_eq!(proofs.child(id), ChildProof::of(len));
-    let made = ChildProof { mu: 23, log_inv_rate: 1, claims: 5 };
+    let made = ChildProof { mu: 23, log_inv_rate: 1, claims: 5, kib: 300 };
     proofs.record_made(id, made);
     assert_eq!(proofs.child(id), made);
 

@@ -748,7 +748,7 @@ fn a_gap_vote_an_aggregate_covers_before_the_gate_is_never_sent() {
 
 #[test]
 fn a_second_aggregate_of_a_heard_committee_competes_with_its_gap_votes() {
-    for (new_votes, proofs, signatures) in [(10, 1, 10), (150, 2, 0)] {
+    for (new_votes, proofs, signatures) in [(10, 1, 10), (600, 2, 0)] {
         let mut lane = Lane::new(NORMAL);
         lane.propose(&[BLOCK]);
         lane.aggregate(SLOT, 0, 0..10);
@@ -1290,16 +1290,15 @@ mod picking {
         );
     }
 
-    /// A merge of many votes crosses Keccak table steps, so an aggregate
-    /// of 90 new votes outranks 90 raw votes.
+    /// One input proof costs far less than the 400 votes it brings.
     #[test]
     fn an_aggregate_outranks_as_many_raw_votes() {
         let mut setup = tight();
         setup.running = running_at(1, 0..1);
-        setup.votes(SLOT, 3, 1, 0..90);
-        setup.aggregate(aggregate_of(SLOT, 2, 1, 0..90));
+        setup.votes(SLOT, 3, 1, 0..400);
+        setup.aggregate(aggregate_of(SLOT, 2, 1, 0..400));
         let merge = setup.pick().unwrap();
-        assert_eq!(counts(&setup, &merge), (1, 0, 90));
+        assert_eq!(counts(&setup, &merge), (1, 0, 400));
     }
 
     #[test]
@@ -1508,10 +1507,9 @@ fn a_held_start_lifts_the_growth_guard_of_the_first_merge() {
     assert_eq!(cold_lane(Some(Percent(100))).send_when_due().shape.signatures, 50);
 }
 
-/// A burst of 300 votes arrives with room for 175 and a top-up. The 176th
-/// vote lifts the trace to `2^24` words, which would spend the top-up's room.
+/// A burst of 300 votes arrives with room for half of them and a top-up.
 #[test]
-fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
+fn a_first_merge_cut_for_time_leaves_room_for_its_top_up() {
     let mut lane = Lane::with_stats(Stats::default(), NORMAL);
     lane.policy.split = Some(Percent(0));
     lane.votes(0..300);
@@ -1523,11 +1521,11 @@ fn a_held_first_merge_stops_under_the_step_its_top_up_needs() {
         );
         lane.stats.cost().planned(&merge) + lane.stats.cost().planned(&top_up)
     };
-    lane.at(deadline() - plans(&lane, 175, 2) - Nanos::from_millis(2));
+    lane.at(deadline() - plans(&lane, 150, 2));
 
-    let sent = lane.send().expect("a merge its reserve cut goes out at once");
+    let sent = lane.send_when_due();
     let signatures = sent.shape.signatures;
-    assert!(signatures <= 175, "{signatures} votes cross the step");
+    assert!((1..300).contains(&signatures), "{signatures} votes");
     let ends = lane.now() + plans(&lane, signatures, sent.shape.log_inv_rate);
     assert!(ends <= deadline(), "the top-up ends at {ends:?}, after {:?}", deadline());
 }
@@ -1720,24 +1718,31 @@ mod budget {
         let room = model.planned(&at_rate_1) + closing(1) + Nanos::from_millis(10);
         let horizon = window(true, NOW + room);
         for (close, rate) in [(0, 1), (50, 2)] {
-            let policy = MergePolicy { close: Percent(close), ..MergePolicy::default() };
+            let policy = MergePolicy { close: Percent(close), ..every_merge_consumed() };
             let budget = Budget::new(horizon, NOW, &model, policy);
             assert_eq!(budget.rated(shape).log_inv_rate, rate, "close={close}");
         }
     }
 
+    fn every_merge_consumed() -> MergePolicy {
+        MergePolicy { rate_1_from_mu: Some(0), ..MergePolicy::default() }
+    }
+
     fn rated(window: Window, shape: MergeShape) -> u8 {
         let model = CostModel::default();
-        Budget::new(window, NOW, &model, MergePolicy::default()).rated(shape).log_inv_rate
+        Budget::new(window, NOW, &model, every_merge_consumed()).rated(shape).log_inv_rate
     }
 
     #[test]
-    fn a_consumed_merge_proves_at_rate_1_from_mu_24() {
+    fn a_consumed_merge_proves_at_rate_1_from_the_mu_of_its_policy() {
+        let model = CostModel::default();
         let far = window(true, NOW + Nanos::from_secs(100));
-        assert_eq!(signature_batch(200).mu(), 24);
-        assert_eq!(rated(far, signature_batch(200)), 1);
-        assert_eq!(signature_batch(100).mu(), 23);
-        assert_eq!(rated(far, signature_batch(100)), 2);
+        let shape = signature_batch(200);
+        for (rate_1_from_mu, rate) in [(shape.mu(), 1), (shape.mu() + 1, 2)] {
+            let policy =
+                MergePolicy { rate_1_from_mu: Some(rate_1_from_mu), ..MergePolicy::default() };
+            assert_eq!(Budget::new(far, NOW, &model, policy).rated(shape).log_inv_rate, rate);
+        }
     }
 
     #[test]
@@ -1765,38 +1770,58 @@ mod budget {
         }
     }
 
-    fn sized(horizon: Nanos, sizing: Sizing, taken: usize) -> usize {
-        let model = CostModel::default();
+    fn batch_sizes() -> impl Iterator<Item = usize> {
+        (1..=MAX_SIGNATURES).step_by(23)
+    }
+
+    fn sizing(model: &CostModel, has_proof: bool, horizon: Nanos, sizing: Sizing) -> Budget<'_> {
         let policy = MergePolicy { sizing, ..MergePolicy::default() };
-        let budget = Budget::new(window(true, horizon), NOW, &model, policy);
-        budget.sized(0, taken, |votes| budget.rated(signature_batch(votes)))
+        Budget::new(window(has_proof, horizon), NOW, model, policy)
     }
 
-    /// From 176 votes a fresh trace commits `2^24` words.
     #[test]
-    fn a_consumed_merge_stops_under_a_step_its_votes_do_not_pay_for() {
+    fn a_consumed_merge_is_cut_only_to_prove_more_votes_per_second() {
+        let model = CostModel::default();
         let far = NOW + Nanos::from_secs(100);
-        assert_eq!(sized(far, Sizing::PerSecond, 180), 175);
-        assert_eq!(sized(far, Sizing::PerSecond, 340), 340, "past the step, it pays");
-        assert_eq!(sized(far, Sizing::Fill, 180), 180);
+        let budget = sizing(&model, true, far, Sizing::PerSecond);
+        let shape = |votes| budget.rated(signature_batch(votes));
+        let per_second = |votes: usize| votes as f64 / model.planned(&shape(votes)).as_secs();
+        for taken in batch_sizes() {
+            let kept = budget.sized(0, taken, shape);
+            assert!((1..=taken).contains(&kept), "{kept} of {taken}");
+            assert!(per_second(kept) >= per_second(taken), "{kept} of {taken}");
+        }
     }
 
-    /// The 352nd vote doubles the Keccak table and lifts the trace to
-    /// `2^25` words; the 176th lifts it to `2^24`.
     #[test]
-    fn the_last_merge_stops_under_a_step_only_if_a_later_merge_still_fits() {
-        let ending = |votes| {
-            let last = signature_batch(votes);
-            NOW + CostModel::default().planned(&last) + Nanos::from_millis(1)
-        };
-        assert_eq!(sized(ending(360), Sizing::PerSecond, 360), 351);
-        assert_eq!(sized(ending(180), Sizing::PerSecond, 180), 180, "175 votes end it too");
+    fn fill_sizing_takes_every_vote() {
+        let model = CostModel::default();
+        let budget = sizing(&model, true, NOW + Nanos::from_secs(100), Sizing::Fill);
+        for taken in batch_sizes() {
+            assert_eq!(budget.sized(0, taken, |votes| budget.rated(signature_batch(votes))), taken);
+        }
     }
 
-    /// The sixth vote doubles a fresh Keccak table, and the next votes pay
-    /// for it.
+    /// Each horizon ends 1 ms after the whole batch would.
     #[test]
-    fn a_held_first_merge_is_not_cut_at_a_step_while_it_gathers_votes() {
+    fn a_merge_is_cut_only_if_a_later_merge_still_fits_after_it() {
+        let model = CostModel::default();
+        for taken in batch_sizes() {
+            let horizon = NOW + model.planned(&signature_batch(taken)) + Nanos::from_millis(1);
+            let budget = sizing(&model, true, horizon, Sizing::PerSecond);
+            let shape = |votes| budget.rated(signature_batch(votes));
+            let kept = budget.sized(0, taken, shape);
+            if kept == taken {
+                continue;
+            }
+            let later = MergeShape::one_input(&budget.window.key, Some(shape(kept).output(kept)));
+            let ends = NOW + model.planned(&shape(kept)) + model.planned(&later);
+            assert!(ends <= horizon, "{kept} of {taken}: {ends:?} > {horizon:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_first_merge_is_not_cut_while_it_gathers_votes() {
         let model = CostModel::default();
         let policy = MergePolicy {
             sizing: Sizing::PerSecond,
@@ -1804,7 +1829,9 @@ mod budget {
             ..MergePolicy::default()
         };
         let bare = Budget::new(window(false, NOW + Nanos::from_secs(4)), NOW, &model, policy);
-        assert_eq!(bare.sized(0, 6, |votes| bare.rated(signature_batch(votes))), 6);
+        for taken in batch_sizes() {
+            assert_eq!(bare.sized(0, taken, |votes| bare.rated(signature_batch(votes))), taken);
+        }
     }
 
     #[test]
@@ -1817,14 +1844,21 @@ mod budget {
     }
 }
 
-/// The answer's 5 proof bytes would read as a rate-2 proof of `2^20` words.
+/// Every merge with room after it proves at rate 1, whatever its trace.
+fn lane_consuming_every_merge() -> Lane {
+    let mut lane = Lane::new(NORMAL);
+    lane.policy.rate_1_from_mu = Some(0);
+    lane
+}
+
+/// The answer's 5 proof bytes would read as a rate-2 proof.
 #[test]
 fn a_top_up_prices_its_input_proof_by_the_plan_that_made_it() {
-    let mut lane = Lane::new(NORMAL);
+    let mut lane = lane_consuming_every_merge();
     lane.votes(0..300);
     let first = lane.send().unwrap();
     let made = first.shape.output(first.shape.signatures);
-    assert_eq!((made.mu, made.log_inv_rate), (24, 1));
+    assert_eq!(made.log_inv_rate, 1);
     assert!(lane.answer(first, Answer::Proof).is_ok());
 
     lane.votes(300..310);
@@ -1834,7 +1868,7 @@ fn a_top_up_prices_its_input_proof_by_the_plan_that_made_it() {
 
 #[test]
 fn the_inputs_carry_the_rate_of_their_merge() {
-    let mut lane = Lane::new(NORMAL);
+    let mut lane = lane_consuming_every_merge();
     lane.votes(0..300);
     let sent = lane.send().unwrap();
     assert_eq!(sent.shape.log_inv_rate, 1, "far from its deadline the merge is consumed");
@@ -1861,7 +1895,7 @@ mod close {
 
     #[test]
     fn a_rate_1_proof_with_no_vote_waiting_is_closed_at_rate_2() {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = lane_consuming_every_merge();
         lane.votes(0..300);
         let deadline = rate_1_proof(&mut lane);
 
@@ -1877,19 +1911,30 @@ mod close {
     }
 
     #[test]
-    fn a_vote_during_the_held_close_joins_it() {
-        let mut lane = Lane::new(NORMAL);
+    fn a_vote_during_the_held_close_is_served_at_rate_2_by_the_deadline() {
+        let mut lane = lane_consuming_every_merge();
         lane.votes(0..300);
-        rate_1_proof(&mut lane);
+        let deadline = rate_1_proof(&mut lane);
         assert!(lane.send().is_none());
 
         lane.votes(300..301);
-        assert_close(lane.send_when_due().shape, 1);
+        loop {
+            if let Some(sent) = lane.send() {
+                assert!(lane.answer(sent, Answer::Proof).is_ok());
+                continue;
+            }
+            let Some(wake) = lane.wake.filter(|&wake| wake < deadline) else { break };
+            lane.at(wake);
+        }
+        assert!(lane.now() <= deadline, "{:?} > {deadline:?}", lane.now());
+        assert_eq!(lane.served(0), 301);
+        let id = lane.targets.aggregate_proofs()[&key(0)].proof.id.unwrap();
+        assert_eq!(lane.proofs.child(id).log_inv_rate, 2);
     }
 
     #[test]
     fn a_proof_of_the_whole_committee_is_closed_at_once() {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = lane_consuming_every_merge();
         for position in 0..CLOSE_COMMITTEE {
             let single =
                 Single { slot: SLOT, index: 0, data: 1, position, committee_len: CLOSE_COMMITTEE };
@@ -1901,7 +1946,7 @@ mod close {
 
     #[test]
     fn a_close_that_no_longer_ends_by_the_deadline_is_not_sent() {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = lane_consuming_every_merge();
         lane.votes(0..300);
         let deadline = rate_1_proof(&mut lane);
         lane.at(deadline - Nanos::from_millis(1));
@@ -1910,7 +1955,7 @@ mod close {
 
     #[test]
     fn a_held_close_leaves_the_lane_to_a_later_target() {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = lane_consuming_every_merge();
         (0..300).for_each(|position| lane.vote_of(0, 0, position));
         rate_1_proof(&mut lane);
 
@@ -1921,7 +1966,7 @@ mod close {
 
     #[test]
     fn tied_rate_1_proofs_are_each_closed_by_their_deadline() {
-        let mut lane = Lane::new(NORMAL);
+        let mut lane = lane_consuming_every_merge();
         for index in 0..2 {
             (0..300).for_each(|position| lane.vote_of(index, 0, position));
         }

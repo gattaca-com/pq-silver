@@ -24,10 +24,10 @@ const PRIOR_WEIGHT: f64 = 0.01;
 /// that held one smaller top-up.
 const COLD_SAMPLES: usize = 6;
 const COLD_MARGIN: f64 = 1.2;
-/// Seconds per term on the devnet stand-in: one core of an EPYC 4585PX at
-/// leanVM's `x86v4` tier, fitted on 105 bench shapes and 190 replay merges.
-/// The online fit scales each term to the box.
-const DEFAULT_SECONDS: [f64; TERMS] = [0.049_4, 2.278e-6, 3.171e-8, 1.264e-7, 1.824e-5, 6.754e-9];
+/// Seconds per term on one core of a Ryzen 9 9950X at leanVM's `x86v4` tier,
+/// fitted on 149 proofs of leanVM 0.24 to 2.6% RMS. The online fit scales
+/// each term to the box.
+const DEFAULT_SECONDS: [f64; TERMS] = [0.051_7, 4.026e-6, 3.360e-8, 1.882e-7, 2.135e-5, 6.865e-9];
 /// leanVM's rate until the planner picks one.
 pub(super) const DEFAULT_LOG_INV_RATE: u8 = 2;
 
@@ -81,9 +81,9 @@ impl MergeShape {
         self
     }
 
-    /// The proof this merge makes, holding `claims`.
+    /// The proof this merge makes, holding `claims`, at its predicted size.
     pub(super) fn output(&self, claims: usize) -> ChildProof {
-        ChildProof { mu: self.mu(), log_inv_rate: self.log_inv_rate, claims }
+        self.children.trace(self.signatures, self.proofs).proof(self.log_inv_rate, claims)
     }
 
     pub(super) fn mu(&self) -> u8 {
@@ -201,13 +201,6 @@ impl CostModel {
 
     pub(super) fn seconds(&self, shape: &MergeShape) -> f64 {
         self.scale.at(shape.proofs > 0) * dot(&self.scales, &self.terms(shape))
-    }
-
-    pub(super) fn closing_seconds(&self, shape: &MergeShape, child: Option<ChildProof>) -> f64 {
-        let trace = shape.children.trace(shape.signatures, shape.proofs).closing(child);
-        let features = shape.trace_features(trace);
-        let terms = array::from_fn(|term| self.defaults[term] * features[term]);
-        self.scale.at(shape.proofs > 0) * dot(&self.scales, &terms)
     }
 
     fn terms(&self, shape: &MergeShape) -> [f64; TERMS] {

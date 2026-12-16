@@ -253,7 +253,7 @@ impl PqStorage {
             output.publish(reader, &record, &proved.proof).ok_or(PqMergeFailure::OutputFull)?;
         let claims = self.targets.apply(key, groups, &proved.claims, proof, &mut self.proofs);
         let id = self.targets.proof_id(key).expect("applied proof");
-        self.proofs.record_made(id, merge.shape().output(claims));
+        self.proofs.record_made(id, merge.shape().output(claims).sized(proved.proof.len()));
         Ok((claims, read))
     }
 }

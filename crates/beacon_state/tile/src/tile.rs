@@ -33,8 +33,9 @@ use silver_common::{
 use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 
+#[cfg(feature = "ef_tests")]
+use crate::error::RejectReason;
 use crate::{
-    error::RejectReason,
     fork_choice::{AnchorPayload, ExecutionStatus, ForkChoice},
     ssz_hash, stf,
     tile::{

@@ -126,8 +126,8 @@ flux-sse = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c57500053
 flux-network = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 flux-utils = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3", features = ["bytes"]}
 flux-profiler = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
-lean_xmss = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0-beta.1" }
-lean_vrf = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0-beta.1" }
+lean_xmss = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0" }
+lean_vrf = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0" }
 type-hash = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 type-hash-derive = { git = "https://github.com/gattaca-com/flux", rev = "9a4f07c5750005385a93ec66ac485b452f285fd3"}
 
@@ -196,9 +196,9 @@ serde = { version = "1.0.228", features = ["derive"] }
 clap = { version = "4", features = ["derive", "env"] }
 serde_json = "1.0.135"
 serde_yml = "0.0.12"
-shimvm = { git = "https://github.com/gattaca-com/shimvm", tag = "v0.2.0-beta.1" }
+shimvm = { git = "https://github.com/gattaca-com/shimvm", tag = "v0.2.0" }
 # Read the CPU tier from the same dispatch instance as shimvm.
-experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0-beta.1" }
+experimental_dispatch = { git = "https://github.com/leanEthereum/leanVM", tag = "bindings-v0.24.0" }
 simd-json = "0.17.0"
 toml = "0.8"
 webpki-roots = "1"

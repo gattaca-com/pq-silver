@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use buffa::Message;
 use silver_common::{
-    P2pStreamId, RpcInbound, RpcRequest, RpcRequestInbound, RpcResponse, RpcResponseInbound,
-    StreamProtocol, TCacheId, TProducer, encode_observed_addr, routes,
+    MAX_WAGGLE_TOPIC, P2pStreamId, RpcInbound, RpcRequest, RpcRequestInbound, RpcResponse,
+    RpcResponseInbound, StreamProtocol, TCacheId, TProducer, encode_observed_addr, routes,
     rpc_rate_limit::{RpcRateLimit, RpcRateLimitSet},
 };
 
@@ -301,8 +301,10 @@ impl StreamState {
                                         write: GossipWriteState::Idle,
                                     })
                                 } else {
-                                    let topic = context.waggle.id(id.topic());
-                                    let write = topic
+                                    let mut topic = [0; MAX_WAGGLE_TOPIC];
+                                    let write = context
+                                        .waggle
+                                        .id(id.topic(), id.fork_digest(), &mut topic)
                                         .and_then(GossipWriteState::subscribing)
                                         .ok_or(StreamError::StreamRejected)?;
                                     Ok(Self::Gossip { read: GossipReadState::default(), write })

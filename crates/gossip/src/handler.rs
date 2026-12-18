@@ -7,8 +7,6 @@ use std::{
 
 use buffa::MessageView;
 use flux::spine::SpineAdapter;
-#[cfg(feature = "seacast")]
-use silver_common::ForkName;
 use silver_common::{
     BroadcastValidation, Error, GOSSIP_TOPIC_COUNTER_SLOTS, GossipCategory, GossipDomain,
     GossipMsgIn, GossipMsgOut, GossipPayloadCopies, GossipTopic, GossipTraffic, GossipTrafficBytes,
@@ -179,10 +177,7 @@ impl GossipHandler {
             return None;
         }
         #[cfg(feature = "seacast")]
-        if domain.format() == ForkName::Pq &&
-            topic == GossipTopic::BeaconAggregateAndProof &&
-            self.woof_aggregates_enabled()
-        {
+        if self.woof_aggregates_enabled() && topic.moved_to_woof(domain.format()) {
             return None;
         }
         let mut encoded = [0; 8];
@@ -680,9 +675,9 @@ impl GossipHandler {
                             counted += snappy_data.len();
                         }
                         #[cfg(feature = "seacast")]
-                        if let Ok((GossipTopic::BeaconAggregateAndProof, domain)) = parsed &&
-                            domain.format() == ForkName::Pq &&
-                            self.woof_aggregates_enabled()
+                        if let Ok((topic, domain)) = parsed &&
+                            self.woof_aggregates_enabled() &&
+                            topic.moved_to_woof(domain.format())
                         {
                             continue;
                         }

@@ -369,12 +369,17 @@ impl Peer {
     }
 
     /// Opens our Waggle stream for `topic` if there is none: its
-    /// subscription is written, and the peer's messages are read on it.
-    pub(crate) fn open_waggle(&mut self, topic: u8) -> SendResult<OutboundGossip> {
+    /// subscription, under `fork_digest`, is written, and the peer's
+    /// messages are read on it.
+    pub(crate) fn open_waggle(
+        &mut self,
+        topic: u8,
+        fork_digest: [u8; 4],
+    ) -> SendResult<OutboundGossip> {
         if self.connection.is_closed() {
             return SendResult::ConnectionClosing;
         }
-        match self.waggle_stream(topic) {
+        match self.waggle_stream(topic, fork_digest) {
             Some(_) => {
                 self.dirty = true;
                 SendResult::Ok
@@ -384,13 +389,14 @@ impl Peer {
     }
 
     /// The outbound Waggle stream for `topic`, opened if there is none.
-    fn waggle_stream(&mut self, topic: u8) -> Option<StreamId> {
+    fn waggle_stream(&mut self, topic: u8, fork_digest: [u8; 4]) -> Option<StreamId> {
         if let Some(id) = *self.outbound_waggle.get(topic as usize)? {
             return Some(id);
         }
         let id = self.open_stream(StreamProtocol::Waggle)?;
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.p2p_id.set_topic(topic);
+            stream.p2p_id.set_fork_digest(fork_digest);
         }
         self.outbound_waggle[topic as usize] = Some(id);
         Some(id)
@@ -1852,10 +1858,11 @@ mod tests {
     use mio::{Poll, Token};
     use quinn_proto::{DatagramEvent, Endpoint, EndpointConfig};
     use silver_common::{
-        CacheFrameError, CacheSegment, GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME, GossipMsgOut, Keypair,
-        MAX_GOSSIP_FRAME_SIZE, P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound, TCache,
-        TCacheId, TCacheProducer, TCacheTable, TConsumer, TProducer, TReadMode, routes,
-        test_util::follow_producer_floor, typed,
+        CacheFrameError, CacheSegment, ForkName, GOSSIP_EXTENSIONS_ANNOUNCEMENT_FRAME,
+        GossipDomain, GossipMsgOut, Keypair, MAX_GOSSIP_FRAME_SIZE, MAX_ROUTABLE_GOSSIP_DOMAINS,
+        P2pSend, RpcOutbound, RpcResponse, RpcResponseOutbound, TCache, TCacheId, TCacheProducer,
+        TCacheTable, TConsumer, TProducer, TReadMode, routes, test_util::follow_producer_floor,
+        typed,
     };
 
     use super::*;
@@ -2461,13 +2468,12 @@ mod tests {
     #[test]
     fn a_waggle_stream_opened_tells_its_topic() {
         let (mut client_h, mut server_h) = (PeerHarness::new(), PeerHarness::new());
-        client_h.context.waggle = crate::WaggleTopics::new(true);
-        server_h.context.waggle = crate::WaggleTopics::new(true);
-        client_h.context.waggle.set_digest([7; 4]);
-        server_h.context.waggle.set_digest([7; 4]);
+        for h in [&mut client_h, &mut server_h] {
+            h.context.waggle = woof_topics([Some(WAGGLE_DOMAIN), None, None]);
+        }
         let mut pair = PeerPair::new();
         let topic = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
-        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        assert!(matches!(pair.client_peer.open_waggle(topic, [7; 4]), SendResult::Ok));
         let stream = pair.client_peer.outbound_waggle[topic as usize];
         assert!(stream.is_some());
 
@@ -2487,9 +2493,80 @@ mod tests {
         let read = subscribed[0];
         assert!(read.protocol().is_waggle() && read.is_incoming());
         assert_eq!(read.topic(), topic);
+        assert_eq!(read.fork_digest(), [7; 4]);
 
-        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        assert!(matches!(pair.client_peer.open_waggle(topic, [7; 4]), SendResult::Ok));
         assert_eq!(pair.client_peer.outbound_waggle[topic as usize], stream);
+    }
+
+    const WAGGLE_DOMAIN: GossipDomain = GossipDomain::new([7; 4], ForkName::Pq);
+
+    fn woof_topics(
+        domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
+    ) -> crate::WaggleTopics {
+        let mut topics = crate::WaggleTopics::new(true);
+        topics.set_domains(domains);
+        topics
+    }
+
+    /// The client opens the aggregate topic under `fork_digest` to a server
+    /// that routes `domains`. Gives whether the server took the
+    /// subscription, and whether the client was told its stream closed.
+    fn woof_subscription(
+        fork_digest: [u8; 4],
+        domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
+    ) -> (bool, bool) {
+        let (mut client_h, mut server_h) = (PeerHarness::new(), PeerHarness::new());
+        client_h.context.waggle = woof_topics([None; 3]);
+        server_h.context.waggle = woof_topics(domains);
+        let mut pair = PeerPair::new();
+        let topic = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
+        assert!(matches!(pair.client_peer.open_waggle(topic, fork_digest), SendResult::Ok));
+        let (mut subscribed, mut closed) = (false, false);
+        let t0 = Instant::now();
+        for i in 0..200 {
+            let mut on_client = |event: NetEvent| {
+                if let NetEvent::StreamClosed { stream, .. } = event {
+                    assert!(!stream.is_incoming() && stream.topic() == topic);
+                    closed = true;
+                }
+            };
+            let mut on_server = |event: NetEvent| {
+                if let NetEvent::StreamSubscribed { stream } = event {
+                    assert_eq!(stream.fork_digest(), fork_digest);
+                    subscribed = true;
+                }
+            };
+            let now = t0 + Duration::from_millis(i);
+            pair.step(now, &mut client_h, &mut server_h, &mut on_client, &mut on_server);
+        }
+        (subscribed, closed)
+    }
+
+    /// At the PQ fork the opener names its aggregate stream from its own
+    /// gossip domain, whatever its transport last heard. A server on either
+    /// side of the fork routes the PQ digest and takes it. A server past a
+    /// later digest change takes the earlier PQ digest while it drains.
+    #[test]
+    fn an_aggregate_stream_is_taken_on_either_side_of_the_fork() {
+        let heze = GossipDomain::new([6; 4], ForkName::Heze);
+        let pq = WAGGLE_DOMAIN;
+        let later = GossipDomain::new([8; 4], ForkName::Pq);
+        // The server is still on Heze, with PQ next.
+        assert_eq!(woof_subscription(pq.digest(), [Some(heze), Some(pq), None]), (true, false));
+        // The server is on PQ.
+        assert_eq!(woof_subscription(pq.digest(), [Some(pq), Some(heze), None]), (true, false));
+        // The opener is on the older PQ digest, the server on the next one.
+        assert_eq!(woof_subscription(pq.digest(), [Some(later), Some(pq), None]), (true, false));
+    }
+
+    /// An opener on the old name, the Heze digest, to a server on PQ is
+    /// refused, and the opener is told its stream closed.
+    #[test]
+    fn an_aggregate_stream_on_the_old_name_is_refused_and_told() {
+        let heze = GossipDomain::new([6; 4], ForkName::Heze);
+        let routes = [Some(WAGGLE_DOMAIN), Some(heze), None];
+        assert_eq!(woof_subscription(heze.digest(), routes), (false, true));
     }
 
     fn send_waggle(
@@ -2519,14 +2596,13 @@ mod tests {
     fn a_waggle_message_goes_on_the_stream_its_reader_opened() {
         let (mut client_h, mut server_h) = (PeerHarness::new(), PeerHarness::new());
         for h in [&mut client_h, &mut server_h] {
-            h.context.waggle = crate::WaggleTopics::new(true);
-            h.context.waggle.set_digest([7; 4]);
+            h.context.waggle = woof_topics([Some(WAGGLE_DOMAIN), None, None]);
         }
         let mut pair = PeerPair::new();
         let topic = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
         let slot = topic as usize;
         // The client alone subscribes.
-        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        assert!(matches!(pair.client_peer.open_waggle(topic, [7; 4]), SendResult::Ok));
         let ours = pair.client_peer.outbound_waggle[slot].unwrap();
         wait_for(&mut pair, &mut client_h, &mut server_h, 200, |_, _| false);
         assert_eq!(pair.server_peer.inbound_waggle[slot], Some(ours));
@@ -2574,15 +2650,14 @@ mod tests {
     fn a_later_waggle_subscription_stands() {
         let (mut client_h, mut server_h) = (PeerHarness::new(), PeerHarness::new());
         for h in [&mut client_h, &mut server_h] {
-            h.context.waggle = crate::WaggleTopics::new(true);
-            h.context.waggle.set_digest([7; 4]);
+            h.context.waggle = woof_topics([Some(WAGGLE_DOMAIN), None, None]);
         }
         let mut pair = PeerPair::new();
         let topic = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
         let slot = topic as usize;
-        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        assert!(matches!(pair.client_peer.open_waggle(topic, [7; 4]), SendResult::Ok));
         let first = pair.client_peer.outbound_waggle[slot].take().unwrap();
-        assert!(matches!(pair.client_peer.open_waggle(topic), SendResult::Ok));
+        assert!(matches!(pair.client_peer.open_waggle(topic, [7; 4]), SendResult::Ok));
         let second = pair.client_peer.outbound_waggle[slot].unwrap();
         assert_ne!(first, second);
 

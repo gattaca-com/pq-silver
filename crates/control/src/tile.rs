@@ -865,6 +865,10 @@ impl Tile<SilverSpine> for Controller {
                 BeaconStateEvent::BlockReceived { slot, block_root, .. } => {
                     self.gossip_handler.seacast_block(block_root, slot)
                 }
+                #[cfg(feature = "seacast")]
+                BeaconStateEvent::SlotAggregators(aggregators) => {
+                    self.gossip_handler.seacast_aggregators(aggregators)
+                }
                 _ => {}
             }
         });
@@ -1295,8 +1299,8 @@ impl Tile<SilverSpine> for Controller {
                 GossipHandlerEvent::SendWaggle { peer_id, topic, tcache, traffic } => {
                     adapter.produce(P2pSend::Waggle { peer_id, topic, tcache, traffic })
                 }
-                GossipHandlerEvent::OpenWaggle { peer_id, topic } => {
-                    adapter.produce(P2pSend::WaggleOpen { peer_id, topic })
+                GossipHandlerEvent::OpenWaggle { peer_id, topic, fork_digest } => {
+                    adapter.produce(P2pSend::WaggleOpen { peer_id, topic, fork_digest })
                 }
             }
         }

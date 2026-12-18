@@ -160,14 +160,19 @@ impl PeerManager {
         let status =
             if work.status { self.status().copied().map(RpcRequest::StatusV2) } else { None };
         let is_pq = self.is_pq();
-        let active_domains = self.active_gossip_domains;
+        let (active_domains, woof_aggregates) = (self.active_gossip_domains, self.woof_aggregates);
         let is_active = |&(digest, topic): &TopicKey| {
-            Self::topic_active_on_domains(active_domains, topic, digest)
+            Self::topic_active_on_domains(active_domains, topic, digest, woof_aggregates)
         };
         let scheduled_domains = &self.scheduled_gossip_domains;
         let is_known = |key: &TopicKey| {
             is_active(key) ||
-                Self::topic_on_domains(scheduled_domains.iter().copied(), key.1, key.0)
+                Self::topic_on_domains(
+                    scheduled_domains.iter().copied(),
+                    key.1,
+                    key.0,
+                    woof_aggregates,
+                )
         };
         if work.drop_inactive_subscriptions {
             self.subscribers.retain_topics(is_known);

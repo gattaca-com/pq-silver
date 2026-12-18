@@ -8,13 +8,13 @@ use seacast_core::GroupState;
 use seacast_gossipsub::{build_chunk, group_key};
 use seacast_woof::Metadata;
 use silver_common::{
-    AggregatePublicationOutcome, ForkName, GossipDomain, GossipTopic, TCache, TCacheId,
-    TCacheProducer, TCacheRead, TCacheTable, TProducer,
+    AggregatePublicationOutcome, ForkName, GossipDomain, GossipTopic, P2pStreamId, SlotAggregators,
+    StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheRead, TCacheTable, TProducer,
     ssz_view::{
         ATTESTATION_PQ_FIXED, EXECUTION_PAYLOAD_ENVELOPE_MIN, SIGNED_PQ_FIXED,
         SignedAggregateAndProofPqView, SignedExecutionPayloadEnvelopePqView,
     },
-    typed,
+    typed, waggle_control_topic,
 };
 
 use super::*;
@@ -81,7 +81,7 @@ impl Node {
         handler.open_tcaches().unwrap();
         set(&mut handler);
         // The node sends its JOINs to the peer, and keeps its relations.
-        handler.seacast.peers.insert(PEER, (CONNECTION, [PEER as u8; 32]));
+        handler.seacast.peers.insert(PEER, SeacastPeer::new(CONNECTION, [PEER as u8; 32]));
         let mut node =
             Self { handler, events: Vec::new(), handed: Vec::new(), _incoming: incoming };
         node.tick(now);
@@ -133,10 +133,12 @@ impl Node {
         }
         let mut topics = Vec::new();
         self.events.retain(|event| {
-            let GossipHandlerEvent::OpenWaggle { peer_id, topic } = *event else {
+            let GossipHandlerEvent::OpenWaggle { peer_id, topic, fork_digest } = *event else {
                 return true;
             };
             assert_eq!(peer_id, CONNECTION);
+            let core = self.handler.seacast.core.as_ref().unwrap();
+            assert_eq!(fork_digest, core.domain.digest());
             topics.push(topic);
             false
         });
@@ -1422,7 +1424,10 @@ fn woof_pull_only_pushes_at_the_source_and_announces_at_the_relay() {
     let (mut source, mut relay) = (woof_sink_by(start, tuning), woof_sink_by(start, tuning));
     relay.handler.seacast.peers.insert(
         DOWNSTREAM,
-        (silver_common::PeerConnectionId::new(DOWNSTREAM, 0), [DOWNSTREAM as u8; 32]),
+        SeacastPeer::new(
+            silver_common::PeerConnectionId::new(DOWNSTREAM, 0),
+            [DOWNSTREAM as u8; 32],
+        ),
     );
     let core = relay.handler.seacast.core.as_deref_mut().unwrap();
     core.connect(DOWNSTREAM, [DOWNSTREAM as u8; 32]);
@@ -1501,6 +1506,122 @@ fn a_topic_stream_is_the_join_and_the_graft() {
     assert!(!frames.is_empty() && frames.iter().all(|frame| frame[0] as usize == PAYLOADS));
 }
 
+/// A node that boots on Heze has no WOOF node and opens no stream: it makes
+/// one on the PQ digest at the fork. A peer's stream read before then is the
+/// peer's JOIN to that node. The two nodes then carry an aggregate.
+#[test]
+fn woof_starts_on_the_pq_digest_at_a_live_fork() {
+    let start = Instant::now();
+    let (mut source, mut sink) = (woof_at_heze(start), woof_at_heze(start));
+    assert!(source.handler.seacast.core.is_none());
+    assert!(source.opened().is_empty());
+    sink.subscribed(AGGREGATES as u8);
+    sink.tick(start);
+    assert!(sink.handler.seacast.core.is_none());
+
+    for node in [&mut source, &mut sink] {
+        node.handler.set_domains(DOMAIN, Some(HEZE));
+        node.tick(start);
+        node.handler.seacast_clock(SLOT, start, Duration::from_secs(12));
+    }
+    let core = sink.handler.seacast.core.as_ref().unwrap();
+    assert_eq!(core.domain, DOMAIN);
+    let pq_topic = GossipTopic::BeaconAggregateAndProof.to_wire(&hex::encode(DOMAIN.digest()));
+    assert_eq!(core.topics[AGGREGATES].name, pq_topic);
+    let t = TypeId(AGGREGATES as u8);
+    assert!(core.node.join_recv(PEER as PeerId, t).is_some());
+    assert!(core.node.in_set(core.node.out_pushees(t, 0, 0), PEER as PeerId));
+
+    let now = run(&mut source, &mut sink, start, |_| true);
+    let ssz = aggregate(200_000);
+    assert!(publish_woof_fixture(&mut source, &ssz));
+    run(&mut source, &mut sink, now, |_| true);
+    let delivered = sink.delivered(GossipTopic::BeaconAggregateAndProof);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].0 == ssz);
+}
+
+/// Only a peer's streams still open at the fork are its JOINs there.
+#[test]
+fn a_stream_closed_before_the_fork_is_no_join_on_the_pq_digest() {
+    let start = Instant::now();
+    let mut sink = woof_at_heze(start);
+    sink.subscribed(AGGREGATES as u8);
+    let mut stream_id =
+        silver_common::P2pStreamId::new(CONNECTION, 3, silver_common::StreamProtocol::Waggle, true);
+    stream_id.set_topic(AGGREGATES as u8);
+    sink.handler
+        .seacast_peer_event(&PeerEvent::P2pStreamClosed { stream_id, application_id: None });
+
+    sink.handler.set_domains(DOMAIN, Some(HEZE));
+    sink.tick(start);
+    let core = sink.handler.seacast.core.as_ref().unwrap();
+    assert!(core.node.join_recv(PEER as PeerId, TypeId(AGGREGATES as u8)).is_none());
+}
+
+/// Our stream of `topic` to the peer ended: the peer closed or refused it.
+fn closed_ours(node: &mut Node, topic: u8) {
+    let mut stream_id = P2pStreamId::new(CONNECTION, 4, StreamProtocol::Waggle, false);
+    stream_id.set_topic(topic);
+    node.handler
+        .seacast_peer_event(&PeerEvent::P2pStreamClosed { stream_id, application_id: None });
+}
+
+/// At the fork a node opens its aggregate stream under the PQ digest. A
+/// peer whose clock is behind still routes Heze and may refuse it. The
+/// stream is opened again after a delay that doubles with each refusal,
+/// under the same digest, so the pair gets its stream once the peer forks.
+#[test]
+fn a_refused_stream_is_opened_again_after_a_delay() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut node = woof_at_heze(start);
+    node.handler.set_domains(DOMAIN, Some(HEZE));
+    node.tick(start);
+    let aggregates = AGGREGATES as u8;
+    assert!(node.opened().contains(&aggregates));
+
+    // A second close told of the same stream is no second refusal.
+    closed_ours(&mut node, aggregates);
+    closed_ours(&mut node, aggregates);
+    node.tick(at(499));
+    assert!(node.opened().is_empty());
+    node.tick(at(500));
+    assert_eq!(node.opened(), [aggregates]);
+
+    closed_ours(&mut node, aggregates);
+    node.tick(at(1499));
+    assert!(node.opened().is_empty());
+    node.tick(at(1500));
+    assert_eq!(node.opened(), [aggregates]);
+    node.tick(at(5000));
+    assert!(node.opened().is_empty());
+}
+
+/// A stream the node never opened is not opened on its close, and none is
+/// opened to a peer gone before its delay ended.
+#[test]
+fn only_our_stream_to_a_connected_peer_is_opened_again() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    closed_ours(&mut node, waggle_control_topic(AGGREGATES));
+    closed_ours(&mut node, AGGREGATES as u8);
+    let peer_id = silver_common::PeerId::default();
+    node.handler.seacast_peer_event(&PeerEvent::P2pDisconnect { p2p_peer: CONNECTION, peer_id });
+    node.tick(start + Duration::from_secs(1));
+    assert!(node.opened().is_empty());
+}
+
+const HEZE: GossipDomain = GossipDomain::new([6; 4], ForkName::Heze);
+
+/// A WOOF node that boots before the PQ fork.
+fn woof_at_heze(now: Instant) -> Node {
+    Node::with(now, |handler| {
+        handler.set_seacast_tuning(SeacastTuning { woof: true, ..SeacastTuning::default() });
+        handler.set_domains(HEZE, None);
+    })
+}
+
 /// The chunk messages of `ssz` in EIP-8529's messages, as a source of its
 /// own writes them to a peer, the first with the header, and the group's
 /// key.
@@ -1536,7 +1657,10 @@ fn woof_sink_by(start: Instant, tuning: SeacastTuning) -> Node {
 /// Sends chunks on our subscription without subscribing to our announcements.
 fn connect_woof_source(node: &mut Node) -> usize {
     let peer = 2;
-    node.handler.seacast.peers.insert(peer, (PeerConnectionId::new(peer, 0), [peer as u8; 32]));
+    node.handler
+        .seacast
+        .peers
+        .insert(peer, SeacastPeer::new(PeerConnectionId::new(peer, 0), [peer as u8; 32]));
     let core = node.handler.seacast.core.as_deref_mut().unwrap();
     core.node.connect_peer(peer as PeerId, false, &mut core.env, &core.catalog);
     peer
@@ -2021,7 +2145,8 @@ fn a_held_aggregate_is_told_on_and_served() {
 /// EIP-8529: a node holds the header of one aggregate of a slot and
 /// aggregator, the first valid one. Nothing of another is taken after, at no
 /// cost to its sender, and of two whose headers wait the first to pass is
-/// held.
+/// held. Each comes from its own sender, as a sender names one aggregate of
+/// a slot and aggregator.
 #[test]
 fn one_header_is_held_of_a_slot_and_aggregator() {
     let topic = GossipTopic::BeaconAggregateAndProof;
@@ -2034,13 +2159,14 @@ fn one_header_is_held_of_a_slot_and_aggregator() {
     assert_ne!(first.1, other.1);
 
     let mut node = woof_sink(start);
+    let second = connect_woof_source(&mut node);
     for frame in &first.0 {
         node.receive(frame, start);
     }
     node.tick(at(50));
     assert_eq!(node.level1(SeacastVerdict::Passed), 1);
     for frame in &other.0 {
-        node.receive(frame, at(50));
+        node.receive_from(second, frame, at(50));
     }
     node.tick(at(100));
     assert!(node.headers().is_empty());
@@ -2052,7 +2178,11 @@ fn one_header_is_held_of_a_slot_and_aggregator() {
 
     // Both wait for the word: the second to pass is not taken.
     let mut node = woof_sink(start);
-    for frame in other.0.iter().chain(&first.0) {
+    let second = connect_woof_source(&mut node);
+    for frame in &other.0 {
+        node.receive_from(second, frame, start);
+    }
+    for frame in &first.0 {
         node.receive(frame, start);
     }
     node.tick(at(50));
@@ -2066,8 +2196,9 @@ fn one_header_is_held_of_a_slot_and_aggregator() {
 
 /// EIP-8529 holds a sender to what it sent and told. A second copy of a
 /// chunk from it is not read, nor is a `have` without a chunk an earlier one
-/// had, nor a `request` of a chunk it sent. None costs it. By SEACAST's
-/// rules, which ask at once for every chunk a `have` is read to add.
+/// had, nor a `request` of a chunk it sent. Each costs it, and a message
+/// within the rules costs it nothing. By SEACAST's rules, which ask at once
+/// for every chunk a `have` is read to add.
 #[test]
 fn a_sender_is_held_to_what_it_sent_and_told() {
     let start = Instant::now();
@@ -2099,22 +2230,119 @@ fn a_sender_is_held_to_what_it_sent_and_told() {
     let tuning = SeacastTuning { policy: SeacastPolicy::Seacast, ..SeacastTuning::default() };
     let mut node = woof_sink_by(start, tuning);
     node.receive(&frames[0], start);
+    written(&mut node);
+    assert_eq!(node.penalties(), 0);
     node.receive(&frames[0], start);
     let counts = node.handler.seacast.core.as_ref().unwrap();
     let counts = counts.catalog.types[AGGREGATES].codec.store.counts(&key);
     assert_eq!(counts.map(|(taken, read, _)| (taken, read)), Some((1, 1)));
     written(&mut node);
+    assert_eq!(node.penalties(), 1);
 
     node.receive(&metadata(0b0110, 0), start);
     assert_eq!(written(&mut node).0, 0b0110);
+    assert_eq!(node.penalties(), 1);
     node.receive(&metadata(0b1000, 0), start);
     assert_eq!(written(&mut node).0 & 0b1000, 0);
+    assert_eq!(node.penalties(), 2);
     node.receive(&metadata(0b1110, 0), start);
     assert_eq!(written(&mut node).0 & 0b1000, 0b1000);
+    assert_eq!(node.penalties(), 2);
 
     node.receive(&metadata(0b1110, 0b0001), start);
     assert_eq!(written(&mut node).1, 0);
-    assert_eq!(node.penalties(), 0);
+    assert_eq!(node.penalties(), 3);
+}
+
+/// A `have` of chunk 7 of the aggregate `id`, as a peer announces it.
+fn have_of(id: AggregateId) -> Vec<u8> {
+    let (mut framed, mut frame) = (Vec::new(), vec![AGGREGATES as u8]);
+    let metadata = Metadata { have: 1 << 7, request: 0 }.to_bytes();
+    seacast_waggle::encode_object_pieces(&id.to_bytes(), &metadata, &[], &mut framed);
+    frame.extend_from_slice(seacast_waggle::split_frame(&framed, 1 << 20).unwrap().unwrap().0);
+    frame
+}
+
+/// Whether the node took the id of the aggregate whose header's root is
+/// `root` from a message.
+fn took(node: &Node, root: &[u8; 32]) -> bool {
+    let core = node.handler.seacast.core.as_ref().unwrap();
+    core.catalog.types[AGGREGATES].codec.store.id_of(root).is_some()
+}
+
+/// `id` from `peer` at `now`: whether the node took it, and whether it cost
+/// the peer.
+fn announce(node: &mut Node, peer: usize, id: AggregateId, now: Instant) -> (bool, bool) {
+    node.tick(now);
+    let before = node.penalties();
+    node.receive_from(peer, &have_of(id), now);
+    node.tick(now);
+    (took(node, &id.header_root), node.penalties() > before)
+}
+
+/// EIP-8529 IGNOREs an id of a slot that has not begun, with the disparity
+/// of the clocks, or whose tracking window has ended. Neither costs the
+/// sender.
+#[test]
+fn an_id_outside_its_tracking_window_is_ignored() {
+    let start = Instant::now();
+    let ms = |ms: u64| start + Duration::from_millis(ms);
+    let id =
+        |slot: u64, root: u8| AggregateId { slot, aggregator_index: 5, header_root: [root; 32] };
+    let slot_ms = 12_000;
+    let mut node = woof_sink(start);
+    // The next slot, within the disparity of its start, and before it.
+    assert_eq!(announce(&mut node, PEER, id(SLOT + 1, 1), ms(slot_ms - 600)), (false, false));
+    assert_eq!(announce(&mut node, PEER, id(SLOT + 1, 1), ms(slot_ms - 400)), (true, false));
+    // The window of slot `SLOT - 3` ends with the disparity past `SLOT`'s start.
+    let mut node = woof_sink(start);
+    assert_eq!(announce(&mut node, PEER, id(SLOT - 3, 2), ms(400)), (true, false));
+    let mut node = woof_sink(start);
+    assert_eq!(announce(&mut node, PEER, id(SLOT - 3, 2), ms(600)), (false, false));
+}
+
+/// With Beacon State's word on a slot, an id whose aggregator is not one of
+/// its committees' is rejected before its header, and costs its sender. An
+/// aggregator of the slot is taken.
+#[test]
+fn an_id_of_a_validator_not_aggregating_its_slot_is_rejected() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let mut word = SlotAggregators::new(SLOT, DOMAIN.digest());
+    assert!(word.push(5));
+    node.handler.seacast_aggregators(word);
+    let id = |aggregator_index: u64| AggregateId {
+        slot: SLOT,
+        aggregator_index,
+        header_root: [aggregator_index as u8; 32],
+    };
+    assert_eq!(announce(&mut node, PEER, id(5), start), (true, false));
+    assert_eq!(announce(&mut node, PEER, id(4), start), (false, true));
+}
+
+/// An id of a slot whose epoch has another digest than the topic's is
+/// ignored, at no cost: around the fork that is the slot before PQ.
+#[test]
+fn an_id_on_the_topic_of_another_digest_than_its_slot_is_ignored() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    node.handler.seacast_aggregators(SlotAggregators::new(SLOT, HEZE.digest()));
+    let id = AggregateId { slot: SLOT, aggregator_index: 5, header_root: [5; 32] };
+    assert_eq!(announce(&mut node, PEER, id, start), (false, false));
+}
+
+/// A sender names one aggregate of a slot and aggregator. A second from it
+/// is rejected and costs it. Another sender may name that one.
+#[test]
+fn a_sender_naming_two_aggregates_of_a_slot_and_aggregator_is_rejected() {
+    let start = Instant::now();
+    let mut node = woof_sink(start);
+    let second = connect_woof_source(&mut node);
+    let id = |root: u8| AggregateId { slot: SLOT, aggregator_index: 5, header_root: [root; 32] };
+    assert_eq!(announce(&mut node, PEER, id(1), start), (true, false));
+    assert_eq!(announce(&mut node, PEER, id(1), start), (true, false));
+    assert_eq!(announce(&mut node, PEER, id(2), start), (false, true));
+    assert_eq!(announce(&mut node, second, id(2), start), (true, false));
 }
 
 /// By the EIP's rules one chunk is asked of a peer at a time
@@ -2283,10 +2511,10 @@ fn a_rejected_header_costs_the_peer_it_came_from_alone() {
     // The header and a chunk from the peer, the other chunks from another.
     let sink = || {
         let mut node = woof_sink(start);
-        node.handler
-            .seacast
-            .peers
-            .insert(OTHER, (silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]));
+        node.handler.seacast.peers.insert(
+            OTHER,
+            SeacastPeer::new(silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]),
+        );
         let core = node.handler.seacast.core.as_deref_mut().unwrap();
         core.connect(OTHER, [OTHER as u8; 32]);
         core.subscribed(OTHER, AGGREGATES as u8);
@@ -2360,10 +2588,10 @@ fn an_alternate_header_is_checked_when_the_first_is_rejected() {
     // The first header rejected: the second is handed on, the group kept.
     let sink = || {
         let mut node = woof_sink(start);
-        node.handler
-            .seacast
-            .peers
-            .insert(OTHER, (silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]));
+        node.handler.seacast.peers.insert(
+            OTHER,
+            SeacastPeer::new(silver_common::PeerConnectionId::new(OTHER, 0), [OTHER as u8; 32]),
+        );
         let core = node.handler.seacast.core.as_deref_mut().unwrap();
         core.connect(OTHER, [OTHER as u8; 32]);
         core.subscribed(OTHER, AGGREGATES as u8);

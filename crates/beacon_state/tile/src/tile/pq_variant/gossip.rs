@@ -4,15 +4,15 @@ use silver_beacon_state_data::{
     xmss::SignatureCheck,
 };
 use silver_common::{
-    BlockSource, GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, Nanos, NewGossipMsg,
-    P2pStreamId, PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqEvent, PqInput,
-    PqMeasurement, PqPooled, WoofAggregateInput,
+    BeaconStateEvent, BlockSource, GossipTopic, IngestionTime, LOCAL_GOSSIP_STREAM_ID, Nanos,
+    NewGossipMsg, P2pStreamId, PqAggregateSample, PqAggregateVerdict, PqAggregateVote, PqEvent,
+    PqInput, PqMeasurement, PqPooled, SlotAggregators, WoofAggregateInput,
     leanvm::claim,
     routes::{GossipCaches, GossipPin, PayloadCaches, PersistCaches},
     ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
-        AttestationDataView, BeaconBlockHeaderView, PROPOSER_SLASHING_PQ_SIZE,
-        ProposerSlashingPqView, padded_signing_root,
+        AttestationDataView, BeaconBlockHeaderView, MAX_COMMITTEES_PER_SLOT_PQ,
+        PROPOSER_SLASHING_PQ_SIZE, ProposerSlashingPqView, padded_signing_root,
     },
 };
 use silver_ssz::ssz_view::{
@@ -203,6 +203,34 @@ impl BeaconStateTile {
             .read_view(state_id)
             .aggregators(slot, committee)
             .is_some_and(|mut selected| selected.any(|index| index == validator))
+    }
+
+    /// The aggregators of `slot` and the next, by the head state, once the
+    /// next is PQ: a slot before the fork goes with none and its own digest.
+    /// Each slot goes at two ticks, so a tick missed loses none. A slot the
+    /// head's window does not cover or has not filled is not told: its ids
+    /// are not checked before their headers.
+    pub(in crate::tile) fn post_slot_aggregators(&mut self, slot: Slot, producers: &mut Producers) {
+        if !self.spec.is_pq_at_slot(slot + 1) {
+            return;
+        }
+        let gvr = self.state.state().immutable.genesis_validators_root;
+        let view = self.state.read_view(self.canonical_state_id());
+        for slot in [slot, slot + 1] {
+            let digest = self.spec.fork_digest_at(slot / SLOTS_PER_EPOCH, &gvr);
+            let mut aggregators = SlotAggregators::new(slot, digest);
+            if self.spec.is_pq_at_slot(slot) {
+                for committee in 0..MAX_COMMITTEES_PER_SLOT_PQ {
+                    for validator in view.aggregators(slot, committee).into_iter().flatten() {
+                        aggregators.push(validator);
+                    }
+                }
+                if aggregators.is_empty() {
+                    continue;
+                }
+            }
+            producers.produce(BeaconStateEvent::SlotAggregators(aggregators));
+        }
     }
 
     pub(in crate::tile) fn aggregate_state(&mut self, slot: Slot) -> StateId {

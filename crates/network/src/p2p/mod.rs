@@ -597,13 +597,18 @@ impl P2p {
     }
 
     /// Opens the Waggle stream for `topic` to `peer_id`, if there is none.
-    pub fn open_waggle(&mut self, peer_id: PeerConnectionId, topic: u8) -> SendResult {
+    pub fn open_waggle(
+        &mut self,
+        peer_id: PeerConnectionId,
+        topic: u8,
+        fork_digest: [u8; 4],
+    ) -> SendResult {
         self.peer_pass.touched = true;
         let result = match peer_by_connection_mut(&mut self.peers, peer_id) {
-            Some(peer) => peer.open_waggle(topic),
+            Some(peer) => peer.open_waggle(topic, fork_digest),
             None => SendResult::UnknownPeer,
         };
-        result.map_dropped(|_| P2pSend::WaggleOpen { peer_id, topic })
+        result.map_dropped(|_| P2pSend::WaggleOpen { peer_id, topic, fork_digest })
     }
 
     /// A framed Waggle message to `peer_id`, on the stream it opened for

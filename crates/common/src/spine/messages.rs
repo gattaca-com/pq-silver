@@ -6,14 +6,14 @@ use std::{
 
 use flux::{timing::Nanos, type_hash_derive::TypeHash};
 use silver_beacon_state_data::{
-    B256, BLSPubkey, ExecutionAddress, PayloadWithdrawals, SLOTS_PER_EPOCH, SYNC_COMMITTEE_SUBNETS,
-    ShufflingId,
+    AGGREGATORS_PER_COMMITTEE, B256, BLSPubkey, ExecutionAddress, PayloadWithdrawals,
+    SLOTS_PER_EPOCH, SYNC_COMMITTEE_SUBNETS, ShufflingId,
 };
 
 use crate::{
     CacheFrameRef, DataKind, Enr, ForkName, GossipDomain, GossipTopic, GossipTraffic, Identify,
-    LOCAL_GOSSIP_STREAM_ID, MessageId, Origin, P2pStreamId, PayloadFrame, PeerConnectionId, PeerId,
-    StreamProtocol, TCacheProducer, TCacheRead, TProducer,
+    LOCAL_GOSSIP_STREAM_ID, MAX_ROUTABLE_GOSSIP_DOMAINS, MessageId, Origin, P2pStreamId,
+    PayloadFrame, PeerConnectionId, PeerId, StreamProtocol, TCacheProducer, TCacheRead, TProducer,
     block_contents::BLOCK_CONTENTS_FIXED,
     column_util::columns_of,
     routes::{
@@ -25,8 +25,9 @@ use crate::{
     ssz_view::{
         BEACON_BLOCK_FIXED, BLOCKS_BY_RANGE_REQ_SIZE, DC_BY_RANGE_REQ_MAX,
         EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_ENVELOPES_BY_RANGE_REQ_SIZE,
-        GOODBYE_SIZE, METADATA_SIZE, METADATA_V4_SIZE, PING_SIZE, STATUS_V1_SIZE, STATUS_V2_SIZE,
-        SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView, SszView, StatusView,
+        GOODBYE_SIZE, MAX_COMMITTEES_PER_SLOT_PQ, METADATA_SIZE, METADATA_V4_SIZE, PING_SIZE,
+        STATUS_V1_SIZE, STATUS_V2_SIZE, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
+        SszView, StatusView,
     },
     typed::{Accepts, Cache, Pin, Producer, Read, Reader},
 };
@@ -1218,10 +1219,11 @@ pub enum P2pSend {
     },
     /// Our Waggle stream of topic `topic` to `peer_id` is opened, with its
     /// `TopicSubscription`, if there is none: the peer writes the topic's
-    /// messages on it.
+    /// messages on it. The topic ID has `fork_digest`.
     WaggleOpen {
         peer_id: PeerConnectionId,
         topic: u8,
+        fork_digest: [u8; 4],
     },
 }
 
@@ -1267,6 +1269,11 @@ pub enum PeerControl {
     UpdateEnrForkId {
         epoch: u64,
         enr_fork_id: [u8; 16],
+    },
+    /// The gossip domains routed now, the current first: a peer's Waggle
+    /// subscription is taken under the digest of any of them.
+    RoutableGossipDomains {
+        domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
     },
     UpdateEnrAttnets {
         attnets: [u8; 8],
@@ -1555,6 +1562,45 @@ pub enum BeaconStateEvent {
         kind: SlashingKind,
         ssz: TCacheRead,
     },
+    SlotAggregators(SlotAggregators),
+}
+
+pub const MAX_SLOT_AGGREGATORS: usize = MAX_COMMITTEES_PER_SLOT_PQ * AGGREGATORS_PER_COMMITTEE;
+
+/// The aggregators of every committee of a PQ slot, from the head state's
+/// aggregation committee window, and the fork digest of the slot's epoch:
+/// what EIP-8529 checks an `AggregateID` against before its header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
+#[repr(C)]
+pub struct SlotAggregators {
+    pub slot: u64,
+    pub fork_digest: [u8; 4],
+    len: u32,
+    validators: [u32; MAX_SLOT_AGGREGATORS],
+}
+
+impl SlotAggregators {
+    pub fn new(slot: u64, fork_digest: [u8; 4]) -> Self {
+        Self { slot, fork_digest, len: 0, validators: [0; MAX_SLOT_AGGREGATORS] }
+    }
+
+    /// `false`: full, or an index past `u32`, which no registry reaches.
+    pub fn push(&mut self, validator_index: u64) -> bool {
+        let Ok(index) = u32::try_from(validator_index) else { return false };
+        let Some(slot) = self.validators.get_mut(self.len as usize) else { return false };
+        *slot = index;
+        self.len += 1;
+        true
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn contains(&self, validator_index: u64) -> bool {
+        let validators = &self.validators[..self.len as usize];
+        u32::try_from(validator_index).is_ok_and(|index| validators.contains(&index))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TypeHash)]
@@ -1944,7 +1990,8 @@ impl BeaconStateEvent {
             Self::AttestersShuffling { .. } |
             Self::Reorg { .. } |
             Self::PoolChange(_) |
-            Self::PayloadAttributes(_) => SszView::None,
+            Self::PayloadAttributes(_) |
+            Self::SlotAggregators(_) => SszView::None,
         }
     }
 }

@@ -121,6 +121,9 @@ impl NetworkTile {
             PeerControl::UpdateEnrForkId { epoch, enr_fork_id } => {
                 self.update_enr_fork_id(epoch, enr_fork_id)
             }
+            PeerControl::RoutableGossipDomains { domains } => {
+                self.inner.context.waggle.set_domains(domains)
+            }
             PeerControl::UpdateEnrAttnets { attnets } => {
                 self.inner.discovery.update_enr_attnets(attnets)
             }
@@ -163,10 +166,6 @@ impl NetworkTile {
     fn update_enr_fork_id(&mut self, epoch: u64, enr_fork_id: [u8; 16]) {
         if self.last_fork_epoch.is_none_or(|previous| epoch >= previous) {
             self.last_fork_epoch = Some(epoch);
-            // `ENRForkID` starts with the fork digest, which names the Waggle topics.
-            let mut digest = [0u8; 4];
-            digest.copy_from_slice(&enr_fork_id[..4]);
-            self.inner.context.waggle.set_digest(digest);
             self.inner.update_enr_fork_id(enr_fork_id);
         }
     }
@@ -382,8 +381,8 @@ impl NetworkTile {
                             peer_id, topic, tcache, traffic, &mut self.inner.context, now,
                         )
                     }
-                    P2pSend::WaggleOpen { peer_id, topic } => {
-                        self.inner.p2p_endpoint.open_waggle(peer_id, topic)
+                    P2pSend::WaggleOpen { peer_id, topic, fork_digest } => {
+                        self.inner.p2p_endpoint.open_waggle(peer_id, topic, fork_digest)
                     }
                 };
                 let dropped = match result {

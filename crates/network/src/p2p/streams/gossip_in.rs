@@ -90,7 +90,8 @@ impl GossipReadState {
     }
 
     /// Reads an inbound Waggle stream's `TopicSubscription` and sets the
-    /// stream's topic. A topic not in `topics` closes the stream.
+    /// stream's topic and its digest. A topic not in `topics` closes the
+    /// stream.
     pub(crate) fn read_topic<S: StreamIo>(
         self,
         io: &mut S,
@@ -123,10 +124,11 @@ impl GossipReadState {
             [0x0a, len, id @ ..] if *len as usize == id.len() => id,
             _ => return Err(StreamError::InvalidGossipFrame),
         };
-        let Some(topic) = topics.find(id) else {
+        let Some((topic, fork_digest)) = topics.find(id) else {
             return Err(StreamError::StreamRejected);
         };
         p2p_id.set_topic(topic);
+        p2p_id.set_fork_digest(fork_digest);
         Ok(Self::Subscribed)
     }
 }
@@ -421,7 +423,8 @@ mod tests {
 
     use quinn_proto::StreamId;
     use silver_common::{
-        PeerConnectionId, StreamProtocol, TCache, TCacheId, TRead, TReadMode, test_util::TestReader,
+        ForkName, GossipDomain, MAX_WAGGLE_TOPIC, PeerConnectionId, StreamProtocol, TCache,
+        TCacheId, TRead, TReadMode, test_util::TestReader,
     };
 
     use super::*;
@@ -477,9 +480,11 @@ mod tests {
         }
     }
 
+    const DOMAIN: GossipDomain = GossipDomain::new([1, 2, 3, 4], ForkName::Pq);
+
     fn topics() -> crate::p2p::context::WaggleTopics {
         let mut topics = crate::p2p::context::WaggleTopics::default();
-        topics.set_digest([1, 2, 3, 4]);
+        topics.set_domains([Some(DOMAIN), None, None]);
         topics
     }
 
@@ -491,9 +496,10 @@ mod tests {
         use super::super::{super::context::WaggleTopics, gossip_out::GossipWriteState};
 
         for mut topics in [WaggleTopics::default(), WaggleTopics::new(true)] {
-            topics.set_digest([1, 2, 3, 4]);
+            topics.set_domains([Some(DOMAIN), None, None]);
             let aggregate = silver_common::WAGGLE_AGGREGATE_TOPIC as u8;
-            let id = topics.id(aggregate).unwrap();
+            let mut id = [0; MAX_WAGGLE_TOPIC];
+            let id = topics.id(aggregate, DOMAIN.digest(), &mut id).unwrap();
             let Some(GossipWriteState::Subscribing { frame, len, .. }) =
                 GossipWriteState::subscribing(id)
             else {
@@ -507,6 +513,7 @@ mod tests {
             let state = GossipReadState::reading_topic().read_topic(&mut io, &mut p2p_id, &topics);
             assert!(matches!(state, Ok(GossipReadState::Subscribed)));
             assert_eq!(p2p_id.topic(), aggregate);
+            assert_eq!(p2p_id.fork_digest(), DOMAIN.digest());
             assert_eq!(io.pos, len as usize);
             assert!(matches!(spin(state.unwrap(), &mut io), Err(StreamError::InvalidGossipFrame)));
         }

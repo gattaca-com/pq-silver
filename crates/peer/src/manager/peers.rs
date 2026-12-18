@@ -59,9 +59,14 @@ impl PeerManager {
         topic.is_sync_committee() && current.is_some_and(|domain| domain.format() == ForkName::Pq)
     }
 
+    pub fn set_woof_aggregates(&mut self, woof_aggregates: bool) {
+        self.woof_aggregates = woof_aggregates;
+    }
+
     fn topic_domains(
         domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
         topic: GossipTopic,
+        woof_aggregates: bool,
     ) -> [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
         let mut out = [None; MAX_ROUTABLE_GOSSIP_DOMAINS];
         if Self::suppress_sync_topic(domains[0], topic) {
@@ -69,7 +74,7 @@ impl PeerManager {
         }
         let mut len = 0;
         for domain in domains.into_iter().flatten() {
-            if topic.supports_format(domain.format()) {
+            if topic.on_gossipsub(domain.format(), woof_aggregates) {
                 out[len] = Some(domain);
                 len += 1;
             }
@@ -81,7 +86,7 @@ impl PeerManager {
         &self,
         topic: GossipTopic,
     ) -> [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS] {
-        Self::topic_domains(self.active_gossip_domains, topic)
+        Self::topic_domains(self.active_gossip_domains, topic, self.woof_aggregates)
     }
 
     fn active_topic_digests(
@@ -92,24 +97,33 @@ impl PeerManager {
     }
 
     fn topic_active_on_digest(&self, topic: GossipTopic, digest: [u8; 4]) -> bool {
-        Self::topic_active_on_domains(self.active_gossip_domains, topic, digest)
+        Self::topic_active_on_domains(
+            self.active_gossip_domains,
+            topic,
+            digest,
+            self.woof_aggregates,
+        )
     }
 
     pub(super) fn topic_active_on_domains(
         domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
         topic: GossipTopic,
         digest: [u8; 4],
+        woof_aggregates: bool,
     ) -> bool {
         !Self::suppress_sync_topic(domains[0], topic) &&
-            Self::topic_on_domains(domains.into_iter().flatten(), topic, digest)
+            Self::topic_on_domains(domains.into_iter().flatten(), topic, digest, woof_aggregates)
     }
 
     pub(super) fn topic_on_domains(
         mut domains: impl Iterator<Item = GossipDomain>,
         topic: GossipTopic,
         digest: [u8; 4],
+        woof_aggregates: bool,
     ) -> bool {
-        domains.any(|domain| domain.digest() == digest && topic.supports_format(domain.format()))
+        domains.any(|domain| {
+            domain.digest() == digest && topic.on_gossipsub(domain.format(), woof_aggregates)
+        })
     }
 
     /// A peer may subscribe on these ahead of their fork. Its subscription is
@@ -445,6 +459,7 @@ impl PeerManager {
             return;
         }
         let old_domains = std::mem::replace(&mut self.active_gossip_domains, wanted_domains);
+        emit(PeerControl::RoutableGossipDomains { domains: wanted_domains });
         if current.format() == ForkName::Pq &&
             old_domains[0].is_none_or(|old| old.format() != ForkName::Pq)
         {
@@ -456,9 +471,10 @@ impl PeerManager {
         self.active_gossip_digests = wanted;
         self.subscriptions_generation += 1;
         let capacity = self.params.d_high as usize;
+        let woof_aggregates = self.woof_aggregates;
         for &topic in &self.our_topics {
-            let topic_wanted = Self::topic_domains(wanted_domains, topic);
-            let topic_old = Self::topic_domains(old_domains, topic);
+            let topic_wanted = Self::topic_domains(wanted_domains, topic, woof_aggregates);
+            let topic_old = Self::topic_domains(old_domains, topic, woof_aggregates);
             let wanted_digests = Self::digests(topic_wanted);
             let old_digests = Self::digests(topic_old);
 
@@ -747,7 +763,12 @@ impl PeerManager {
     ) {
         let routable = self.topic_active_on_digest(topic, digest);
         if !routable &&
-            !Self::topic_on_domains(self.scheduled_gossip_domains.iter().copied(), topic, digest)
+            !Self::topic_on_domains(
+                self.scheduled_gossip_domains.iter().copied(),
+                topic,
+                digest,
+                self.woof_aggregates,
+            )
         {
             return;
         }

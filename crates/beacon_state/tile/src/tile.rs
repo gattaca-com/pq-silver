@@ -1168,6 +1168,7 @@ impl BeaconStateTile {
         self.unknown_root_votes.on_slot(slot);
         self.unknown_root_pq_votes.on_slot(slot);
         self.schedule_aggregator_duties(slot, producers);
+        self.post_slot_aggregators(slot, producers);
         self.aggregator_subnets.prune_before(floor);
         self.sync_contribution_pool.prune_before(floor);
         self.payload_attestation_pool.prune_before(floor);

@@ -15,6 +15,7 @@
 //! handed on as a message received on the topic it is whole on. A group's
 //! level 2 ends with Beacon State's verdict on that message.
 
+mod admission;
 mod host;
 mod publication;
 mod store;
@@ -30,7 +31,7 @@ use seacast_codec::{
 use seacast_core::{
     Ask, BoundedDeferredStore, ChunkMsg, DispatchOutcome, GroupId, NodeConfig, NodeId, PeerId,
     PenaltyReason, PreallocVec, QueueEntry, Rpc, RuntimeEnv, SeacastNode, Shape, SourceOffers,
-    SplitMix64, TimerEvent, TypeCodec, TypeId, TypeParams, ValidationResult, Want,
+    SplitMix64, TimerEvent, Timestamp, TypeCodec, TypeId, TypeParams, ValidationResult, Want,
 };
 use seacast_gossipsub::{
     CONTEXT_BYTES, Layout, MAX_CHUNK_BYTES, PayloadCatalog, PayloadCodec, TopicCatalogs,
@@ -43,8 +44,8 @@ use seacast_waggle::{
 use silver_common::{
     BroadcastValidation, ForkName, GossipDomain, GossipTopic, IngestionTime,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, MessageId, Nanos, NewGossipMsg, PeerConnectionId,
-    PeerEvent, SeacastPolicy, SszCache, TCacheId, TCacheProducer, WAGGLE_AGGREGATE_TOPIC,
-    WoofAggregateId, WoofMeasurement, msg_id_valid_snappy,
+    PeerEvent, SeacastPolicy, SlotAggregators, SszCache, TCacheId, TCacheProducer,
+    WAGGLE_AGGREGATE_TOPIC, WoofAggregateId, WoofMeasurement, msg_id_valid_snappy,
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationPqView, COMMITTEE_BITS_SIZE_PQ,
         EXECUTION_PAYLOAD_FIXED_GLOAS, ExecutionPayloadEnvelopeView, ExecutionPayloadView,
@@ -55,6 +56,7 @@ use silver_common::{
 };
 
 use self::{
+    admission::{IdAdmission, IdVerdict},
     host::{Env, Host, Level1, NO_SEAT},
     store::{Buf, NoPool, Origin, Store, StoreCodec},
     wire::{Out, PeerStreams, Scratch},
@@ -250,11 +252,11 @@ const MAX_N: usize = seacast_codec::MAX_PLAIN_CHUNKS;
 
 type Catalog = TopicCatalogs<Host, StoreCodec>;
 
-/// The handler's SEACAST state. The node is made when the fork digest is
-/// known, since a chunk topic and its chunk ids bind it.
+/// The handler's SEACAST state. The node is made on the first PQ digest,
+/// since a chunk topic and its chunk ids bind it.
 pub(super) struct Seacast {
     /// The connections, for the node made after them.
-    peers: FxHashMap<usize, (PeerConnectionId, NodeId)>,
+    peers: FxHashMap<usize, SeacastPeer>,
     core: Option<Box<Core>>,
     /// A body sent as chunks is not sent whole, and one decoded from chunks
     /// is not forwarded whole: an envelope and an aggregate alike.
@@ -267,6 +269,9 @@ pub(super) struct Seacast {
     payloads: bool,
     tuning: SeacastTuning,
     prepared: Vec<publication::PreparedWoof>,
+    /// Kept outside the node: Beacon State's word on a slot can come before
+    /// the node is made at the fork.
+    admission: IdAdmission,
 }
 
 /// The node's push degrees and its bounds on slow links, from the host's
@@ -337,9 +342,37 @@ impl Default for SeacastTuning {
     }
 }
 
+/// A connection as the node is told it, kept for the node made after it.
+#[derive(Clone, Copy)]
+struct SeacastPeer {
+    connection: PeerConnectionId,
+    node_id: NodeId,
+    /// The topics (`WAGGLE_TOPICS`) of the peer's open Waggle streams, a bit
+    /// a topic.
+    open_topics: u8,
+}
+
+impl SeacastPeer {
+    fn new(connection: PeerConnectionId, node_id: NodeId) -> Self {
+        Self { connection, node_id, open_topics: 0 }
+    }
+
+    fn set_open(&mut self, topic: u8, open: bool) {
+        let Some(bit) = 1u8.checked_shl(topic.into()) else { return };
+        match open {
+            true => self.open_topics |= bit,
+            false => self.open_topics &= !bit,
+        }
+    }
+
+    fn open_topics(self) -> impl Iterator<Item = u8> {
+        (0..u8::BITS as u8).filter(move |topic| self.open_topics & (1 << topic) != 0)
+    }
+}
+
 impl Seacast {
     fn connected(&self, peer: PeerConnectionId) -> bool {
-        self.peers.get(&peer.index()).is_some_and(|&(current, _)| current == peer)
+        self.peers.get(&peer.index()).is_some_and(|known| known.connection == peer)
     }
 
     fn enabled(&self, kind: usize) -> bool {
@@ -361,6 +394,7 @@ impl Default for Seacast {
             payloads: true,
             tuning: SeacastTuning::default(),
             prepared: Vec::new(),
+            admission: IdAdmission::default(),
         }
     }
 }
@@ -418,6 +452,9 @@ struct Core {
     link_slow_for: Duration,
     /// By peer: its Waggle streams, and the JOINs that wait for them.
     streams: Vec<PeerStreams>,
+    /// When the first of our streams that peers closed is to be opened
+    /// again.
+    next_reopen: Option<Timestamp>,
 }
 
 /// Counts what leaves in `entry`: its chunk, pushed or asked for, and the
@@ -580,6 +617,7 @@ impl Core {
             slow: Vec::with_capacity(MAX_PEERS),
             link_slow_for: tuning.link_slow_for,
             streams: vec![PeerStreams::default(); MAX_PEERS],
+            next_reopen: None,
         }
     }
 
@@ -683,6 +721,23 @@ impl Core {
         }
     }
 
+    /// `peer` closed or refused our stream of `topic` while connected: it
+    /// is opened again later, if the node opened it.
+    fn closed_ours(&mut self, peer: usize, topic: u8) {
+        let Some((t, control)) = waggle_type(topic).filter(|&(t, _)| t < self.topics.len()) else {
+            return;
+        };
+        let lanes = self.control_stream && self.catalog.types[t].codec.woof.is_none();
+        let opened =
+            |streams: &&mut PeerStreams| streams.joined & (1 << t) != 0 && (!control || lanes);
+        let Some(streams) = self.streams.get_mut(peer).filter(opened) else {
+            return;
+        };
+        let at = streams.reopen[topic as usize].schedule(self.env.now);
+        self.next_reopen = Some(self.next_reopen.map_or(at, |next| next.min(at)));
+        silver_log::debug!(target: "woof", peer, topic, in_secs = at - self.env.now, "tx closed");
+    }
+
     /// A part of a received frame, to the node.
     fn part(&mut self, peer: PeerId) -> impl FnMut(Rpc<Buf>, bool) -> bool + '_ {
         let Self { node, env, catalog, rng, deferred, .. } = self;
@@ -780,7 +835,13 @@ impl Core {
     /// One message from `peer`, read on our stream of a Waggle topic of type
     /// `t`, its chunk or its control topic, read alike. `false`: a violation
     /// (`seacast-bindings.md` §1.1), for the peer to be penalised.
-    fn on_waggle(&mut self, peer: usize, t: usize, msg: &[u8]) -> bool {
+    fn on_waggle(
+        &mut self,
+        peer: usize,
+        t: usize,
+        msg: &[u8],
+        admission: &mut IdAdmission,
+    ) -> bool {
         if peer >= MAX_PEERS || t >= self.topics.len() {
             return true;
         }
@@ -788,7 +849,7 @@ impl Core {
         let pieces = decode_object_pieces(msg);
         // Every message of a type in EIP-8529's messages names an aggregate.
         if let (Some(chunking), Ok(p)) = (self.catalog.types[t].codec.woof, &pieces) {
-            return self.on_woof(peer, t, chunking, *p);
+            return self.on_woof(peer, t, chunking, *p, admission);
         }
         let message = pieces.and_then(|p| decode_message(p, &self.wire));
         let Ok(message) = message else {
@@ -847,8 +908,15 @@ impl Core {
 
     /// One message about an aggregate, in EIP-8529's messages: its
     /// `ProofChunkMetadata` is its sender's HAVE and WANT, its pieces a
-    /// chunk. `false`: malformed, or an id that is not the group's.
-    fn on_woof(&mut self, peer: usize, t: usize, chunking: Chunking, p: ObjectPieces<'_>) -> bool {
+    /// chunk. `false`: the EIP rejects it.
+    fn on_woof(
+        &mut self,
+        peer: usize,
+        t: usize,
+        chunking: Chunking,
+        p: ObjectPieces<'_>,
+        admission: &mut IdAdmission,
+    ) -> bool {
         let Ok(p) = seacast_woof::decode(p) else {
             return false;
         };
@@ -866,8 +934,29 @@ impl Core {
             piece = p.pieces.len(),
             "rx"
         );
-        let group = topic_group(TypeId(t as u8), id.header_root);
         let PayloadCatalog { host, codec, .. } = &mut self.catalog.types[t];
+        if let Some(why) = host.untracked(id.slot, self.env.now) {
+            silver_log::debug!(target: "woof", peer, id = %id, why, "rx drop");
+            return true;
+        }
+        match admission.check(peer, &id, self.domain.digest()) {
+            IdVerdict::Take => {}
+            IdVerdict::Ignore(why) => {
+                silver_log::debug!(target: "woof", peer, id = %id, why, "rx drop");
+                return true;
+            }
+            IdVerdict::Reject(why) => {
+                silver_log::info!(
+                    peer,
+                    slot = id.slot,
+                    aggregator = id.aggregator_index,
+                    why,
+                    "woof id rejected"
+                );
+                return false;
+            }
+        }
+        let group = topic_group(TypeId(t as u8), id.header_root);
         let store = &mut codec.store;
         // The root commits the slot and the aggregator: an id with the root
         // of a group held and another of either is not that group's.
@@ -902,10 +991,12 @@ impl Core {
         }
         // The chunk of a message stands whatever its metadata is.
         let store = &mut self.catalog.types[t].codec.store;
+        let penalties = &mut self.env.penalties;
         let metadata = metadata.filter(|m| {
             let at = store.find(&id.header_root);
             let holds = at.is_none_or(|at| store.note_metadata(at, peer, m.have, m.request));
             if !holds {
+                penalties.push((peer as PeerId, PenaltyReason::InvalidHaveBitmap));
                 SeacastCounters::WoofMetadataRefused.inc();
                 let (slot, have, request) = (id.slot, m.have, m.request);
                 silver_log::info!(peer, slot, have, request, "woof metadata refused");
@@ -1026,6 +1117,7 @@ impl Core {
         // A peer that has a chunk of the group has its header.
         store.note_told(at, peer);
         if !store.note_sent(at, peer, chunk.index) {
+            self.env.penalties.push((peer as PeerId, PenaltyReason::InvalidChunkLevel1));
             SeacastCounters::WoofChunksRefused.inc();
             silver_log::info!(peer, slot = id.slot, index = chunk.index, "woof chunk sent twice");
             dropped("twice");
@@ -1562,19 +1654,20 @@ impl GossipHandler {
     }
 
     /// Whether `topic` is left unsubscribed on gossipsub. WOOF aggregates
-    /// use Waggle. Legacy topics depend on which segmented kinds are on.
+    /// use Waggle at PQ and travel whole before it. Legacy topics depend on
+    /// which segmented kinds are on.
     pub fn seacast_skips(&self, topic: GossipTopic) -> bool {
         let Some(format) = self.current_domain().map(|domain| domain.format()) else {
             return false;
         };
-        if format == ForkName::Pq &&
-            self.woof_aggregates_enabled() &&
+        if self.woof_aggregates_enabled() &&
             matches!(
                 topic,
                 GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconAggregateAndProofSegment
             )
         {
-            return true;
+            return topic == GossipTopic::BeaconAggregateAndProofSegment ||
+                topic.moved_to_woof(format);
         }
         KINDS.iter().enumerate().any(|(index, kind)| match self.seacast.enabled(index) {
             false => kind.segments == topic,
@@ -1586,11 +1679,13 @@ impl GossipHandler {
         })
     }
 
-    /// The node exists once the current domain is known. A later change of
-    /// digest is not followed: the node keeps the topics it was made with.
+    /// The node is made on the first PQ domain, the only format it publishes
+    /// in. A later change of digest is not followed: the node keeps the
+    /// topics it was made with.
     fn seacast_core(&mut self, now: Instant) -> Option<&mut Core> {
         if self.seacast.core.is_none() &&
-            let Some(domain) = self.domains.current_domain()
+            let Some(domain) = self.domains.current_domain() &&
+            domain.format() == ForkName::Pq
         {
             // The aggregates' kind is the last: off, it has no topic.
             let kinds = match self.seacast.aggregates {
@@ -1599,8 +1694,11 @@ impl GossipHandler {
             };
             let payloads = self.seacast.payloads;
             let mut core = Box::new(Core::new(kinds, payloads, domain, self.seacast.tuning, now));
-            for (&peer, &(_, id)) in &self.seacast.peers {
-                core.connect(peer, id);
+            for (&peer, &known) in &self.seacast.peers {
+                core.connect(peer, known.node_id);
+                for topic in known.open_topics() {
+                    core.subscribed(peer, topic);
+                }
             }
             self.seacast.core = Some(core);
         }
@@ -1622,8 +1720,10 @@ impl GossipHandler {
         let Some((t, _)) = waggle_type(topic) else {
             return;
         };
-        if let Some(core) = self.seacast_core(now) &&
-            !core.on_waggle(peer.index(), t, msg)
+        self.seacast_core(now);
+        let Seacast { core, admission, .. } = &mut self.seacast;
+        if let Some(core) = core.as_deref_mut() &&
+            !core.on_waggle(peer.index(), t, msg, admission)
         {
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidFrame {
                 p2p_peer: peer,
@@ -1657,7 +1757,7 @@ impl GossipHandler {
                 // Names the peer of the other lines of the target.
                 silver_log::debug!(target: "woof", peer = ?p2p_peer_id, ?ip, port, "peer");
                 let id = node_id(peer_id_full);
-                self.seacast.peers.insert(p2p_peer_id.index(), (p2p_peer_id, id));
+                self.seacast.peers.insert(p2p_peer_id.index(), SeacastPeer::new(p2p_peer_id, id));
                 if let Some(core) = self.seacast.core.as_deref_mut() {
                     core.connect(p2p_peer_id.index(), id);
                 }
@@ -1674,22 +1774,38 @@ impl GossipHandler {
                     stream_id.is_incoming() &&
                     self.seacast.connected(stream_id.peer()) =>
             {
+                let (peer, topic) = (stream_id.peer().index(), stream_id.topic());
                 // Made here if it is not yet: the stream is not told again.
                 if let Some(core) = self.seacast_core(Instant::now()) {
-                    let (peer, topic) = (stream_id.peer().index(), stream_id.topic());
                     silver_log::debug!(target: "woof", peer, topic, "rx open");
                     core.subscribed(peer, topic);
                 }
+                if let Some(known) = self.seacast.peers.get_mut(&peer) {
+                    known.set_open(topic, true);
+                }
+            }
+            // Our Waggle stream that the peer closed or refused.
+            PeerEvent::P2pStreamClosed { stream_id, .. }
+                if stream_id.protocol().is_waggle() &&
+                    !stream_id.is_incoming() &&
+                    self.seacast.connected(stream_id.peer()) =>
+            {
+                if let Some(core) = self.seacast.core.as_deref_mut() {
+                    core.closed_ours(stream_id.peer().index(), stream_id.topic());
+                }
             }
             // A peer's Waggle stream ended, of either lane: it has left the
-            // stream's type. The end of our own is not followed.
+            // stream's type.
             PeerEvent::P2pStreamClosed { stream_id, .. }
                 if stream_id.protocol().is_waggle() &&
                     stream_id.is_incoming() &&
                     self.seacast.connected(stream_id.peer()) =>
             {
+                let (peer, topic) = (stream_id.peer().index(), stream_id.topic());
+                if let Some(known) = self.seacast.peers.get_mut(&peer) {
+                    known.set_open(topic, false);
+                }
                 if let Some(core) = self.seacast.core.as_deref_mut() {
-                    let (peer, topic) = (stream_id.peer().index(), stream_id.topic());
                     silver_log::debug!(target: "woof", peer, topic, "rx close");
                     core.leave(peer, topic);
                 }
@@ -1697,6 +1813,7 @@ impl GossipHandler {
             PeerEvent::P2pDisconnect { p2p_peer, .. } if self.seacast.connected(p2p_peer) => {
                 silver_log::debug!(target: "woof", peer = ?p2p_peer, "peer gone");
                 self.seacast.peers.remove(&p2p_peer.index());
+                self.seacast.admission.peer_gone(p2p_peer.index());
                 if let Some(core) = self.seacast.core.as_deref_mut() {
                     core.disconnect(p2p_peer.index());
                 }
@@ -1757,9 +1874,15 @@ impl GossipHandler {
 
     /// The slot clock: the wall slot, its start and a slot's length.
     pub fn seacast_clock(&mut self, wall_slot: u64, slot_start: Instant, slot: Duration) {
+        self.seacast.admission.clock(wall_slot);
         if let Some(core) = self.seacast.core.as_deref_mut() {
             core.clock(wall_slot, slot_start, slot);
         }
+    }
+
+    /// Beacon State's word on the aggregators of a slot.
+    pub fn seacast_aggregators(&mut self, aggregators: SlotAggregators) {
+        self.seacast.admission.note(aggregators);
     }
 
     /// Writes what the node has queued, reports its penalties and hands on the
@@ -1775,6 +1898,7 @@ impl GossipHandler {
                 Out {
                     peer: $peer as usize,
                     connection: $connection,
+                    fork_digest: core.domain.digest(),
                     topics: &core.topics,
                     types: &mut core.catalog.types,
                     wire: core.wire,
@@ -1787,8 +1911,22 @@ impl GossipHandler {
                 }
             };
         }
+        if core.next_reopen.is_some_and(|at| at <= core.env.now) {
+            core.next_reopen = None;
+            for (&peer, &SeacastPeer { connection, .. }) in &self.seacast.peers {
+                let Some(streams) = core.streams.get_mut(peer) else { continue };
+                let (due, next) = streams.take_reopens(core.env.now);
+                if let Some(at) = next {
+                    core.next_reopen = Some(core.next_reopen.map_or(at, |next| next.min(at)));
+                }
+                for topic in (0..u8::BITS as u8).filter(|topic| due & (1 << topic) != 0) {
+                    out!(peer, connection).open(topic);
+                }
+            }
+        }
         peers.retain(|&peer| {
-            let Some(&(connection, _)) = self.seacast.peers.get(&(peer as usize)) else {
+            let Some(&SeacastPeer { connection, .. }) = self.seacast.peers.get(&(peer as usize))
+            else {
                 return false
             };
             // A JOIN that waited for the peer's streams goes ahead of the rest.
@@ -1824,7 +1962,9 @@ impl GossipHandler {
         // The chunks of the groups let go since they were held back.
         for t in 0..core.catalog.types.len() {
             while let Some((peer, chunk)) = core.catalog.types[t].codec.store.pop_deferred() {
-                let Some(&(connection, _)) = self.seacast.peers.get(&peer) else { continue };
+                let Some(&SeacastPeer { connection, .. }) = self.seacast.peers.get(&peer) else {
+                    continue
+                };
                 out!(peer, connection).chunk(t, &chunk);
                 SeacastCounters::ChunksDeferredSent.inc();
             }
@@ -1840,7 +1980,10 @@ impl GossipHandler {
             if reason == PenaltyReason::AskedForClaimedChunk {
                 continue;
             }
-            let Some(&(connection, _)) = self.seacast.peers.get(&(peer as usize)) else { continue };
+            let Some(&SeacastPeer { connection, .. }) = self.seacast.peers.get(&(peer as usize))
+            else {
+                continue
+            };
             emit(GossipHandlerEvent::PeerEvent(PeerEvent::P2pGossipInvalidControl {
                 p2p_peer: connection,
             }));

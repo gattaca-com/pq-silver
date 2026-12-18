@@ -59,9 +59,11 @@ pub enum GossipHandlerEvent {
         traffic: GossipTraffic,
     },
     /// Our Waggle stream for `topic` to a peer is opened if there is none:
-    /// its subscription is written, and the peer's messages are read on it.
+    /// its subscription, under `fork_digest`, is written, and the peer's
+    /// messages are read on it.
     OpenWaggle {
         peer_id: silver_common::PeerConnectionId,
         topic: u8,
+        fork_digest: [u8; 4],
     },
 }

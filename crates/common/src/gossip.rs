@@ -207,6 +207,16 @@ impl GossipTopic {
             )
     }
 
+    /// Under WOOF, Waggle carries the PQ aggregates in place of gossipsub.
+    pub fn moved_to_woof(self, format: ForkName) -> bool {
+        format == ForkName::Pq &&
+            matches!(self, Self::BeaconAggregateAndProof | Self::BeaconAggregateAndProofSegment)
+    }
+
+    pub fn on_gossipsub(self, format: ForkName, woof_aggregates: bool) -> bool {
+        self.supports_format(format) && !(woof_aggregates && self.moved_to_woof(format))
+    }
+
     pub fn supports_format(self, format: ForkName) -> bool {
         if let Self::BeaconAttestation(id) = self {
             return id < attestation_subnet_count(format) as u64;
@@ -612,6 +622,18 @@ mod tests {
             assert!(topic.supports_format(ForkName::Pq), "{topic}");
         }
         assert!(!GossipTopic::ExecutionPayloadBid.supports_format(ForkName::Fulu));
+    }
+
+    #[test]
+    fn woof_moves_aggregates_off_gossipsub_at_pq_only() {
+        let aggregates = GossipTopic::BeaconAggregateAndProof;
+        for format in [ForkName::Gloas, ForkName::Heze] {
+            assert!(aggregates.on_gossipsub(format, true), "{format:?}");
+        }
+        assert!(!aggregates.on_gossipsub(ForkName::Pq, true));
+        assert!(!GossipTopic::BeaconAggregateAndProofSegment.on_gossipsub(ForkName::Pq, true));
+        assert!(aggregates.on_gossipsub(ForkName::Pq, false));
+        assert!(GossipTopic::BeaconBlock.on_gossipsub(ForkName::Pq, true));
     }
 
     #[test]

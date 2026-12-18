@@ -7,16 +7,16 @@ use silver_beacon_state_data::{
     xmss::{SignatureCheck, test_signing::SecretKey},
 };
 use silver_common::{
-    ClObjectKind, ForkName, GossipDomain, PQ_KEYS_PER_MESSAGE, PqInput, PqPooled,
+    BeaconStateEvent, ClObjectKind, ForkName, GossipDomain, PQ_KEYS_PER_MESSAGE, PqInput, PqPooled,
     ProposerPreparation, SlotSubnets, WoofAggregateInput, compute_subnet_for_attestation,
     ssz_hash::hash_attestation_data,
     ssz_hash_pq::hash_tree_root_aggregate_header,
     ssz_view::{
         ATTESTATION_PQ_FIXED, BEACON_BLOCK_HEADER_SIZE, EXECUTION_PAYLOAD_ENVELOPE_MIN,
-        EXECUTION_PAYLOAD_FIXED_GLOAS, PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE,
-        PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE, SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE,
-        SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE, SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE,
-        XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
+        EXECUTION_PAYLOAD_FIXED_GLOAS, MAX_COMMITTEES_PER_SLOT_PQ,
+        PAYLOAD_ATTESTATION_MESSAGE_PQ_SIZE, PROPOSER_PREFERENCES_SIZE, PROPOSER_SLASHING_PQ_SIZE,
+        SIGNED_BEACON_BLOCK_HEADER_PQ_SIZE, SIGNED_PQ_FIXED, SIGNED_PROPOSER_PREFERENCES_PQ_SIZE,
+        SINGLE_ATT_PQ_SIZE, VRF_NODE_SIZE, XMSS_PUBKEY_SIZE, XMSS_SIGNATURE_SIZE, XMSSPubkey,
     },
 };
 use silver_slashing::Selection;
@@ -87,6 +87,15 @@ fn arm_pq_state(
     slot: Slot,
     committee_counts: &[u64],
 ) {
+    let (state, seeds) = pq_state(pubkey, slot, committee_counts);
+    arm_tile_state(tile, state, &seeds, slot);
+}
+
+fn pq_state(
+    pubkey: &XMSSPubkey,
+    slot: Slot,
+    committee_counts: &[u64],
+) -> (BeaconState, Vec<ValSeed>) {
     let checkpoint = Checkpoint { epoch: 0, root: ANCHOR_ROOT };
     let epoch_base = EpochStateFinalized::from_state(EpochState {
         fork: Fork {
@@ -108,7 +117,7 @@ fn arm_pq_state(
         state.immutable.pq_fork_epoch = 0;
         state.immutable.pq.x_committee_counts = committee_counts.into();
     }
-    arm_tile_state(tile, state, &seeds, slot);
+    (state, seeds)
 }
 
 fn pq_gossip_msg(
@@ -711,6 +720,57 @@ fn a_subscribed_aggregator_duty_is_scheduled_once() {
     assert_eq!((slot, committee), (wall_slot, 0));
     assert_eq!((committee_len as usize, committees_per_slot), (VALIDATORS / 32, 1));
     assert_eq!(due, tile.ticker.pq_aggregate_due(wall_slot, 1));
+}
+
+/// Each tick tells the aggregators of its slot and the next, under the digest
+/// of their epoch, as the head state's window has them.
+#[test]
+fn the_aggregators_of_a_slot_and_the_next_are_told() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, _gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, 0);
+    let (mut state, seeds) = pq_state(&key.public_key(), 0, &[]);
+    pq_variant::initialize_genesis(&mut state, &tile.spec);
+    arm_tile_state(&mut tile, state, &seeds, 0);
+    adapter.consume(|_: BeaconStateEvent, _| {});
+
+    tile.post_slot_aggregators(0, &mut adapter.producers);
+
+    let mut told = Vec::new();
+    adapter.consume(|event: BeaconStateEvent, _| {
+        if let BeaconStateEvent::SlotAggregators(aggregators) = event {
+            told.push(aggregators);
+        }
+    });
+    assert_eq!(told.iter().map(|told| told.slot).collect::<Vec<_>>(), [0, 1]);
+    let view = tile.state.read_view(tile.canonical_state_id());
+    for told in &told {
+        assert_eq!(told.fork_digest, tile.spec.fork_digest_at(0, &[0; 32]));
+        let mut selected = BTreeSet::new();
+        for committee in 0..MAX_COMMITTEES_PER_SLOT_PQ {
+            selected.extend(view.aggregators(told.slot, committee).into_iter().flatten());
+        }
+        assert!(!selected.is_empty(), "slot {} has aggregators", told.slot);
+        for validator in 0..VALIDATORS as u64 {
+            assert_eq!(told.contains(validator), selected.contains(&validator));
+        }
+    }
+}
+
+/// A window not filled has no aggregators to tell: ids of its slots go
+/// unchecked, not rejected.
+#[test]
+fn no_aggregators_are_told_of_slots_the_window_has_not_filled() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, _gossip, _spine, mut adapter) = pq_tile(&key.public_key(), 0, 0);
+    adapter.consume(|_: BeaconStateEvent, _| {});
+
+    tile.post_slot_aggregators(0, &mut adapter.producers);
+
+    let mut told = 0;
+    adapter.consume(|event: BeaconStateEvent, _| {
+        told += matches!(event, BeaconStateEvent::SlotAggregators(_)) as usize;
+    });
+    assert_eq!(told, 0);
 }
 
 const AGGREGATE_SLOT: Slot = 2 * SLOTS_PER_EPOCH;

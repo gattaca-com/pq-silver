@@ -3,15 +3,15 @@
 //! message's type (`seacast-bindings.md` §3).
 
 use seacast_codec::ChunkBytes;
-use seacast_core::{ChunkMsg, GroupId, Have, Join, TypeId};
+use seacast_core::{ChunkMsg, GroupId, Have, Join, Timestamp, TypeId};
 use seacast_gossipsub::{Layout, PayloadCatalog};
 use seacast_waggle::{
     ControlMessage, FrameOut, WireTypes, chunk_frame_len, write_chunk, write_entry,
 };
 use seacast_woof::{Metadata, chunk_bits, have_bits, message_len, write_message};
 use silver_common::{
-    Error, GossipTraffic, PeerConnectionId, TCacheProducer, TCacheRead, TProducer, WAGGLE_TYPES,
-    routes, typed, waggle_control_topic,
+    Error, GossipTraffic, PeerConnectionId, TCacheProducer, TCacheRead, TProducer, WAGGLE_TOPICS,
+    WAGGLE_TYPES, routes, typed, waggle_control_topic,
 };
 
 use super::{
@@ -62,9 +62,59 @@ pub(super) struct PeerStreams {
     /// The peer's JOIN of a type not in EIP-8529's messages, as read on our
     /// stream: the node's while the peer's streams of the type are open.
     pub(super) join: [Option<Join>; WAGGLE_TYPES],
+    /// Our streams the peer closed or refused, by topic.
+    pub(super) reopen: [Reopen; WAGGLE_TOPICS.len()],
+}
+
+/// Our stream of a topic that the peer closed or refused while connected,
+/// such as one named under a digest the peer did not route yet at a fork.
+/// It is opened again after a delay that doubles with each close, so a peer
+/// that keeps refusing it is not asked in a loop.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Reopen {
+    at: Option<Timestamp>,
+    closes: u8,
+}
+
+const REOPEN_DELAY_SECS: f64 = 0.5;
+/// The longest delay is `REOPEN_DELAY_SECS << MAX_REOPEN_DOUBLINGS`, 32 s.
+const MAX_REOPEN_DOUBLINGS: u8 = 6;
+
+impl Reopen {
+    /// A second close told of the stream before it is opened again changes
+    /// nothing.
+    pub(super) fn schedule(&mut self, now: Timestamp) -> Timestamp {
+        *self.at.get_or_insert_with(|| {
+            let doublings = self.closes.min(MAX_REOPEN_DOUBLINGS);
+            self.closes = self.closes.saturating_add(1);
+            now + REOPEN_DELAY_SECS * f64::from(1u8 << doublings)
+        })
+    }
+
+    fn take_due(&mut self, now: Timestamp) -> bool {
+        let due = self.at.is_some_and(|at| at <= now);
+        if due {
+            self.at = None;
+        }
+        due
+    }
 }
 
 impl PeerStreams {
+    /// Our streams due to be opened again at `now`, a bit a topic, and when
+    /// the next of the others is.
+    pub(super) fn take_reopens(&mut self, now: Timestamp) -> (u8, Option<Timestamp>) {
+        let (mut due, mut next) = (0, None::<Timestamp>);
+        for (topic, reopen) in self.reopen.iter_mut().enumerate() {
+            if reopen.take_due(now) {
+                due |= 1 << topic;
+            } else if let Some(at) = reopen.at {
+                next = Some(next.map_or(at, |next| next.min(at)));
+            }
+        }
+        (due, next)
+    }
+
     /// Whether the peer's streams of type `t` are open, the control topic's
     /// among them with a control stream a type: what a JOIN, the first
     /// message on them (`seacast-bindings.md` §3), waits for.
@@ -78,6 +128,8 @@ impl PeerStreams {
 pub(super) struct Out<'a, F> {
     pub(super) peer: usize,
     pub(super) connection: PeerConnectionId,
+    /// The digest of the node's domain, which names our streams' topics.
+    pub(super) fork_digest: [u8; 4],
     /// By type: the topic, and its catalog for the store.
     pub(super) topics: &'a [Topic],
     pub(super) types: &'a mut [PayloadCatalog<Host, StoreCodec>],
@@ -124,8 +176,9 @@ impl<F: FnMut(GossipHandlerEvent)> Out<'_, F> {
 
     /// Our stream of `topic` to the peer, our subscription, is opened if
     /// there is none: the peer writes the topic's messages to us on it.
-    fn open(&mut self, topic: u8) {
-        (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id: self.connection, topic });
+    pub(super) fn open(&mut self, topic: u8) {
+        let (peer_id, fork_digest) = (self.connection, self.fork_digest);
+        (self.emit)(GossipHandlerEvent::OpenWaggle { peer_id, topic, fork_digest });
         silver_log::debug!(target: "woof", peer = self.peer, topic, "tx open");
     }
 

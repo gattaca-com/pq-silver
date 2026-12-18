@@ -10,7 +10,7 @@ use seacast_core::{
 use seacast_gossipsub::PayloadHost;
 use silver_common::ticker::MAXIMUM_GOSSIP_CLOCK_DISPARITY;
 
-use super::store::Buf;
+use super::{store::Buf, woof::TRACKED_SLOTS};
 
 const ACCEPTED: usize = 256;
 const BLOCKS: usize = 64;
@@ -122,6 +122,23 @@ impl Host {
         }
         let slots = ((now - self.slot_start - self.kept_secs()) / self.slot_secs).floor();
         (self.wall_slot as f64 + slots).max(0.0) as u64
+    }
+
+    /// EIP-8529 IGNOREs a message about an aggregate of `slot` outside its
+    /// tracking window: from the slot's start to the end of slot
+    /// `slot + TRACKED_SLOTS`, each widened by the disparity of the clocks.
+    /// `Some`: outside, and which side. Before the clock is read, inside.
+    pub(super) fn untracked(&self, slot: u64, now: Timestamp) -> Option<&'static str> {
+        if self.slot_secs <= 0.0 {
+            return None;
+        }
+        let disparity = MAXIMUM_GOSSIP_CLOCK_DISPARITY.as_secs_f64();
+        let start = self.slot_start + (slot as f64 - self.wall_slot as f64) * self.slot_secs;
+        if now + disparity < start {
+            return Some("future slot");
+        }
+        let end = start + (1 + TRACKED_SLOTS) as f64 * self.slot_secs + disparity;
+        (now > end).then_some("window ended")
     }
 
     fn slot_of(&self, group: &GroupId) -> Option<u64> {

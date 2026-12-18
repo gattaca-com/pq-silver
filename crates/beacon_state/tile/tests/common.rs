@@ -153,6 +153,7 @@ pub enum OutboundKind {
     PayloadAttributes,
     CustodyChange,
     PublishSlashing,
+    SlotAggregators,
     NewPayload,
     NewPayloadEnvelope,
     Fcu,
@@ -181,6 +182,7 @@ impl OutboundKind {
             "pool_change" => Self::PoolChange,
             "payload_attributes" => Self::PayloadAttributes,
             "publish_slashing" => Self::PublishSlashing,
+            "slot_aggregators" => Self::SlotAggregators,
             "new_payload" => Self::NewPayload,
             "new_payload_envelope" => Self::NewPayloadEnvelope,
             "fcu" => Self::Fcu,
@@ -206,6 +208,7 @@ impl OutboundKind {
             BeaconStateEvent::PayloadAttributes(_) => Self::PayloadAttributes,
             BeaconStateEvent::CustodyChange { .. } => Self::CustodyChange,
             BeaconStateEvent::PublishSlashing { .. } => Self::PublishSlashing,
+            BeaconStateEvent::SlotAggregators(_) => Self::SlotAggregators,
         }
     }
 

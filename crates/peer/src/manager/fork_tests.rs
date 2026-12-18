@@ -6,7 +6,7 @@ use silver_common::{
 };
 use silver_config::ScoreParams;
 
-use super::fixture::*;
+use super::{PeerManager, fixture::*};
 
 const OLD: [u8; 4] = [0; 4];
 const NEW: [u8; 4] = [1; 4];
@@ -33,6 +33,7 @@ fn overlap_preserves_meshes_and_retires_without_score_or_backoff_penalties() {
     assert!(manager.mesh[&TOPIC].get(OLD).is_none());
     assert_eq!(manager.mesh[&TOPIC].get(NEW).unwrap().peers, [connection_id(1)]);
     assert!(matches!(captured.0.as_slice(), [
+        PeerControl::RoutableGossipDomains { .. },
         PeerControl::P2pGossipPrune { digest: OLD, backoff_seconds: None, .. },
         PeerControl::P2pGossipUnsubscribe { digest: OLD, .. },
     ]));
@@ -96,7 +97,10 @@ fn three_routable_domains_each_keep_a_mesh() {
 
     captured.0.clear();
     manager.set_active_gossip_domains(current, [upcoming], &mut |event| captured.0.push(event));
-    assert!(matches!(captured.0.as_slice(), [PeerControl::P2pGossipPrune { digest: OLD, .. }]));
+    assert!(matches!(captured.0.as_slice(), [
+        PeerControl::RoutableGossipDomains { .. },
+        PeerControl::P2pGossipPrune { digest: OLD, .. }
+    ]));
     assert!(manager.mesh[&TOPIC].get(OLD).is_none());
     assert_eq!(manager.mesh[&TOPIC].get([2; 4]).unwrap().peers, [connection_id(1)]);
 }
@@ -268,4 +272,53 @@ fn pq_retires_sync_topics_even_while_heze_drains() {
             .our_subscriptions()
             .any(|(topic, digest)| topic == GossipTopic::BeaconBlock && digest == NEW)
     );
+}
+
+#[test]
+fn woof_drops_the_aggregate_topic_on_the_pq_digest_only() {
+    let heze = GossipDomain::new(OLD, ForkName::Heze);
+    let pq = GossipDomain::new(NEW, ForkName::Pq);
+    let aggregates = GossipTopic::BeaconAggregateAndProof;
+    let digests_of = |woof_aggregates: bool| {
+        let (mut manager, _) = fixture(vec![aggregates], ScoreParams::default());
+        manager.set_woof_aggregates(woof_aggregates);
+        let digests = |manager: &PeerManager| {
+            let mut digests: Vec<_> = manager
+                .our_subscriptions()
+                .filter(|&(topic, _)| topic == aggregates)
+                .map(|(_, digest)| digest)
+                .collect();
+            digests.sort();
+            digests
+        };
+        manager.set_active_gossip_domains(heze, None, &mut |_| {});
+        let before = digests(&manager);
+        manager.set_active_gossip_domains(heze, Some(pq), &mut |_| {});
+        let overlap = digests(&manager);
+        manager.set_active_gossip_domains(pq, None, &mut |_| {});
+        [before, overlap, digests(&manager)]
+    };
+    assert_eq!(digests_of(true), [vec![OLD], vec![OLD], vec![]]);
+    assert_eq!(digests_of(false), [vec![OLD], vec![OLD, NEW], vec![NEW]]);
+}
+
+/// The transport is told the routable domains, the current first, each time
+/// they change, so it takes a Waggle subscription under any of them.
+#[test]
+fn the_routable_domains_are_told_when_they_change() {
+    let heze = GossipDomain::new(OLD, ForkName::Heze);
+    let pq = GossipDomain::new(NEW, ForkName::Pq);
+    let (mut manager, _) = fixture(vec![TOPIC], ScoreParams::default());
+    let told = |manager: &mut PeerManager, current, next: Option<GossipDomain>| {
+        let mut told = Vec::new();
+        manager.set_active_gossip_domains(current, next, &mut |event| {
+            if let PeerControl::RoutableGossipDomains { domains } = event {
+                told.push(domains);
+            }
+        });
+        told
+    };
+    assert_eq!(told(&mut manager, heze, Some(pq)), [[Some(heze), Some(pq), None]]);
+    assert!(told(&mut manager, heze, Some(pq)).is_empty());
+    assert_eq!(told(&mut manager, pq, Some(heze)), [[Some(pq), Some(heze), None]]);
 }

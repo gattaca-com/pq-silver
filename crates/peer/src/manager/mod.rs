@@ -132,6 +132,7 @@ pub struct PeerManager {
     active_gossip_digests: [Option<[u8; 4]>; MAX_ROUTABLE_GOSSIP_DOMAINS],
     active_gossip_domains: [Option<GossipDomain>; MAX_ROUTABLE_GOSSIP_DOMAINS],
     scheduled_gossip_domains: Vec<GossipDomain>,
+    woof_aggregates: bool,
 
     /// The digest we advertised before the last fork.
     previous_fork_digest: Option<[u8; 4]>,
@@ -298,6 +299,7 @@ impl PeerManager {
                 None,
             ],
             scheduled_gossip_domains: Vec::new(),
+            woof_aggregates: false,
             previous_fork_digest: None,
             rejected,
             syncing,

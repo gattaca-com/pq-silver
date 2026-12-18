@@ -13,9 +13,9 @@ silver_common::declare_counters! {
         ChunksReceivedAsked,
         OfferIndicesReceived,
         AskIndicesReceived,
-        // What EIP-8529 rejects of a sender, dropped and not penalised: a
-        // chunk it sent before, a `have` that lost a chunk or a `request`
-        // of a chunk it sent.
+        // What EIP-8529 rejects of a sender, dropped and penalised: a chunk
+        // it sent before, a `have` that lost a chunk or a `request` of a
+        // chunk it sent.
         WoofChunksRefused,
         WoofMetadataRefused,
     }

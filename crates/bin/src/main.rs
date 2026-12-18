@@ -249,23 +249,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     let aggregate_coverage_check = config.aggregate_coverage_check().unwrap_or(true);
     // Bodies of a segmented kind come as segments, where the boot fork has the
     // segment topics.
+    // WOOF aggregates are never segmented.
     #[cfg(feature = "seacast")]
     if config.seacast_segments_only() &&
         GossipTopic::BeaconAggregateAndProofSegment.supports_format(boot_format)
     {
-        let (aggregates, payloads) = (config.seacast_aggregates(), config.seacast_payloads());
+        let payloads = config.seacast_payloads();
+        let aggregates = config.seacast_aggregates() && !woof_aggregates;
         gossip_topics.retain(|&topic| {
             (topic != GossipTopic::ExecutionPayload || !payloads) &&
                 (topic != GossipTopic::BeaconAggregateAndProof || !aggregates)
         });
     }
     if woof_aggregates {
-        gossip_topics.retain(|topic| {
-            !matches!(
-                topic,
-                GossipTopic::BeaconAggregateAndProof | GossipTopic::BeaconAggregateAndProofSegment
-            )
-        });
+        gossip_topics.retain(|&topic| topic != GossipTopic::BeaconAggregateAndProofSegment);
     }
     let mut configured_attnets = 0u64;
     let mut long_lived_syncnets = config.sync_committee_subnets().long_lived();
@@ -439,17 +436,19 @@ fn main() -> Result<(), Box<dyn Error>> {
         });
     }
 
+    let mut peer_manager = PeerManager::new(
+        keypair.peer_id(),
+        trusted_peers,
+        gossip_topics,
+        config.peer_score_params(),
+        config.syncing_config(),
+        fork_digest,
+        local_enr.into(),
+        das_custody_groups,
+    );
+    peer_manager.set_woof_aggregates(woof_aggregates);
     let mut control_tile = Controller::new(
-        PeerManager::new(
-            keypair.peer_id(),
-            trusted_peers,
-            gossip_topics,
-            config.peer_score_params(),
-            config.syncing_config(),
-            fork_digest,
-            local_enr.into(),
-            das_custody_groups,
-        ),
+        peer_manager,
         gossip_handler,
         control_rpc_producer,
         tcaches,

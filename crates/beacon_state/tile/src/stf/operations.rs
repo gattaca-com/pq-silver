@@ -624,8 +624,7 @@ mod tests {
             }],
         );
         let (mut view, ..) = state.view();
-        let validator =
-            ValidatorPqRegistration { validator_index: 0, pq_data: [7; VALIDATOR_PQ_DATA_SIZE] };
+        let validator = ValidatorPqRegistration::own(0, [7; VALIDATOR_PQ_DATA_SIZE], 0);
         view.pq_registrations.validators.register(validator);
         view.pending.partial_withdrawals.push(PendingPartialWithdrawal {
             index: 0,

@@ -1028,6 +1028,8 @@ impl Json<'_> {
                 ValidatorPqRegistrationRequestView::validator_pubkey(request),
             );
             json.field_hex("pq_data", ValidatorPqRegistrationRequestView::pq_data(request));
+            json.key("sweep_threshold");
+            json.quoted_u64(ValidatorPqRegistrationRequestView::sweep_threshold(request).into());
         });
         self.key("builder_pq_registrations");
         self.objects(builder_registrations, |json, request| {

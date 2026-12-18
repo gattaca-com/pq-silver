@@ -2,9 +2,11 @@ use silver_beacon_state_data::{
     BuilderPqRegistration, FAR_FUTURE_EPOCH, StateWriterView, ValidatorPqRegistration,
 };
 use silver_common::ssz_view::{
-    BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView,
+    BUILDER_PQ_REGISTRATION_REQUEST_SIZE, BuilderPqRegistrationRequestView, VALIDATOR_PQ_DATA_SIZE,
     VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE, ValidatorPqRegistrationRequestView,
 };
+
+use crate::stf::validator::is_active;
 
 pub fn process_validator_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
     for request in data.as_chunks::<VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE>().0 {
@@ -33,10 +35,35 @@ fn process_validator_pq_registration_request(
         return;
     }
 
-    view.pq_registrations.validators.register(ValidatorPqRegistration {
-        validator_index: validator_index as u64,
-        pq_data: *ValidatorPqRegistrationRequestView::pq_data(request),
-    });
+    let validator_index = u64::from(validator_index);
+    let pq_data = ValidatorPqRegistrationRequestView::pq_data(request);
+    let sweep_threshold = ValidatorPqRegistrationRequestView::sweep_threshold(request);
+    let registration = if pq_data[..32] != [0; 32] {
+        Some(ValidatorPqRegistration::own(validator_index, *pq_data, sweep_threshold))
+    } else {
+        accepted_consolidation(view, validator_index, pq_data, sweep_threshold)
+    };
+    if let Some(registration) = registration {
+        view.pq_registrations.validators.register(registration);
+    }
+}
+
+/// The last 48 bytes of `pq_data` name the target by its BLS public key.
+fn accepted_consolidation(
+    view: &mut StateWriterView,
+    validator_index: u64,
+    pq_data: &[u8; VALIDATOR_PQ_DATA_SIZE],
+    sweep_threshold: u16,
+) -> Option<ValidatorPqRegistration> {
+    let target_index = view.validators.find_by_pubkey(pq_data.last_chunk()?)?;
+    let accepted = u64::from(target_index) != validator_index &&
+        sweep_threshold == 0 &&
+        is_active(&view.validators.reader(), target_index, view.slot.reader().current_epoch()) &&
+        view.pq_registrations
+            .validators
+            .get(&u64::from(target_index))
+            .is_some_and(|target| target.is_for_itself());
+    accepted.then(|| ValidatorPqRegistration::consolidation(validator_index, target_index.into()))
 }
 
 pub fn process_builder_pq_registration_requests(view: &mut StateWriterView, data: &[u8]) {
@@ -90,8 +117,24 @@ mod tests {
         credentials
     }
 
+    fn request(source: [u8; 20], pubkey: u8, pq_data: [u8; 80], sweep_threshold: u16) -> Vec<u8> {
+        [&source[..], &[pubkey; 48], &pq_data, &sweep_threshold.to_le_bytes()].concat()
+    }
+
+    fn pq_data(xmss: u8, vrf: u8) -> [u8; 80] {
+        std::array::from_fn(|i| if i < XMSS_PUBKEY_SIZE { xmss } else { vrf })
+    }
+
     fn validator_request(source: [u8; 20], pubkey: u8, xmss: u8, vrf: u8) -> Vec<u8> {
-        [&source[..], &[pubkey; 48], &[xmss; XMSS_PUBKEY_SIZE], &[vrf; XMSS_PUBKEY_SIZE]].concat()
+        request(source, pubkey, pq_data(xmss, vrf), 0)
+    }
+
+    fn consolidation_pq_data(target_pubkey: u8) -> [u8; 80] {
+        std::array::from_fn(|i| if i < 32 { 0 } else { target_pubkey })
+    }
+
+    fn consolidation_request(pubkey: u8, target_pubkey: u8, sweep_threshold: u16) -> Vec<u8> {
+        request(ADDRESS, pubkey, consolidation_pq_data(target_pubkey), sweep_threshold)
     }
 
     fn builder_request(source: [u8; 20], pubkey: u8, xmss: u8) -> Vec<u8> {
@@ -163,6 +206,105 @@ mod tests {
 
         initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 0, 0);
         assert_eq!(registered(&view), [(4, 13, 0), (3, 10, 0)], "the last takes the exited slot");
+    }
+
+    #[test]
+    fn reregistration_keeps_the_last_key_and_threshold() {
+        let mut state = TestState::new(EpochStateFinalized::default(), &[ValSeed {
+            pubkey: [1; 48],
+            withdrawal_credentials: credentials(Withdrawals::COMPOUNDING_PREFIX),
+            ..ValSeed::default()
+        }]);
+        let (mut view, ..) = state.view();
+        process_validator_pq_registration_requests(
+            &mut view,
+            &[request(ADDRESS, 1, pq_data(10, 0), 2_048), request(ADDRESS, 1, pq_data(11, 1), 64)]
+                .concat(),
+        );
+        let registrations = view.pq_registrations.validators.reader().iter();
+        assert!(registrations.eq([ValidatorPqRegistration::own(0, pq_data(11, 1), 64)]));
+    }
+
+    #[test]
+    fn consolidation_follows_the_request_rules() {
+        let seed = |pubkey, activation_epoch| ValSeed {
+            pubkey: [pubkey; 48],
+            withdrawal_credentials: credentials(Withdrawals::COMPOUNDING_PREFIX),
+            activation_epoch,
+            ..ValSeed::default()
+        };
+        let mut state = TestState::new(EpochStateFinalized::default(), &[
+            seed(1, 0),
+            seed(2, 0),
+            seed(3, 0),
+            seed(4, FAR_FUTURE_EPOCH),
+            seed(5, 0),
+            seed(6, 0),
+        ]);
+        let (mut view, ..) = state.view();
+        let apply = |view: &mut StateWriterView, request: Vec<u8>| {
+            process_validator_pq_registration_requests(view, &request);
+            view.pq_registrations.validators.reader().iter().collect::<Vec<_>>()
+        };
+        let own = |validator_index, xmss| {
+            ValidatorPqRegistration::own(validator_index, pq_data(xmss, 0), 0)
+        };
+        let consolidation = ValidatorPqRegistration::consolidation;
+
+        apply(&mut view, validator_request(ADDRESS, 1, 10, 0));
+        apply(&mut view, validator_request(ADDRESS, 4, 13, 0));
+        let registered = [own(0, 10), own(3, 13)];
+        assert_eq!(apply(&mut view, consolidation_request(2, 9, 0)), registered, "unknown target");
+        assert_eq!(apply(&mut view, consolidation_request(2, 3, 0)), registered, "unregistered");
+        assert_eq!(apply(&mut view, consolidation_request(2, 4, 0)), registered, "inactive target");
+        assert_eq!(apply(&mut view, consolidation_request(1, 1, 0)), registered, "into itself");
+        assert_eq!(apply(&mut view, consolidation_request(2, 1, 32)), registered, "threshold");
+        let wrong_source = request([0xBB; 20], 2, consolidation_pq_data(1), 0);
+        assert_eq!(apply(&mut view, wrong_source), registered, "wrong source");
+
+        assert_eq!(apply(&mut view, consolidation_request(2, 1, 0)), [
+            own(0, 10),
+            own(3, 13),
+            consolidation(1, 0),
+        ]);
+        assert_eq!(
+            apply(&mut view, consolidation_request(5, 1, 0)),
+            [own(0, 10), own(3, 13), consolidation(1, 0), consolidation(4, 0)],
+            "two consolidations hold no key"
+        );
+        assert_eq!(
+            apply(&mut view, validator_request(ADDRESS, 5, 14, 0)),
+            [own(0, 10), own(3, 13), consolidation(1, 0), own(4, 14)],
+            "a registration replaces a consolidation"
+        );
+        assert_eq!(
+            apply(&mut view, consolidation_request(1, 5, 0)),
+            [consolidation(0, 4), own(3, 13), consolidation(1, 0), own(4, 14)],
+            "the target consolidates on: the consolidation into it stays"
+        );
+        assert_eq!(
+            apply(&mut view, consolidation_request(3, 1, 0)),
+            [consolidation(0, 4), own(3, 13), consolidation(1, 0), own(4, 14)],
+            "the target holds no registration for itself"
+        );
+        assert_eq!(
+            apply(&mut view, validator_request(ADDRESS, 3, 10, 0)),
+            [consolidation(0, 4), own(3, 13), consolidation(1, 0), own(4, 14), own(2, 10)],
+            "a key freed by a consolidation"
+        );
+
+        apply(&mut view, validator_request(ADDRESS, 6, 15, 0));
+        initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 5, 0);
+        let registered =
+            [consolidation(0, 4), own(3, 13), consolidation(1, 0), own(4, 14), own(2, 10)];
+        assert_eq!(apply(&mut view, consolidation_request(3, 6, 0)), registered, "exiting target");
+
+        initiate_validator_exit(&SpecConfig::mainnet(), &mut view, 1, 0);
+        assert_eq!(
+            apply(&mut view, Vec::new()),
+            [consolidation(0, 4), own(3, 13), own(2, 10), own(4, 14)],
+            "an exiting source loses its consolidation"
+        );
     }
 
     #[test]

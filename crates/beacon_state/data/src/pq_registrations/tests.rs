@@ -38,28 +38,42 @@ fn xmss_pubkey(id: u16) -> XmssPubkey {
 fn registration(validator_index: u64, pubkey: u16) -> ValidatorPqRegistration {
     let mut pq_data = [validator_index as u8; VALIDATOR_PQ_DATA_SIZE];
     pq_data[..XMSS_PUBKEY_SIZE].copy_from_slice(&xmss_pubkey(pubkey));
-    ValidatorPqRegistration { validator_index, pq_data }
+    ValidatorPqRegistration::own(validator_index, pq_data, pubkey)
 }
 
-/// consensus-specs at `4aa9b2e5d`.
+/// The pinned `4aa9b2e5d` record plus `target_index` and `sweep_threshold`
+/// of consensus-specs `master` Heze, without its `slot`. Roots from the
+/// `eth-ssz-specs` 0.2.0 library the pyspec uses.
 #[test]
 fn heze_reference_roots() {
-    let validators: Vec<_> = (0..3u8)
+    let mut validators: Vec<_> = (0..2u8)
         .map(|i| {
             let mut pq_data = [0x60 + i; VALIDATOR_PQ_DATA_SIZE];
             pq_data[..XMSS_PUBKEY_SIZE].fill(0x50 + i);
-            ValidatorPqRegistration { validator_index: 7 + i as u64, pq_data }
+            ValidatorPqRegistration::own(7 + u64::from(i), pq_data, 0x0102 * u16::from(i + 1))
         })
         .collect();
+    validators.push(ValidatorPqRegistration::consolidation(9, 7));
     assert_eq!(
         validators[0].leaf(),
-        hex_b32("9dc1cd6ad3f3591b0fffdba8d45ead84c42f9b5168c8798867a11cf472e3149b"),
+        hex_b32("788a1c6ef74684551261b60f1dea2d98077317cd0203a40f9668ae3325fcc486"),
     );
-    let mut group = Group::new(Registry::from_ssz(&ssz(&validators)).unwrap());
+    assert_eq!(
+        validators[2].leaf(),
+        hex_b32("e15db71c1ed872a5369510aa4fe9d45b5fa55b795926b3fce98c5cef52e2031c"),
+    );
+    let encoded = ssz(&validators);
+    assert_eq!(encoded.len(), 3 * ValidatorPqRegistration::SSZ_SIZE);
+    let decoded: Vec<_> = encoded
+        .chunks_exact(ValidatorPqRegistration::SSZ_SIZE)
+        .map(ValidatorPqRegistration::read_ssz)
+        .collect();
+    assert_eq!(decoded, validators);
+    let mut group = Group::new(Registry::from_ssz(&encoded).unwrap());
     let id = group.roll_fresh().commit();
     assert_eq!(
         group.view(id).hash_root(),
-        hex_b32("3612013ba9ff997110176bec082dc0db89b44f9b32f209ca07382717244036ff"),
+        hex_b32("b3ae581e327688c2c9d3e2e4967ca3e3ebe575b0a210bb61e14b7f4fca524dd1"),
     );
 
     let builders: Vec<_> = (0..2u8)
@@ -106,6 +120,37 @@ fn overwrite_keeps_position_and_removal_moves_the_last_in() {
     let view = group.view(id);
     assert_eq!(view.iter().collect::<Vec<_>>(), expected);
     assert_eq!(view.hash_root(), naive_root(&expected));
+}
+
+#[test]
+fn consolidations_hold_no_public_key() {
+    let mut group = Group::new(Registry::default());
+    let mut fork = group.roll_fresh();
+    fork.register(registration(0, 1));
+    fork.register(registration(1, 2));
+    fork.register(ValidatorPqRegistration::consolidation(2, 0));
+    fork.register(ValidatorPqRegistration::consolidation(3, 0));
+    assert_eq!(fork.len(), 4, "two consolidations with zero data coexist");
+
+    fork.register(ValidatorPqRegistration::consolidation(1, 0));
+    assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY), "consolidating frees the key");
+    assert!(fork.get(&1).is_some_and(|held| !held.is_for_itself()));
+    let first = fork.commit();
+
+    let [first] = group.finalize(first, &[first])[..] else { panic!("one survivor") };
+    let mut fork = group.roll_from(first);
+    assert!(!fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY));
+    fork.register(registration(3, 2));
+    assert!(fork.is_xmss_pubkey_taken(&xmss_pubkey(2), &NOBODY), "a registration claims its key");
+    let expected = [
+        registration(0, 1),
+        ValidatorPqRegistration::consolidation(1, 0),
+        ValidatorPqRegistration::consolidation(2, 0),
+        registration(3, 2),
+    ];
+    let second = fork.commit();
+    assert_eq!(group.view(second).iter().collect::<Vec<_>>(), expected);
+    assert_eq!(group.view(second).hash_root(), naive_root(&expected));
 }
 
 /// A builder that withdrew and deposited again registers under the same key:
@@ -170,6 +215,7 @@ fn apply_to_model(list: &mut Vec<ValidatorPqRegistration>, op: Op) {
         Op::Register(new) => {
             let taken = |held: &ValidatorPqRegistration| {
                 held.validator_index != new.validator_index &&
+                    new.xmss_pubkey().is_some() &&
                     held.xmss_pubkey() == new.xmss_pubkey()
             };
             if list.iter().any(taken) {
@@ -211,13 +257,18 @@ fn forks_match_the_list_model_across_finalizations() {
             let mut list = forks[parent].list.clone();
             let mut fork = group.roll_from(forks[parent].id);
             for _ in 0..rng.gen_range(0..6) {
-                let op = if rng.gen_bool(0.75) {
-                    Op::Register(registration(
-                        rng.gen_range(0..VALIDATORS),
-                        rng.gen_range(0..PUBKEYS),
+                let validator_index = rng.gen_range(0..VALIDATORS);
+                let op = if rng.gen_bool(0.6) {
+                    Op::Register(registration(validator_index, rng.gen_range(0..PUBKEYS)))
+                } else if rng.gen_bool(0.4) {
+                    let target_index =
+                        (validator_index + rng.gen_range(1..VALIDATORS)) % VALIDATORS;
+                    Op::Register(ValidatorPqRegistration::consolidation(
+                        validator_index,
+                        target_index,
                     ))
                 } else {
-                    Op::Remove(rng.gen_range(0..VALIDATORS))
+                    Op::Remove(validator_index)
                 };
                 match op {
                     Op::Register(new) => fork.register(new),
@@ -270,7 +321,7 @@ fn forks_match_the_list_model_across_finalizations() {
             for pubkey in 0..PUBKEYS {
                 assert_eq!(
                     writer.is_xmss_pubkey_taken(&xmss_pubkey(pubkey), &NOBODY),
-                    probe.list.iter().any(|held| *held.xmss_pubkey() == xmss_pubkey(pubkey)),
+                    probe.list.iter().any(|held| held.xmss_pubkey() == Some(&xmss_pubkey(pubkey))),
                     "seed {seed} round {round} pubkey {pubkey}",
                 );
             }

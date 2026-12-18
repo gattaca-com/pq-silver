@@ -2900,11 +2900,13 @@ impl BuilderExitRequestView {
 
 // -- ValidatorPQRegistrationRequest (Heze ExecutionRequests element) --
 //
-// All fixed, 140B.
+// All fixed, 150B.
 //   [0..20)    source_address
 //   [20..68)   validator_pubkey
+//   [68..148)  pq_data
+//   [148..150) sweep_threshold, uint16 in ETH
 
-pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE;
+pub const VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE: usize = 20 + 48 + VALIDATOR_PQ_DATA_SIZE + 2;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 #[repr(C)]
@@ -2925,11 +2927,15 @@ impl ValidatorPqRegistrationRequestView {
     ) -> &[u8; VALIDATOR_PQ_DATA_SIZE] {
         fixed(buf, 68)
     }
+    #[inline]
+    pub fn sweep_threshold(buf: &[u8; VALIDATOR_PQ_REGISTRATION_REQUEST_SIZE]) -> u16 {
+        u16::from_le_bytes(*fixed(buf, 68 + VALIDATOR_PQ_DATA_SIZE))
+    }
 }
 
 // -- BuilderPQRegistrationRequest (Heze ExecutionRequests element) ----
 //
-// All fixed, 104B.
+// All fixed, 108B.
 //   [0..20)    source_address
 //   [20..68)   builder_pubkey
 

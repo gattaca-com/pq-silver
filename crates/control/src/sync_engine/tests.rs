@@ -2217,3 +2217,82 @@ fn range_cut_by_the_ceiling_waits_for_a_whole_batch() {
     let next = drive_all(&mut e, now).columns.map(|(_, start, count, _)| (start, count));
     assert_eq!(next, Some((ceiling + 1, ceiling)));
 }
+
+/// Unplaced drives `every` apart, as the roots of `kind` chased; the spacing
+/// outlasts the chase's backoff so each drive is one attempt.
+fn chase_attempts(
+    e: &mut SyncEngine,
+    kind: DataKind,
+    attempts: u32,
+    every: Duration,
+    t0: Instant,
+) -> Vec<[u8; 32]> {
+    (0..attempts)
+        .flat_map(|attempt| roots(&actions(e, t0 + every * attempt, false), kind))
+        .collect()
+}
+
+/// The 60-second restart on pq-devnet-5: a block at 204 imported, but no peer
+/// took the chase for its envelope, and every block above it was orphaned.
+/// The chase must keep asking, and the node must not call itself synced.
+#[test]
+fn unanswered_envelope_chase_withdraws_following_until_it_lands() {
+    let t0 = Instant::now();
+    let mut e = following_at(203, 206);
+    let parent = [204; 32];
+    e.on_sync_need(SyncNeed::missing_envelope(parent, 205), t0);
+
+    let second = Duration::from_secs(1);
+    let attempts = chase_attempts(&mut e, DataKind::Envelope, 7, second, t0);
+    assert_eq!(attempts, [parent; 7], "asked each time");
+    assert_eq!(e.advance(), None, "a slow answer is not yet a stall");
+
+    assert_eq!(chase_attempts(&mut e, DataKind::Envelope, 1, second, t0 + second * 7), [parent]);
+    assert_eq!(e.advance(), Some(SyncUpdate::Stalled), "the API reports syncing");
+
+    e.on_sync_need(SyncNeed::Arrived { root: parent, slot: 204, kind: DataKind::Envelope }, t0);
+    assert_eq!(e.advance(), Some(SyncUpdate::Following));
+    assert!(e.take_just_synced());
+}
+
+/// Columns are chased by root on a timer that gossip may still beat, so a
+/// slow column chase is not a reason to stop following.
+#[test]
+fn unanswered_column_chase_keeps_following() {
+    let t0 = Instant::now();
+    let mut e = following_at(203, 206);
+    e.on_sync_need(SyncNeed::missing_columns([204; 32], 204, CUSTODY), t0);
+
+    let after_gossip = t0 + Duration::from_secs(1);
+    let attempts =
+        chase_attempts(&mut e, DataKind::Columns, 8, Duration::from_secs(4), after_gossip);
+    assert_eq!(attempts.len(), 8);
+    assert_eq!(e.advance(), None);
+    assert_eq!(e.current_target(), Some(SyncUpdate::Following));
+}
+
+/// The outage of an epoch or more on pq-devnet-5: booted from the persisted
+/// checkpoint at 128, the block at 129 builds on the checkpoint's payload,
+/// whose envelope the boot never had. The block has no blobs, so once it
+/// applies the columns tile reports its custody complete.
+#[test]
+fn first_slot_after_the_checkpoint_completes_once_its_parent_envelope_lands() {
+    let t0 = Instant::now();
+    let mut e = gloas_engine(CUSTODY, 0);
+    let checkpoint = [128; 32];
+    e.on_local_status(128, 4, checkpoint, 270);
+    peer_finalized(&mut e, PEER, (HEAD_ROOT, 263), 4);
+    assert_eq!(e.advance(), Some(SyncUpdate::SyncingHead { head_root: HEAD_ROOT, head_slot: 263 }));
+
+    parked_at(&mut e, 129, Some(128));
+    e.on_sync_need(SyncNeed::missing_envelope(checkpoint, 129), t0);
+    assert_eq!(roots(&actions(&mut e, t0, true), DataKind::Envelope), [checkpoint]);
+    assert_eq!(tail(&e), 128, "the block at 129 waits on its parent's payload");
+
+    e.on_sync_need(SyncNeed::Arrived { root: checkpoint, slot: 128, kind: DataKind::Envelope }, t0);
+    block_at(&mut e, 129, Some(128));
+    e.on_envelope_covered(129, [129; 32]);
+    columns_covered(&mut e, 129, [129; 32]);
+    actions(&mut e, t0, true);
+    assert_eq!(tail(&e), 129);
+}

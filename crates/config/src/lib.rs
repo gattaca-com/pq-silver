@@ -95,6 +95,8 @@ fn default_supported_protocols() -> Vec<String> {
         StreamProtocol::DataColumnSidecarsByRange.multiselect_string(),
         StreamProtocol::BeaconBlocksByRoot.multiselect_string(),
         StreamProtocol::DataColumnSidecarsByRoot.multiselect_string(),
+        StreamProtocol::ExecutionPayloadEnvelopesByRange.multiselect_string(),
+        StreamProtocol::ExecutionPayloadEnvelopesByRoot.multiselect_string(),
         StreamProtocol::Waggle.multiselect_string(),
     ]
 }
@@ -761,6 +763,7 @@ impl Config {
 mod tests {
     use std::{fs, ops::Range, path::Path};
 
+    use silver_common::RPC_PROTOCOLS;
     use silver_log::counts;
     use tempfile::TempDir;
 
@@ -777,7 +780,10 @@ mod tests {
         // advertises zero protocols/topics).
         let cfg = Config::from_toml("", Overrides::default()).unwrap();
         let protocols = cfg.supported_protocols().unwrap();
-        assert_eq!(protocols.len(), 14);
+        assert_eq!(protocols.len(), 16);
+        for protocol in RPC_PROTOCOLS {
+            assert!(protocols.contains(protocol), "peers pick by-root servers by it: {protocol:?}");
+        }
         assert!(protocols.contains(&StreamProtocol::Waggle));
         assert!(protocols.contains(&StreamProtocol::Metadata));
         assert!(protocols.contains(&StreamProtocol::MetadataV4));

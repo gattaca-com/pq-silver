@@ -64,7 +64,7 @@ Two tiles can need one object. One pair is shared on purpose: `(Block, Live)` go
 - `SyncingFinalized { target_epoch, target_root }`: a finalized checkpoint of a peer in front of us
 - `SyncingHead { head_root, head_slot }`: the head of a peer, if no checkpoint is applicable
 - `Following`: there is nothing better to get
-- `Stalled`: we are behind, but no peer offers a usable target
+- `Stalled`: we are behind, but no peer offers a usable target. A live block or envelope chase that peers leave unanswered (§7) also counts as behind.
 
 The target is sticky. The engine keeps it while the node did not reach it, peers still back it, and it is not excluded. The `Phase` of the engine agrees with the target (`Idle` / `Syncing` / `Following` / `Stalled`) and owns the state of that phase. `Ctx` holds the facts that stay longer than one target: the config, the peer and local views, backfill, and the by-root needs. The `SyncWindow` is next to `Ctx` on the engine, because it is a ledger for the current target. Selection runs only after a change to its inputs. The engine publishes the target once for each real change.
 
@@ -134,6 +134,8 @@ From the window the engine calculates the block gap: the consecutive slots above
 A slot range can not name some of the gaps: the missing parent of a block, the missing columns of a parked block, or a missing envelope. **beacon_state**, the **columns** tile and **storage** send `Missing { root, slot, kind, .. }` on `sync_needs`. When the object comes in, `Arrived` (or `BlockReceived` for a block) removes the need. A rejected block removes every need for its root. The backfill walk adds one need of its own: the `wanted_parent` of a silent range (§5).
 
 The same division is applicable here. Those tiles report what blocks them. The engine decides if, how frequently and how to request it. The engine owns the limit on the set: `max_parents + 2 × max_dc` (512 by default). It does not reuse the limits of the emitters, because the need of the storage tile has no pending buffer behind it. At the limit the engine refuses the newest need. It serves the needs with the oldest slot first, because that need may be blocking the tail. A live column need waits while a column range in flight covers its slot.
+
+After 8 unanswered attempts, a live block or envelope need means a chain we saw cannot import. With no sync target, selection then gives `Stalled`, so `/eth/v1/node/syncing` reports syncing. The chase keeps retrying, and its arrival returns the engine to `Following`. A column need never stalls: gossip or a range can still deliver it.
 
 ## 8. Startup syncing strategy
 

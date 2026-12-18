@@ -64,6 +64,13 @@ impl Need {
         need
     }
 
+    /// Live import waits on a block or envelope that no peer has served.
+    fn blocks_import(&self) -> bool {
+        self.origin == Origin::Live &&
+            self.kind != DataKind::Columns &&
+            self.attempts >= ATTEMPTS_BEFORE_REPORT
+    }
+
     fn due_now(&self, now: Instant, claim_covers: &impl Fn(Slot) -> bool) -> bool {
         now >= self.due &&
             !(self.kind == DataKind::Columns &&
@@ -92,11 +99,20 @@ pub(super) struct ByRootRequests {
     needs: FxHashMap<NeedKey, Need>,
     next_due: Option<Instant>,
     cap: usize,
+    import_blocked: bool,
 }
 
 impl ByRootRequests {
     pub(super) fn new(cap: usize) -> Self {
-        Self { needs: FxHashMap::default(), next_due: None, cap }
+        Self { needs: FxHashMap::default(), next_due: None, cap, import_blocked: false }
+    }
+
+    pub(super) fn import_blocked(&self) -> bool {
+        self.import_blocked
+    }
+
+    fn refresh_import_blocked(&mut self) {
+        self.import_blocked = self.needs.values().any(Need::blocks_import);
     }
 
     fn insert(&mut self, root: [u8; 32], need: Need) {
@@ -152,6 +168,9 @@ impl ByRootRequests {
                 attempts = need.attempts,
                 "by-root chase answered"
             );
+            if need.blocks_import() {
+                self.refresh_import_blocked();
+            }
         }
         ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
@@ -165,6 +184,7 @@ impl ByRootRequests {
 
     pub(super) fn prune_settled(&mut self, finalized_slot: Slot, data_availability_floor: Slot) {
         self.needs.retain(|_, need| !need.irrelevant_at(finalized_slot, data_availability_floor));
+        self.refresh_import_blocked();
         ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
 
@@ -202,6 +222,7 @@ impl ByRootRequests {
         }
 
         let mut next_due = None;
+        let mut import_blocked = false;
         for (key, need) in self.needs.iter_mut() {
             if need.due_now(now, &claim_covers) {
                 count_chase(need.kind);
@@ -209,8 +230,10 @@ impl ByRootRequests {
                 report_unplaced(placed, need, &key.root);
             }
             next_due = Some(next_due.map_or(need.due, |held: Instant| held.min(need.due)));
+            import_blocked |= need.blocks_import();
         }
         self.next_due = next_due;
+        self.import_blocked = import_blocked;
     }
 
     fn oldest_slot_due(

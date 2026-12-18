@@ -58,5 +58,9 @@ pub(super) fn select_target(
     // No usable sync target was found above, so if we are behind, we are stalled.
     let peers_ahead = ctx.peers.any_peer_ahead_of(local_head_slot, &ctx.cfg);
     let stalled = block_gap && !ctx.peers.any_peer_level_with(local_head_slot, &ctx.cfg);
-    if peers_ahead || stalled { Some(SyncUpdate::Stalled) } else { Some(SyncUpdate::Following) }
+    if peers_ahead || stalled || ctx.root_requests.import_blocked() {
+        Some(SyncUpdate::Stalled)
+    } else {
+        Some(SyncUpdate::Following)
+    }
 }

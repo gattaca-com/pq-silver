@@ -105,6 +105,13 @@ impl ReplayGate {
     }
 }
 
+/// The `select_target` inputs no event owns, so `advance` polls them.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct PolledInputs {
+    block_gap: bool,
+    import_blocked: bool,
+}
+
 #[derive(Default)]
 struct LocalView {
     have_status: bool,
@@ -243,8 +250,7 @@ pub struct SyncEngine {
     phase: Phase,
     published: Option<SyncUpdate>,
     dirty: bool,
-    /// `has_block_gap()` is the only `select_target` input no event owns.
-    prev_has_block_gap: bool,
+    polled: PolledInputs,
     just_synced: bool,
     replay: ReplayGate,
 }
@@ -295,7 +301,7 @@ impl SyncEngine {
             phase: Phase::Idle,
             published: None,
             dirty: false,
-            prev_has_block_gap: false,
+            polled: PolledInputs::default(),
             just_synced: false,
             replay: ReplayGate::new(awaiting_local_replay),
         }
@@ -571,14 +577,21 @@ impl SyncEngine {
     }
 
     pub fn advance(&mut self) -> Option<SyncUpdate> {
-        let has_block_gap = self.has_block_gap();
+        let polled = PolledInputs {
+            block_gap: self.has_block_gap(),
+            import_blocked: self.ctx.root_requests.import_blocked(),
+        };
         let dirty = std::mem::take(&mut self.dirty);
-        if !dirty && has_block_gap == self.prev_has_block_gap {
+        if !dirty && polled == self.polled {
             return None;
         }
 
-        self.prev_has_block_gap = has_block_gap;
-        self.enter_phase_for(select::select_target(&self.ctx, has_block_gap, self.phase.target()));
+        self.polled = polled;
+        self.enter_phase_for(select::select_target(
+            &self.ctx,
+            polled.block_gap,
+            self.phase.target(),
+        ));
 
         let target = self.phase.target()?;
         if self.published.is_some_and(|p| p.same_target_as(target)) {

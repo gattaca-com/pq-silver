@@ -760,7 +760,7 @@ mod tests {
     use std::time::Duration;
 
     use silver_common::{Enr, Identify, IpBytes, Keypair, P2pStreamId, RequestId};
-    use silver_config::ScoreParams;
+    use silver_config::{Config, Overrides, ScoreParams};
 
     use super::*;
     use crate::manager::{attempts::OutboundAttempt, fixture::*};
@@ -1255,6 +1255,34 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// A Silver peer advertises its defaults; one it leaves out is a by-root
+    /// request no Silver peer can ever be picked for.
+    #[test]
+    fn a_default_silver_peer_takes_every_by_root_kind() {
+        let now = Instant::now();
+        let (mut mgr, mut cap) = fixture(vec![], ScoreParams::default());
+        connect_column_peer_pruned_below(&mut mgr, &mut cap, 0, now);
+        let defaults = Config::from_toml("", Overrides::default()).unwrap();
+        let identify = defaults.identify(&Keypair::from_secret(&[9u8; 32]).unwrap()).unwrap();
+        mgr.handle_event(
+            PeerEvent::P2pPeerIdentity { p2p_peer: connection_id(1), identify },
+            now,
+            &mut |c| cap.0.push(c),
+        );
+
+        let mut seq = 0;
+        for kind in DataKind::ALL {
+            let request = SyncRequest {
+                kind,
+                origin: Origin::Live,
+                scope: Scope::Root { root: [3; 32], slot: 204 },
+                columns: 0b11,
+            };
+            let id = RequestId::next(kind, Origin::Live, &mut seq);
+            assert!(mgr.place(request, id, None, now, &mut |c| cap.0.push(c)), "{kind:?}");
         }
     }
 

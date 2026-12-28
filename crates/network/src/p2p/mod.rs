@@ -148,7 +148,7 @@ pub struct P2p {
     peer_count: u32,
     admission: InboundAdmission,
     inbound_limits: InboundLimits,
-    congestion: TolerantCubicConfig,
+    congestion: Option<TolerantCubicConfig>,
     backlog_marks: BacklogMarks,
     /// The ingress eviction the peers were told of, for one pass.
     announced_eviction: Option<u64>,
@@ -195,7 +195,7 @@ impl P2p {
         max_connections: usize,
         trusted_peer_ips: FxHashMap<PeerId, IpAddr>,
         inbound_limits: InboundLimits,
-        congestion: TolerantCubicConfig,
+        congestion: Option<TolerantCubicConfig>,
         backlog_marks: BacklogMarks,
     ) -> Self {
         assert!(inbound_limits.gossip_bytes_per_second > 0, "gossip byte rate must be positive");
@@ -280,7 +280,8 @@ impl P2p {
         addr: SocketAddr,
         now: Instant,
     ) -> Result<(), Error> {
-        let client_config = create_client_config(&self.keypair, Some(peer_id), &self.congestion)?;
+        let client_config =
+            create_client_config(&self.keypair, Some(peer_id), self.congestion.as_ref())?;
         let (handle, connection) =
             self.endpoint.connect(now, client_config, addr, "x").map_err(Error::other)?;
 
@@ -778,10 +779,9 @@ mod tests {
         fn new(max_connections: usize, trusted_peer_ips: FxHashMap<PeerId, IpAddr>) -> Self {
             let server_keypair = Keypair::from_secret(&[1; 32]).unwrap();
             let client_keypair = Keypair::from_secret(&[2; 32]).unwrap();
-            let congestion = TolerantCubicConfig::default();
-            let server_config = create_server_config(&server_keypair, &congestion).unwrap();
+            let server_config = create_server_config(&server_keypair, None).unwrap();
             let client_config =
-                create_client_config(&client_keypair, Some(server_keypair.peer_id()), &congestion)
+                create_client_config(&client_keypair, Some(server_keypair.peer_id()), None)
                     .unwrap();
             let endpoint = create_endpoint(Some(Arc::new(server_config))).unwrap();
             let client_socket = ClientSocket::bind("127.0.0.1:0").unwrap();
@@ -794,7 +794,7 @@ mod tests {
                     max_connections,
                     trusted_peer_ips,
                     InboundLimits::default(),
-                    congestion,
+                    None,
                     BacklogMarks::default(),
                 ),
                 server_socket: UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap(),

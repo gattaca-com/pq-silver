@@ -2017,7 +2017,7 @@ mod tests {
                 16,
                 FxHashMap::default(),
                 InboundLimits::default(),
-                super::super::TolerantCubicConfig::default(),
+                None,
                 BacklogMarks::default(),
             );
             endpoint.peers.insert(self.client_peer.handle, self.client_peer);
@@ -2031,10 +2031,8 @@ mod tests {
 
             let server_kp = Keypair::from_secret(&[1u8; 32]).unwrap();
             let client_kp = Keypair::from_secret(&[2u8; 32]).unwrap();
-            let congestion = super::super::TolerantCubicConfig::default();
 
-            let server_config =
-                super::super::create_server_config(&server_kp, &congestion).unwrap();
+            let server_config = super::super::create_server_config(&server_kp, None).unwrap();
             let mut server_ep = Endpoint::new(
                 Arc::new(EndpointConfig::default()),
                 Some(Arc::new(server_config)),
@@ -2045,12 +2043,9 @@ mod tests {
             let mut client_ep =
                 Endpoint::new(Arc::new(EndpointConfig::default()), None, false, None);
 
-            let client_config = super::super::create_client_config(
-                &client_kp,
-                Some(server_kp.peer_id()),
-                &congestion,
-            )
-            .unwrap();
+            let client_config =
+                super::super::create_client_config(&client_kp, Some(server_kp.peer_id()), None)
+                    .unwrap();
             let (client_handle, client_conn) =
                 client_ep.connect(now, client_config, server_addr, "x").unwrap();
             let mut client_peer = Peer::new(
@@ -2541,7 +2536,7 @@ mod tests {
                 16,
                 FxHashMap::default(),
                 InboundLimits::default(),
-                super::super::TolerantCubicConfig::default(),
+                None,
                 BacklogMarks::default(),
             );
             p2p.peers.insert(handle, client_peer);
@@ -2586,7 +2581,7 @@ mod tests {
             16,
             FxHashMap::default(),
             InboundLimits::default(),
-            super::super::TolerantCubicConfig::default(),
+            None,
             BacklogMarks::default(),
         );
         p2p.peers.insert(handle, client_peer);
@@ -4092,14 +4087,16 @@ mod tests {
         let drain_at = expected_high + Duration::from_millis(20);
         let mut saw_low = false;
         let queue_empty = |peer: &Peer| peer.gossip_queue().is_none_or(|q| q.oldest().is_none());
-        for _ in 0..200 {
+        for ms in 0..200 {
             let mut ccb = |e: NetEvent| {
                 if matches!(e, NetEvent::GossipBacklog { high: false, .. }) {
                     saw_low = true;
                 }
             };
             let mut scb = |_: NetEvent| {};
-            pair.step(drain_at, &mut client_h, &mut server_h, &mut ccb, &mut scb);
+            // The pacer sends no more while the clock stands.
+            let now = drain_at + Duration::from_millis(ms);
+            pair.step(now, &mut client_h, &mut server_h, &mut ccb, &mut scb);
             server_h.drain_inbound();
             if queue_empty(&pair.client_peer) {
                 assert!(saw_low, "low crossing must fire on the same pass that drains the queue");

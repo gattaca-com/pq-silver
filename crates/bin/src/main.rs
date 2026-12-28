@@ -254,14 +254,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    let congestion = TolerantCubicConfig::new(
-        config.congestion_delay_rounds(),
-        config.congestion_delay_scale(),
-        config.congestion_delay_common(),
-    );
+    let congestion = config.congestion_tolerant_cubic().then(|| {
+        TolerantCubicConfig::new(
+            config.congestion_delay_rounds(),
+            config.congestion_delay_scale(),
+            config.congestion_delay_common(),
+        )
+    });
     let backlog_marks =
         BacklogMarks { high: config.gossip_backlog_high(), low: config.gossip_backlog_low() };
-    let server_config = silver_network::create_server_config(&keypair, &congestion)?;
+    let server_config = silver_network::create_server_config(&keypair, congestion.as_ref())?;
     let p2p_endpoint = P2p::new(
         keypair,
         Endpoint::new(

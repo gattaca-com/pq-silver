@@ -35,7 +35,7 @@ pub fn create_endpoint(server_config: Option<Arc<ServerConfig>>) -> Result<Endpo
 /// our 17s app ping and libp2p's typical 15s keep-alive are slower.
 /// 30s idle matches the libp2p ecosystem; the transport-level keep-alive
 /// makes quiet connections self-sustaining.
-fn transport_config(congestion: &TolerantCubicConfig) -> Arc<quinn_proto::TransportConfig> {
+fn transport_config(congestion: Option<&TolerantCubicConfig>) -> Arc<quinn_proto::TransportConfig> {
     let mut tc = quinn_proto::TransportConfig::default();
     //tc.initial_rtt(Duration::from_millis(100));
     tc.max_idle_timeout(Some(quinn_proto::IdleTimeout::try_from(IDLE_TIMEOUT).unwrap()));
@@ -48,7 +48,9 @@ fn transport_config(congestion: &TolerantCubicConfig) -> Arc<quinn_proto::Transp
     tc.datagram_receive_buffer_size(None);
     tc.packet_threshold(REORDER_PACKET_THRESHOLD);
     tc.time_threshold(REORDER_TIME_THRESHOLD);
-    tc.congestion_controller_factory(Arc::new(congestion.clone()));
+    if let Some(congestion) = congestion {
+        tc.congestion_controller_factory(Arc::new(congestion.clone()));
+    }
 
     let mut ack_config = AckFrequencyConfig::default();
     ack_config.ack_eliciting_threshold(VarInt::from_u32(16));
@@ -76,7 +78,7 @@ const CONNECTION_RECEIVE_WINDOW: VarInt = VarInt::from_u32(16 * 1024 * 1024);
 pub fn create_client_config(
     keypair: &Keypair,
     remote_peer_id: Option<PeerId>,
-    congestion: &TolerantCubicConfig,
+    congestion: Option<&TolerantCubicConfig>,
 ) -> Result<ClientConfig, Error> {
     let rustls_cfg = tls::make_client_config(keypair, remote_peer_id).map_err(Error::other)?;
     let mut config =
@@ -88,7 +90,7 @@ pub fn create_client_config(
 /// QUIC server config with libp2p TLS authentication.
 pub fn create_server_config(
     keypair: &Keypair,
-    congestion: &TolerantCubicConfig,
+    congestion: Option<&TolerantCubicConfig>,
 ) -> Result<ServerConfig, Error> {
     let rustls_cfg = tls::make_server_config(keypair).map_err(Error::other)?;
     let mut config = ServerConfig::with_crypto(Arc::new(
@@ -124,5 +126,28 @@ impl<T> SendResult<T> {
             Self::UnknownPeer => SendResult::UnknownPeer,
             Self::ConnectionClosing => SendResult::ConnectionClosing,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use quinn_proto::congestion::Cubic;
+
+    use super::*;
+
+    #[test]
+    fn connections_run_quinn_cubic_unless_configured() {
+        let keypair = Keypair::from_secret(&[1; 32]).unwrap();
+        let runs_quinn_cubic = |congestion: Option<&TolerantCubicConfig>| {
+            let config = create_client_config(&keypair, None, congestion).unwrap();
+            let addr = "127.0.0.1:5000".parse().unwrap();
+            let (_, connection) =
+                create_endpoint(None).unwrap().connect(Instant::now(), config, addr, "x").unwrap();
+            connection.congestion_state().clone_box().into_any().is::<Cubic>()
+        };
+        assert!(runs_quinn_cubic(None));
+        assert!(!runs_quinn_cubic(Some(&TolerantCubicConfig::default())));
     }
 }

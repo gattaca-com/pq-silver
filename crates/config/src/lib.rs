@@ -261,6 +261,10 @@ pub struct Config {
     attestation_subnet_count: u8,
     #[serde(default)]
     partial_columns: PartialColumnsMode,
+    /// Use silver's own QUIC congestion controller, tuned by the
+    /// `congestion_delay_*` keys. Off: quinn's CUBIC.
+    #[serde(default)]
+    congestion_tolerant_cubic: bool,
     /// Round trips in a row a path's delay must stay over the congestion
     /// controller's threshold before its window steps down.
     #[serde(default = "default_u32::<DEFAULT_CONGESTION_DELAY_ROUNDS>")]
@@ -740,6 +744,10 @@ impl Config {
         self.partial_columns
     }
 
+    pub fn congestion_tolerant_cubic(&self) -> bool {
+        self.congestion_tolerant_cubic
+    }
+
     pub fn congestion_delay_rounds(&self) -> u32 {
         self.congestion_delay_rounds
     }
@@ -903,6 +911,14 @@ mod tests {
         for text in ["gossip_backlog_high_ms = 0", "gossip_backlog_low_ms = 101"] {
             assert!(Config::from_toml(text, Overrides::default()).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn tolerant_cubic_is_opt_in() {
+        assert!(!Config::mainnet().unwrap().congestion_tolerant_cubic());
+        let cfg =
+            Config::from_toml("congestion_tolerant_cubic = true", Overrides::default()).unwrap();
+        assert!(cfg.congestion_tolerant_cubic());
     }
 
     #[test]

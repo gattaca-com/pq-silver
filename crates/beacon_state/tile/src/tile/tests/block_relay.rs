@@ -317,6 +317,34 @@ fn parked_blocks_keep_their_source_and_relay_when_admitted() {
 }
 
 #[test]
+fn a_late_parent_replays_its_waiting_child_after_a_fresh_request() {
+    let (pre_ssz, parent) = sanity_fixture("attestation");
+    let child = sanity_file("attestation", "blocks_1.ssz_snappy");
+    let parent_root = block_root_fulu(&parent);
+    let child_root = block_root_fulu(&child);
+    let slot = SignedBeaconBlockView::slot(&child);
+    let mut rig = BlockPublications::at_wall_slot(&pre_ssz, slot, SyncUpdate::Following);
+    rig.sink.consume(|_: SyncNeed, _| {});
+
+    rig.on_gossip(&child);
+    assert_eq!(missing_blocks(&mut rig.sink), [(parent_root, slot)]);
+
+    let next = slot + 1;
+    rig.tile.ticker.set_current_slot(next);
+    rig.tile.expire_orphans(next, &mut rig.adapter.producers);
+    rig.tile.ask_again_for_missing_parents(next, &mut rig.adapter.producers);
+    assert_eq!(missing_blocks(&mut rig.sink), [(parent_root, next)]);
+    assert!(rig.tile.pending_blocks.holds(&child_root));
+
+    rig.on_rpc_block(&parent);
+    let fork_choice = &mut rig.tile.fork_choice;
+    assert!(fork_choice.find_node_idx(&parent_root).is_some());
+    assert!(fork_choice.find_node_idx(&child_root).is_some());
+    fork_choice.recompute_head();
+    assert_eq!(fork_choice.find_head(), child_root);
+}
+
+#[test]
 fn a_relay_request_does_not_imply_successful_import() {
     let pre_ssz = sanity_file("invalid_incorrect_state_root", "pre.ssz_snappy");
     let block_ssz = sanity_file("invalid_incorrect_state_root", "blocks_0.ssz_snappy");

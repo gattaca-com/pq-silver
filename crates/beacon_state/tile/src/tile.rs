@@ -1149,6 +1149,7 @@ impl BeaconStateTile {
         match self.ticker.tick() {
             TickEvent::SlotStart(slot) => {
                 self.expire_orphans(slot, &mut adapter.producers);
+                self.ask_again_for_missing_parents(slot, &mut adapter.producers);
                 self.pending_envelopes
                     .drop_signed_before((slot + 1).saturating_sub(BLOCK_WAIT_SLOTS));
                 self.block_production.prune_before(slot, &mut adapter.producers);

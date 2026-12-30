@@ -64,7 +64,7 @@ The log has ANSI colour codes. Remove them before each grep: `S=$(sed 's/\x1b\[[
 | Range requests | log `sync: range request`, fields `kind`, `start`, `count`, `target` |
 | Reorg | log `sync: reorg, dropping coverage above the ancestor` |
 | Sync stopped on one slot | log `sync stalled on one slot: marking the chain unavailable for selection` |
-| By-root requests that get no answer | log `by-root need unanswered; still escalating` and `by-root chases are full; not chasing this root` |
+| By-root requests that get no answer | log `by-root need unanswered; dropped until named again` and `by-root chases are full; not chasing this root` |
 | Silver head | `curl -s localhost:5051/eth/v1/node/syncing \| jq -c .data` |
 | Lighthouse head | `curl -s http://$CL_IP:4000/eth/v1/beacon/headers/head \| jq -r .data.header.message.slot` |
 | Counters | `cargo run -p silver_surfer`: `RangesIssued`, `RangesUnplaced`, `RangesTimedOut`, `RootNeedsStalled`, `RootNeedsTracked`, `RootNeedsRefused` |
@@ -196,7 +196,7 @@ In the enclave: use `kurtosis/net-vc-gloas.yaml`. The fork is at epoch 4. Use a 
 | `AwaitData(...)` → `RequestParent`; `block parent precheck failed ... last_applied_slot=N block_slot=N+1`, same parent root | Data not available | The custody columns of slot N+1 did not arrive. A different parent root means a fork. |
 | `evicting greylisted peer ... p4_invalid=` | Peers removed for invalid gossip | Silver rejected a gossip message that it should have ignored (unknown parent, slot at or below finality). |
 | `tried to release: X which is < Y`, `unfreed lagging consumers dropped!` | tcache overrun | A consumer was too slow, and data was dropped. |
-| `by-root need unanswered; still escalating` | By-root request gets no answer | Peers are at capacity, banned, or do not custody the data. |
+| `by-root need unanswered; dropped until named again` | By-root request gets no answer | Peers are at capacity, banned, or do not custody the data. |
 | `sync stalled on one slot` | Tail does not move | The `coverage` field shows what the slot still needs. |
 | Lighthouse log `Stream Timeout` → `Bad Score` | Peer connection lost | Usually a result of an earlier problem. Check for evicted peers first. |
 

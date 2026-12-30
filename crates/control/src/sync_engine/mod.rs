@@ -109,7 +109,6 @@ impl ReplayGate {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct PolledInputs {
     block_gap: bool,
-    import_blocked: bool,
 }
 
 #[derive(Default)]
@@ -577,10 +576,7 @@ impl SyncEngine {
     }
 
     pub fn advance(&mut self) -> Option<SyncUpdate> {
-        let polled = PolledInputs {
-            block_gap: self.has_block_gap(),
-            import_blocked: self.ctx.root_requests.import_blocked(),
-        };
+        let polled = PolledInputs { block_gap: self.has_block_gap() };
         let dirty = std::mem::take(&mut self.dirty);
         if !dirty && polled == self.polled {
             return None;
@@ -646,10 +642,12 @@ impl SyncEngine {
         }
 
         let claim = self.phase.column_claim();
+        let syncing = matches!(self.phase, Phase::Syncing(_));
         self.ctx.root_requests.drive(
             &mut self.ctx.next_request_id,
             now,
             |slot| claim.is_some_and(|(start, end)| (start..=end).contains(&slot)),
+            !syncing,
             emit,
         );
 

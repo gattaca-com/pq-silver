@@ -2745,6 +2745,53 @@ fn orphans_expire_while_following() {
     assert_eq!(missing_blocks(&mut sink), [(parent, slot)], "the parent is requested again");
 }
 
+/// The sync engine drops a chase that peers leave unanswered. While a child
+/// waits, its parent or its parent's payload is asked for again each slot, so
+/// one that turns up late is still fetched.
+#[test]
+fn a_waiting_child_asks_for_its_parent_each_slot() {
+    let (mut tile, mut gp, _rp, mut spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let mut sink = SpineAdapter::connect_tile(&Sink, &mut spine.spine);
+    sink.consume(|_: SyncNeed, _| {});
+    let (parent, block_root) = (root_with(0, 0x00), root_with(0, 0xFF));
+    let (payload_parent, payload_child) = (root_with(1, 0x00), root_with(1, 0xFF));
+    let slot = tile.head_state_slot() + 1;
+    let msg = gossip_pending(&mut tile, &mut gp, slot);
+    tile.buffer_orphan(parent, block_root, msg, unscheduled(slot, 0), &mut adapter.producers);
+    let msg = gossip_pending(&mut tile, &mut gp, slot);
+    let producers = &mut adapter.producers;
+    tile.buffer_awaiting_payload(
+        payload_parent,
+        payload_child,
+        msg,
+        unscheduled(slot, 1),
+        producers,
+    );
+    let asked =
+        |slot| vec![(parent, DataKind::Block, slot), (payload_parent, DataKind::Envelope, slot)];
+    assert_eq!(missing_needs(&mut sink), asked(slot));
+
+    let next = tile.ticker.current_slot() + 1;
+    tile.ask_again_for_missing_parents(next, &mut adapter.producers);
+    assert_eq!(missing_needs(&mut sink), asked(next));
+
+    tile.expire_orphans(next + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
+    missing_needs(&mut sink);
+    tile.ask_again_for_missing_parents(next + ORPHAN_TIMEOUT_SLOTS, &mut adapter.producers);
+    assert!(missing_needs(&mut sink).is_empty(), "no child waits any more");
+}
+
+fn missing_needs(sink: &mut SpineAdapter<SilverSpine>) -> Vec<(B256, DataKind, u64)> {
+    let mut needs = Vec::new();
+    sink.consume(|need: SyncNeed, _| {
+        if let SyncNeed::Missing { root, slot, kind, .. } = need {
+            needs.push((root, kind, slot));
+        }
+    });
+    needs
+}
+
 fn unscheduled(slot: Slot, proposer_index: u64) -> ProposerSlot {
     ProposerSlot { slot, proposer_index, scheduled: false }
 }

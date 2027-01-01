@@ -99,6 +99,25 @@ impl BeaconStateTile {
         });
     }
 
+    /// The sync engine drops a chase that peers leave unanswered. So every
+    /// missing parent of a parked block, or its payload, is asked for once a
+    /// slot.
+    pub(super) fn ask_again_for_missing_parents(&self, slot: Slot, producers: &mut Producers) {
+        for blocker in self.pending_blocks.blockers() {
+            match blocker {
+                _ if self.met(blocker) => {}
+                BlockBlocker::ParentImported(parent) => {
+                    if !self.pending_blocks.holds(&parent) {
+                        producers.produce(SyncNeed::missing_block(parent, slot));
+                    }
+                }
+                BlockBlocker::ParentPayloadVerified(parent) => {
+                    self.pending_envelopes.request(parent, slot, producers)
+                }
+            }
+        }
+    }
+
     fn pending_block(
         &self,
         root: B256,

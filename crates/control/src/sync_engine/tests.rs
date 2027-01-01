@@ -2218,41 +2218,55 @@ fn range_cut_by_the_ceiling_waits_for_a_whole_batch() {
     assert_eq!(next, Some((ceiling + 1, ceiling)));
 }
 
-/// Unplaced drives `every` apart, as the roots of `kind` chased; the spacing
-/// outlasts the chase's backoff so each drive is one attempt.
+/// Drives `every` apart, as the roots of `kind` chased; the spacing outlasts
+/// the chase's backoff so each drive is one attempt.
 fn chase_attempts(
     e: &mut SyncEngine,
     kind: DataKind,
     attempts: u32,
     every: Duration,
     t0: Instant,
+    placed: bool,
 ) -> Vec<[u8; 32]> {
     (0..attempts)
-        .flat_map(|attempt| roots(&actions(e, t0 + every * attempt, false), kind))
+        .flat_map(|attempt| roots(&actions(e, t0 + every * attempt, placed), kind))
         .collect()
 }
 
-/// The 60-second restart on pq-devnet-5: a block at 204 imported, but no peer
-/// took the chase for its envelope, and every block above it was orphaned.
-/// The chase must keep asking, and the node must not call itself synced.
+/// The 60-second restart on pq-devnet-5: a block at 204 imported, but no
+/// peer served its envelope, and every block above it was orphaned. An
+/// unanswered chase no longer withdraws Following; it ends. The node reports
+/// syncing once its peers' heads are a lag ahead of its own.
 #[test]
-fn unanswered_envelope_chase_withdraws_following_until_it_lands() {
+fn unanswered_envelope_chase_ends_and_peers_ahead_withdraw_following() {
     let t0 = Instant::now();
     let mut e = following_at(203, 206);
     let parent = [204; 32];
     e.on_sync_need(SyncNeed::missing_envelope(parent, 205), t0);
 
     let second = Duration::from_secs(1);
-    let attempts = chase_attempts(&mut e, DataKind::Envelope, 7, second, t0);
-    assert_eq!(attempts, [parent; 7], "asked each time");
-    assert_eq!(e.advance(), None, "a slow answer is not yet a stall");
+    let attempts = chase_attempts(&mut e, DataKind::Envelope, 10, second, t0, true);
+    assert_eq!(attempts, [parent; 8], "asked until peers had it eight times");
+    assert_eq!(e.advance(), None);
+    assert_eq!(e.current_target(), Some(SyncUpdate::Following));
 
-    assert_eq!(chase_attempts(&mut e, DataKind::Envelope, 1, second, t0 + second * 7), [parent]);
-    assert_eq!(e.advance(), Some(SyncUpdate::Stalled), "the API reports syncing");
+    local_status(&mut e, 203, 203 + head_lag());
+    peer_status(&mut e, WITNESS, [9; 32], 203 + head_lag() + 1);
+    assert!(matches!(e.advance(), Some(SyncUpdate::SyncingHead { .. })), "the API reports syncing");
+}
 
-    e.on_sync_need(SyncNeed::Arrived { root: parent, slot: 204, kind: DataKind::Envelope }, t0);
-    assert_eq!(e.advance(), Some(SyncUpdate::Following));
-    assert!(e.take_just_synced());
+/// A gossip block whose parent no peer serves leaves the node Following, so
+/// its validators keep their duties.
+#[test]
+fn an_unserved_parent_leaves_the_node_following() {
+    let t0 = Instant::now();
+    let mut e = following_at(203, 204);
+    e.on_sync_need(SyncNeed::missing_block([0xEE; 32], 204), t0);
+
+    let second = Duration::from_secs(1);
+    assert_eq!(chase_attempts(&mut e, DataKind::Block, 10, second, t0, true).len(), 8);
+    assert_eq!(e.advance(), None);
+    assert_eq!(e.current_target(), Some(SyncUpdate::Following));
 }
 
 /// Columns are chased by root on a timer that gossip may still beat, so a
@@ -2265,7 +2279,7 @@ fn unanswered_column_chase_keeps_following() {
 
     let after_gossip = t0 + Duration::from_secs(1);
     let attempts =
-        chase_attempts(&mut e, DataKind::Columns, 8, Duration::from_secs(4), after_gossip);
+        chase_attempts(&mut e, DataKind::Columns, 8, Duration::from_secs(4), after_gossip, false);
     assert_eq!(attempts.len(), 8);
     assert_eq!(e.advance(), None);
     assert_eq!(e.current_target(), Some(SyncUpdate::Following));

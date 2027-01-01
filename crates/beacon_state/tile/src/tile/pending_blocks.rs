@@ -333,6 +333,13 @@ impl PendingBlocks {
             self.payload_orphans.holds(block_root)
     }
 
+    pub(super) fn blockers(&self) -> impl Iterator<Item = BlockBlocker> + '_ {
+        let parents =
+            self.orphans.waiting.iter().map(|(parent, _)| BlockBlocker::ParentImported(*parent));
+        let payloads = self.payload_orphans.waiting.iter();
+        parents.chain(payloads.map(|(parent, _)| BlockBlocker::ParentPayloadVerified(*parent)))
+    }
+
     pub(super) fn is_available(&self, block_root: &B256) -> bool {
         self.available.contains_key(block_root)
     }

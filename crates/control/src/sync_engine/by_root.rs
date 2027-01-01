@@ -14,7 +14,9 @@ const PARENT_CHASE_BACKOFF: Duration = Duration::from_millis(500);
 /// Held before chasing a freshly-declared live column need.
 const COLUMN_GOSSIP_WAIT_PERIOD: Duration = Duration::from_millis(400);
 
-const ATTEMPTS_BEFORE_REPORT: u32 = 8;
+/// A block or envelope chase that peers took this often unanswered ends. The
+/// next message naming the root starts it again.
+const ASKS_BEFORE_GIVING_UP: u32 = 8;
 
 /// A root's block and its columns are chased independently: either may lap
 /// while the other is wanted.
@@ -33,6 +35,8 @@ struct Need {
     wanted_at: Slot,
     due: Instant,
     attempts: u32,
+    /// Attempts a peer took.
+    asked: u32,
 }
 
 impl Need {
@@ -59,16 +63,18 @@ impl Need {
     }
 
     fn new(kind: DataKind, origin: Origin, columns: u128, wanted_at: Slot, now: Instant) -> Self {
-        let mut need = Self { kind, origin, columns, wanted_at, due: now, attempts: 0 };
+        let mut need = Self { kind, origin, columns, wanted_at, due: now, attempts: 0, asked: 0 };
         need.due = now + need.due_in();
         need
     }
 
-    /// Live import waits on a block or envelope that no peer has served.
-    fn blocks_import(&self) -> bool {
+    /// A live block or envelope chase ends, and the next message naming the
+    /// root starts it again. Columns of a known block are owed, and backfill
+    /// is checked against finality.
+    fn given_up(&self) -> bool {
         self.origin == Origin::Live &&
             self.kind != DataKind::Columns &&
-            self.attempts >= ATTEMPTS_BEFORE_REPORT
+            self.asked >= ASKS_BEFORE_GIVING_UP
     }
 
     fn due_now(&self, now: Instant, claim_covers: &impl Fn(Slot) -> bool) -> bool {
@@ -99,20 +105,11 @@ pub(super) struct ByRootRequests {
     needs: FxHashMap<NeedKey, Need>,
     next_due: Option<Instant>,
     cap: usize,
-    import_blocked: bool,
 }
 
 impl ByRootRequests {
     pub(super) fn new(cap: usize) -> Self {
-        Self { needs: FxHashMap::default(), next_due: None, cap, import_blocked: false }
-    }
-
-    pub(super) fn import_blocked(&self) -> bool {
-        self.import_blocked
-    }
-
-    fn refresh_import_blocked(&mut self) {
-        self.import_blocked = self.needs.values().any(Need::blocks_import);
+        Self { needs: FxHashMap::default(), next_due: None, cap }
     }
 
     fn insert(&mut self, root: [u8; 32], need: Need) {
@@ -168,9 +165,6 @@ impl ByRootRequests {
                 attempts = need.attempts,
                 "by-root chase answered"
             );
-            if need.blocks_import() {
-                self.refresh_import_blocked();
-            }
         }
         ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
@@ -184,7 +178,6 @@ impl ByRootRequests {
 
     pub(super) fn prune_settled(&mut self, finalized_slot: Slot, data_availability_floor: Slot) {
         self.needs.retain(|_, need| !need.irrelevant_at(finalized_slot, data_availability_floor));
-        self.refresh_import_blocked();
         ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
 
@@ -202,11 +195,14 @@ impl ByRootRequests {
         (self.needs.len(), oldest)
     }
 
+    /// While range sync runs, nothing names a root again, so asks then don't
+    /// count toward giving up.
     pub(super) fn drive(
         &mut self,
         next_id: &mut u64,
         now: Instant,
         claim_covers: impl Fn(Slot) -> bool,
+        count_asks: bool,
         emit: &mut impl FnMut(SyncAction) -> bool,
     ) {
         if self.next_due.is_none_or(|due| now < due) {
@@ -216,24 +212,31 @@ impl ByRootRequests {
         if let Some(key) = self.oldest_slot_due(now, &claim_covers) &&
             let Some(need) = self.needs.get_mut(&key)
         {
-            count_chase(need.kind);
-            let placed = emit(offer(need, key.root, next_id, now));
-            report_unplaced(placed, need, &key.root);
+            chase(need, key.root, next_id, now, count_asks, emit);
         }
 
         let mut next_due = None;
-        let mut import_blocked = false;
         for (key, need) in self.needs.iter_mut() {
             if need.due_now(now, &claim_covers) {
-                count_chase(need.kind);
-                let placed = emit(offer(need, key.root, next_id, now));
-                report_unplaced(placed, need, &key.root);
+                chase(need, key.root, next_id, now, count_asks, emit);
             }
             next_due = Some(next_due.map_or(need.due, |held: Instant| held.min(need.due)));
-            import_blocked |= need.blocks_import();
         }
         self.next_due = next_due;
-        self.import_blocked = import_blocked;
+        self.needs.retain(|key, need| {
+            if need.given_up() {
+                ControlCounters::RootNeedsStalled.inc();
+                silver_log::warn!(
+                    root = hex32(&key.root),
+                    kind = ?need.kind,
+                    wanted_at = need.wanted_at,
+                    attempts = need.attempts,
+                    "by-root need unanswered; dropped until named again"
+                );
+            }
+            !need.given_up()
+        });
+        ControlCounters::RootNeedsTracked.set(self.needs.len() as u64);
     }
 
     fn oldest_slot_due(
@@ -247,6 +250,20 @@ impl ByRootRequests {
             .min_by_key(|(_, need)| need.wanted_at)
             .map(|(key, _)| *key)
     }
+}
+
+fn chase(
+    need: &mut Need,
+    root: [u8; 32],
+    next_id: &mut u64,
+    now: Instant,
+    count_asks: bool,
+    emit: &mut impl FnMut(SyncAction) -> bool,
+) {
+    count_chase(need.kind);
+    let placed = emit(offer(need, root, next_id, now));
+    need.asked += u32::from(placed && count_asks);
+    report_unplaced(placed, need, &root);
 }
 
 fn count_chase(kind: DataKind) {
@@ -279,15 +296,6 @@ fn offer(need: &mut Need, root: [u8; 32], next_id: &mut u64, now: Instant) -> Sy
             origin = ?need.origin,
             wanted_at = need.wanted_at,
             "by-root chase started"
-        );
-    }
-    if need.attempts == ATTEMPTS_BEFORE_REPORT {
-        ControlCounters::RootNeedsStalled.inc();
-        silver_log::warn!(
-            root = hex32(&root),
-            kind = ?need.kind,
-            attempts = need.attempts,
-            "by-root need unanswered; still escalating"
         );
     }
     SyncAction::Request { request_id, request: need.request(root), exclude: None }
@@ -327,7 +335,7 @@ mod tests {
         claim_covers: impl Fn(Slot) -> bool,
     ) -> Vec<u64> {
         let mut out = Vec::new();
-        needs.drive(next_id, now, claim_covers, &mut |a| {
+        needs.drive(next_id, now, claim_covers, true, &mut |a| {
             if let SyncAction::Request { request_id, request, .. } = a {
                 assert!(
                     matches!(request.scope, Scope::Root { .. }),
@@ -450,7 +458,7 @@ mod tests {
         }
 
         let mut order = Vec::new();
-        needs.drive(&mut next_id, t0 + COLUMN_GOSSIP_WAIT_PERIOD, |_| false, &mut |a| {
+        needs.drive(&mut next_id, t0 + COLUMN_GOSSIP_WAIT_PERIOD, |_| false, true, &mut |a| {
             if let SyncAction::Request { request, .. } = a {
                 let Scope::Root { root, slot } = request.scope else { unreachable!() };
                 order.push((root[0], slot));
@@ -509,16 +517,43 @@ mod tests {
         );
     }
 
-    /// An unmet need escalates for as long as it could still matter: there is
-    /// no conceding path, so the only exits are coverage and finalization.
+    /// A block no peer serves ends after peers were asked for it, without a
+    /// peer to blame, and the next message naming it asks again. Asks no peer
+    /// took don't count.
     #[test]
-    fn unanswered_need_escalates_indefinitely() {
+    fn unanswered_block_chase_ends_until_named_again() {
         let mut now = Instant::now();
         let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
         want_block(&mut needs, ROOT, 9, now);
+        want_envelope(&mut needs, [2; 32], 9, now);
 
-        for _ in 0..ATTEMPTS_BEFORE_REPORT * 3 {
-            assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 1, "still asking");
+        for _ in 0..ASKS_BEFORE_GIVING_UP * 2 {
+            assert_eq!(drive(&mut needs, &mut next_id, now, false).len(), 2, "no peer took it");
+            now += PARENT_CHASE_BACKOFF;
+        }
+        for _ in 0..ASKS_BEFORE_GIVING_UP {
+            assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 2);
+            now += PARENT_CHASE_BACKOFF;
+        }
+        assert!(drive(&mut needs, &mut next_id, now, true).is_empty(), "both ended");
+
+        want_block(&mut needs, ROOT, 10, now);
+        assert_eq!(drive(&mut needs, &mut next_id, now, true).len(), 1, "named again");
+    }
+
+    /// During range sync nothing names a root again, so its chase goes on.
+    #[test]
+    fn chase_goes_on_while_asks_do_not_count() {
+        let mut now = Instant::now();
+        let (mut needs, mut next_id) = (ByRootRequests::new(BY_ROOT_CAP), 0);
+        want_block(&mut needs, ROOT, 9, now);
+        for _ in 0..ASKS_BEFORE_GIVING_UP * 2 {
+            let mut asked = 0;
+            needs.drive(&mut next_id, now, |_| false, false, &mut |_| {
+                asked += 1;
+                true
+            });
+            assert_eq!(asked, 1, "still asking");
             now += PARENT_CHASE_BACKOFF;
         }
     }

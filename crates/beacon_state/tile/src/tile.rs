@@ -1274,8 +1274,8 @@ impl BeaconStateTile {
     /// restored here. Sync contributions pass pending aggregates: they share
     /// no state.
     fn on_gossip(&mut self, m: NewGossipMsg, producers: &mut Producers) {
+        // The first Izar block can become head shortly before its slot starts.
         if m.domain.format() != ForkName::Pq &&
-            self.spec.is_pq_at_slot(self.ticker.current_slot()) &&
             !matches!(m.topic, GossipTopic::BeaconBlock | GossipTopic::ExecutionPayload) &&
             self.state.read_view(self.canonical_state_id()).is_pq()
         {

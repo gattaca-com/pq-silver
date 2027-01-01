@@ -48,8 +48,13 @@ impl BlsChangePool {
 
     /// Drops changes `finalized` rules out for good: the credentials already
     /// changed, or the finalized validator at the index is not the signer's.
-    /// Changes for validators past the finalized registry stay.
+    /// Changes for validators past the finalized registry stay. From Izar on
+    /// no validator has BLS credentials, so none can apply.
     pub(super) fn prune(&mut self, finalized: &StateReadView) {
+        if finalized.is_pq() {
+            self.changes.clear();
+            return;
+        }
         let count = finalized.validators.count();
         self.changes.retain(|&vi, ssz| vi as usize >= count || applies(finalized, vi, ssz));
     }

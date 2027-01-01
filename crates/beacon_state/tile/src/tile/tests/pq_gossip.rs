@@ -118,6 +118,37 @@ fn preferences_for_the_izar_upgrade_epoch_are_ignored_even_after_the_first_block
     assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
 }
 
+/// A BLS change can wait in the pool when the chain crosses into Izar. An Izar
+/// registry has no BLS credentials to check it against, so finality empties
+/// the pool.
+#[test]
+fn a_leftover_bls_change_is_dropped_when_izar_finalizes() {
+    let key = SecretKey::new(&[7; 32]);
+    let (mut tile, _gossip, _spine, _adapter) =
+        pq_tile(&key.public_key(), SLOTS_PER_EPOCH, SLOTS_PER_EPOCH);
+    tile.bls_change_pool.insert(&[0; SIGNED_BLS_CHANGE_SIZE]);
+    let izar = tile.state.read_view(tile.canonical_state_id());
+    assert!(izar.is_pq());
+    tile.bls_change_pool.prune(&izar);
+    assert_eq!(tile.bls_change_pool.len(), 0);
+}
+
+/// The first Izar block can be the head while the clock is still in the last
+/// Heze slot. A BLS change that arrives then is ignored.
+#[test]
+fn a_bls_change_is_ignored_once_the_head_is_izar() {
+    let key = SecretKey::new(&[7; 32]);
+    let start = SLOTS_PER_EPOCH;
+    let (mut tile, mut gossip, _spine, mut adapter) = pq_tile(&key.public_key(), start, start - 1);
+    Arc::make_mut(&mut tile.spec).pq_fork_epoch = 1;
+    adapter.consume(|_: PeerEvent, _| {});
+    let change = [0; SIGNED_BLS_CHANGE_SIZE];
+    let mut msg = gossip_msg(&mut gossip, &change, GossipTopic::BlsToExecutionChange);
+    msg.domain = GossipDomain::new(tile.spec.fork_digest_at(0, &[0; 32]), ForkName::Heze);
+    tile.on_gossip(msg, &mut adapter.producers);
+    assert_eq!(gossip_verdicts(&mut adapter), (0, 0));
+}
+
 #[test]
 fn preferences_are_accepted_only_with_valid_signatures() {
     let key = SecretKey::new(&[7; 32]);

@@ -2166,7 +2166,25 @@ impl BeaconStateTile {
         }
         let state_id = node.state_id;
         let rv = self.state.read_view(state_id);
-        if let Err(e) = stf::verify_execution_payload_envelope(&rv, &self.spec, layout, ssz) {
+        // A checkpoint at the first Izar slot, when that slot is empty, anchors
+        // on the last Heze block with an Izar state, which holds no BLS keys.
+        // That block is trusted, so its own payload is checked against the bid
+        // and, in place of the signature, by recomputing its block hash: the
+        // bid fixes the hash, and the hash fixes the body. A body the execution
+        // client then refuses is the committed one, so remembering its
+        // signature as rejected can't shut out the right copy.
+        let anchor_payload_without_keys =
+            block_root == self.bootstrap_root && layout == SignedBlockLayout::Gloas && rv.is_pq();
+        let verdict = if anchor_payload_without_keys {
+            stf::verify_envelope_against_bid(&rv, &self.spec, layout, ssz).and_then(|()| {
+                envelope_block_hash_matches(ssz)
+                    .then_some(())
+                    .ok_or(EnvelopeError::PayloadMismatch { field: "block_hash" })
+            })
+        } else {
+            stf::verify_execution_payload_envelope(&rv, &self.spec, layout, ssz)
+        };
+        if let Err(e) = verdict {
             silver_log::info!(error = %e, "execution_payload_envelope rejected");
             return EnvelopeCheck::Reject;
         }

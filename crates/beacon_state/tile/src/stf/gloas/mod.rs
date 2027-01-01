@@ -18,7 +18,10 @@ pub use builders::{
 pub use committee::process_ptc_window;
 pub(crate) use committee::{fill_epoch_ptc, get_ptc};
 pub(crate) use envelope::{envelope_execution_requests, payload_withdrawals_match_expected};
-pub use envelope::{envelope_layout, verify_envelope_signature, verify_execution_payload_envelope};
+pub use envelope::{
+    envelope_layout, verify_envelope_against_bid, verify_envelope_signature,
+    verify_execution_payload_envelope,
+};
 pub(crate) use parent_payload::apply_parent_execution_payload;
 pub use parent_payload::process_parent_execution_payload;
 pub(crate) use payload_attestation::hash_payload_attestation_data;

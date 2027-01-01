@@ -659,6 +659,7 @@ fn envelope_for_an_unseen_block_parks_only_with_its_signature() {
 }
 
 mod attester_slashing;
+mod izar_switch;
 
 #[test]
 fn heze_registration_lookup_returns_only_requested_self_targets() {

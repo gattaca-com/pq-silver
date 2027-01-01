@@ -1207,13 +1207,16 @@ impl BeaconStateTile {
             .fork_choice
             .find_node_idx(&parent_root)
             .map(|idx| self.fork_choice.node(idx).state_id);
-        let state_id =
-            self.signing_state(parent_state_id.unwrap_or(self.last_applied), layout.slot(data));
-        let rv = self.state.read_view(state_id);
-
         let block_slot = layout.slot(data);
         let proposer_index = layout.proposer_index(data);
         let unconfirmed = PrecheckError::UnconfirmedProposer { proposer_index, block_root };
+        let mut state_id =
+            self.signing_state(parent_state_id.unwrap_or(self.last_applied), block_slot);
+        if layout != SignedBlockLayout::Pq && self.state.read_view(state_id).is_pq() {
+            let Some(last_bls) = self.last_bls_state() else { return unconfirmed };
+            state_id = last_bls;
+        }
+        let rv = self.state.read_view(state_id);
         if proposer_index as usize >= rv.validators.count() {
             return unconfirmed;
         }
@@ -1228,6 +1231,16 @@ impl BeaconStateTile {
         }
         *scheduled = expected == Some(proposer_index);
         err
+    }
+
+    /// The state of the head's last block before the PQ fork. States from the
+    /// fork on hold no BLS keys.
+    fn last_bls_state(&self) -> Option<StateId> {
+        let fork_slot = self.spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+        let head = self.fork_choice.find_node_idx(&self.fork_choice.find_head())?;
+        let root = self.fork_choice.checkpoint_block_of(head, fork_slot.checked_sub(1)?)?;
+        let state_id = self.fork_choice.node(self.fork_choice.find_node_idx(&root)?).state_id;
+        (!self.state.read_view(state_id).is_pq()).then_some(state_id)
     }
 
     /// The Gloas gossip rules on the bid: blob count, parent root, and, for a

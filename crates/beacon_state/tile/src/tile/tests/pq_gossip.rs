@@ -688,3 +688,119 @@ fn heze_registration_lookup_returns_only_requested_self_targets() {
     expected.extend_from_slice(&[7; 80]);
     assert_eq!(tile.events_producer.read_buffer(records).unwrap(), expected);
 }
+
+/// A node started from a checkpoint file at the first Izar slot, when that slot
+/// is empty, anchors on the last Heze block with an Izar state. The next block
+/// builds on that block's payload, so the payload must be accepted, though the
+/// Izar state holds no BLS keys. On the Heze state the same payload shows that
+/// it is valid. A payload that differs from the bid is still refused, and so is
+/// a bad signature where the keys are known. Without a signature to check, a
+/// body that doesn't hash to its block hash is refused too: otherwise a peer's
+/// changed copy, once refused by the execution client, would get the right
+/// copy's signature remembered as rejected.
+#[test]
+fn a_checkpoint_at_the_izar_switch_accepts_its_last_heze_payload() {
+    use silver_beacon_state_data::ValidatorPqRegistration;
+    use silver_common::{ExecutionBlockHeader, ssz_view::ExecutionPayloadEnvelopeView};
+
+    use crate::tile::gossip::EnvelopeCheck;
+
+    const COUNT: usize = 64;
+    let spec = live_spec();
+    let start = spec.pq_fork_epoch * SLOTS_PER_EPOCH;
+    let slot = start - 1;
+    let (mut tile, _gp, _rpc, _spine, _adapter) =
+        tile_with_producers_on(start, BeaconState::empty_test(0), spec);
+    let (_, seeds) = build_seed_finalized(COUNT, true);
+    let cp = Checkpoint { epoch: 3, root: ANCHOR_ROOT };
+    let epoch = EpochStateFinalized::from_state(EpochState {
+        fork: Fork {
+            previous_version: tile.spec.heze_fork_version,
+            current_version: tile.spec.heze_fork_version,
+            epoch: 1,
+        },
+        current_justified_checkpoint: cp,
+        finalized_checkpoint: cp,
+        ..Default::default()
+    });
+    let mut state = BeaconState::for_test(epoch, &seeds, slot);
+    state.immutable.pq_fork_version = tile.spec.pq_fork_version;
+    state.immutable.pq_fork_epoch = tile.spec.pq_fork_epoch;
+    arm_tile_state(&mut tile, state, &seeds, slot);
+
+    let mut signed = empty_signed_envelope(slot, ANCHOR_ROOT);
+    signed.truncate(signed.len() - RequestsLayout::Gloas.empty().len());
+    signed.extend_from_slice(RequestsLayout::Heze.empty());
+    let timestamp = tile.state.state().immutable.genesis_time + slot * tile.spec.seconds_per_slot();
+    let envelope = &mut signed[100..];
+    envelope[8..16].copy_from_slice(&BUILDER_INDEX_SELF_BUILD.to_le_bytes());
+    envelope[80 + 428..80 + 436].copy_from_slice(&timestamp.to_le_bytes());
+    let block_hash = {
+        let message = SignedBlockLayout::Gloas.envelope_message(&signed).unwrap();
+        ExecutionBlockHeader::gloas(
+            ExecutionPayloadEnvelopeView::payload(message),
+            ExecutionPayloadEnvelopeView::parent_beacon_block_root(message),
+            ExecutionPayloadEnvelopeView::execution_requests(message),
+        )
+        .unwrap()
+        .hash()
+    };
+    signed[100 + 80 + 472..100 + 80 + 504].copy_from_slice(&block_hash);
+
+    let mut fork = tile.state.apply_block_view(tile.last_applied);
+    fork.view.adopt_gloas();
+    let header = &mut fork.view.slot.state_mut().latest_block_header;
+    header.slot = slot;
+    header.state_root = [1; 32];
+    let bid = &mut fork.view.slot.state_mut().latest_execution_payload_bid;
+    bid.builder_index = BUILDER_INDEX_SELF_BUILD;
+    bid.block_hash = block_hash;
+    bid.execution_requests_root = RequestsLayout::Heze.empty_root();
+    // Every validator has a finalized registration, so none of them exits.
+    for i in 0..COUNT as u64 {
+        let mut data = [0x99; 80];
+        data[..8].copy_from_slice(&(i + 1).to_le_bytes());
+        fork.view.pq_registrations.validators.register(ValidatorPqRegistration::own(
+            i,
+            data,
+            32,
+            3 * SLOTS_PER_EPOCH,
+        ));
+    }
+    let heze = fork.commit();
+    let izar = tile.epoch_start_state(heze, start);
+    assert!(tile.state.read_view(izar).is_pq());
+    // As `seed_anchor` does for a checkpoint whose latest block is ANCHOR_ROOT.
+    tile.bootstrap_root = ANCHOR_ROOT;
+
+    let view = tile.state.read_view(heze);
+    let message = SignedBlockLayout::Gloas.envelope_message(&signed).unwrap();
+    let domain = bls::compute_domain(
+        bls::DOMAIN_BEACON_BUILDER,
+        view.epoch.fork_version_at(slot / SLOTS_PER_EPOCH),
+        &view.imm.genesis_validators_root,
+    );
+    let root =
+        bls::compute_signing_root(&ExecutionPayloadEnvelopeView::hash_tree_root(message), &domain);
+    let proposer = view.slot.state().latest_block_header.proposer_index as usize;
+    signed[4..100]
+        .copy_from_slice(&test_signing::sign(proposer % test_signing::PRIVKEY_HEX.len(), &root));
+    let mut other_block_hash = signed.clone();
+    other_block_hash[100 + 80 + 472] ^= 1;
+    let mut bad_signature = signed.clone();
+    bad_signature[4] ^= 1;
+    // gas_used: the bid doesn't name it, so only the block hash catches it.
+    let mut other_body = signed.clone();
+    other_body[100 + 80 + 420] ^= 1;
+
+    let mut check = |anchor, bytes: &[u8]| {
+        tile.fork_choice.nodes[0].state_id = anchor;
+        tile.last_applied = anchor;
+        tile.validate_execution_payload_envelope(bytes)
+    };
+    assert!(matches!(check(heze, &signed), EnvelopeCheck::Ready { .. }), "on the Heze state");
+    assert!(matches!(check(heze, &bad_signature), EnvelopeCheck::Reject));
+    assert!(matches!(check(izar, &signed), EnvelopeCheck::Ready { .. }), "on the Izar state");
+    assert!(matches!(check(izar, &other_block_hash), EnvelopeCheck::Reject));
+    assert!(matches!(check(izar, &other_body), EnvelopeCheck::Reject), "a body off its hash");
+}

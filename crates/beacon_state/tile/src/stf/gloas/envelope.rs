@@ -28,6 +28,20 @@ pub fn verify_execution_payload_envelope(
     layout: SignedBlockLayout,
     signed: &[u8],
 ) -> Result<(), E> {
+    verify_envelope_against_bid(rv, cfg, layout, signed)?;
+    let block_slot = rv.slot.state().latest_block_header.slot;
+    let fork_version = rv.epoch.fork_version_at(block_slot / SLOTS_PER_EPOCH);
+    let proposer_index = Some(rv.slot.state().latest_block_header.proposer_index);
+    verify_envelope_signature(rv, layout, signed, fork_version, proposer_index)
+}
+
+/// Every check of [`verify_execution_payload_envelope`] but the signature.
+pub fn verify_envelope_against_bid(
+    rv: &StateReadView,
+    cfg: &SpecConfig,
+    layout: SignedBlockLayout,
+    signed: &[u8],
+) -> Result<(), E> {
     if envelope_layout(signed) != Some(layout) {
         return Err(E::Malformed);
     }
@@ -90,10 +104,7 @@ pub fn verify_execution_payload_envelope(
     if !payload_withdrawals_match_expected(rv, payload) {
         return Err(E::PayloadMismatch { field: "withdrawals" });
     }
-
-    let fork_version = rv.epoch.fork_version_at(block_slot / SLOTS_PER_EPOCH);
-    let proposer_index = Some(state.latest_block_header.proposer_index);
-    verify_envelope_signature(rv, layout, signed, fork_version, proposer_index)
+    Ok(())
 }
 
 /// The layout `signed` is a canonical envelope of. The first offset tells the
